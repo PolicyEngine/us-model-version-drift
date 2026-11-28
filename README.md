@@ -197,6 +197,37 @@ The tables rebuild without Microcosm from `drift.json` and three values `critica
 python scripts/critical_targets.py --render results/critical-targets --out results/critical-targets
 ```
 
+## Weekly series
+
+The `Series` workflow measures the 2024 and 2026 panel on the same dataset bytes under 12 policyengine-us releases, from 2.2.1 (uploaded 2026-09-15) to 2.154.0 (uploaded 2026-11-25). For each row, `scripts/series.py combine` reports the value at each release, the change from the previous release and the change from 2.2.1. It sets no tolerance and gives no verdict. Figures follow the first recorded run.
+
+- `scripts/series.py` names the first and last points: 2.2.1, the release the default dataset shipped with, and 2.154.0, the head release on 2026-11-26 (`envs/head.txt`). The rule picks the other ten: the highest release uploaded before 00:00 UTC on each Monday from 2026-09-21 to 2026-11-23. A test recomputes them from `envs/series/uploads.json`, a trimmed copy of PyPI's release list. The rule never picks the backport 2.2.2, the pinned side above.
+- Each point's lock substitutes the engine into `envs/pinned.lock.txt`: the release itself, and the newest policyengine-core and spm-calculator it allows among those on PyPI ten minutes after its upload. Every other package keeps its pinned version unless the engine excludes it. Only pytest moves: to 8.4.2 at the first three points, whose policyengine-core requires pytest below 9. The 2.154.0 lock equals `envs/head.lock.txt`. `envs/series/points.json` records each point's engine and forced packages.
+- `scripts/series_wheels.py` reads each release's wheel by HTTP range requests and records two facts in `envs/series/points.json`: the release's `system.py` certifies the measured file as its default dataset, and for every panel variable a file in the wheel defines a class of that name. Run it to check points.json against PyPI. Each point's job checks both facts again at run time: the stamp refuses a release that certifies another default dataset, and `measure.py` fails a panel part when the release's system lacks a panel variable.
+- Each step between points mixes changes in policyengine-us, in policyengine-core and, at the step from 2.90.2 to 2.107.4, in spm-calculator (1.0.0.post1 to 1.1.0). At the step from 2.15.11 to 2.24.4, pytest also moves, from 8.4.2 back to its pinned 9.2.0. The series does not split a change among them.
+- The change from 2.2.1 starts at policyengine-core 3.32.5 and spm-calculator 1.0.0.post1. It therefore does not reconcile with the comparison above, whose pinned side runs 2.2.2 with policyengine-core 3.34.10 and spm-calculator 1.1.0.
+
+The workflow starts by hand, and on a pull request whenever the series code no longer matches the committed series. Each point runs in its own job, and a last job combines them into the `results-series` artifact:
+
+```bash
+gh workflow run series.yml --ref <branch>
+```
+
+Every point's job runs again after any change to the series code: `scripts/series.py`, `scripts/measure.py`, `scripts/rules.py`, `envs/pinned.lock.txt`, `.github/workflows/series.yml` or a file in `envs/series`. That includes a wording change in `series.md` and a new week's point. A run takes 12 jobs, each of which downloads the 830 MB dataset and measures both panel years. In the recorded Measure run, the head environment's two panel years took 554 and 578 seconds (`results/head`).
+
+To record a run, download its artifacts into `out/series-run` (git ignores `out/`) and replace `results/series` with them: each `series-<version>` artifact becomes `results/series/<version>`, and the `results-series` artifact's files go into `results/series` itself. Then record the run. Recording fails unless every file under `results/series`, at any depth, is the run's:
+
+```bash
+rm -rf out/series-run
+gh run download <run id> -R PolicyEngine/us-model-version-drift -D out/series-run
+rm -rf results/series && mkdir -p results/series
+for dir in out/series-run/series-*; do cp -R "$dir" "results/series/${dir#out/series-run/series-}"; done
+cp out/series-run/results-series/* results/series/
+python scripts/provenance.py record series --run <run id>
+```
+
+A test rebuilds `series.json`, `series.csv` and `series.md` from the points' files, and another requires the 2.154.0 point's panel rows to equal the head environment's exactly.
+
 ## Run one environment yourself
 
 ```bash

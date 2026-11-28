@@ -6,6 +6,7 @@ record the run::
 
     python scripts/provenance.py record measure --run 44904663719
     python scripts/provenance.py record score --run 44345993218
+    python scripts/provenance.py record series --run <run id>
 
 ``record`` downloads the run's artifacts from GitHub (through ``gh``) and
 refuses the committed results unless they are exactly those artifacts' files,
@@ -44,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_wheels  # noqa: E402
 import measure  # noqa: E402
 import prepare_scoring  # noqa: E402
+import series  # noqa: E402
 from rules import file_hashes, stamped_by_one_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +78,19 @@ KINDS = {
             *(f"results/critical-targets/scoring_inputs-{name}.json" for name in prepare_scoring.SCORING_JOBS),
             "results/critical-targets/combine.json",
         ),
+    },
+    # The weekly series: one artifact per point, each committed in its own
+    # folder inside results/series, and the combined series, whose files sit
+    # in results/series beside those folders. Every other file there, at any
+    # depth, counts as the combined artifact's, so a stray file is refused.
+    "series": {
+        "code": series.SERIES_CODE,
+        "record": "results/series/provenance.json",
+        "artifacts": {
+            **{f"series-{version}": (f"results/series/{version}", "**/*") for version in series.point_versions()},
+            "results-series": ("results/series", "**/*"),
+        },
+        "stamped": tuple(f"results/series/{version}/environment.json" for version in series.point_versions()),
     },
 }
 
@@ -139,16 +154,24 @@ def sha256_of(path: Path) -> str:
 def committed(kind: str = "measure", root: Path = ROOT) -> dict[str, str]:
     """The committed result files that copy the kind's artifacts, each with the
     artifact it belongs to: every file under the artifact's folder, at any
-    depth, except the record and the kind's "outside" folders. A symbolic link
+    depth, except the record and the kind's "outside" folders. When another
+    artifact's folder sits inside this one (a series point's folder inside the
+    series folder), the files there belong to that artifact. A symbolic link
     counts as an entry, even a dangling one, so the checks can refuse it."""
     outside = [root / folder for folder in KINDS[kind].get("outside", ())]
+    folders = {artifact: folder for artifact, (folder, _) in KINDS[kind]["artifacts"].items()}
     out = {}
     for artifact, (folder, pattern) in KINDS[kind]["artifacts"].items():
+        nested = [
+            root / other
+            for name, other in folders.items()
+            if name != artifact and other != folder and Path(other).is_relative_to(folder)
+        ]
         for path in sorted((root / folder).glob(pattern)):
             name = path.relative_to(root).as_posix()
             if name == KINDS[kind]["record"] or (path.is_dir() and not path.is_symlink()):
                 continue
-            if any(path.is_relative_to(folder_) for folder_ in outside):
+            if any(path.is_relative_to(folder_) for folder_ in outside + nested):
                 continue
             out[name] = artifact
     return out
