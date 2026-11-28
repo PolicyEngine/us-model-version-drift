@@ -6,6 +6,7 @@ record the run::
 
     python scripts/provenance.py record measure --run 44904663719
     python scripts/provenance.py record score --run 44345993218
+    python scripts/provenance.py record replay --run <run id>
 
 ``record`` downloads the run's artifacts from GitHub (through ``gh``) and
 refuses the committed results unless they are exactly those artifacts' files,
@@ -44,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_wheels  # noqa: E402
 import measure  # noqa: E402
 import prepare_scoring  # noqa: E402
+import replay  # noqa: E402
 from rules import file_hashes, stamped_by_one_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,6 +77,17 @@ KINDS = {
         "stamped": (
             *(f"results/critical-targets/scoring_inputs-{name}.json" for name in prepare_scoring.SCORING_JOBS),
             "results/critical-targets/combine.json",
+        ),
+    },
+    # The replay's code list includes replay.py, which holds the Microcosm
+    # commit and the register file's sha256, so a new register makes it stale.
+    "replay": {
+        "code": replay.REPLAY_CODE,
+        "record": "results/replay/provenance.json",
+        "artifacts": {"results-replay": ("results/replay", "**/*")},
+        "stamped": (
+            *(f"results/replay/{name}" for name in replay.expected_part_files()),
+            "results/replay/replay.json",
         ),
     },
 }

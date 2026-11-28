@@ -197,6 +197,29 @@ The tables rebuild without Microcosm from `drift.json` and three values `critica
 python scripts/critical_targets.py --render results/critical-targets --out results/critical-targets
 ```
 
+## Defect replay
+
+The `Replay` workflow asks whether Microcosm's stored-input register, a rule on column names, catches two defects that shipped, and what catches them where it does not. It replays the register on the real files under policyengine-us 2.2.1, policyengine-core 3.32.10 and spm-calculator 1.0.0, the runtime policyengine 6.2.2 to 6.2.5 pin (6.2.6 to 6.3.3 moved to core 3.33.0). Every version in `envs/replay` comes from the sim-api executor lock at `750cd3a4`, which shipped policyengine 6.2.3, except the control's policyengine 6.2.5, whose requirements on PyPI equal 6.2.3's.
+
+- **The WIC pair.** The national default stores the WIC take-up draw as `would_claim_wic`, a name 2.2.1 does not define. The replay records the register's verdict and runs `scripts/measure.py`'s two WIC parts under 2.2.1.
+- **The regional file.** policyengine 6.2.2 to 6.3.3 sent state and district regions to `populace_us_2024_acs_local.h5`. The replay counts the file's missing `would_claim_wic` values and runs policyengine's own WIC mapping on them under 6.2.3 and 6.2.5. It also checks that the file stores every source input 2.2.1 declares, counts SPM units with no classified adult under spm-calculator's rule, and runs the real model on small subsets of whole households, built and deleted on the runner.
+
+Every part writes counts, names, verdicts and exception messages, never rows. Nobody has recorded a run yet, and the tests in `tests/test_replay.py` that read a recorded run fail until someone does. The workflow starts on a pull request whenever the replay code no longer matches the committed replay, and by hand:
+
+```bash
+gh workflow run replay.yml --ref <branch>
+```
+
+Then put the run's `results-replay` artifact in `results/replay`, record the run, and check that the table rebuilds from the part files:
+
+```bash
+python scripts/provenance.py record replay --run <run id>
+```
+
+```bash
+python scripts/replay.py --render results/replay
+```
+
 ## Run one environment yourself
 
 ```bash

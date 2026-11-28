@@ -1,0 +1,222 @@
+name: Replay
+
+# Replays Microcosm's stored-input register (a name rule) on two defects that
+# shipped, on the real bytes: the WIC pair on the national default, and the
+# regional file's missing WIC values and SPM composition. scripts/replay.py
+# says what each part measures. It starts by hand, and on any pull request
+# whose replay code (REPLAY_CODE in scripts/replay.py) no longer matches the
+# committed replay. Otherwise only the first job runs, in seconds.
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to the same pull request cancels a replay in progress.
+concurrency:
+  group: replay-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # PolicyEngine/microcosm main on 2026-11-17, as in score.yml. replay.py
+  # holds the same commit and the register file's sha256, and refuses other
+  # bytes; a test holds this line to that constant.
+  MICROCOSM_SHA: 85d513bb550f49e3d934ade81350841b1b64cab1
+
+jobs:
+  stale:
+    name: Does the replay match the code?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      stale: ${{ steps.check.outputs.stale }}
+    steps:
+      - uses: actions/checkout@v6
+      # The explicit shell adds pipefail, so a check that fails fails the step
+      # rather than leaving an empty answer that skips the replay.
+      - id: check
+        shell: bash
+        run: python3 scripts/provenance.py check replay | tee -a "$GITHUB_OUTPUT"
+
+  pins:
+    name: The environments come from the sim-api lock
+    needs: stale
+    if: github.event_name == 'workflow_dispatch' || needs.stale.outputs.stale == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      # replay.py checks the lock's sha256, then rebuilds the committed pins
+      # file from it; tests/test_replay.py holds every lock line to that file.
+      - name: Regenerate the pins from the lock
+        shell: bash
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/simapi-executor-uv.lock" "$(python3 scripts/replay.py --lock-url)"
+          python3 scripts/replay.py --check-pins "$RUNNER_TEMP/simapi-executor-uv.lock"
+
+  replay:
+    name: Replay (${{ matrix.file }})
+    needs: [stale, pins]
+    if: github.event_name == 'workflow_dispatch' || needs.stale.outputs.stale == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      # One job per file, so the 9.82 GB regional file downloads once per run.
+      # Each job builds every environment and runs the (environment, part)
+      # pairs JOBS in scripts/replay.py lists; a test holds this list to it.
+      matrix:
+        file: [national, regional]
+    env:
+      FILE_KEY: ${{ matrix.file }}
+      # A folder outside the committed results, so the artifact holds only
+      # what this job wrote. replay.py also refuses to replace a file.
+      OUT: out/${{ matrix.file }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: PolicyEngine/microcosm
+          ref: ${{ env.MICROCOSM_SHA }}
+          path: microcosm
+      - uses: astral-sh/setup-uv@v8.1.0
+        with:
+          version: "0.13.4"
+      - name: Record disk and memory before
+        run: |
+          test ! -e out
+          mkdir -p "$OUT/logs" "$OUT/parts"
+          { date -u; df -h; free -m; } | tee "$OUT/logs/runner-before.txt"
+      # The regional file is 9.82 GB, near ubuntu-latest's free disk. Remove
+      # preinstalled toolchains no part uses, then keep the file on whichever
+      # disk has more room.
+      - name: Free disk space
+        if: matrix.file == 'regional'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+            /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /opt/google \
+            /usr/lib/jvm
+          sudo docker image prune --all --force > /dev/null || true
+          { date -u; df -h; } | tee "$OUT/logs/runner-after-cleanup.txt"
+      - name: Choose the data folder
+        run: |
+          root=$(df --output=avail -B1 "$RUNNER_TEMP" | tail -1)
+          mnt=$(df --output=avail -B1 /mnt 2>/dev/null | tail -1 || echo 0)
+          if [ "${mnt:-0}" -gt "$root" ]; then
+            data=/mnt/replay
+            sudo mkdir -p "$data"
+            sudo chown "$(id -u):$(id -g)" "$data"
+          else
+            data="$RUNNER_TEMP/replay"
+            mkdir -p "$data"
+          fi
+          echo "DATA=$data" >> "$GITHUB_ENV"
+          echo "data folder: $data"
+      # One virtual environment per locked environment, each frozen and held
+      # to its lock before any part runs.
+      - name: Build the environments
+        run: |
+          envs=$(python3 scripts/replay.py --envs-for "$FILE_KEY")
+          for env in $envs; do
+            echo "::group::$env"
+            uv venv --python 3.13 ".venv-$env"
+            uv pip install --python ".venv-$env/bin/python" \
+              -r "envs/replay/$env.txt" \
+              -c "envs/replay/$env.lock.txt"
+            uv pip freeze --python ".venv-$env/bin/python" > "$OUT/freeze-$env.txt"
+            cat "$OUT/freeze-$env.txt"
+            echo "::endgroup::"
+          done
+      - name: The environments are the locked ones
+        run: |
+          envs=$(python3 scripts/replay.py --envs-for "$FILE_KEY")
+          for env in $envs; do
+            diff "envs/replay/$env.lock.txt" "$OUT/freeze-$env.txt"
+          done
+      # The national file comes through measure.fetch_dataset inside each
+      # part; every part checks the file's size and sha256 again.
+      - name: Download the regional file
+        if: matrix.file == 'regional'
+        run: |
+          read -r url sha <<<"$(python3 scripts/replay.py --source regional)"
+          h5="$DATA/populace_us_2024_acs_local.h5"
+          curl -sSfL --retry 3 -o "$h5" "$url"
+          ls -l "$h5"
+          echo "$sha  $h5" | sha256sum -c -
+          echo "H5=$h5" >> "$GITHUB_ENV"
+          { date -u; df -h; } | tee "$OUT/logs/runner-after-download.txt"
+      # One part per process, each in its own environment and under
+      # /usr/bin/time -v for its peak RSS.
+      - name: Run the parts
+        run: |
+          if [ ! -x /usr/bin/time ]; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q time
+          fi
+          h5=()
+          if [ -n "${H5:-}" ]; then h5=(--h5 "$H5"); fi
+          pairs=$(python3 scripts/replay.py --parts-for "$FILE_KEY")
+          for pair in $pairs; do
+            env=${pair%%:*}
+            part=${pair#*:}
+            echo "::group::$env $part"
+            /usr/bin/time -v -o "$OUT/logs/time-$part.$env.txt" \
+              ".venv-$env/bin/python" scripts/replay.py --part "$part" --file "$FILE_KEY" --env "$env" \
+                "${h5[@]}" --microcosm microcosm --out "$OUT/parts" --work "$DATA/work"
+            echo "::endgroup::"
+            cat "$OUT/logs/time-$part.$env.txt"
+          done
+          ls -lR "$OUT"
+      - name: Record disk and memory after
+        if: always()
+        run: |
+          mkdir -p "$OUT/logs"
+          { date -u; df -h; free -m; } | tee "$OUT/logs/runner-after.txt"
+      # No file built from the data leaves the runner: the subset files are
+      # deleted by the part that writes them, and the data folder here.
+      - name: Delete the data folder
+        if: always()
+        run: |
+          if [ -n "${DATA:-}" ]; then rm -rf "$DATA"; fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: replay-${{ matrix.file }}
+          path: ${{ env.OUT }}
+          if-no-files-found: error
+      # A failed job's files go out under another name, for diagnosis only.
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: incomplete-${{ matrix.file }}
+          path: ${{ env.OUT }}
+          if-no-files-found: ignore
+
+  combine:
+    name: Combine
+    needs: replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: replay-*
+          path: downloads
+      # One artifact holds everything a run commits: every job's folder, then
+      # replay.json and replay.md built from them.
+      - name: Combine
+        shell: bash
+        run: |
+          test ! -e out
+          python3 scripts/replay.py --part combine --in downloads --out out/replay | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -lR out/replay
+      - uses: actions/upload-artifact@v7
+        with:
+          name: results-replay
+          path: out/replay
+          if-no-files-found: error
