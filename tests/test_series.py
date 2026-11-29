@@ -1096,6 +1096,12 @@ def test_the_readme_describes_these_points():
         + " or a point's requirements or lock in `envs/series`.",
         "An edit to the combiner, `scripts/series_combine.py`, reruns no point: the record holds the points' files only.",
         f"A run takes {len(POINTS)} jobs, each of which downloads the 830 MB dataset",
+        "In the recorded Measure run, the head environment's two panel years took "
+        + " and ".join(
+            f"{json.loads((ROOT / 'results' / 'head' / f'panel-{period}.json').read_text())['seconds']:.0f}"
+            for period in measure.PERIODS
+        )
+        + " seconds (`results/head`).",
         f"The change from {first['version']} starts at policyengine-core {first['engine']['policyengine-core']} and "
         f"spm-calculator {first['engine']['spm-calculator']}.",
         f"whose pinned side runs {pinned['policyengine-us']} with policyengine-core {pinned['policyengine-core']} "
