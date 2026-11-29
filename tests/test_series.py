@@ -1211,6 +1211,11 @@ def test_the_readme_describes_these_points():
         + " and ".join(changed_for)
         + " would not otherwise get.",
         f"with the {rows} rows of 2024 each rule core finished before the kill.",
+        f"Core's changelog says that before {core}, `Simulation.get_branch` copied every cached array into each branch",
+        f"Between the rule's cores and {core}, the changelog lists one change",
+        f"{core}'s own entry says results are unchanged unless code writes in place into a cached array after branching.",
+        "The `Series` workflow measures the " + " and ".join(str(period) for period in measure.PERIODS) + " panel on the same dataset bytes",
+        f"and {last['version']}, " + last["why"].replace("(envs/head.txt)", "(`envs/head.txt`)") + ". The rule picks",
         f"- The steps among the first {WORDS[len(deviating)]} points change policyengine-us alone. Each later step "
         "mixes changes in policyengine-us, in policyengine-core and,",
         f"at the step from {before['version']} to {after['version']}, in spm-calculator "
