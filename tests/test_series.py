@@ -1240,6 +1240,81 @@ def test_the_readme_describes_these_points():
         assert figure in readme, figure
 
 
+def test_each_deviating_point_repeats_the_rows_its_rule_core_finished():
+    """Each point that runs core 3.32.12 instead of its rule's core gives, in
+    every digit, the 2024 rows its rule core finished before the kill in the
+    run points.json names. The README says so."""
+    require_recorded()
+    deviating = [point for point in POINTS if "engine_rule_deviation" in point]
+    for point in deviating:
+        rows = {row["id"]: row["value"] for row in point_rows(RESULTS / point["version"]) if row["period"] == 2024}
+        finished = point["engine_rule_deviation"]["rows_under_rule"]
+        assert finished and all(rows[row["id"]] == row["value"] for row in finished), point["version"]
+    (count,) = {len(point["engine_rule_deviation"]["rows_under_rule"]) for point in deviating}
+    (core,) = {point["engine"]["policyengine-core"] for point in deviating}
+    readme = " ".join((ROOT / "README.md").read_text().split())
+    assert (
+        f"On core {core}, each of the {WORDS[len(deviating)]} points repeats those {count} rows in every digit." in readme
+    )
+
+
+def test_the_readme_quotes_the_recorded_series():
+    """Every figure in the README's account of the recorded series comes from
+    results/series/series.json."""
+    record = require_recorded()
+    series = json.loads((RESULTS / "series.json").read_text())
+    readme = " ".join((ROOT / "README.md").read_text().split())
+    rows = {(row["period"], row["id"]): row for row in series["rows"]}
+    versions = [point["version"] for point in series["points"]]
+
+    def pct(x: float) -> str:
+        return f"{abs(x) * 100:.1f}%"
+
+    def moves(row):
+        return [(step["from"], step["to"], step["difference"], step["relative_difference"]) for step in row["steps"] if step["difference"] != 0]
+
+    assert (
+        f"Recorded on {record['started'][:10]}: [Series run {record['workflow_run']}]({record['url']}), all "
+        f"{len(versions)} points, combined in [`results/series/series.md`](results/series/series.md)." in readme
+    )
+    # Medicare's net value: one large rise and one fall in each year, at the same two steps.
+    medicare = {period: rows[(period, "medicare_cost_total")] for period in (2024, 2026)}
+    big = {period: max(moves(row), key=lambda m: abs(m[3])) for period, row in medicare.items()}
+    assert big[2024][:2] == big[2026][:2] and big[2024][3] > 0 and big[2026][3] > 0
+    fall = {period: [m for m in moves(row) if m[2] < 0 and abs(m[3]) > 0.01] for period, row in medicare.items()}
+    assert [m[:2] for m in fall[2024]] == [m[:2] for m in fall[2026]] and len(fall[2024]) == 1
+    (fall24,), (fall26,) = fall[2024], fall[2026]
+    assert all(abs(m[3]) < 0.001 for period in (2024, 2026) for m in moves(medicare[period]) if m[:2] not in (big[period][:2], fall24[:2]))
+    irmaa = rows[(2024, "medicare_part_d_irmaa_total")]
+    first_positive = next(v["version"] for v in irmaa["values"] if v["value"] > 0)
+    assert irmaa["values"][0]["value"] == 0 and first_positive == big[2024][1]
+    assert (
+        f"Medicare's net value (`medicare_cost_total`) rises {pct(big[2024][3])} in 2024 and {pct(big[2026][3])} in 2026 "
+        f"at the step from {big[2024][0]} to {big[2024][1]}, the step at which the 2024 Part D surcharge "
+        f"(`medicare_part_d_irmaa_total`) goes from $0 to {series_combine.amount(irmaa['values'][versions.index(first_positive)]['value'], 'usd')}. "
+        f"It falls {pct(fall24[3])} in 2024 and {pct(fall26[3])} in 2026 at the step from {fall24[0]} to {fall24[1]}." in readme
+    )
+    # Medicaid spending: one step in each year, the same one.
+    medicaid = [moves(rows[(period, "medicaid_total")]) for period in (2024, 2026)]
+    rise = [max(m, key=lambda move: abs(move[3])) for m in medicaid]
+    assert rise[0][:2] == rise[1][:2] and pct(rise[0][3]) == pct(rise[1][3]) and rise[0][3] > 0
+    rest = [move for m, r in zip(medicaid, rise) for move in m if move is not r]
+    assert max(abs(move[3]) for move in rest) < 2e-8 and max(abs(move[2]) for move in rest) < 15_000
+    assert (
+        f"Medicaid spending (`medicaid_total`) rises {pct(rise[0][3])} in both years at the step from "
+        f"{rise[0][0]} to {rise[0][1]}. Every other step moves it by less than 2 parts in 10⁸ (under $15,000)." in readme
+    )
+    # Every other row, from the first point to the last.
+    named = {(2024, "medicare_cost_total"), (2026, "medicare_cost_total"), (2024, "medicare_part_d_irmaa_total"), (2024, "medicaid_total"), (2026, "medicaid_total")}
+    others = [(abs(row["cumulative"][-1]["relative_difference"]), key) for key, row in rows.items() if key not in named]
+    largest, (period, metric) = max(others)
+    bound = math.ceil(largest * 1000) / 10
+    assert f"every other row moves by at most {bound:.1f}% (`{metric}` in {period})." in readme
+    unchanged = [key for key, row in rows.items() if len({v["value"] for v in row["values"]}) == 1]
+    assert unchanged == [(2024, "social_security_total")]
+    assert "Only 2024 Social Security spending (`social_security_total`) holds the same value at every point." in readme
+
+
 def test_the_matrix_lists_the_points():
     done = subprocess.run([sys.executable, str(ROOT / "scripts" / "series_points.py"), "matrix"], capture_output=True, text=True, check=True)
     assert done.stdout == "versions=" + json.dumps(VERSIONS, separators=(",", ":")) + "\n"
