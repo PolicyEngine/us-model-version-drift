@@ -21,8 +21,9 @@
 - The stored WIC draw was applied to every person, matched on a unique id,
   with the stored table in the simulation's order and no missing draw, and
   the matched people's stored age and household id equal the simulation's.
-- Two separate processes agree on WIC as loaded, and three earlier runs
-  gave exactly this run's value for every row they measured.
+- Two separate processes agree on WIC as loaded, and every earlier run
+  gave exactly this run's value for every row it measured under the
+  release this run measured.
 """
 
 import json
@@ -233,11 +234,17 @@ EARLIER = {
     "run-44141335692-panel-rows.json": COMPLETE,
     # A complete run four days later, under the lock files.
     "run-44904663719-panel-rows.json": COMPLETE,
-    # The run recorded before this one (results/ at commit 2a03f3e).
+    # The run recorded at commit 2a03f3e, the last with 2.144.4 as head.
     "run-44907751024-panel-rows.json": COMPLETE,
+    # The first run of 2.154.0, recorded at commit 686bffe under the
+    # measurement code before f9c791c.
+    "run-45800841504-panel-rows.json": COMPLETE,
 }
-# The policyengine-us release each environment held in every earlier run.
-EARLIER_RELEASES = {"pinned": "2.2.2", "head": "2.144.4"}
+# The policyengine-us release each environment held in each earlier run.
+EARLIER_RELEASES = {
+    name: {"pinned": "2.2.2", "head": "2.154.0" if name == "run-45800841504-panel-rows.json" else "2.144.4"}
+    for name in EARLIER
+}
 
 
 @pytest.mark.parametrize("name", sorted(EARLIER))
@@ -255,7 +262,9 @@ def test_an_earlier_run_gave_the_same_rows(name):
         for row in earlier["rows"][run]:
             assert (row["variable"], row["kind"]) == definitions[row["id"]], row
     same_release = [
-        run for run in RUNS if load(run, "environment.json")["packages"]["policyengine-us"] == EARLIER_RELEASES[run]
+        run
+        for run in RUNS
+        if load(run, "environment.json")["packages"]["policyengine-us"] == EARLIER_RELEASES[name][run]
     ]
     assert same_release, "no environment holds the release the earlier runs measured"
     compared = 0

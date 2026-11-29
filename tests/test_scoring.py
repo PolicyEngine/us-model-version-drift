@@ -25,9 +25,9 @@
   took those hashes from the run's artifact, so the committed files are the
   ones the recorded run uploaded; the tests do not download it again. The
   estimates are named for the build that made them.
-- Four earlier runs agree with the committed scores to within rounding. The
+- Six earlier runs agree with the committed scores to within rounding. The
   first two, whose installs were not constrained, differed in five packages;
-  the other two ran under the constraints and earlier scoring code.
+  the others ran under the constraints and earlier scoring code.
 """
 
 import copy
@@ -783,14 +783,19 @@ EARLIER_RUNS = {
     44903905024: "2026-11-21",
     44910821596: "2026-11-21",
     45199019867: "2026-11-23T14:53:13Z",
-    # The run recorded before this one, at commit 2a03f3e.
+    # The run recorded at commit 2a03f3e, the last to test 2.144.4.
     45207756243: "2026-11-23T15:39:56Z",
+    # The first run to test 2.154.0, recorded at commit 97060b5 under the
+    # scoring code before f9c791c.
+    45806827463: "2026-11-26T11:02:06Z",
 }
 # The two earlier runs whose installs were not constrained.
 UNCONSTRAINED_RUNS = tuple(EARLIER_RUNS)[:2]
-# Every earlier run scored policyengine-us 2.2.2 as the baseline and 2.144.4
-# as the tested release.
-EARLIER_RELEASES = {"baseline": "2.2.2", "tested": "2.144.4"}
+# Every earlier run scored policyengine-us 2.2.2 as the baseline; each names
+# the release it tested.
+EARLIER_RELEASES = {
+    run: {"baseline": "2.2.2", "tested": "2.154.0" if run == 45806827463 else "2.144.4"} for run in EARLIER_RUNS
+}
 
 
 @pytest.mark.parametrize("run, date", EARLIER_RUNS.items())
@@ -807,7 +812,9 @@ def test_an_earlier_scoring_run_gave_the_same_rows(run, date):
     now = {row["metric_id"]: row for row in json.loads((SCORED / "drift.json").read_text())["rows"]}
     assert set(now) == {row["metric_id"] for row in earlier["rows"]}
     result = json.loads((SCORED / "critical_targets.json").read_text())
-    same = [side for side in EARLIER_RELEASES if result[side]["versions"]["policyengine-us"] == EARLIER_RELEASES[side]]
+    same = [
+        side for side, release in EARLIER_RELEASES[run].items() if result[side]["versions"]["policyengine-us"] == release
+    ]
     assert "baseline" in same, "the baseline no longer scores the release the earlier runs scored"
     estimates = ["baseline"] + (["tested", "without_newly_read_inputs"] if "tested" in same else [])
     for row in earlier["rows"]:
