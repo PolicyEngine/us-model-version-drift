@@ -39,8 +39,8 @@ per file builds every environment and runs the parts ``JOBS`` lists:
 
 ``--part combine`` joins every part into ``replay.json`` and ``replay.md``;
 ``--render`` rebuilds both from committed parts. Nothing here writes a row,
-an id or a per-unit value: parts record names, counts, verdicts, exception
-strings and sizes.
+an id or a per-unit value: parts record names, counts, verdicts, sizes, and
+exception types with a short allowlist of exact messages.
 
 Only the standard library is imported at module level, so
 ``provenance.py check replay`` runs under a bare ``python3``.
@@ -64,6 +64,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import warnings
 from collections import Counter
@@ -106,8 +107,9 @@ INVENTORY_PATH = "packages/microcosm-data/tests/fixtures/stored_input_inventorie
 INVENTORY_SHA256 = "1e31ed860abff3e3ffe0d8959ceb812a04238a8cefffa9be4cef52fd0668107e"
 # How the replay loads the register, and why (recorded in every register part).
 REGISTER_LOADING = (
-    "loaded by path with importlib and registered in sys.modules before "
-    "exec_module (@dataclass resolves its module there). Installing "
+    "compiled from the exact source bytes checked against the pinned SHA-256 "
+    "and executed in a fresh module registered in sys.modules (@dataclass "
+    "resolves its module there). Installing "
     "microcosm-data instead would add pydantic and microcosm-diagnostics, which "
     "its package __init__ imports, and its us extra pins policyengine-core "
     "3.32.5, so the environment would no longer be the shipped lock."
@@ -211,6 +213,12 @@ CLAIMS = {
     ),
     "spm_code": "SPM_COMPOSITION_REQUIRED",
 }
+SPM_COMPOSITION_MESSAGE = (
+    "SPM unit has no classified adult: supply source-backed independence or household head/spouse structure"
+)
+EXPECTED_EXCEPTION_MESSAGES = frozenset({CLAIMS["wic_message_6_2_3"], SPM_COMPOSITION_MESSAGE})
+EXCEPTION_CODE = re.compile(r"(?=[A-Z0-9_]*[A-Z])[A-Z_][A-Z0-9_]*")
+STDERR_STATUSES = frozenset({"empty", "traceback", "withheld"})
 
 ENTITY_TABLES = measure.ENTITY_TABLES
 GROUPS = ("household", "tax_unit", "spm_unit", "family", "marital_unit")
@@ -324,6 +332,15 @@ def package_versions() -> dict[str, str | None]:
     return out
 
 
+def replay_run_identity(environ) -> dict:
+    """Stamp the checkout SHA and, separately, the workflow run's head SHA."""
+    identity = run_identity(environ)
+    head = environ.get("REPLAY_HEAD_SHA")
+    if identity["github_event_name"] != "pull_request":
+        head = identity["github_sha"]
+    return {**identity, "github_head_sha": head}
+
+
 def peak_rss_kb() -> dict[str, int]:
     """Peak resident set size of this process and of its reaped children.
 
@@ -341,19 +358,44 @@ ROW_POSITION_KEYS = frozenset({"start", "stop", "row_position", "first_missing_r
 MAX_NUMBERS_IN_A_LIST = 16
 
 
+class ReplayRefusal(SystemExit):
+    """A replay-authored refusal with an aggregate-only diagnostic."""
+
+
+def exception_record(exc: BaseException) -> dict:
+    """Keep the type, an uppercase code, and an expected message verbatim."""
+    record = {"exception_type": type(exc).__name__}
+    code = getattr(exc, "code", None)
+    if isinstance(code, str) and EXCEPTION_CODE.fullmatch(code):
+        record["code"] = code
+    message = str(exc)
+    if message in EXPECTED_EXCEPTION_MESSAGES:
+        record["message"] = message
+    return record
+
+
 def record_level_paths(payload, path: str = "$") -> list[str]:
     """Places in a payload that could carry record-level values.
 
-    A part records names, counts, verdicts, exception strings and sizes. A key
-    that places a value at a row (``ROW_POSITION_KEYS``), or a list of more
-    than ``MAX_NUMBERS_IN_A_LIST`` numbers, could carry rows, ids or per-unit
-    values; ``write`` refuses both.
+    Refuse row positions and long lists of numbers, which can carry rows or
+    ids. Apply the exception allowlist and accept only categorical stderr
+    diagnostics, even when a part bypasses the exception helper.
     """
     found = []
     if isinstance(payload, dict):
         for key, value in payload.items():
             here = f"{path}.{key}"
-            if key in ROW_POSITION_KEYS:
+            if (
+                key in ROW_POSITION_KEYS
+                or (key in {"message", "exception_message"} and (
+                    not isinstance(value, str) or value not in EXPECTED_EXCEPTION_MESSAGES
+                ))
+                or (key == "code" and (not isinstance(value, str) or not EXCEPTION_CODE.fullmatch(value)))
+                or (key == "stderr_status" and (not isinstance(value, str) or value not in STDERR_STATUSES))
+                or (key != "stderr_status" and key.startswith("stderr") and value is not None)
+                or (key == "reason" and value is not None)
+                or (key == "difference" and isinstance(value, str))
+            ):
                 found.append(here)
             found += record_level_paths(value, here)
     elif isinstance(payload, (list, tuple)):
@@ -369,7 +411,7 @@ def write(path: Path, payload: dict) -> None:
     """Write one result file; fails if it exists or could carry record-level values."""
     found = record_level_paths(payload)
     if found:
-        raise SystemExit(f"{path.name} would carry record-level values at: {', '.join(found)}; nothing was written")
+        raise ReplayRefusal(f"{path.name} would carry record-level values; nothing was written")
     measure.write(path, payload)
 
 
@@ -543,30 +585,50 @@ def _slab_rows(width_bytes: int, slab_bytes: int) -> int:
     return max(1, slab_bytes // max(1, width_bytes))
 
 
+def _hdf_row_positions(rows, n_rows):
+    """Give h5py increasing positions and keep the caller's output order."""
+    import numpy as np
+
+    positions = np.asarray(rows, dtype=np.int64)
+    positions = np.where(positions < 0, positions + n_rows, positions)
+    if np.any((positions < 0) | (positions >= n_rows)):
+        raise IndexError("row position outside the stored frame")
+    if np.all(positions[1:] > positions[:-1]):
+        return positions, slice(None)
+    return np.unique(positions, return_inverse=True)
+
+
 def _read_numeric(dataset, positions, rows, slab_bytes: int, as_bool: bool):
     """Columns ``positions`` of a ``(rows, items)`` value block, slab by slab."""
     import numpy as np
 
-    n_rows, n_items = dataset.shape
-    step = _slab_rows(n_items * dataset.dtype.itemsize, slab_bytes)
+    n_rows = dataset.shape[0]
+    step = _slab_rows(len(positions) * dataset.dtype.itemsize, slab_bytes)
     dtype = np.bool_ if as_bool else dataset.dtype
+    positions_in_output = {position: i for i, position in enumerate(positions)}
+    column_spans = []
+    for position in sorted(positions_in_output):
+        if column_spans and column_spans[-1].stop == position:
+            column_spans[-1] = slice(column_spans[-1].start, position + 1)
+        else:
+            column_spans.append(slice(position, position + 1))
+
     if rows is None:
-        out = np.empty((len(positions), n_rows), dtype=dtype)
-        for start in range(0, n_rows, step):
-            stop = min(n_rows, start + step)
-            slab = dataset[start:stop]
-            out[:, start:stop] = (slab[:, positions] != 0).T if as_bool else slab[:, positions].T
-        return out
-    rows = np.asarray(rows, dtype=np.int64)
-    out = np.empty((len(positions), len(rows)), dtype=dtype)
-    slab_of = rows // step
-    for slab_index in np.unique(slab_of):
-        start = int(slab_index) * step
-        stop = min(n_rows, start + step)
-        take = np.flatnonzero(slab_of == slab_index)
-        slab = dataset[start:stop][rows[take] - start]
-        out[:, take] = (slab[:, positions] != 0).T if as_bool else slab[:, positions].T
-    return out
+        row_spans = [slice(start, min(n_rows, start + step)) for start in range(0, n_rows, step)]
+        row_selections = ((span, span) for span in row_spans)
+        count, output_order = n_rows, slice(None)
+    else:
+        rows, output_order = _hdf_row_positions(rows, n_rows)
+        count = len(rows)
+        row_selections = ((rows[start:start + step], slice(start, start + step)) for start in range(0, count, step))
+
+    out = np.empty((len(positions), count), dtype=dtype)
+    for source_rows, output_rows in row_selections:
+        for span in column_spans:
+            output_columns = [positions_in_output[p] for p in range(span.start, span.stop)]
+            slab = dataset[source_rows, span]
+            out[output_columns, output_rows] = slab.T != 0 if as_bool else slab.T
+    return out[:, output_order]
 
 
 def _object_block_frame(dataset, block: dict, max_object_bytes: int):
@@ -646,21 +708,25 @@ def _convert_table_field(values, spec: dict, layout: dict):
     import pandas as pd
 
     dtype = spec["dtype"] or ""
-    if dtype == "bool":
-        return pd.Series(np.asarray(values) != 0)
-    if dtype.startswith("bytes") or spec["meta"] in ("str", "string") or np.asarray(values).dtype.kind == "S":
+    meta = spec["meta"]
+    values = np.asarray(values)
+    if values.ndim != 1 or meta not in (None, "N.", "str", "string"):
+        raise StoredLayoutError(f"table field of dtype {dtype!r} with metadata {meta!r} is not read by this reader")
+    if dtype == "bool" and meta in (None, "N."):
+        return pd.Series(values != 0)
+    if values.dtype.kind == "S" and (dtype in ("str", "string") or dtype.startswith("bytes")):
         encoding = layout["encoding"] or "UTF-8"
         errors = layout["errors"] or "strict"
         nan_rep = layout["nan_rep"] if layout["nan_rep"] is not None else "nan"
-        decoded = np.array([v.decode(encoding, errors) for v in np.asarray(values)], dtype=object)
+        decoded = np.array([v.decode(encoding, errors) for v in values], dtype=object)
         decoded[decoded == nan_rep] = np.nan
         frame = pd.DataFrame(decoded.reshape(-1, 1), copy=False)
         series = frame[0]
         if spec["meta"] in ("str", "string"):
             series = series.astype(spec["meta"])
         return series
-    if np.asarray(values).dtype.kind in "iuf":
-        return pd.Series(np.asarray(values))
+    if values.dtype.kind in "iuf" and dtype == values.dtype.name and meta in (None, "N."):
+        return pd.Series(values)
     raise StoredLayoutError(f"table field of dtype {dtype!r} is not read by this reader")
 
 
@@ -675,12 +741,14 @@ def _read_table(path, key, layout, columns, rows, slab_bytes):
         dataset = h5[key]["table"]
         n_rows = dataset.shape[0]
         step = _slab_rows(layout["row_bytes"], slab_bytes)
+        if rows is not None:
+            rows, output_order = _hdf_row_positions(rows, n_rows)
         for column in columns:
             if rows is None:
                 parts = [dataset.fields(column)[start : min(n_rows, start + step)] for start in range(0, n_rows, step)]
                 values = np.concatenate(parts) if parts else dataset.fields(column)[0:0]
             else:
-                values = dataset.fields(column)[np.asarray(rows, dtype=np.int64)]
+                values = dataset.fields(column)[rows][output_order]
             out[column] = _convert_table_field(values, layout["fields"][column], layout).rename(column)
     return pd.DataFrame(out)
 
@@ -697,12 +765,12 @@ def read_columns(
 ):
     """Some columns of one stored pandas frame, as pandas would read them.
 
-    Reads only the requested columns: a numeric or Boolean column slab by slab
-    from its value block, an object column by unpickling its block whole
-    (after measuring it), a table-format column field by field. ``rows``, a
-    sorted array of row positions, selects rows. Dtypes follow the whole
-    block, as a full ``pandas.read_hdf`` would give them. The index is a fresh
-    ``RangeIndex``.
+    Selects numeric and Boolean fixed-format rows and columns in HDF slabs.
+    HDF5 may load whole physical chunks. Object columns require unpickling
+    their whole block after measuring it, and the table format projects fields
+    from compound rows. ``rows`` selects row positions in the caller's order. Use
+    pandas dtypes for supported fields and refuse unsupported ones. Return a
+    fresh ``RangeIndex``.
     """
     path = Path(path)
     columns = list(columns)
@@ -716,18 +784,25 @@ def read_columns(
 
 
 def read_index(path: Path | str, key: str, rows=None, layout: dict | None = None):
-    """The stored index labels of one frame, at ``rows`` if given."""
+    """Read the numeric index labels of one frame, at ``rows`` if given."""
     import h5py
-    import numpy as np
 
     layout = layout or h5_layout(path)[key]
     with h5py.File(path, "r") as h5:
         if layout["format"] == "fixed":
-            labels = h5[key]["axis1"]
-            return labels[()] if rows is None else labels[()][np.asarray(rows, dtype=np.int64)]
-        dataset = h5[key]["table"]
-        values = dataset.fields(layout["index_field"])[()]
-        return values if rows is None else values[np.asarray(rows, dtype=np.int64)]
+            dataset = labels = h5[key]["axis1"]
+            kind = _attr(dataset, "kind")
+        else:
+            dataset = h5[key]["table"]
+            index = layout["index_field"]
+            kind = _attr(dataset, f"{index}_kind")
+            labels = dataset.fields(index)
+        if kind not in ("integer", "float"):
+            raise StoredLayoutError(f"{key}: index of kind {kind!r} is not read by this reader")
+        if rows is None:
+            return labels[()]
+        rows, output_order = _hdf_row_positions(rows, dataset.shape[0])
+        return labels[rows][output_order]
 
 
 def column_kinds(layout: dict) -> dict[str, str]:
@@ -928,32 +1003,34 @@ def dataset(file_key: str, h5: str | None) -> tuple[Path, dict]:
     spec = FILES[file_key]
     if h5 is None:
         if file_key != "national":
-            raise SystemExit("--h5 is required for the regional file")
+            raise ReplayRefusal("--h5 is required for the regional file")
         path = measure.fetch_dataset()
     else:
         path = Path(h5)
     size = path.stat().st_size
     if size != spec["bytes"]:
-        raise SystemExit(f"{path} has {size} bytes, expected {spec['bytes']}")
+        raise ReplayRefusal(f"{path} has {size} bytes, expected {spec['bytes']}")
     digest = sha256_of(path)
     if digest != spec["sha256"]:
-        raise SystemExit(f"{path} has sha256 {digest}, expected {spec['sha256']}")
+        raise ReplayRefusal(f"{path} has sha256 {digest}, expected {spec['sha256']}")
     identity = {key: spec[key] for key in ("repo", "file", "revision", "sha256", "bytes")}
     identity["sha256_checked_in_this_part"] = True
     return path, identity
 
 
 def load_register(microcosm: Path):
-    """Microcosm's stored_inputs.py, loaded by path after checking its bytes."""
+    """Compile and execute the verified source bytes of Microcosm's register."""
     path = Path(microcosm) / REGISTER_PATH
-    digest = sha256_of(path)
+    source_bytes = path.read_bytes()
+    digest = hashlib.sha256(source_bytes).hexdigest()
     if digest != REGISTER_FILE_SHA256:
-        raise SystemExit(f"{path} has sha256 {digest}, expected {REGISTER_FILE_SHA256}")
+        raise ReplayRefusal(f"{path} has sha256 {digest}, expected {REGISTER_FILE_SHA256}")
     name = f"microcosm_stored_inputs_{MICROCOSM_SHA[:9]}"
+    code = compile(source_bytes, str(path), "exec")
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    exec(code, module.__dict__)
     return module
 
 
@@ -962,7 +1039,7 @@ def load_inventory(microcosm: Path) -> dict:
     path = Path(microcosm) / INVENTORY_PATH
     digest = sha256_of(path)
     if digest != INVENTORY_SHA256:
-        raise SystemExit(f"{path} has sha256 {digest}, expected {INVENTORY_SHA256}")
+        raise ReplayRefusal(f"{path} has sha256 {digest}, expected {INVENTORY_SHA256}")
     return json.loads(path.read_text())
 
 
@@ -1015,7 +1092,7 @@ def part_register(path: Path, file_key: str, microcosm: Path) -> dict:
         "register": {
             "microcosm_sha": MICROCOSM_SHA,
             "path": REGISTER_PATH,
-            "file_sha256": sha256_of(Path(microcosm) / REGISTER_PATH),
+            "file_sha256": REGISTER_FILE_SHA256,
             "register_sha256": module.register_sha256(),
             "entries": len(module.US_STORED_NON_VARIABLE_COLUMNS),
             "loading": REGISTER_LOADING,
@@ -1056,7 +1133,7 @@ def _compare_series(mine, theirs) -> dict:
         pd.testing.assert_series_equal(mine.reset_index(drop=True), theirs.reset_index(drop=True), check_names=False)
         return {"equal": True}
     except AssertionError as exc:
-        return {"equal": False, "difference": str(exc).splitlines()[0][:300]}
+        return {"equal": False, **exception_record(exc)}
 
 
 def _pandas_block_frame(storer, block: int, start, stop):
@@ -1228,12 +1305,7 @@ def part_wic_mapping(path: Path, file_key: str) -> dict:
         applied = legacy_inputs.apply_legacy_input_renames(simulation, {year: {"person": frame}})
         outcome = {"raised": False, "applied": applied}
     except Exception as exc:  # the exception is the measurement
-        outcome = {
-            "raised": True,
-            "exception_type": type(exc).__name__,
-            "exception_module": type(exc).__module__,
-            "message": str(exc),
-        }
+        outcome = {"raised": True, **exception_record(exc)}
     finally:
         if original is not None:
             legacy_inputs._temporary_acs_wic_values = original
@@ -1384,7 +1456,7 @@ def _group_rows(path, layout, rows_needed):
         stored = read_columns(path, group, [f"{group}_id"], layout=layout[group])[f"{group}_id"].to_numpy()
         rows = np.flatnonzero(np.isin(stored, ids))
         if len(rows) != len(np.unique(ids)):
-            raise SystemExit(f"{group}: {len(np.unique(ids))} ids wanted, {len(rows)} rows found")
+            raise ReplayRefusal(f"{group}: {len(np.unique(ids))} ids wanted, {len(rows)} rows found")
         out[group] = rows
     return out
 
@@ -1393,6 +1465,7 @@ def write_subset(src: Path, dest: Path, layout: dict, rows: dict, year: int) -> 
     """Write the given rows of every entity table to ``dest`` in fixed format."""
     import pandas as pd
 
+    dest.open("xb").close()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pd.HDFStore(str(dest), "w") as store:
@@ -1441,13 +1514,7 @@ def run_model(path: Path, years=(SPM_PERIOD, 2024)) -> dict:
             values = np.asarray(simulation.calculate("spm_unit_spm_threshold", year).values)
             out["threshold"][str(year)] = {"raised": False, "units": int(len(values)), "finite": int(np.isfinite(values).sum())}
         except Exception as exc:  # the exception is the measurement
-            out["threshold"][str(year)] = {
-                "raised": True,
-                "exception_type": type(exc).__name__,
-                "exception_module": type(exc).__module__,
-                "code": getattr(exc, "code", None),
-                "message": str(exc),
-            }
+            out["threshold"][str(year)] = {"raised": True, **exception_record(exc)}
     out["seconds"] = round(time.time() - started, 1)
     return out
 
@@ -1462,10 +1529,13 @@ def available_memory_kb(meminfo: Path = Path("/proc/meminfo")) -> int | None:
     return int(found.group(1)) if found else None
 
 
-def last_line(text: str | None, returncode: int) -> str:
-    """The last non-empty line of a process's stderr, or what stands in for it."""
-    lines = [line for line in (text or "").splitlines() if line.strip()]
-    return lines[-1].strip() if lines else f"(no stderr; exit {returncode})"
+def stderr_status(stderr: str | None) -> str:
+    """Describe stderr without retaining any of its text."""
+    if not stderr or not stderr.strip():
+        return "empty"
+    if "Traceback (most recent call last):" in stderr:
+        return "traceback"
+    return "withheld"
 
 
 def run_model_in_child(path: Path, work: Path, years=(SPM_PERIOD,)) -> dict:
@@ -1473,34 +1543,31 @@ def run_model_in_child(path: Path, work: Path, years=(SPM_PERIOD,)) -> dict:
 
     The child writes its result to a file in ``work``, deleted after.
     """
-    work.mkdir(parents=True, exist_ok=True)
-    result = work / "model.json"
     code = (
         "import json, sys\n"
         "from pathlib import Path\n"
         "sys.path.insert(0, sys.argv[1])\n"
         "import replay\n"
         "out = replay.run_model(Path(sys.argv[2]), years=tuple(json.loads(sys.argv[4])))\n"
-        "Path(sys.argv[3]).write_text(json.dumps(out))\n"
+        "replay.write(Path(sys.argv[3]), out)\n"
     )
     started = time.time()
-    done = subprocess.run(
-        [sys.executable, "-c", code, str(ROOT / "scripts"), str(path), str(result), json.dumps(list(years))],
-        capture_output=True,
-        text=True,
-    )
-    try:
+    with tempfile.TemporaryDirectory(prefix="model-", dir=work) as folder:
+        result = Path(folder) / "model.json"
+        done = subprocess.run(
+            [sys.executable, "-c", code, str(ROOT / "scripts"), str(path), str(result), json.dumps(list(years))],
+            capture_output=True,
+            text=True,
+        )
         if done.returncode == 0 and result.exists():
             return {"ran": True, **json.loads(result.read_text())}
         return {
             "ran": False,
             "returncode": done.returncode,
             "killed_by_signal": -done.returncode if done.returncode < 0 else None,
-            "stderr_last_line": last_line(done.stderr, done.returncode),
+            "stderr_status": stderr_status(done.stderr),
             "seconds": round(time.time() - started, 1),
         }
-    finally:
-        result.unlink(missing_ok=True)
 
 
 def national_model(path: Path, work: Path) -> dict:
@@ -1530,15 +1597,29 @@ def subset_pools(failing_households, clean_households) -> dict:
     }
 
 
-def part_spm_refusal(path: Path, file_key: str, work: Path) -> dict:
+def part_spm_refusal(path: Path, file_key: str, work: Path | None = None) -> dict:
+    """Run the part in a scratch directory owned by this invocation."""
+    if work is None:
+        work = Path(tempfile.mkdtemp(prefix="replay-work-"))
+    else:
+        try:
+            work.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            raise ReplayRefusal("--work already exists; use a fresh scratch path") from None
+    try:
+        if file_key == "national":
+            result = {"subsets": None, "whole_file": national_model(path, work)}
+        else:
+            result = regional_subsets(path, work)
+    finally:
+        shutil.rmtree(work)
+    cleanup_key = "work_folder_deleted" if file_key == "national" else "subset_files_deleted"
+    return {**result, cleanup_key: True}
+
+
+def regional_subsets(path: Path, work: Path) -> dict:
     import numpy as np
 
-    if file_key == "national":
-        try:
-            whole = national_model(path, work)
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-        return {"subsets": None, "whole_file": whole, "work_folder_deleted": not work.exists()}
     layout = h5_layout(path)
     person = layout["person"]
     optional = [c for c in ("is_household_spouse", "is_spm_independent_minor_role") if c in person["columns"]]
@@ -1554,38 +1635,36 @@ def part_spm_refusal(path: Path, file_key: str, work: Path) -> dict:
     clean_households = np.setdiff1d(np.unique(households), failing_households)
     pools = subset_pools(failing_households, clean_households)
     year = time_period(path)
-    work.mkdir(parents=True, exist_ok=True)
     subsets: dict = {}
     not_built: dict = {}
-    try:
-        for name, (pool, k, reason) in pools.items():
-            if k == 0:
-                # Nothing to draw: record why, and run no model on an empty file.
-                subsets[name] = None
-                not_built[name] = reason
-                continue
-            drawn = spread(pool, k)
-            chosen, rounds = household_closure(households, groups, drawn)
-            persons = np.flatnonzero(np.isin(households, chosen))
-            ids = {"household": chosen, **{group: np.unique(values[persons]) for group, values in groups.items()}}
-            rows = {"person": persons, **_group_rows(path, layout, ids)}
-            subset_counts = composition_counts(units[persons], age[persons], role[persons])
-            dest = work / f"subset-{name}.h5"
-            written = write_subset(path, dest, layout, rows, year)
-            model = run_model(dest)
-            subsets[name] = {
-                "households_drawn": int(len(drawn)),
-                "households": int(len(chosen)),
-                "closure_rounds": rounds,
-                "persons": int(len(persons)),
-                "units_without_adult_by_rule": subset_counts["units_without_adult"],
-                "units": subset_counts["units"],
-                "written": written,
-                "model": model,
-            }
-            dest.unlink()
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    for name, (pool, k, reason) in pools.items():
+        if k == 0:
+            # Nothing to draw: record why, and run no model on an empty file.
+            subsets[name] = None
+            not_built[name] = reason
+            continue
+        drawn = spread(pool, k)
+        chosen, rounds = household_closure(households, groups, drawn)
+        persons = np.flatnonzero(np.isin(households, chosen))
+        subset_counts = composition_counts(units[persons], age[persons], role[persons])
+        if name == "control" and subset_counts["units_without_adult"]:
+            raise ReplayRefusal("the closed control contains an SPM unit with no classified adult")
+        ids = {"household": chosen, **{group: np.unique(values[persons]) for group, values in groups.items()}}
+        rows = {"person": persons, **_group_rows(path, layout, ids)}
+        dest = work / f"subset-{name}.h5"
+        written = write_subset(path, dest, layout, rows, year)
+        model = run_model(dest)
+        subsets[name] = {
+            "households_drawn": int(len(drawn)),
+            "households": int(len(chosen)),
+            "closure_rounds": rounds,
+            "persons": int(len(persons)),
+            "units_without_adult_by_rule": subset_counts["units_without_adult"],
+            "units": subset_counts["units"],
+            "written": written,
+            "model": model,
+        }
+        dest.unlink()
     return {
         "role": role_source,
         "units_without_adult_in_file": int(len(failing)),
@@ -1595,22 +1674,66 @@ def part_spm_refusal(path: Path, file_key: str, work: Path) -> dict:
         "selection": "households spread evenly over the sorted ids, then closed so no tax, SPM, family or marital unit is split",
         "subsets": subsets,
         "subsets_not_built": not_built,
-        "subset_files_deleted": not work.exists(),
     }
+
+
+# measure.py's WIC entry points use these refusal templates. The source-based
+# test exercises every Refusal and message-bearing SystemExit there.
+MEASURE_EXIT_MESSAGES = (
+    r"this release has no takes_up_wic_if_eligible input",
+    r"this release neutralizes takes_up_wic_if_eligible, so the stored draw cannot be applied",
+    rf"{re.escape(measure.DATASET_FILE)}@{re.escape(measure.DATASET_REVISION)} has sha256 [0-9a-f]{{64}}, "
+    rf"expected {measure.DATASET_SHA256}",
+    rf"this release's default dataset .+ is certified as sha256 (?:[0-9a-f]{{64}}|None), "
+    rf"not the measured file's {measure.DATASET_SHA256}",
+)
+_TYPE_NAMES = r"\w+(?:, \w+)*"
+_CHECK_COLUMN = "(?:" + "|".join(map(re.escape, measure.CHECK_COLUMNS)) + ")"
+_ID_REFUSAL = (
+    r"(?:stored|the simulation's(?: modeled)?) ids (?:outside the int64 range|that are not integers|"
+    r"at or beyond the point where their float type stops holding every integer)"
+    rf": [0-9]+, of type {_TYPE_NAMES}"
+)
+_CHECK_DIFFERENCE = rf"stored {_CHECK_COLUMN} differs from the simulation's for [0-9]+ people"
+_DRAW_REFUSALS = (
+    r"the stored draw has [0-9]+ missing values",
+    rf"stored draw values that are neither true nor false: [0-9]+, of type {_TYPE_NAMES}",
+)
+MEASURE_REFUSALS = {
+    r"cannot read the stored draw": _DRAW_REFUSALS,
+    r"cannot apply the stored draw": (
+        *_DRAW_REFUSALS,
+        "stored ids and stored values differ in length",
+        "stored ids repeat",
+        "the simulation's ids repeat",
+        "the stored ids and the simulation's ids are not the same set",
+        "the stored table lists the ids in another order than the simulation",
+        "the stored and simulated check columns differ",
+        rf"{_ID_REFUSAL}(?:; {_ID_REFUSAL})*",
+        rf"the simulation's {_CHECK_COLUMN} has another length than its ids",
+        rf"{_CHECK_DIFFERENCE}(?:; {_CHECK_DIFFERENCE})* after the join",
+        "the modeled person_id has another length than the simulation's ids",
+        r"the modeled person_id differs from the simulation's ids for [0-9]+ people",
+    ),
+}
+MEASURE_REFUSAL_LINE = re.compile("|".join((
+    *MEASURE_EXIT_MESSAGES,
+    *(rf"{context}: (?:{'|'.join(messages)})" for context, messages in MEASURE_REFUSALS.items()),
+)))
 
 
 def exit_outcome(returncode: int, stderr: str | None) -> str:
     """``ran``, ``refused`` or ``crashed``: how a measure.py process ended.
 
-    measure.py refuses only through ``SystemExit(message)``, which exits 1 and
-    prints the message with no traceback. Any other exit, a traceback, or an
-    empty stderr (a kill, for example for memory) is a crash.
+    Measure's refusals exit 1 with a recognized final line and no traceback.
+    Classify every other nonzero exit as a crash.
     """
     if returncode == 0:
         return "ran"
-    text = stderr or ""
-    if returncode == 1 and text.strip() and "Traceback (most recent call last):" not in text:
-        return "refused"
+    if returncode == 1 and stderr_status(stderr) == "withheld":
+        last = next(line for line in reversed(stderr.splitlines()) if line.strip())
+        if MEASURE_REFUSAL_LINE.fullmatch(last):
+            return "refused"
     return "crashed"
 
 
@@ -1630,10 +1753,9 @@ def part_wic_pair(path: Path, file_key: str, out: Path) -> dict:
         result["parts"][part] = {
             "returncode": done.returncode,
             "outcome": exit_outcome(done.returncode, done.stderr),
-            "reason": last_line(done.stderr, done.returncode) if done.returncode else None,
             "seconds": round(time.time() - started, 1),
-            "payload": json.loads(target.read_text()) if target.exists() else None,
-            "stderr_tail": done.stderr[-2000:] if done.returncode else None,
+            "payload": json.loads(target.read_text()) if done.returncode == 0 and target.exists() else None,
+            **({"stderr_status": stderr_status(done.stderr)} if done.returncode else {}),
         }
     loaded = (result["parts"]["wic_loaded"]["payload"] or {}).get("wic_as_loaded")
     stored = (result["parts"]["wic_stored"]["payload"] or {}).get("wic_with_stored_draw")
@@ -1706,7 +1828,7 @@ def time_logs(folder: Path) -> list[dict]:
 
 
 def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
-    """The replay's findings, every one taken from a part file."""
+    """Compare the part measurements with the replay's expectations."""
 
     def get(part, file_key, env="engine-shipped"):
         return parts[(part, file_key, env)]
@@ -1728,6 +1850,24 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         fills = outcome(f, env).get("temporary_acs_wic_values") or []
         return sum(item["cells_filled"] for item in fills)
 
+    def mapped(f, env):
+        attempt = mapping[(f, env)]
+        result = outcome(f, env)
+        calls = result.get("set_input_calls", [])
+        year = attempt.get("year")
+        target = "takes_up_wic_if_eligible"
+        return (
+            result["raised"] is False
+            and attempt.get("packages", {}).get("policyengine") == env.removeprefix("py-")
+            and result.get("applied") == {"would_claim_wic": target}
+            and attempt.get("rows") == nulls[f]["rows"] > 0
+            and attempt.get("stored_nulls") == nulls[f]["nulls"]
+            and year == 2024
+            and len(calls) == 12
+            and {call["period"] for call in calls} == {f"{year}-{month:02d}" for month in range(1, 13)}
+            and all(call["variable"] == target and call["values"] == attempt["rows"] for call in calls)
+        )
+
     loaded = pair["parts"]["wic_loaded"]["payload"] or {}
     stored = pair["parts"]["wic_stored"]["payload"] or {}
     pair_ran = all(record["outcome"] == "ran" for record in pair["parts"].values())
@@ -1743,7 +1883,16 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
     control_subset = threshold(regional_subsets["control"])
 
     def raised(record):
-        return f"raises `{record['exception_type']}`" + (f" `{record['code']}`" if record.get("code") else "") + f": \"{record['message']}\""
+        text = f"raises `{record['exception_type']}`"
+        if record.get("code"):
+            text += f" `{record['code']}`"
+        message = record.get("message")
+        if isinstance(message, str) and message in EXPECTED_EXCEPTION_MESSAGES:
+            text += f": \"{message}\""
+        return text
+
+    def diagnostic(record):
+        return {"empty": "no stderr", "traceback": "traceback withheld"}.get(record.get("stderr_status"), "stderr withheld")
 
     def threshold_text(record):
         return raised(record) if record["raised"] else f"computes {record['units']:,} units"
@@ -1761,7 +1910,7 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
                 return f"skipped: {national_whole['skipped']}"
             signal = national_whole["killed_by_signal"]
             how = f"killed by signal {signal}" if signal else f"exit {national_whole['returncode']}"
-            return f"did not finish ({how}): {national_whole['stderr_last_line']}"
+            return f"did not finish ({how}): {diagnostic(national_whole)}"
         return threshold_text(national_whole["threshold"][str(SPM_PERIOD)])
 
     def mapping_text(f, env):
@@ -1775,9 +1924,9 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         texts = []
         for name, record in pair["parts"].items():
             if record["outcome"] == "refused":
-                texts.append(f"measure.py refused 2.2.1 in {name}: {record['reason']}")
+                texts.append(f"measure.py refused 2.2.1 in {name}")
             elif record["outcome"] == "crashed":
-                texts.append(f"measure.py crashed in {name} (exit {record['returncode']}): {record['reason']}")
+                texts.append(f"measure.py crashed in {name} (exit {record['returncode']}): {diagnostic(record)}")
         return "; ".join(texts)
 
     # Defect 1: the WIC pair.
@@ -1901,12 +2050,25 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
             + d2b_count
         ),
     }
+    old_mapping = outcome("regional", "py-6.2.3")
+    old_message = old_mapping.get("message")
+    regional_mapped = mapped("regional", "py-6.2.5")
+    regional_fills = outcome("regional", "py-6.2.5").get("temporary_acs_wic_values") or []
+    regional_nulls = nulls["regional"]["nulls"]
+    regional_filled = filled("regional", "py-6.2.5")
+    national_mapped = {env: mapped("national", env) for env in ("py-6.2.3", "py-6.2.5")}
+    failing = regional_subsets["failing"]
+    control = regional_subsets["control"]
     claims = [
         {
             "claim": f"The name rule refuses the {f} file for exactly {_names(CLAIMS['refused'])} under 2.2.1",
             "expected": CLAIMS["refused"],
             "measured": refused(f),
-            "holds": refused(f) == CLAIMS["refused"],
+            "holds": (
+                reg[f]["verdict"]["passed"] is False
+                and reg[f]["verdict"].get("engine") == "policyengine-us 2.2.1"
+                and refused(f) == CLAIMS["refused"]
+            ),
         }
         for f in FILES
     ] + [
@@ -1926,33 +2088,59 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         },
         {
             "claim": "policyengine 6.2.3 raises the quoted ValueError on the regional file",
-            "expected": CLAIMS["wic_message_6_2_3"],
-            "measured": outcome("regional", "py-6.2.3").get("message"),
-            "holds": outcome("regional", "py-6.2.3").get("message") == CLAIMS["wic_message_6_2_3"],
+            "expected": {"type": "ValueError", "message": CLAIMS["wic_message_6_2_3"]},
+            "measured": {
+                "type": old_mapping.get("exception_type"),
+                **({"message": old_message} if isinstance(old_message, str) and old_message in EXPECTED_EXCEPTION_MESSAGES else {}),
+            },
+            "holds": (
+                old_mapping["raised"] is True
+                and mapping[("regional", "py-6.2.3")].get("packages", {}).get("policyengine") == "6.2.3"
+                and old_mapping.get("exception_type") == "ValueError"
+                and old_message == CLAIMS["wic_message_6_2_3"]
+            ),
         },
         {
             "claim": "policyengine 6.2.5 maps the regional file's WIC column",
-            "expected": "passes",
-            "measured": "passes" if not outcome("regional", "py-6.2.5")["raised"] else "raises",
-            "holds": not outcome("regional", "py-6.2.5")["raised"],
+            "expected": "applies the mapping and fills every counted missing cell",
+            "measured": {"mapped": regional_mapped, "filled": regional_filled, "missing": regional_nulls},
+            "holds": (
+                regional_mapped
+                and regional_filled == regional_nulls > 0
+                and sum(item["missing_before"] for item in regional_fills) == regional_nulls
+                and all(item["missing_after"] == 0 for item in regional_fills)
+            ),
         },
         {
             "claim": "The national file maps under 6.2.3 and 6.2.5",
-            "expected": "passes",
-            "measured": "passes" if not any(outcome("national", env)["raised"] for env in ("py-6.2.3", "py-6.2.5")) else "raises",
-            "holds": not any(outcome("national", env)["raised"] for env in ("py-6.2.3", "py-6.2.5")),
+            "expected": "applies the mapping in both environments",
+            "measured": national_mapped,
+            "holds": all(national_mapped.values()),
         },
         {
             "claim": f"2.2.1 refuses spm_unit_spm_threshold for {SPM_PERIOD} with {CLAIMS['spm_code']} on the failing subset",
             "expected": CLAIMS["spm_code"],
             "measured": None if failing_subset is None else failing_subset.get("code"),
-            "holds": failing_subset is not None and failing_subset.get("code") == CLAIMS["spm_code"],
+            "holds": (
+                failing_subset is not None
+                and refusal["regional"].get("packages", {}).get("policyengine-us") == "2.2.1"
+                and failing["units_without_adult_by_rule"] > 0
+                and failing_subset["raised"] is True
+                and failing_subset.get("code") == CLAIMS["spm_code"]
+            ),
         },
         {
             "claim": "The control subset computes the threshold",
-            "expected": "computes",
-            "measured": "not built" if control_subset is None else ("raises" if control_subset["raised"] else "computes"),
-            "holds": control_subset is not None and not control_subset["raised"],
+            "expected": "one finite threshold for every control unit",
+            "measured": "not built" if control_subset is None else {
+                "control_units": control["units"], "finite": control_subset.get("finite", 0),
+            },
+            "holds": (
+                control_subset is not None
+                and control["units_without_adult_by_rule"] == 0
+                and control_subset["raised"] is False
+                and control_subset.get("finite") == control_subset.get("units") == control["model"].get("spm_units") == control["units"] > 0
+            ),
         },
     ]
     return {
@@ -1984,7 +2172,8 @@ def render_markdown(summary: dict) -> str:
         "This replay runs Microcosm's stored-input register (`" + REGISTER_PATH + "` at "
         f"`{summary['register']['microcosm_sha'][:9]}`, file sha256 `{summary['register']['file_sha256'][:12]}…`, "
         f"register sha256 `{summary['register']['register_sha256'][:12]}…`) on the real bytes. "
-        "Every cell comes from the part files beside this one.",
+        "Its measured results come from the part files beside this one, its expected values from "
+        "`scripts/replay.py`, and its runner table from the timing logs in `logs/`.",
         "",
     ]
     for defect in summary["defects"]:
@@ -2001,7 +2190,7 @@ def render_markdown(summary: dict) -> str:
     for f, tables in summary["layout"].items():
         lines.append(f"| {f} | " + " | ".join(tables[t] for t in ENTITY_TABLES) + " |")
     if summary["runner"]:
-        lines += ["", "## Runner", "", "| Job | Environment | Part | Peak RSS (MB) | Wall time | Exit |", "|---|---|---|---|---|---|"]
+        lines += ["", "## Runner", "", "| Job | Environment | Part | Peak RSS (MiB) | Wall time | Exit |", "|---|---|---|---|---|---|"]
         for row in summary["runner"]:
             rss = "n/a" if row["peak_rss_kb"] is None else f"{row['peak_rss_kb'] / 1024:,.0f}"
             lines.append(f"| {row['job']} | {row['env']} | {row['part']} | {rss} | {row['wall']} | {row['exit_status']} |")
@@ -2031,7 +2220,7 @@ def part_combine(inputs: Path, out: Path) -> None:
     summary, markdown = render(out)
     write(
         out / "replay.json",
-        {"run": run_identity(os.environ), "code_sha256": file_hashes(ROOT, REPLAY_CODE), "summary": summary},
+        {"run": replay_run_identity(os.environ), "code_sha256": file_hashes(ROOT, REPLAY_CODE), "summary": summary},
     )
     (out / "replay.md").write_text(markdown)
     print(markdown, end="")
@@ -2049,7 +2238,7 @@ def main(argv=None) -> int:
     parser.add_argument("--microcosm", type=Path, help="the PolicyEngine/microcosm checkout at MICROCOSM_SHA")
     parser.add_argument("--out", type=Path, help="folder for the part's JSON, or the combined results")
     parser.add_argument("--in", dest="inputs", type=Path, help="for combine: the downloaded artifacts")
-    parser.add_argument("--work", type=Path, help="for spm_refusal: a scratch folder for subset files, deleted after")
+    parser.add_argument("--work", type=Path, help="for spm_refusal: a new scratch path, deleted after")
     parser.add_argument("--parts-for", choices=sorted(FILES), metavar="FILE", help="print the env:part pairs one job runs, in order")
     parser.add_argument("--envs-for", choices=sorted(FILES), metavar="FILE", help="print the environments one job builds")
     parser.add_argument("--source", choices=sorted(FILES), help="print the file's download URL and sha256")
@@ -2092,16 +2281,27 @@ def main(argv=None) -> int:
         parser.error("a part needs --part, --file, --env and --out")
     if (args.env, args.part) not in JOBS[args.file]:
         parser.error(f"the {args.file} job does not run {args.part} under {args.env}")
+    if args.part == "register" and args.microcosm is None:
+        parser.error("register needs --microcosm")
+    try:
+        return run_part(args)
+    except ReplayRefusal:
+        raise
+    except (Exception, SystemExit) as exc:
+        print(json.dumps(exception_record(exc), sort_keys=True), file=sys.stderr, flush=True)
+        return 1
+
+
+def run_part(args: argparse.Namespace) -> int:
+    """Measure one part, guard its record, and report aggregate diagnostics."""
     args.out.mkdir(parents=True, exist_ok=True)
     target = args.out / part_file(args.part, args.file, args.env)
     if target.exists():
-        raise SystemExit(f"{target} exists; a part never replaces a file")
+        raise ReplayRefusal(f"{target} exists; a part never replaces a file")
 
     started = time.time()
     path, identity = dataset(args.file, args.h5)
     if args.part == "register":
-        if args.microcosm is None:
-            parser.error("register needs --microcosm")
         payload = part_register(path, args.file, args.microcosm)
     elif args.part == "wic_nulls":
         payload = part_wic_nulls(path, args.file)
@@ -2110,7 +2310,7 @@ def main(argv=None) -> int:
     elif args.part == "spm_composition":
         payload = part_spm_composition(path, args.file)
     elif args.part == "spm_refusal":
-        payload = part_spm_refusal(path, args.file, args.work or Path("replay-work"))
+        payload = part_spm_refusal(path, args.file, args.work)
     else:
         payload = part_wic_pair(path, args.file, args.out)
     record = {
@@ -2121,7 +2321,7 @@ def main(argv=None) -> int:
         "packages": package_versions(),
         "python": sys.version.split()[0],
         "platform": platform.platform(),
-        "run": run_identity(os.environ),
+        "run": replay_run_identity(os.environ),
         "code_sha256": file_hashes(ROOT, REPLAY_CODE),
         "seconds": round(time.time() - started, 1),
         "peak_rss_kb": peak_rss_kb(),
@@ -2141,7 +2341,7 @@ def main(argv=None) -> int:
         failures += source_check_failures(payload["source_check"])
     if args.part == "wic_pair":
         failures += [
-            f"measure.py --part {name} crashed (exit {record['returncode']}): {record['reason']}"
+            f"measure.py --part {name} crashed (exit {record['returncode']}; stderr {record['stderr_status']})"
             for name, record in payload["parts"].items()
             if record["outcome"] == "crashed"
         ]

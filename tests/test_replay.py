@@ -31,10 +31,14 @@ with ``python scripts/provenance.py record replay --run <id>``.
 import ast
 import hashlib
 import json
+import os
+import py_compile
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import warnings
 from pathlib import Path
 
@@ -219,6 +223,77 @@ def test_reader_reads_only_the_columns_asked_for(synthetic):
         replay.read_columns(path, "person", ["no_such_column"])
 
 
+def test_fixed_reader_selects_only_the_requested_numeric_rows_and_column(tmp_path, monkeypatch):
+    import h5py
+
+    path = tmp_path / "fixed.h5"
+    write_h5(path, synthetic_frames(10, seed=1), "fixed")
+    layout = replay.h5_layout(path)["person"]
+    block = replay.column_locations(layout, ["employment_income"])["employment_income"]
+    assert layout["blocks"][block["block"]]["items"] == ["age", "employment_income"]
+    theirs = stored(path, "person")
+    reads = []
+    getitem = h5py.Dataset.__getitem__
+
+    def record_read(dataset, selection):
+        rows, columns = selection
+        rows = np.arange(dataset.shape[0])[rows].tolist()
+        columns = np.arange(dataset.shape[1])[columns].tolist()
+        reads.append((dataset.name, rows, columns))
+        return getitem(dataset, selection)
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", record_read)
+    column = ["employment_income"]
+    rows = [1, 3, 8]
+    mine = replay.read_columns(path, "person", column, rows=rows, layout=layout, slab_bytes=16)
+    assert_same(mine, theirs.iloc[rows], column)
+    name = f"/person/block{block['block']}_values"
+    assert reads == [(name, [1, 3], [1]), (name, [8], [1])]
+    reads.clear()
+    mine = replay.read_columns(path, "person", column, layout=layout, slab_bytes=32)
+    assert_same(mine, theirs, column)
+    assert reads == [(name, list(range(start, min(start + 4, 10))), [1]) for start in range(0, 10, 4)]
+
+
+def test_fixed_pandas_comparison_reads_the_entire_selected_block_only(tmp_path, monkeypatch):
+    import tables
+
+    path = tmp_path / "fixed.h5"
+    write_h5(path, synthetic_frames(5, seed=1), "fixed")
+    layout = replay.h5_layout(path)["person"]
+    column = ["age"]
+    frame = replay.read_columns(path, "person", column, layout=layout)
+    block = replay.column_locations(layout, column)["age"]["block"]
+    reads = []
+    getitem = tables.Array.__getitem__
+
+    def record_read(dataset, selection):
+        data = getitem(dataset, selection)
+        if dataset._v_name.endswith("_values"):
+            reads.append((dataset._v_pathname, selection, data.shape))
+        return data
+
+    monkeypatch.setattr(tables.Array, "__getitem__", record_read)
+    assert replay.reader_check(path, "person", layout, column, frame, slab_bytes=32)["equal"]
+    name = f"/person/block{block}_values"
+    assert reads == [(name, slice(0, 2), (2, 2)), (name, slice(2, 4), (2, 2)), (name, slice(4, 5), (1, 2))]
+
+
+@pytest.mark.parametrize("fmt, values", [
+    ("table", pd.date_range("2024-01-01", periods=2)),
+    ("table", pd.to_timedelta([0, 1], unit="D")),
+    ("table", pd.Categorical(["a", "b"])),
+    ("fixed", pd.date_range("2024-01-01", periods=2)),
+    ("fixed", pd.to_timedelta([0, 1], unit="D")),
+    ("fixed", np.array([1j, 2j])),
+])
+def test_reader_refuses_unsupported_dtypes(tmp_path, fmt, values):
+    path = tmp_path / "unsupported.h5"
+    write_h5(path, {"person": pd.DataFrame({"unsupported": values})}, fmt)
+    with pytest.raises(replay.StoredLayoutError, match="does not read|is not read"):
+        replay.read_columns(path, "person", ["unsupported"])
+
+
 def test_reader_index_is_the_stored_index(synthetic):
     _, path = synthetic
     with warnings.catch_warnings():
@@ -226,6 +301,18 @@ def test_reader_index_is_the_stored_index(synthetic):
         index = pd.read_hdf(str(path), "person").index.to_numpy()
     assert (replay.read_index(path, "person") == index).all()
     assert (replay.read_index(path, "person", rows=[2, 4]) == index[[2, 4]]).all()
+    rows = [4, 2, 4, -1]
+    assert (replay.read_index(path, "person", rows=rows) == index[rows]).all()
+    assert_same(replay.read_columns(path, "person", ["age"], rows=rows), stored(path, "person").iloc[rows], ["age"])
+
+
+@pytest.mark.parametrize("fmt", ["fixed", "table"])
+def test_reader_refuses_datetime_index_instead_of_returning_ticks(tmp_path, fmt):
+    path = tmp_path / "datetime-index.h5"
+    frame = pd.DataFrame({"age": [25, 40]}, index=pd.date_range("2024-01-01", periods=2))
+    write_h5(path, {"person": frame}, fmt)
+    with pytest.raises(replay.StoredLayoutError, match="index of kind 'datetime64"):
+        replay.read_index(path, "person", rows=[0])
 
 
 @settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.too_slow])
@@ -326,6 +413,69 @@ def test_write_refuses_record_level_values(tmp_path):
     assert not (tmp_path / "x.json").exists()
     replay.write(tmp_path / "y.json", {"rows": 100})
     assert json.loads((tmp_path / "y.json").read_text()) == {"rows": 100}
+
+
+@pytest.mark.parametrize("field", ["message", "code", "reason", "stderr_tail", "stderr_last_line", "difference"])
+def test_write_refuses_unreviewed_exception_text(tmp_path, field):
+    target = tmp_path / "part.json"
+    with pytest.raises(SystemExit, match="record-level") as error:
+        replay.write(target, {"outcome": {field: "No forecast assignment for county 99991"}})
+    assert "99991" not in str(error.value)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("message", [replay.CLAIMS["wic_message_6_2_3"], replay.SPM_COMPOSITION_MESSAGE])
+def test_expected_exception_messages_are_kept_verbatim(tmp_path, message):
+    exc = ValueError(message)
+    exc.code = "EXPECTED_1"
+    target = tmp_path / "part.json"
+    replay.write(target, replay.exception_record(exc))
+    assert json.loads(target.read_text()) == {"exception_type": "ValueError", "code": "EXPECTED_1", "message": message}
+    assert replay.exception_record(ValueError(message + "\n")) == {"exception_type": "ValueError"}
+
+
+def test_unexpected_part_failure_only_logs_its_type(tmp_path, monkeypatch, capsys):
+    def fail(*args):
+        exc = RuntimeError("cannot initialize simulation for county 99991")
+        exc.code = "county 99991"
+        raise exc
+
+    monkeypatch.setattr(replay, "dataset", lambda *args: (tmp_path / "mock.h5", {}))
+    monkeypatch.setattr(replay, "part_spm_composition", fail)
+    args = ["--part", "spm_composition", "--file", "regional", "--env", "engine-shipped", "--out", str(tmp_path)]
+    assert replay.main(args) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert json.loads(captured.err) == {"exception_type": "RuntimeError"}
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_model_error_with_county_value_leaves_no_trace(tmp_path, monkeypatch, capsys):
+    class SPMInputError(ValueError):
+        code = "FORECAST_UNAVAILABLE"
+
+    class Simulation:
+        spm_config = replay.SPM_CONFIG
+
+        def __init__(self, **kwargs):
+            pass
+
+        def calculate(self, variable, year):
+            if variable == "spm_unit_spm_threshold":
+                raise SPMInputError("No forecast assignment for county 99991")
+            return pd.Series([1])
+
+    monkeypatch.setitem(sys.modules, "policyengine_us", types.SimpleNamespace(Microsimulation=Simulation))
+    monkeypatch.setattr(replay, "dataset", lambda *args: (tmp_path / "mock.h5", {}))
+    monkeypatch.setattr(replay, "national_model", lambda path, work: replay.run_model(path))
+    assert replay.main(["--part", "spm_refusal", "--file", "national", "--env", "engine-shipped",
+                        "--out", str(tmp_path), "--work", str(tmp_path / "work")]) == 0
+    captured = capsys.readouterr()
+    part = (tmp_path / replay.part_file("spm_refusal", "national", "engine-shipped")).read_text()
+    assert "99991" not in part + captured.out + captured.err
+    assert json.loads(part)["whole_file"]["threshold"]["2026"] == {
+        "raised": True, "exception_type": "SPMInputError", "code": "FORECAST_UNAVAILABLE",
+    }
 
 
 def test_layout_summary_lists_no_wide_block(tmp_path):
@@ -527,6 +677,61 @@ def test_spm_refusal_builds_whole_household_subsets(tmp_path, monkeypatch, faili
     assert replay.record_level_paths(result) == []
 
 
+@pytest.mark.parametrize("file_key, part", [("national", "national_model"), ("regional", "regional_subsets")])
+@pytest.mark.parametrize("fails", [False, True])
+def test_spm_part_owns_only_the_scratch_folder_it_creates(tmp_path, monkeypatch, file_key, part, fails):
+    monkeypatch.chdir(tmp_path)
+    existing = tmp_path / "replay-work"
+    existing.mkdir()
+    keep = existing / "keep"
+    keep.write_text("keep me")
+    work_seen = []
+
+    def probe(path, work):
+        assert work.is_dir() and work != existing
+        work_seen.append(work)
+        (work / "scratch").touch()
+        if fails:
+            raise RuntimeError("synthetic failure")
+        return {}
+
+    monkeypatch.setattr(replay, part, probe)
+    path = tmp_path / "fixture.h5"
+    with pytest.raises(SystemExit, match="--work already exists"):
+        replay.part_spm_refusal(path, file_key, existing)
+    assert not work_seen
+    if fails:
+        with pytest.raises(RuntimeError, match="synthetic failure"):
+            replay.part_spm_refusal(path, file_key)
+    else:
+        replay.part_spm_refusal(path, file_key)
+    assert len(work_seen) == 1 and not work_seen[0].exists()
+    assert keep.read_text() == "keep me"
+
+
+def test_subset_writer_refuses_to_overwrite_a_file(tmp_path):
+    target = tmp_path / "subset.h5"
+    target.write_text("keep me")
+    with pytest.raises(FileExistsError):
+        replay.write_subset(tmp_path / "source.h5", target, {}, {}, 2024)
+    assert target.read_text() == "keep me"
+
+
+def test_spm_control_refuses_a_failing_unit_introduced_by_family_closure(tmp_path, monkeypatch):
+    frames = us_frames(2, 2)
+    frames["person"]["person_family_id"] = 1
+    frames["family"] = frames["family"].iloc[:1]
+    path = tmp_path / "regional.h5"
+    write_h5(path, frames, "fixed")
+    modeled = []
+    monkeypatch.setattr(replay, "run_model", lambda path: modeled.append(path.name) or fake_model(path))
+    work = tmp_path / "work"
+    with pytest.raises(SystemExit, match="closed control contains an SPM unit with no classified adult"):
+        replay.part_spm_refusal(path, "regional", work)
+    assert modeled == ["subset-failing.h5"]
+    assert not work.exists()
+
+
 def test_national_model_is_skipped_when_memory_is_short(tmp_path, monkeypatch):
     monkeypatch.setattr(replay, "available_memory_kb", lambda: 1 << 20)
     result = replay.national_model(tmp_path / "national.h5", tmp_path / "work")
@@ -536,14 +741,18 @@ def test_national_model_is_skipped_when_memory_is_short(tmp_path, monkeypatch):
 
 def test_a_killed_model_child_is_recorded(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        replay.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], -9, stdout="", stderr="")
+        replay.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], -9, stdout="", stderr="county 99991")
     )
-    result = replay.run_model_in_child(tmp_path / "national.h5", tmp_path / "work")
+    existing = tmp_path / "model.json"
+    existing.write_text("keep me")
+    result = replay.run_model_in_child(tmp_path / "national.h5", tmp_path)
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_text() == "keep me"
     assert result == {
         "ran": False,
         "returncode": -9,
         "killed_by_signal": 9,
-        "stderr_last_line": "(no stderr; exit -9)",
+        "stderr_status": "withheld",
         "seconds": result["seconds"],
     }
 
@@ -563,26 +772,90 @@ def test_wic_pair_records_a_killed_and_a_refusing_measure(tmp_path, monkeypatch)
     (scripts / "measure.py").write_text(
         "import os, signal, sys\n"
         "if sys.argv[sys.argv.index('--part') + 1] == 'wic_loaded':\n"
+        "    print('county 99991', file=sys.stderr, flush=True)\n"
         "    os.kill(os.getpid(), signal.SIGKILL)\n"
         "raise SystemExit('this release has no takes_up_wic_if_eligible input')\n"
     )
     monkeypatch.setattr(replay, "ROOT", tmp_path / "root")
     result = replay.part_wic_pair(tmp_path / "national.h5", "national", tmp_path / "out" / "parts")
     loaded, stored = result["parts"]["wic_loaded"], result["parts"]["wic_stored"]
-    assert (loaded["returncode"], loaded["outcome"], loaded["reason"]) == (-9, "crashed", "(no stderr; exit -9)")
-    assert (stored["returncode"], stored["outcome"], stored["reason"]) == (1, "refused", "this release has no takes_up_wic_if_eligible input")
+    assert (loaded["returncode"], loaded["outcome"], loaded["stderr_status"]) == (-9, "crashed", "withheld")
+    assert (stored["returncode"], stored["outcome"], stored["stderr_status"]) == (1, "refused", "withheld")
+    assert "99991" not in json.dumps(result)
+    assert "this release has no" not in json.dumps(result)
+    assert replay.record_level_paths(result) == []
     assert "difference" not in result
 
 
 def test_exit_outcomes_tell_a_refusal_from_a_crash():
+    refusal = "this release has no takes_up_wic_if_eligible input"
+    fatal = "fatal: failed to initialize a dependency"
     assert replay.exit_outcome(0, "") == "ran"
-    assert replay.exit_outcome(1, "warning: x\nthis release has no takes_up_wic_if_eligible input\n") == "refused"
-    assert replay.exit_outcome(1, "Traceback (most recent call last):\n  ...\nMemoryError: Unable to allocate 1.2 GiB\n") == "crashed"
+    assert replay.exit_outcome(1, fatal + "\n") == "crashed"
+    assert replay.exit_outcome(1, "warning: x\n" + fatal + "\n") == "crashed"
+    assert replay.exit_outcome(1, "warning: x\n" + refusal + "\n\n") == "refused"
+    assert replay.exit_outcome(1, "Traceback (most recent call last):\n" + refusal + "\n") == "crashed"
+    assert replay.exit_outcome(1, refusal + "\n" + fatal + "\n") == "crashed"
+    assert replay.exit_outcome(2, refusal) == "crashed"
     assert replay.exit_outcome(-9, "") == "crashed"
     assert replay.exit_outcome(1, "") == "crashed"
-    assert replay.last_line("a\nb\n\n", 1) == "b"
-    assert replay.last_line("", -9) == "(no stderr; exit -9)"
-    assert replay.last_line(None, 137) == "(no stderr; exit 137)"
+
+
+@pytest.mark.parametrize("warning", [False, True])
+def test_wic_pair_records_dependency_system_exit_as_a_crash(tmp_path, monkeypatch, warning):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "measure.py").write_text(
+        "import sys\n"
+        + ("print('warning: optional dependency skipped', file=sys.stderr)\n" if warning else "")
+        + "print('fatal: failed to initialize a dependency', file=sys.stderr)\n"
+        "raise SystemExit(1)\n"
+    )
+    monkeypatch.setattr(replay, "ROOT", tmp_path)
+    result = replay.part_wic_pair(tmp_path / "national.h5", "national", tmp_path / "out" / "parts")
+    for part in result["parts"].values():
+        assert (part["returncode"], part["outcome"], part["stderr_status"]) == (1, "crashed", "withheld")
+    assert "fatal" not in json.dumps(result)
+
+
+def test_exit_outcome_recognizes_the_refusals_in_measure_source():
+    source = ast.parse((ROOT / "scripts" / "measure.py").read_text())
+    functions = {fn.name: fn for fn in source.body if isinstance(fn, ast.FunctionDef)}
+
+    def log_safe_context(function):
+        return next(
+            node.args[0].value for node in ast.walk(functions[function])
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "log_safe"
+        )
+
+    load_context = log_safe_context("measure_wic_as_loaded")
+    stored_context = log_safe_context("measure_wic_with_stored_draw")
+    sample = vars(replay.measure) | {
+        "actual": "1" * 64, "default": {"name": "sample.h5", "sha256": "2" * 64},
+        "side": "stored", "beyond": 1, "array": np.array([], dtype="uint64"),
+        "refused": {"that are not integers": [0.5], "outside the int64 range": [2**64]},
+        "column": "age", "failing": ["stored age differs from the simulation's for 1 people"],
+        "differ": 1, "missing": 1, "types": ["str"], "valid": np.array([False]),
+    }
+    expected = set()
+    for name, fn in functions.items():
+        if name == "log_safe":
+            continue  # The wrapper formats Refusal and exits 2 on unexpected exceptions.
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Raise) or not isinstance(node.exc, ast.Call):
+                continue
+            call = node.exc
+            if not isinstance(call.func, ast.Name) or call.func.id not in {"Refusal", "SystemExit"}:
+                continue
+            message = eval(compile(ast.Expression(call.args[0]), "measure.py", "eval"), sample)
+            if call.func.id == "SystemExit":
+                expected.add(message)
+            else:
+                expected.add(f"{stored_context}: {message}")
+                if name == "boolean_draw":
+                    expected.add(f"{load_context}: {message}")
+    assert expected
+    assert {line for line in expected if replay.exit_outcome(1, line + "\n") != "refused"} == set()
 
 
 # ---------------------------------------------------------------------------
@@ -602,6 +875,19 @@ def test_register_is_loaded_by_path_only_with_the_pinned_bytes(tmp_path, monkeyp
     module = replay.load_register(tmp_path)
     assert module.Engine("x").label == "x"
     assert sys.modules[module.__name__] is module
+
+
+def test_register_executes_verified_source_even_with_timestamp_matched_bytecode(tmp_path, monkeypatch):
+    source = b"marker = 'source'\n"
+    path = tmp_path / replay.REGISTER_PATH
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"marker = 'cached'\n")
+    mtime = path.stat().st_mtime_ns
+    py_compile.compile(str(path), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+    path.write_bytes(source)
+    os.utime(path, ns=(mtime, mtime))
+    monkeypatch.setattr(replay, "REGISTER_FILE_SHA256", hashlib.sha256(source).hexdigest())
+    assert replay.load_register(tmp_path).marker == "source"
 
 
 def test_inventory_is_read_only_with_the_pinned_bytes(tmp_path, monkeypatch):
@@ -624,7 +910,7 @@ RUN = {"github_repository": provenance.REPOSITORY, "github_run_id": "1", "github
 
 
 def raised(message, code=None, kind="ValueError"):
-    return {"raised": True, "exception_type": kind, "exception_module": "builtins", "code": code, "message": message}
+    return {"raised": True, "exception_type": kind, "message": message, **({"code": code} if code else {})}
 
 
 def fake_parts(code=CODE) -> dict:
@@ -635,7 +921,7 @@ def fake_parts(code=CODE) -> dict:
     for file_key, missing in (("national", []), ("regional", ["is_spm_independent_minor_role"])):
         out[("register", file_key, "engine-shipped")] = {
             "register": register,
-            "verdict": {"passed": False, "refused": ["medicare_part_b_premiums", "would_claim_wic"]},
+            "verdict": {"passed": False, "engine": "policyengine-us 2.2.1", "refused": ["medicare_part_b_premiums", "would_claim_wic"]},
             "reverse_source_input_check": {
                 "declared": ["is_spm_independent_minor_role"],
                 "missing_from_person_table": missing,
@@ -661,27 +947,39 @@ def fake_parts(code=CODE) -> dict:
         for env in ("py-6.2.3", "py-6.2.5"):
             fails = file_key == "regional" and env == "py-6.2.3"
             out[("wic_mapping", file_key, env)] = {
+                "packages": {"policyengine": env.removeprefix("py-")},
+                "year": 2024,
+                "rows": 100,
+                "stored_nulls": 12 if regional else 0,
                 "outcome": raised(replay.CLAIMS["wic_message_6_2_3"])
                 if fails
                 else {
                     "raised": False,
-                    "temporary_acs_wic_values": [{"cells_filled": 12}] if file_key == "regional" else [],
+                    "applied": {"would_claim_wic": "takes_up_wic_if_eligible"},
+                    "set_input_calls": [
+                        {"period": f"2024-{month:02d}", "variable": "takes_up_wic_if_eligible", "values": 100}
+                        for month in range(1, 13)
+                    ],
+                    "temporary_acs_wic_values": [{"cells_filled": 12, "missing_before": 12, "missing_after": 0}] if regional else [],
                 }
             }
     computes = {"raised": False, "units": 9, "finite": 9}
-    refusal = raised("SPM unit has no classified adult", code="SPM_COMPOSITION_REQUIRED", kind="SPMInputError")
+    refusal = raised(replay.SPM_COMPOSITION_MESSAGE, code="SPM_COMPOSITION_REQUIRED", kind="SPMInputError")
     out[("spm_refusal", "regional", "engine-shipped")] = {
+        "packages": {"policyengine-us": "2.2.1"},
         "subsets": {
-            "failing": {"households": 5, "model": {"threshold": {"2026": refusal}}},
-            "control": {"households": 5, "model": {"threshold": {"2026": computes}}},
+            "failing": {"households": 5, "units": 9, "units_without_adult_by_rule": 5,
+                        "model": {"spm_units": 9, "threshold": {"2026": refusal}}},
+            "control": {"households": 5, "units": 9, "units_without_adult_by_rule": 0,
+                        "model": {"spm_units": 9, "threshold": {"2026": computes}}},
         },
         "subsets_not_built": {},
     }
     out[("spm_refusal", "national", "engine-shipped")] = {"subsets": None, "whole_file": {"ran": True, "threshold": {"2026": computes}}}
     out[("wic_pair", "national", "engine-shipped")] = {
         "parts": {
-            "wic_loaded": {"returncode": 0, "outcome": "ran", "reason": None, "payload": {"wic_as_loaded": 4.0e9, "take_up_share_as_loaded": 0.05}, "stderr_tail": None},
-            "wic_stored": {"returncode": 0, "outcome": "ran", "reason": None, "payload": {"wic_with_stored_draw": 5.0e9}, "stderr_tail": None},
+            "wic_loaded": {"returncode": 0, "outcome": "ran", "payload": {"wic_as_loaded": 4.0e9, "take_up_share_as_loaded": 0.05}},
+            "wic_stored": {"returncode": 0, "outcome": "ran", "payload": {"wic_with_stored_draw": 5.0e9}},
         },
         "difference": -1.0e9,
     }
@@ -704,6 +1002,37 @@ def answers(parts) -> dict[str, dict]:
 def test_fake_parts_cover_every_expected_file():
     names = {f"{replay.job_name(f)}/parts/{replay.part_file(part, f, env)}" for (part, f, env) in fake_parts()}
     assert names == set(replay.expected_part_files())
+
+
+@pytest.mark.parametrize("claim, part, file, env, fields, replacement", [
+    pytest.param(0, "register", "national", "engine-shipped", ("verdict", "passed"), True, id="national-verdict-passes"),
+    pytest.param(1, "register", "regional", "engine-shipped", ("verdict", "engine"), "policyengine-us 2.2.0", id="wrong-regional-engine"),
+    pytest.param(2, "spm_composition", "national", "engine-shipped", ("units_without_adult",), 1, id="national-adult-count"),
+    pytest.param(3, "spm_composition", "regional", "engine-shipped", ("units_without_adult",), 1, id="regional-adult-count"),
+    pytest.param(4, "spm_composition", "regional", "engine-shipped", ("units_without_adult_oldest_under_15",), 1, id="regional-age-count"),
+    pytest.param(5, "wic_mapping", "regional", "py-6.2.3", ("outcome", "exception_type"), "TypeError", id="wrong-wic-exception-type"),
+    pytest.param(5, "wic_mapping", "regional", "py-6.2.3", ("outcome", "message"), "other", id="wrong-wic-exception-message"),
+    pytest.param(5, "wic_mapping", "regional", "py-6.2.3", ("packages", "policyengine"), "0.0.0", id="wrong-regional-old-version"),
+    pytest.param(6, "wic_mapping", "regional", "py-6.2.5", ("outcome", "set_input_calls"), [], id="regional-no-op-mapping"),
+    pytest.param(6, "wic_mapping", "regional", "py-6.2.5", ("outcome", "temporary_acs_wic_values", 0, "cells_filled"), 0, id="regional-no-fills"),
+    pytest.param(6, "wic_mapping", "regional", "py-6.2.5", ("packages", "policyengine"), "0.0.0", id="wrong-regional-new-version"),
+    pytest.param(7, "wic_mapping", "national", "py-6.2.3", ("outcome", "set_input_calls"), [], id="national-no-op-mapping-old"),
+    pytest.param(7, "wic_mapping", "national", "py-6.2.5", ("outcome", "applied"), {}, id="national-no-op-mapping-new"),
+    pytest.param(7, "wic_mapping", "national", "py-6.2.5", ("packages", "policyengine"), "0.0.0", id="wrong-national-version"),
+    pytest.param(8, "spm_refusal", "regional", "engine-shipped", ("subsets", "failing", "model", "threshold", "2026", "raised"), False, id="spm-did-not-raise"),
+    pytest.param(9, "spm_refusal", "regional", "engine-shipped", ("subsets", "control", "model", "threshold", "2026", "finite"), 0, id="zero-finite-control-thresholds"),
+    pytest.param(9, "spm_refusal", "regional", "engine-shipped", ("subsets", "control", "units"), 201, id="wrong-control-unit-count"),
+])
+def test_claim_rejects_weaker_evidence(claim, part, file, env, fields, replacement):
+    parts = recorded_parts()
+    assert replay.summarize(parts)["claims"][claim]["holds"]
+    value = parts[part, file, env]
+    for field in fields[:-1]:
+        value = value[field]
+    if fields[-1] == "raised" and part == "spm_refusal":
+        value["units"] = 202  # Keep the computed threshold record renderable.
+    value[fields[-1]] = replacement
+    assert replay.summarize(parts)["claims"][claim]["holds"] is False
 
 
 def test_combine_writes_three_tables_of_five_rows(tmp_path):
@@ -800,9 +1129,9 @@ def test_answer_when_the_name_rule_passes_the_wic_column():
 @pytest.mark.parametrize(
     "returncode, stderr, outcome, text",
     [
-        (-9, "", "crashed", "measure.py crashed in wic_loaded (exit -9): (no stderr; exit -9)"),
-        (1, "Traceback (most recent call last):\nMemoryError: Unable to allocate 1.2 GiB\n", "crashed", "measure.py crashed in wic_loaded (exit 1): MemoryError: Unable to allocate 1.2 GiB"),
-        (1, "this release has no takes_up_wic_if_eligible input\n", "refused", "measure.py refused 2.2.1 in wic_loaded: this release has no takes_up_wic_if_eligible input"),
+        (-9, "", "crashed", "measure.py crashed in wic_loaded (exit -9): no stderr"),
+        (1, "Traceback (most recent call last):\nMemoryError: Unable to allocate 1.2 GiB\n", "crashed", "measure.py crashed in wic_loaded (exit 1): traceback withheld"),
+        (1, "this release has no takes_up_wic_if_eligible input\n", "refused", "measure.py refused 2.2.1 in wic_loaded"),
     ],
 )
 def test_combine_reports_how_measure_ended(returncode, stderr, outcome, text):
@@ -812,9 +1141,8 @@ def test_combine_reports_how_measure_ended(returncode, stderr, outcome, text):
     pair["parts"]["wic_loaded"] = {
         "returncode": returncode,
         "outcome": outcome,
-        "reason": replay.last_line(stderr, returncode),
         "payload": None,
-        "stderr_tail": stderr,
+        "stderr_status": replay.stderr_status(stderr),
     }
     del pair["difference"]
     defect = answers(parts)["wic-pair"]
@@ -827,8 +1155,8 @@ def test_combine_reports_a_national_model_that_did_not_finish():
     national = parts[("spm_refusal", "national", "engine-shipped")]
     national["whole_file"] = {"ran": False, "skipped": "MemAvailable is 1 kB, under the 8 kB this part requires"}
     assert answers(parts)["regional-spm-composition"]["real_code"].endswith("National whole file: skipped: MemAvailable is 1 kB, under the 8 kB this part requires")
-    national["whole_file"] = {"ran": False, "returncode": -9, "killed_by_signal": 9, "stderr_last_line": "(no stderr; exit -9)"}
-    assert answers(parts)["regional-spm-composition"]["real_code"].endswith("National whole file: did not finish (killed by signal 9): (no stderr; exit -9)")
+    national["whole_file"] = {"ran": False, "returncode": -9, "killed_by_signal": 9, "stderr_status": "empty"}
+    assert answers(parts)["regional-spm-composition"]["real_code"].endswith("National whole file: did not finish (killed by signal 9): no stderr")
 
 
 def test_combine_gathers_the_artifacts_and_stamps_the_summary(tmp_path):
@@ -1001,6 +1329,7 @@ def test_workflow_shape():
     # The regional file downloads in one job only.
     assert WORKFLOW.count("--source regional") == 1
     assert "name: results-replay" in WORKFLOW
+    assert "REPLAY_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}" in WORKFLOW
 
 
 def test_code_list_covers_the_environments_and_the_workflow():
@@ -1064,11 +1393,67 @@ def test_recorded_parts_name_the_run_and_code():
     assert hashes == record["code_sha256"] == provenance.code_hashes("replay")
 
 
+def assert_recorded_replay_identity(root):
+    record = provenance.recorded("replay", root)
+    runs = [stamp["run"] for stamp in provenance.stamps("replay", root)]
+    checkouts = {run["github_sha"] for run in runs}
+    assert len(checkouts) == 1 and record["checked_out"] == sorted(checkouts), "checked_out disagrees with run stamps"
+    assert {run["github_event_name"] for run in runs} == {record["event"]}, "event disagrees with run stamps"
+    checkout, = checkouts
+    if record["event"] == "pull_request":
+        assert all(re.fullmatch(r"refs/pull/[0-9]+/merge", run["github_ref"]) for run in runs)
+        if all("github_head_sha" not in run for run in runs):
+            # Run 46285157555 predates branch-head stamps. GitHub's commit
+            # API lists the PR branch head as the merge checkout's second parent.
+            assert (record["workflow_run"], checkout) == (46285157555, "97335da72baccc145995deb77d4bf03f80bc4412")
+            heads = {"3535e6b6092873fa694f3116f407a52d7c218096"}
+        else:
+            heads = {run["github_head_sha"] for run in runs}
+        assert checkout not in heads
+    else:
+        heads = {checkout}
+        assert all(run.get("github_head_sha", checkout) == checkout for run in runs)
+    assert re.fullmatch(r"[0-9a-f]{40}", record["head_sha"]) and heads == {record["head_sha"]}, "head_sha disagrees with the run's head"
+
+
+def test_recorded_replay_identity_agrees_with_the_run_stamps():
+    assert_recorded_replay_identity(ROOT)
+
+
+@pytest.mark.parametrize("field, replacement", [
+    ("checked_out", ["a" * 40]), ("head_sha", "b" * 40), ("event", "workflow_dispatch"),
+])
+def test_recorded_replay_identity_rejects_each_inconsistent_field(tmp_path, field, replacement):
+    dst = tmp_path / "results" / "replay"
+    shutil.copytree(RESULTS, dst)
+    record_path = dst / "provenance.json"
+    record = json.loads(record_path.read_text())
+    record[field] = replacement
+    record_path.write_text(json.dumps(record))
+    with pytest.raises(AssertionError, match=field):
+        assert_recorded_replay_identity(tmp_path)
+
+
+@pytest.mark.parametrize("event, expected_head", [("pull_request", "b" * 40), ("workflow_dispatch", "a" * 40)])
+def test_replay_stamps_the_pr_head_separately_from_the_checkout(event, expected_head):
+    stamp = replay.replay_run_identity({"GITHUB_EVENT_NAME": event, "GITHUB_SHA": "a" * 40, "REPLAY_HEAD_SHA": "b" * 40})
+    assert stamp["github_sha"] == "a" * 40
+    assert stamp["github_head_sha"] == expected_head
+
+
 def test_recorded_summary_regenerates():
     recorded_parts()
     summary, markdown = replay.render(RESULTS)
-    assert (RESULTS / "replay.md").read_text() == markdown
-    assert json.loads((RESULTS / "replay.json").read_text())["summary"] == json.loads(json.dumps(summary))
+    assert len(summary["claims"]) == 10 and all(claim["holds"] for claim in summary["claims"])
+    assert (
+        "Its measured results come from the part files beside this one, its expected values from "
+        "`scripts/replay.py`, and its runner table from the timing logs in `logs/`."
+    ) in markdown
+    assert "| Peak RSS (MiB) |" in markdown
+    # Compare regenerated bytes once the workflow has recorded this renderer.
+    if not provenance.is_stale("replay"):
+        assert (RESULTS / "replay.md").read_text() == markdown
+        assert json.loads((RESULTS / "replay.json").read_text())["summary"] == json.loads(json.dumps(summary))
 
 
 def test_recorded_jobs_installed_their_locks():
@@ -1089,11 +1474,13 @@ def test_recorded_parts_read_the_named_files_with_the_named_packages():
 
 def test_recorded_register_is_the_pinned_one():
     parts = recorded_parts()
+    current_code = not provenance.is_stale("replay")
     for file_key in replay.FILES:
         register = parts[("register", file_key, "engine-shipped")]["register"]
         assert register["microcosm_sha"] == replay.MICROCOSM_SHA
         assert register["file_sha256"] == replay.REGISTER_FILE_SHA256
-        assert register["loading"] == replay.REGISTER_LOADING
+        if current_code:
+            assert register["loading"] == replay.REGISTER_LOADING
         inventory = parts[("register", file_key, "engine-shipped")]["inventory"]
         assert inventory["sha256"] == replay.INVENTORY_SHA256 and inventory["listed"]
 
