@@ -25,7 +25,8 @@ Ask whether the committed results still match the code::
 It prints ``stale=true`` or ``stale=false``. The workflow reads that line to
 decide whether to measure, and a test fails while results are stale. Scores
 are also stale when the releases or dataset they scored differ from the ones
-the committed measurement ran.
+the committed measurement ran, or when that measurement read another dataset
+than the Score workflow downloads, by hash, file, repository or revision.
 """
 
 from __future__ import annotations
@@ -89,18 +90,32 @@ def recorded(kind: str = "measure", root: Path = ROOT) -> dict | None:
 
 
 def scores_differ_from_measured(root: Path = ROOT) -> list[str]:
-    """How the scored releases and dataset differ from the measured ones."""
+    """How the scored releases and dataset differ from the measured ones.
+
+    Besides the releases and the dataset's hash, this reports every way the
+    committed measurement's dataset differs from the one the Score workflow
+    downloads (``prepare_scoring.measured_dataset_failures``: its hash, file,
+    repository or revision, which must equal the release folder's last path
+    component exactly). A measurement on another revision, even of the same
+    bytes, then makes the scores stale, so the Score workflow runs and its
+    preflight refuses it, rather than skipping on a pull request. A path
+    suffix of the folder, any other revision with a slash, and an empty
+    revision count as another revision.
+    """
     path = root / "results" / "critical-targets" / "critical_targets.json"
     if not path.exists():
         return ["no committed scores"]
     result = json.loads(path.read_text())
     found = []
+    environments = {}
     for side, run in (("baseline", "pinned"), ("tested", "head")):
         environment = json.loads((root / "results" / run / "environment.json").read_text())
+        environments[run] = environment
         if result[side]["versions"] != fetch_wheels.pins(environment):
             found.append(f"the {side} scores ran other releases than the {run} measurement")
         if result["dataset_sha256"] != environment["dataset"]["sha256"]:
             found.append(f"the scores read another dataset than the {run} measurement")
+    found += prepare_scoring.measured_dataset_failures(environments)
     return found
 
 
