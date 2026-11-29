@@ -1006,8 +1006,8 @@ def test_the_workflow_measures_each_point_as_measure_does():
         "    if: github.event_name == 'workflow_dispatch' || needs.stale.outputs.stale == 'true'",
         "        run: diff \"$POINT.lock.txt\" \"$OUT/freeze.txt\"",
         "        run: .venv/bin/python scripts/series_points.py stamp --version ${{ matrix.version }} --out \"$OUT\"",
-        "        run: /usr/bin/time -v .venv/bin/python scripts/measure.py --label ${{ matrix.version }} --out \"$OUT\" --part panel --period 2024",
-        "        run: /usr/bin/time -v .venv/bin/python scripts/measure.py --label ${{ matrix.version }} --out \"$OUT\" --part panel --period 2026",
+        "          /usr/bin/time -v .venv/bin/python scripts/measure.py --label ${{ matrix.version }} --out \"$OUT\" --part panel --period 2024 || status=$?",
+        "          /usr/bin/time -v .venv/bin/python scripts/measure.py --label ${{ matrix.version }} --out \"$OUT\" --part panel --period 2026 || status=$?",
         "          name: series-${{ matrix.version }}",
         "          pattern: series-*",
         "        run: python3 scripts/series_combine.py points --out out/series >> \"$GITHUB_STEP_SUMMARY\"",
@@ -1020,6 +1020,19 @@ def test_the_workflow_measures_each_point_as_measure_does():
     # the job adds before the panel.
     assert "    timeout-minutes: 150\n" in MEASURE_WORKFLOW and "    timeout-minutes: 330\n" in WORKFLOW
     assert WORKFLOW.index("sudo swapon /mnt/series.swap") < WORKFLOW.index("--part panel --period 2024")
+    # Each panel process runs in its own cgroup, capped below the runner's
+    # 16 GB so the runner keeps memory for itself, and each panel step stops
+    # well inside the job's limit.
+    assert WORKFLOW.index("grep -qw memory /sys/fs/cgroup/cgroup.subtree_control") < WORKFLOW.index("--period 2024")
+    assert WORKFLOW.count("        timeout-minutes: 160\n") == 2 and 2 * 160 < 330
+    for year in measure.PERIODS:
+        step = WORKFLOW[WORKFLOW.index(f"      - name: Panel, {year}\n"):]
+        step = step[: step.index("exit \"$status\"")]
+        cgroup = f"/sys/fs/cgroup/series-panel-{year}"
+        assert f"cg={cgroup}\n" in step
+        assert step.index('echo 14G | sudo tee "$cg/memory.max"') < step.index('echo $$ | sudo tee "$cg/cgroup.procs"')
+        assert step.index('echo $$ | sudo tee "$cg/cgroup.procs"') < step.index("sampler=$!") < step.index("scripts/measure.py")
+        assert step.index("scripts/measure.py") < step.index('kill "$sampler"') < step.index('cat "$cg/memory.events"')
     assert 'version: "0.13.4"' in WORKFLOW and 'version: "0.13.4"' in MEASURE_WORKFLOW
 
 
