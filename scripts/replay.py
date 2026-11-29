@@ -38,7 +38,7 @@ per file builds every environment and runs the parts ``JOBS`` lists:
   under 2.2.1 on the national file.
 
 ``--part combine`` joins every part into ``replay.json`` and ``replay.md``;
-``--render`` rebuilds both from committed parts. Nothing here writes a row,
+``--render`` rebuilds both from the part files and the timing logs in ``logs/``. Nothing here writes a row,
 an id or a per-unit value: parts record names, counts, verdicts, sizes, and
 exception types with a short allowlist of exact messages.
 
@@ -49,12 +49,14 @@ Only the standard library is imported at module level, so
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import importlib
 import importlib.metadata as metadata
 import importlib.util
 import inspect
 import json
+import logging
 import os
 import pickle
 import platform
@@ -65,9 +67,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import warnings
 from collections import Counter
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -217,13 +221,17 @@ SPM_COMPOSITION_MESSAGE = (
     "SPM unit has no classified adult: supply source-backed independence or household head/spouse structure"
 )
 EXPECTED_EXCEPTION_MESSAGES = frozenset({CLAIMS["wic_message_6_2_3"], SPM_COMPOSITION_MESSAGE})
-EXCEPTION_CODE = re.compile(r"(?=[A-Z0-9_]*[A-Z])[A-Z_][A-Z0-9_]*")
+EXPECTED_EXCEPTION_CODES = frozenset({CLAIMS["spm_code"]})
 STDERR_STATUSES = frozenset({"empty", "traceback", "withheld"})
 
 ENTITY_TABLES = measure.ENTITY_TABLES
 GROUPS = ("household", "tax_unit", "spm_unit", "family", "marital_unit")
 ACS_CHANNEL = "acs_2024_1yr"
+# Pinned Microcosm us_runtime/support_provenance.py defines asec and puf_tax_detail.
+# us_runtime/base_pool.py assigns the ACS spine label defined in acs_pums.py.
+SUPPORT_CHANNELS = frozenset({"asec", "puf_tax_detail", ACS_CHANNEL})
 MISSING_LABEL = "<missing>"
+OTHER_CHANNEL = "other"
 
 # An object block is one pickled array, read whole. Refuse one larger than
 # this before reading it.
@@ -362,12 +370,18 @@ class ReplayRefusal(SystemExit):
     """A replay-authored refusal with an aggregate-only diagnostic."""
 
 
+def expected_exception_code(code) -> bool:
+    return isinstance(code, str) and code in EXPECTED_EXCEPTION_CODES
+
+
 def exception_record(exc: BaseException) -> dict:
-    """Keep the type, an uppercase code, and an expected message verbatim."""
+    """Keep the type and allowlisted codes and messages verbatim."""
     record = {"exception_type": type(exc).__name__}
     code = getattr(exc, "code", None)
-    if isinstance(code, str) and EXCEPTION_CODE.fullmatch(code):
+    if expected_exception_code(code):
         record["code"] = code
+    elif code is not None:
+        record["code_withheld"] = True
     message = str(exc)
     if message in EXPECTED_EXCEPTION_MESSAGES:
         record["message"] = message
@@ -385,12 +399,17 @@ def record_level_paths(payload, path: str = "$") -> list[str]:
     if isinstance(payload, dict):
         for key, value in payload.items():
             here = f"{path}.{key}"
+            if key == "diagnostics":
+                if not valid_diagnostics(value):
+                    found.append(here)
+                continue
             if (
                 key in ROW_POSITION_KEYS
                 or (key in {"message", "exception_message"} and (
                     not isinstance(value, str) or value not in EXPECTED_EXCEPTION_MESSAGES
                 ))
-                or (key == "code" and (not isinstance(value, str) or not EXCEPTION_CODE.fullmatch(value)))
+                or (key == "code" and not expected_exception_code(value))
+                or (key == "code_withheld" and value is not True)
                 or (key == "stderr_status" and (not isinstance(value, str) or value not in STDERR_STATUSES))
                 or (key != "stderr_status" and key.startswith("stderr") and value is not None)
                 or (key == "reason" and value is not None)
@@ -413,6 +432,149 @@ def write(path: Path, payload: dict) -> None:
     if found:
         raise ReplayRefusal(f"{path.name} would carry record-level values; nothing was written")
     measure.write(path, payload)
+
+
+def diagnostic_counts() -> dict:
+    return {"stdout lines": 0, "stderr lines": 0, "warnings": {}, "logging": {}}
+
+
+def valid_diagnostics(value) -> bool:
+    def is_count(count):
+        return type(count) is int and count >= 0
+
+    def counts_by_name(entries):
+        return isinstance(entries, dict) and all(
+            isinstance(name, str) and is_count(count) for name, count in entries.items()
+        )
+
+    return (
+        isinstance(value, dict)
+        and value.keys() == diagnostic_counts().keys()
+        and is_count(value["stdout lines"])
+        and is_count(value["stderr lines"])
+        and counts_by_name(value["warnings"])
+        and isinstance(value["logging"], dict)
+        and all(isinstance(name, str) and counts_by_name(levels) for name, levels in value["logging"].items())
+    )
+
+
+def count_category(counts: dict, category: str, name: str, level: str | None) -> None:
+    names = counts[category] if level is None else counts[category].setdefault(name, {})
+    key = name if level is None else level
+    names[key] = names.get(key, 0) + 1
+
+
+@contextmanager
+def count_python_diagnostics(record):
+    """Count warnings and log records before their text reaches a handler."""
+    original_handle = logging.Logger.handle
+    original_showwarnmsg = warnings._showwarnmsg
+
+    def handle(logger, entry):
+        if not logger.disabled and logger.filter(entry):
+            record("logging", entry.name, entry.levelname)
+
+    with warnings.catch_warnings():
+        warnings.showwarning = lambda message, category, *args, **kwargs: record("warnings", category.__name__, None)
+        # A dependency can use catch_warnings(record=True), which replaces showwarning.
+        warnings._showwarnmsg = lambda entry: record("warnings", entry.category.__name__, None)
+        logging.Logger.handle = handle
+        try:
+            yield
+        finally:
+            logging.Logger.handle = original_handle
+            warnings._showwarnmsg = original_showwarnmsg
+
+
+@contextmanager
+def drain_pipe(consume):
+    """Drain a pipe as a dependency writes, without keeping its output."""
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as stream:
+        thread = threading.Thread(target=consume, args=(stream,))
+        thread.start()
+        try:
+            yield writer
+        finally:
+            os.close(writer)
+            thread.join()
+
+
+def line_pipe(counts: dict, key: str):
+    def consume(stream):
+        trailing = False
+        while chunk := stream.read1(65536):
+            counts[key] += chunk.count(b"\n")
+            trailing = not chunk.endswith(b"\n")
+        counts[key] += int(trailing)
+
+    return drain_pipe(consume)
+
+
+@contextmanager
+def capture_diagnostics(counts: dict):
+    """Count Python and native output while a part calls its dependencies."""
+    flush_c_streams = ctypes.CDLL(None).fflush
+    lock = threading.Lock()
+
+    def record(*event):
+        with lock:
+            count_category(counts, *event)
+
+    with ExitStack() as stack:
+        for fd, name, redirect in ((1, "stdout", redirect_stdout), (2, "stderr", redirect_stderr)):
+            writer = stack.enter_context(line_pipe(counts, f"{name} lines"))
+            getattr(sys, name).flush()
+            flush_c_streams(None)
+            saved = os.dup(fd)
+            stack.callback(os.close, saved)
+            stack.callback(os.dup2, saved, fd)
+            os.dup2(writer, fd)
+            stream = stack.enter_context(os.fdopen(os.dup(writer), "w", buffering=1, errors="backslashreplace"))
+            stack.enter_context(redirect(stream))
+        stack.enter_context(count_python_diagnostics(record))
+        try:
+            yield
+        finally:
+            flush_c_streams(None)
+
+
+def run_diagnostic_child(arguments: list[str]) -> tuple[int, dict]:
+    """Count child streams and receive only warning classes and logger metadata."""
+    counts = diagnostic_counts()
+
+    def consume_categories(stream):
+        for line in stream:
+            count_category(counts, *json.loads(line))
+
+    with ExitStack() as stack:
+        stdout = stack.enter_context(line_pipe(counts, "stdout lines"))
+        stderr = stack.enter_context(line_pipe(counts, "stderr lines"))
+        categories = stack.enter_context(drain_pipe(consume_categories))
+        done = subprocess.run(
+            [sys.executable, "-u", str(Path(__file__).resolve()), "--diagnostic-fd", str(categories), *arguments],
+            stdout=stdout, stderr=stderr, pass_fds=(categories,),
+        )
+    return done.returncode, counts
+
+
+def diagnostic_child(fd: int, arguments: list[str]) -> int:
+    """Forward diagnostic categories over a separate pipe from the child's streams."""
+    lock = threading.Lock()
+    with os.fdopen(fd, "w", buffering=1) as stream:
+        os.set_inheritable(fd, False)
+
+        def send(*event):
+            with lock:
+                stream.write(json.dumps(event) + "\n")
+
+        with count_python_diagnostics(send):
+            command, path, result, *args = arguments
+            if command == "--run-measure":
+                return run_measure(Path(path), Path(result), args)
+            years, = args
+            write(Path(result), run_model(Path(path), tuple(json.loads(years))))
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -967,12 +1129,19 @@ def household_closure(person_household, person_groups: dict, households):
         selected = grown
 
 
+def support_channel_labels(values) -> tuple:
+    """Map stored channels to publishable labels and count distinct unknown values."""
+    missing = values.isna()
+    other = ~missing & ~values.isin(SUPPORT_CHANNELS)
+    labels = values.astype(object).mask(missing, MISSING_LABEL).mask(other, OTHER_CHANNEL)
+    return labels, int(values[other].nunique())
+
+
 def nulls_by_label(isna, labels) -> dict[str, dict[str, int]]:
-    """Rows and missing values per label (a missing label is ``<missing>``)."""
+    """Count rows and missing values per publishable label."""
     import numpy as np
     import pandas as pd
 
-    labels = pd.Series(labels).astype(object).where(pd.Series(labels).notna(), MISSING_LABEL)
     isna = np.asarray(isna, dtype=bool)
     out: dict[str, dict[str, int]] = {}
     for label, group in pd.Series(isna).groupby(labels.to_numpy(), sort=True):
@@ -1227,7 +1396,8 @@ def part_wic_nulls(path: Path, file_key: str) -> dict:
     frame = read_columns(path, "person", columns, layout=person)
     stored = frame["would_claim_wic"]
     isna = stored.isna().to_numpy()
-    by_channel = nulls_by_label(isna, frame["person_support_channel"])
+    labels, distinct_other = support_channel_labels(frame["person_support_channel"])
+    by_channel = nulls_by_label(isna, labels)
     check = reader_check(path, "person", person, columns, frame)
     return {
         "table_format": person["format"],
@@ -1236,6 +1406,7 @@ def part_wic_nulls(path: Path, file_key: str) -> dict:
         "nulls_on_acs_2024_1yr": by_channel.get(ACS_CHANNEL, {}).get("nulls", 0),
         "nulls_elsewhere": int(isna.sum()) - by_channel.get(ACS_CHANNEL, {}).get("nulls", 0),
         "by_channel": by_channel,
+        "distinct_other_channels": distinct_other,
         "dtype": str(stored.dtype),
         "value_types": value_types(stored),
         "where": where,
@@ -1266,7 +1437,11 @@ class StoredOrderSimulation:
 
         values = np.asarray(values)
         self.calls.append(
-            {"variable": variable, "period": str(period), "values": int(len(values)), "true": int(values.sum()), "dtype": str(values.dtype)}
+            {
+                "variable": variable, "period": str(period), "values": int(len(values)),
+                "true": int((values == 1).sum()), "false": int((values == 0).sum()),
+                "dtype": str(values.dtype),
+            }
         )
 
 
@@ -1280,6 +1455,8 @@ def part_wic_mapping(path: Path, file_key: str) -> dict:
 
     columns = ["person_id", "would_claim_wic", "person_support_channel"]
     frame = read_columns(path, "person", columns)
+    stored = frame["would_claim_wic"]
+    stored_values = {"true": int(stored.eq(True).sum()), "false": int(stored.eq(False).sum())}
     year = time_period(path)
     simulation = StoredOrderSimulation(system, frame["person_id"].to_numpy())
     fills: list[dict] = []
@@ -1335,8 +1512,9 @@ def part_wic_mapping(path: Path, file_key: str) -> dict:
         "frame_columns": columns,
         "year": year,
         "rows": int(len(frame)),
-        "stored_nulls": int(frame["would_claim_wic"].isna().sum()),
-        "stored_dtype": str(frame["would_claim_wic"].dtype),
+        "stored_nulls": int(stored.isna().sum()),
+        "stored_values": stored_values,
+        "stored_dtype": str(stored.dtype),
         "outcome": outcome,
         "source": cites,
         "spm_selection": selection,
@@ -1418,11 +1596,11 @@ def part_spm_composition(path: Path, file_key: str) -> dict:
     fallback = composition_counts(units, age, fallback_role(frame["is_household_head"].to_numpy(dtype=bool)))
     failing = failing_unit_ids(units, age, role)
     in_failing = np.isin(units, failing)
-    channels = frame["person_support_channel"].astype(object).where(frame["person_support_channel"].notna(), MISSING_LABEL)
+    channels, distinct_other = support_channel_labels(frame.loc[in_failing, "person_support_channel"])
     per_unit = {}
-    for unit, channel in zip(units[in_failing].tolist(), channels.to_numpy()[in_failing].tolist()):
-        per_unit.setdefault(unit, set()).add(str(channel))
-    by_channels = Counter(" + ".join(sorted(found)) for found in per_unit.values())
+    for unit, channel in zip(units[in_failing].tolist(), channels):
+        per_unit.setdefault(unit, set()).add(channel)
+    by_channels = Counter(OTHER_CHANNEL if OTHER_CHANNEL in found else " + ".join(sorted(found)) for found in per_unit.values())
     table_units = read_columns(path, "spm_unit", ["spm_unit_id"], layout=layout["spm_unit"])["spm_unit_id"].to_numpy()
     linked = np.unique(units)
     return {
@@ -1433,6 +1611,7 @@ def part_spm_composition(path: Path, file_key: str) -> dict:
         "age_missing": int(np.isnan(age).sum()),
         **counts,
         "units_without_adult_by_member_channels": dict(sorted(by_channels.items())),
+        "distinct_other_channels": distinct_other,
         "if_the_role_were_head_only": {
             "units_without_adult": fallback["units_without_adult"],
             "units_without_adult_oldest_under_15": fallback["units_without_adult_oldest_under_15"],
@@ -1529,43 +1708,25 @@ def available_memory_kb(meminfo: Path = Path("/proc/meminfo")) -> int | None:
     return int(found.group(1)) if found else None
 
 
-def stderr_status(stderr: str | None) -> str:
-    """Describe stderr without retaining any of its text."""
-    if not stderr or not stderr.strip():
-        return "empty"
-    if "Traceback (most recent call last):" in stderr:
-        return "traceback"
-    return "withheld"
-
-
 def run_model_in_child(path: Path, work: Path, years=(SPM_PERIOD,)) -> dict:
     """``run_model`` in a child process, so the part records a crash or a kill for memory.
 
     The child writes its result to a file in ``work``, deleted after.
     """
-    code = (
-        "import json, sys\n"
-        "from pathlib import Path\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "import replay\n"
-        "out = replay.run_model(Path(sys.argv[2]), years=tuple(json.loads(sys.argv[4])))\n"
-        "replay.write(Path(sys.argv[3]), out)\n"
-    )
     started = time.time()
     with tempfile.TemporaryDirectory(prefix="model-", dir=work) as folder:
         result = Path(folder) / "model.json"
-        done = subprocess.run(
-            [sys.executable, "-c", code, str(ROOT / "scripts"), str(path), str(result), json.dumps(list(years))],
-            capture_output=True,
-            text=True,
+        returncode, diagnostics = run_diagnostic_child(
+            ["--run-model", str(path), str(result), json.dumps(list(years))],
         )
-        if done.returncode == 0 and result.exists():
-            return {"ran": True, **json.loads(result.read_text())}
+        if returncode == 0 and result.exists():
+            return {"ran": True, **json.loads(result.read_text()), "diagnostics": diagnostics}
         return {
             "ran": False,
-            "returncode": done.returncode,
-            "killed_by_signal": -done.returncode if done.returncode < 0 else None,
-            "stderr_status": stderr_status(done.stderr),
+            "returncode": returncode,
+            "killed_by_signal": -returncode if returncode < 0 else None,
+            "stderr_status": "withheld" if diagnostics["stderr lines"] else "empty",
+            "diagnostics": diagnostics,
             "seconds": round(time.time() - started, 1),
         }
 
@@ -1677,64 +1838,29 @@ def regional_subsets(path: Path, work: Path) -> dict:
     }
 
 
-# measure.py's WIC entry points use these refusal templates. The source-based
-# test exercises every Refusal and message-bearing SystemExit there.
-MEASURE_EXIT_MESSAGES = (
-    r"this release has no takes_up_wic_if_eligible input",
-    r"this release neutralizes takes_up_wic_if_eligible, so the stored draw cannot be applied",
-    rf"{re.escape(measure.DATASET_FILE)}@{re.escape(measure.DATASET_REVISION)} has sha256 [0-9a-f]{{64}}, "
-    rf"expected {measure.DATASET_SHA256}",
-    rf"this release's default dataset .+ is certified as sha256 (?:[0-9a-f]{{64}}|None), "
-    rf"not the measured file's {measure.DATASET_SHA256}",
-)
-_TYPE_NAMES = r"\w+(?:, \w+)*"
-_CHECK_COLUMN = "(?:" + "|".join(map(re.escape, measure.CHECK_COLUMNS)) + ")"
-_ID_REFUSAL = (
-    r"(?:stored|the simulation's(?: modeled)?) ids (?:outside the int64 range|that are not integers|"
-    r"at or beyond the point where their float type stops holding every integer)"
-    rf": [0-9]+, of type {_TYPE_NAMES}"
-)
-_CHECK_DIFFERENCE = rf"stored {_CHECK_COLUMN} differs from the simulation's for [0-9]+ people"
-_DRAW_REFUSALS = (
-    r"the stored draw has [0-9]+ missing values",
-    rf"stored draw values that are neither true nor false: [0-9]+, of type {_TYPE_NAMES}",
-)
-MEASURE_REFUSALS = {
-    r"cannot read the stored draw": _DRAW_REFUSALS,
-    r"cannot apply the stored draw": (
-        *_DRAW_REFUSALS,
-        "stored ids and stored values differ in length",
-        "stored ids repeat",
-        "the simulation's ids repeat",
-        "the stored ids and the simulation's ids are not the same set",
-        "the stored table lists the ids in another order than the simulation",
-        "the stored and simulated check columns differ",
-        rf"{_ID_REFUSAL}(?:; {_ID_REFUSAL})*",
-        rf"the simulation's {_CHECK_COLUMN} has another length than its ids",
-        rf"{_CHECK_DIFFERENCE}(?:; {_CHECK_DIFFERENCE})* after the join",
-        "the modeled person_id has another length than the simulation's ids",
-        r"the modeled person_id differs from the simulation's ids for [0-9]+ people",
-    ),
-}
-MEASURE_REFUSAL_LINE = re.compile("|".join((
-    *MEASURE_EXIT_MESSAGES,
-    *(rf"{context}: (?:{'|'.join(messages)})" for context, messages in MEASURE_REFUSALS.items()),
-)))
+def run_measure(path: Path, result: Path, arguments: list[str]) -> int:
+    """Run a WIC part and classify SystemExit by its innermost frame."""
+    import runpy
 
-
-def exit_outcome(returncode: int, stderr: str | None) -> str:
-    """``ran``, ``refused`` or ``crashed``: how a measure.py process ended.
-
-    Measure's refusals exit 1 with a recognized final line and no traceback.
-    Classify every other nonzero exit as a crash.
-    """
-    if returncode == 0:
-        return "ran"
-    if returncode == 1 and stderr_status(stderr) == "withheld":
-        last = next(line for line in reversed(stderr.splitlines()) if line.strip())
-        if MEASURE_REFUSAL_LINE.fullmatch(last):
-            return "refused"
-    return "crashed"
+    sys.argv = [str(path), *arguments]
+    sys.path.insert(0, str(path.parent))
+    outcome = "ran"
+    returncode = 0
+    try:
+        runpy.run_path(str(path), run_name="__main__")
+    except SystemExit as exc:
+        returncode = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+        origin = exc.__traceback__
+        while origin.tb_next is not None:
+            origin = origin.tb_next
+        if Path(origin.tb_frame.f_code.co_filename).resolve() != path.resolve():
+            outcome = "crashed"
+        elif isinstance(exc.code, str):
+            outcome = "refused"
+        elif returncode:
+            outcome = "crashed"
+    result.write_text(json.dumps(outcome))
+    return returncode
 
 
 def part_wic_pair(path: Path, file_key: str, out: Path) -> dict:
@@ -1744,18 +1870,25 @@ def part_wic_pair(path: Path, file_key: str, out: Path) -> dict:
     result = {"label": "shipped-2.2.1", "folder": "wic-pair", "parts": {}}
     for part, name in (("wic_loaded", "wic-loaded.json"), ("wic_stored", "wic-stored.json")):
         started = time.time()
-        done = subprocess.run(
-            [sys.executable, str(ROOT / "scripts" / "measure.py"), "--label", "shipped-2.2.1", "--out", str(folder), "--part", part],
-            capture_output=True,
-            text=True,
-        )
+        with tempfile.TemporaryDirectory(prefix="replay-measure-") as scratch:
+            status = Path(scratch) / "outcome.json"
+            returncode, diagnostics = run_diagnostic_child([
+                "--run-measure", str(ROOT / "scripts" / "measure.py"), str(status),
+                "--label", "shipped-2.2.1", "--out", str(folder), "--part", part,
+            ])
+            outcome = json.loads(status.read_text()) if status.exists() else "crashed"
         target = folder / name
+        if (outcome == "ran" and (returncode != 0 or not target.exists())
+                or outcome == "refused" and returncode != 1):
+            outcome = "crashed"
         result["parts"][part] = {
-            "returncode": done.returncode,
-            "outcome": exit_outcome(done.returncode, done.stderr),
+            "returncode": returncode,
+            "outcome": outcome,
             "seconds": round(time.time() - started, 1),
-            "payload": json.loads(target.read_text()) if done.returncode == 0 and target.exists() else None,
-            **({"stderr_status": stderr_status(done.stderr)} if done.returncode else {}),
+            "payload": json.loads(target.read_text()) if outcome == "ran" else None,
+            "diagnostics": diagnostics,
+            **({"stderr_status": "withheld" if diagnostics["stderr lines"] or outcome == "refused" else "empty"}
+               if outcome != "ran" else {}),
         }
     loaded = (result["parts"]["wic_loaded"]["payload"] or {}).get("wic_as_loaded")
     stored = (result["parts"]["wic_stored"]["payload"] or {}).get("wic_with_stored_draw")
@@ -1827,6 +1960,32 @@ def time_logs(folder: Path) -> list[dict]:
     return rows
 
 
+def mapping_values_agree(attempt: dict, fills: list[dict], nulls: int) -> bool:
+    """Match every monthly input to the stored decisions and the recorded fills."""
+    rows = attempt["rows"]
+    calls = attempt["outcome"]["set_input_calls"]
+    if not all(0 <= fill.get("cells_filled_true", -1) <= fill["cells_filled"] for fill in fills):
+        return False
+    filled_true = sum(fill["cells_filled_true"] for fill in fills)
+    filled_false = nulls - filled_true
+    stored = attempt.get("stored_values")
+    legacy = "diagnostics" not in attempt and stored is None
+    if legacy:
+        # Older parts constrain the implied stored counts with the fill evidence.
+        stored_true = calls[0].get("true", -1) - filled_true
+        stored = {"true": stored_true, "false": rows - nulls - stored_true}
+    if stored is None or not all(type(stored.get(key)) is int and stored[key] >= 0 for key in ("true", "false")):
+        return False
+    return (
+        stored["true"] + stored["false"] + nulls == rows
+        and all(
+            call.get("true") == stored["true"] + filled_true
+            and call.get("false", rows - call["true"] if legacy else None) == stored["false"] + filled_false
+            for call in calls
+        )
+    )
+
+
 def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
     """Compare the part measurements with the replay's expectations."""
 
@@ -1879,13 +2038,72 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         """A subset's threshold record for SPM_PERIOD, or None if none was built."""
         return None if subset is None else subset["model"]["threshold"][str(SPM_PERIOD)]
 
-    failing_subset = threshold(regional_subsets["failing"])
-    control_subset = threshold(regional_subsets["control"])
+    failing = regional_subsets["failing"]
+    control = regional_subsets["control"]
+    failing_subset = threshold(failing)
+    control_subset = threshold(control)
+    failing_holds = (
+        failing_subset is not None
+        and refusal["regional"].get("packages", {}).get("policyengine-us") == "2.2.1"
+        and failing["units_without_adult_by_rule"] > 0
+        and failing_subset["raised"] is True
+        and failing_subset.get("code") == CLAIMS["spm_code"]
+    )
+    control_holds = (
+        control_subset is not None
+        and control["units_without_adult_by_rule"] == 0
+        and control_subset["raised"] is False
+        and control_subset.get("finite") == control_subset.get("units")
+        == control["model"].get("spm_units") == control["units"] > 0
+    )
+
+    old_mapping = outcome("regional", "py-6.2.3")
+    old_message = old_mapping.get("message")
+    regional_mapped = mapped("regional", "py-6.2.5")
+    regional_fills = outcome("regional", "py-6.2.5").get("temporary_acs_wic_values") or []
+    regional_nulls = nulls["regional"]["nulls"]
+    regional_filled = filled("regional", "py-6.2.5")
+    national_mapped = {env: mapped("national", env) for env in ("py-6.2.3", "py-6.2.5")}
+    old_mapping_holds = (
+        old_mapping["raised"] is True
+        and mapping[("regional", "py-6.2.3")].get("packages", {}).get("policyengine") == "6.2.3"
+        and old_mapping.get("exception_type") == "ValueError"
+        and old_message == CLAIMS["wic_message_6_2_3"]
+    )
+    regional_mapping_holds = (
+        regional_mapped
+        and regional_filled == regional_nulls > 0
+        and all(item["missing_after"] == 0 and item["missing_before"] == item["cells_filled"] for item in regional_fills)
+        and mapping_values_agree(mapping[("regional", "py-6.2.5")], regional_fills, regional_nulls)
+    )
+    mapping_holds = {
+        ("regional", "py-6.2.3"): old_mapping_holds,
+        ("regional", "py-6.2.5"): regional_mapping_holds,
+        **{("national", env): holds for env, holds in national_mapped.items()},
+    }
+    name_holds = {
+        f: (
+            reg[f]["verdict"]["passed"] is False
+            and reg[f]["verdict"].get("engine") == "policyengine-us 2.2.1"
+            and refused(f) == CLAIMS["refused"]
+        )
+        for f in FILES
+    }
+    adult_count_holds = {f: comp[f]["units_without_adult"] == CLAIMS["units_without_adult"][f] for f in FILES}
+    n_under = comp["regional"]["units_without_adult_oldest_under_15"]
+    oldest_holds = n_under == CLAIMS["regional_units_oldest_under_15"]
+
+    def name_verdict(f):
+        verdict = f"Passes the {f} file" if reg[f]["verdict"]["passed"] else f"Refuses the {f} file for {_names(refused(f))}"
+        return verdict if name_holds[f] else verdict + " (differs from the name-rule claim)"
 
     def raised(record):
         text = f"raises `{record['exception_type']}`"
-        if record.get("code"):
-            text += f" `{record['code']}`"
+        code = record.get("code")
+        if expected_exception_code(code):
+            text += f" `{code}`"
+        elif code is not None or record.get("code_withheld"):
+            text += " (code withheld)"
         message = record.get("message")
         if isinstance(message, str) and message in EXPECTED_EXCEPTION_MESSAGES:
             text += f": \"{message}\""
@@ -1902,7 +2120,19 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         label = f"{name.capitalize()} subset"
         if subset is None:
             return f"{label}: none, since {not_built[name]}"
-        return f"{label} ({subset['households']:,} households): {threshold_text(threshold(subset))}"
+        record = threshold(subset)
+        if name == "failing" and not failing_holds:
+            text = "did not reproduce the expected refusal"
+            if record["raised"]:
+                text += f" ({raised(record)})"
+        elif name == "control" and not control_holds:
+            text = "did not establish one finite threshold per unit"
+            text += f" ({raised(record)})" if record["raised"] else (
+                f" ({record.get('finite', 0):,} finite of {subset['units']:,} units)"
+            )
+        else:
+            text = threshold_text(record)
+        return f"{label} ({subset['households']:,} households): {text}"
 
     def national_text():
         if not national_whole["ran"]:
@@ -1915,9 +2145,13 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
 
     def mapping_text(f, env):
         result = outcome(f, env)
+        if not mapping_holds[(f, env)]:
+            details = f" ({raised(result)})" if result["raised"] else ""
+            return f"{env}: did not reproduce the expected outcome{details}"
         if result["raised"]:
             return f"{env}: {raised(result)}"
-        extra = f", filling {filled(f, env):,} missing cells" if filled(f, env) else ""
+        count = filled(f, env)
+        extra = f", filling {count:,} missing cells" if count else ""
         return f"{env}: passes{extra}"
 
     def pair_text():
@@ -1932,8 +2166,10 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
     # Defect 1: the WIC pair.
     national_defines_wic = reg["national"]["engine_defines"]["would_claim_wic"]
     difference = pair.get("difference") if pair_ran else None
-    if "would_claim_wic" in refused("national"):
+    if name_holds["national"]:
         d1_answer = "The name rule catches it: it refuses `would_claim_wic` under 2.2.1."
+    elif "would_claim_wic" in refused("national"):
+        d1_answer = "The recorded refusal for `would_claim_wic` differs from the name-rule claim."
     elif national_defines_wic:
         d1_answer = "Not reproduced: 2.2.1 defines `would_claim_wic`, so it reads the stored draw."
     elif difference is None:
@@ -1948,11 +2184,7 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
     d1 = {
         "id": "wic-pair",
         "title": "WIC pair (national default, policyengine-us 2.2.1)",
-        "name_rule": (
-            "Passes the national file"
-            if reg["national"]["verdict"]["passed"]
-            else f"Refuses the national file for {_names(refused('national'))}"
-        ),
+        "name_rule": name_verdict("national"),
         "reverse_check": (
             "Passes: " + _names(reg["national"]["reverse_source_input_check"]["declared"]) + " stored"
             if reg["national"]["reverse_source_input_check"]["passed"]
@@ -1985,8 +2217,7 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         "id": "regional-wic-nulls",
         "title": "Regional file (a): missing WIC decisions",
         "name_rule": (
-            ("Passes the regional file" if reg["regional"]["verdict"]["passed"] else f"Refuses the regional file for {_names(refused('regional'))}")
-            + f". Under the live name it {'refuses' if live_name_refused else 'passes'} the same column"
+            name_verdict("regional") + f". Under the live name it {'refuses' if live_name_refused else 'passes'} the same column"
         ),
         "reverse_check": (
             "Passes" if reg["regional"]["reverse_source_input_check"]["passed"] else "Fails: missing " + _names(reg["regional"]["reverse_source_input_check"]["missing_from_person_table"])
@@ -2006,7 +2237,6 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
     # recorded age. Only the 15-to-17 units could gain an adult from the role.
     regional = comp["regional"]
     n_fail = regional["units_without_adult"]
-    n_under = regional["units_without_adult_oldest_under_15"]
     n_teen = regional["units_without_adult_with_a_member_aged_15_to_17"]
     n_no_age = regional["units_without_adult_all_ages_missing"]
     missing_role = reg["regional"]["reverse_source_input_check"]["missing_from_person_table"]
@@ -2036,12 +2266,16 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
     d2b = {
         "id": "regional-spm-composition",
         "title": "Regional file (b): SPM units with no classified adult",
-        "name_rule": f"Says nothing about the role: it refuses {_names(refused('regional'))}" if not role_named else "Refuses `is_spm_independent_minor_role`",
+        "name_rule": (
+            f"Says nothing about the role: it refuses {_names(refused('regional'))}"
+            if name_holds["regional"] else name_verdict("regional")
+        ),
         "reverse_check": "Fails: missing " + _names(missing_role) if missing_role else "Passes",
         "values": (
             f"{_count(n_fail)} SPM units have no classified adult: {_count(n_under)} with no member aged 15 or over, "
             f"{_count(n_teen)} with a member aged 15 to 17, {_count(n_no_age)} with no recorded age "
             f"(national: {_count(comp['national']['units_without_adult'])})"
+            + ("" if oldest_holds and all(adult_count_holds.values()) else " (differs from the composition claims)")
         ),
         "real_code": subset_text("failing") + ". " + subset_text("control") + ". National whole file: " + national_text(),
         "answer": (
@@ -2050,25 +2284,12 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
             + d2b_count
         ),
     }
-    old_mapping = outcome("regional", "py-6.2.3")
-    old_message = old_mapping.get("message")
-    regional_mapped = mapped("regional", "py-6.2.5")
-    regional_fills = outcome("regional", "py-6.2.5").get("temporary_acs_wic_values") or []
-    regional_nulls = nulls["regional"]["nulls"]
-    regional_filled = filled("regional", "py-6.2.5")
-    national_mapped = {env: mapped("national", env) for env in ("py-6.2.3", "py-6.2.5")}
-    failing = regional_subsets["failing"]
-    control = regional_subsets["control"]
     claims = [
         {
             "claim": f"The name rule refuses the {f} file for exactly {_names(CLAIMS['refused'])} under 2.2.1",
             "expected": CLAIMS["refused"],
             "measured": refused(f),
-            "holds": (
-                reg[f]["verdict"]["passed"] is False
-                and reg[f]["verdict"].get("engine") == "policyengine-us 2.2.1"
-                and refused(f) == CLAIMS["refused"]
-            ),
+            "holds": name_holds[f],
         }
         for f in FILES
     ] + [
@@ -2076,7 +2297,7 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
             "claim": f"{f.capitalize()} file: SPM units with no classified adult",
             "expected": CLAIMS["units_without_adult"][f],
             "measured": comp[f]["units_without_adult"],
-            "holds": comp[f]["units_without_adult"] == CLAIMS["units_without_adult"][f],
+            "holds": adult_count_holds[f],
         }
         for f in FILES
     ] + [
@@ -2084,7 +2305,7 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
             "claim": "Regional units with no classified adult whose oldest member is under 15",
             "expected": CLAIMS["regional_units_oldest_under_15"],
             "measured": n_under,
-            "holds": n_under == CLAIMS["regional_units_oldest_under_15"],
+            "holds": oldest_holds,
         },
         {
             "claim": "policyengine 6.2.3 raises the quoted ValueError on the regional file",
@@ -2093,23 +2314,13 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
                 "type": old_mapping.get("exception_type"),
                 **({"message": old_message} if isinstance(old_message, str) and old_message in EXPECTED_EXCEPTION_MESSAGES else {}),
             },
-            "holds": (
-                old_mapping["raised"] is True
-                and mapping[("regional", "py-6.2.3")].get("packages", {}).get("policyengine") == "6.2.3"
-                and old_mapping.get("exception_type") == "ValueError"
-                and old_message == CLAIMS["wic_message_6_2_3"]
-            ),
+            "holds": old_mapping_holds,
         },
         {
             "claim": "policyengine 6.2.5 maps the regional file's WIC column",
             "expected": "applies the mapping and fills every counted missing cell",
             "measured": {"mapped": regional_mapped, "filled": regional_filled, "missing": regional_nulls},
-            "holds": (
-                regional_mapped
-                and regional_filled == regional_nulls > 0
-                and sum(item["missing_before"] for item in regional_fills) == regional_nulls
-                and all(item["missing_after"] == 0 for item in regional_fills)
-            ),
+            "holds": regional_mapping_holds,
         },
         {
             "claim": "The national file maps under 6.2.3 and 6.2.5",
@@ -2120,14 +2331,8 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         {
             "claim": f"2.2.1 refuses spm_unit_spm_threshold for {SPM_PERIOD} with {CLAIMS['spm_code']} on the failing subset",
             "expected": CLAIMS["spm_code"],
-            "measured": None if failing_subset is None else failing_subset.get("code"),
-            "holds": (
-                failing_subset is not None
-                and refusal["regional"].get("packages", {}).get("policyengine-us") == "2.2.1"
-                and failing["units_without_adult_by_rule"] > 0
-                and failing_subset["raised"] is True
-                and failing_subset.get("code") == CLAIMS["spm_code"]
-            ),
+            "measured": (failing_subset["code"] if failing_subset and expected_exception_code(failing_subset.get("code")) else None),
+            "holds": failing_holds,
         },
         {
             "claim": "The control subset computes the threshold",
@@ -2135,12 +2340,7 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
             "measured": "not built" if control_subset is None else {
                 "control_units": control["units"], "finite": control_subset.get("finite", 0),
             },
-            "holds": (
-                control_subset is not None
-                and control["units_without_adult_by_rule"] == 0
-                and control_subset["raised"] is False
-                and control_subset.get("finite") == control_subset.get("units") == control["model"].get("spm_units") == control["units"] > 0
-            ),
+            "holds": control_holds,
         },
     ]
     return {
@@ -2198,7 +2398,7 @@ def render_markdown(summary: dict) -> str:
 
 
 def render(folder: Path) -> tuple[dict, str]:
-    """The summary and its table, rebuilt from the part files in ``folder``."""
+    """Rebuild the summary and table from the part files and the timing logs in ``logs/``."""
     summary = summarize(load_parts(folder), time_logs(folder))
     return summary, render_markdown(summary)
 
@@ -2230,6 +2430,9 @@ def part_combine(inputs: Path, out: Path) -> None:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "--diagnostic-fd":
+        return diagnostic_child(int(argv[1]), argv[2:])
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--part", choices=(*PARTS, "combine"))
     parser.add_argument("--file", choices=sorted(FILES))
@@ -2283,17 +2486,11 @@ def main(argv=None) -> int:
         parser.error(f"the {args.file} job does not run {args.part} under {args.env}")
     if args.part == "register" and args.microcosm is None:
         parser.error("register needs --microcosm")
-    try:
-        return run_part(args)
-    except ReplayRefusal:
-        raise
-    except (Exception, SystemExit) as exc:
-        print(json.dumps(exception_record(exc), sort_keys=True), file=sys.stderr, flush=True)
-        return 1
+    return run_part(args)
 
 
-def run_part(args: argparse.Namespace) -> int:
-    """Measure one part, guard its record, and report aggregate diagnostics."""
+def measure_part(args: argparse.Namespace) -> tuple[Path, dict]:
+    """Collect one part's measurements and stamp its record."""
     args.out.mkdir(parents=True, exist_ok=True)
     target = args.out / part_file(args.part, args.file, args.env)
     if target.exists():
@@ -2327,23 +2524,39 @@ def run_part(args: argparse.Namespace) -> int:
         "peak_rss_kb": peak_rss_kb(),
         **payload,
     }
+    return target, record
+
+
+def run_part(args: argparse.Namespace) -> int:
+    """Measure one part, guard its record, and report aggregate diagnostics."""
+    diagnostics = diagnostic_counts()
+    error = None
+    with capture_diagnostics(diagnostics):
+        try:
+            target, record = measure_part(args)
+        except ReplayRefusal:
+            raise
+        except (Exception, SystemExit) as exc:
+            error = exception_record(exc)
+    if error is not None:
+        print(json.dumps({**error, "diagnostics": diagnostics}, sort_keys=True), file=sys.stderr, flush=True)
+        return 1
+    record["diagnostics"] = diagnostics
     write(target, record)
     print(json.dumps(record, indent=2, sort_keys=True, default=str)[:20000], flush=True)
     failures = []
-    # A refusal by the real code is a finding and exits 0, as does measure.py
-    # refusing 2.2.1 (its reason is recorded). A part fails on a crash: a
-    # reader that disagrees with pandas, a composition rule that is not the
-    # installed spm-calculator's, or measure.py crashing. Its file is written
-    # first, for diagnosis.
-    if args.part == "wic_nulls" and not payload["reader_check"]["equal"]:
+    # Treat a refusal from the measured code as a finding. Record measure.py's
+    # outcome and diagnostic counts. Write the part before failing on a crash,
+    # reader disagreement, or a composition rule that differs from the adapter.
+    if args.part == "wic_nulls" and not record["reader_check"]["equal"]:
         failures.append("the column reader disagrees with pandas")
     if args.part == "spm_composition":
-        failures += source_check_failures(payload["source_check"])
+        failures += source_check_failures(record["source_check"])
     if args.part == "wic_pair":
         failures += [
-            f"measure.py --part {name} crashed (exit {record['returncode']}; stderr {record['stderr_status']})"
-            for name, record in payload["parts"].items()
-            if record["outcome"] == "crashed"
+            f"measure.py --part {name} crashed (exit {child['returncode']}; stderr {child['stderr_status']})"
+            for name, child in record["parts"].items()
+            if child["outcome"] == "crashed"
         ]
     if failures:
         print("; ".join(failures), file=sys.stderr)

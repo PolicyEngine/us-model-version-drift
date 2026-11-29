@@ -250,9 +250,13 @@ def test_replay_explains_its_output():
     ) in readme
     assert (
         "Every part writes counts, names, verdicts and exception types, never rows. "
-        "It quotes an exception's message only when the message equals, word for word, one the replay expects."
+        "It quotes an exception's message or code only when it equals, character for character, one the replay "
+        "expects, and counts a stored category it does not expect as other."
     ) in readme
-    assert f"Then put the run's `{artifact}` artifact in `{Path(report).parent}`," in readme
+    assert (
+        f"Then put the run's `{artifact}` artifact in `{Path(report).parent}`, record the run, "
+        "and check that the table rebuilds from the part files and the timing logs in `logs/`:"
+    ) in readme
 
 
 def test_versions():

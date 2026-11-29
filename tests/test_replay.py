@@ -415,11 +415,15 @@ def test_write_refuses_record_level_values(tmp_path):
     assert json.loads((tmp_path / "y.json").read_text()) == {"rows": 100}
 
 
-@pytest.mark.parametrize("field", ["message", "code", "reason", "stderr_tail", "stderr_last_line", "difference"])
-def test_write_refuses_unreviewed_exception_text(tmp_path, field):
+@pytest.mark.parametrize("field, value", [
+    ("code", "COUNTY_99991"),
+    *((field, "No forecast assignment for county 99991") for field in
+      ("message", "reason", "stderr_tail", "stderr_last_line", "difference")),
+])
+def test_write_refuses_unreviewed_exception_text(tmp_path, field, value):
     target = tmp_path / "part.json"
     with pytest.raises(SystemExit, match="record-level") as error:
-        replay.write(target, {"outcome": {field: "No forecast assignment for county 99991"}})
+        replay.write(target, {"outcome": {field: value}})
     assert "99991" not in str(error.value)
     assert not target.exists()
 
@@ -427,14 +431,14 @@ def test_write_refuses_unreviewed_exception_text(tmp_path, field):
 @pytest.mark.parametrize("message", [replay.CLAIMS["wic_message_6_2_3"], replay.SPM_COMPOSITION_MESSAGE])
 def test_expected_exception_messages_are_kept_verbatim(tmp_path, message):
     exc = ValueError(message)
-    exc.code = "EXPECTED_1"
+    exc.code = "SPM_COMPOSITION_REQUIRED"
     target = tmp_path / "part.json"
     replay.write(target, replay.exception_record(exc))
-    assert json.loads(target.read_text()) == {"exception_type": "ValueError", "code": "EXPECTED_1", "message": message}
+    assert json.loads(target.read_text()) == {"exception_type": "ValueError", "code": "SPM_COMPOSITION_REQUIRED", "message": message}
     assert replay.exception_record(ValueError(message + "\n")) == {"exception_type": "ValueError"}
 
 
-def test_unexpected_part_failure_only_logs_its_type(tmp_path, monkeypatch, capsys):
+def test_unexpected_part_failure_logs_its_type_and_withholds_its_code(tmp_path, monkeypatch, capsys):
     def fail(*args):
         exc = RuntimeError("cannot initialize simulation for county 99991")
         exc.code = "county 99991"
@@ -446,13 +450,67 @@ def test_unexpected_part_failure_only_logs_its_type(tmp_path, monkeypatch, capsy
     assert replay.main(args) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert json.loads(captured.err) == {"exception_type": "RuntimeError"}
+    assert json.loads(captured.err) == {
+        "exception_type": "RuntimeError", "code_withheld": True, "diagnostics": replay.diagnostic_counts(),
+    }
     assert not list(tmp_path.glob("*.json"))
+
+
+@pytest.mark.parametrize("in_child", [False, True])
+def test_model_diagnostics_only_record_counts(tmp_path, monkeypatch, capfd, in_child):
+    source = """\
+import logging, os, sys, warnings
+import numpy as np
+
+def emit():
+    print('county 99991 stdout')
+    print('county 99991 stderr', file=sys.stderr)
+    os.write(1, b'county 99991 native stdout\\n')
+    os.write(2, b'county 99991 native stderr\\n')
+    warnings.warn('county 99991 warning', stacklevel=2)
+    logging.getLogger('stand_in_model').warning('county 99991 logging')
+
+class Microsimulation:
+    spm_config = {}
+
+    def __init__(self, **kwargs):
+        emit()
+
+    def calculate(self, variable, year):
+        if variable == 'spm_unit_spm_threshold':
+            emit()
+        return type('Calculation', (), {'values': np.array([1]), '__len__': lambda self: 1})()
+"""
+    if in_child:
+        (tmp_path / "policyengine_us.py").write_text(source)
+        monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+        monkeypatch.setattr(replay, "available_memory_kb", lambda: None)
+    else:
+        model = types.ModuleType("policyengine_us")
+        exec(source, model.__dict__)
+        monkeypatch.setitem(sys.modules, "policyengine_us", model)
+        monkeypatch.setattr(replay, "national_model", lambda path, work: replay.run_model(path, (2026,)))
+    monkeypatch.setattr(replay, "dataset", lambda *args: (tmp_path / "mock.h5", {}))
+    assert replay.main(["--part", "spm_refusal", "--file", "national", "--env", "engine-shipped",
+                        "--out", str(tmp_path), "--work", str(tmp_path / "work")]) == 0
+    captured = capfd.readouterr()
+    files = list(tmp_path.rglob("*.json"))
+    assert len(files) == 1
+    part = files[0].read_text()
+    assert "99991" not in part + captured.out + captured.err
+    record = json.loads(part)
+    assert json.loads(captured.out) == record
+    assert captured.err == ""
+    diagnostics = record["whole_file"]["diagnostics"] if in_child else record["diagnostics"]
+    assert diagnostics == {
+        "stdout lines": 4, "stderr lines": 4, "warnings": {"UserWarning": 2},
+        "logging": {"stand_in_model": {"WARNING": 2}},
+    }
 
 
 def test_model_error_with_county_value_leaves_no_trace(tmp_path, monkeypatch, capsys):
     class SPMInputError(ValueError):
-        code = "FORECAST_UNAVAILABLE"
+        code = "COUNTY_99991"
 
     class Simulation:
         spm_config = replay.SPM_CONFIG
@@ -474,7 +532,7 @@ def test_model_error_with_county_value_leaves_no_trace(tmp_path, monkeypatch, ca
     part = (tmp_path / replay.part_file("spm_refusal", "national", "engine-shipped")).read_text()
     assert "99991" not in part + captured.out + captured.err
     assert json.loads(part)["whole_file"]["threshold"]["2026"] == {
-        "raised": True, "exception_type": "SPMInputError", "code": "FORECAST_UNAVAILABLE",
+        "raised": True, "exception_type": "SPMInputError", "code_withheld": True,
     }
 
 
@@ -491,11 +549,45 @@ def test_layout_summary_lists_no_wide_block(tmp_path):
 
 def test_nulls_by_label_counts_rows_and_nulls():
     isna = [True, False, True, True, False]
-    labels = pd.Series(["a", "b", None, "a", "a"], dtype=object)
+    labels = pd.Series(["a", "b", "<missing>", "a", "a"], dtype=object)
     assert replay.nulls_by_label(isna, labels) == {
         "<missing>": {"rows": 1, "nulls": 1},
         "a": {"rows": 3, "nulls": 2},
         "b": {"rows": 1, "nulls": 0},
+    }
+
+
+def test_wic_and_composition_bucket_unexpected_stored_channels(tmp_path, monkeypatch, capsys):
+    frames = us_frames(8, failing_every=1)
+    people = frames["person"].drop_duplicates("person_spm_unit_id").copy()
+    people["person_support_channel"] = [
+        "acs_2024_1yr", "asec", "puf_tax_detail", None, "county 99991", "county 99991", "other", "<missing>",
+    ]
+    people["would_claim_wic"] = [True, False, True, False, None, True, None, False]
+    frames["person"] = people
+    path = tmp_path / "mock.h5"
+    write_h5(path, frames, "fixed")
+    monkeypatch.setattr(replay, "dataset", lambda *args: (path, {}))
+    monkeypatch.setattr(replay, "source_check_failures", lambda check: [])
+    monkeypatch.setattr(replay, "spm_source_check", lambda: {})
+
+    records = {}
+    for part in ("wic_nulls", "spm_composition"):
+        assert replay.main(["--part", part, "--file", "regional", "--env", "engine-shipped", "--out", str(tmp_path)]) == 0
+        captured = capsys.readouterr()
+        text = (tmp_path / replay.part_file(part, "regional", "engine-shipped")).read_text()
+        assert "county 99991" not in text + captured.out + captured.err
+        records[part] = json.loads(text)
+        assert records[part]["distinct_other_channels"] == 3
+    assert records["wic_nulls"]["by_channel"] == {
+        "<missing>": {"rows": 1, "nulls": 0},
+        "acs_2024_1yr": {"rows": 1, "nulls": 0},
+        "asec": {"rows": 1, "nulls": 0},
+        "puf_tax_detail": {"rows": 1, "nulls": 0},
+        "other": {"rows": 4, "nulls": 2},
+    }
+    assert records["spm_composition"]["units_without_adult_by_member_channels"] == {
+        "<missing>": 1, "acs_2024_1yr": 1, "asec": 1, "puf_tax_detail": 1, "other": 4,
     }
 
 
@@ -740,9 +832,11 @@ def test_national_model_is_skipped_when_memory_is_short(tmp_path, monkeypatch):
 
 
 def test_a_killed_model_child_is_recorded(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        replay.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], -9, stdout="", stderr="county 99991")
-    )
+    def kill(command, *, stdout, stderr, pass_fds):
+        os.write(stderr, b"county 99991")
+        return subprocess.CompletedProcess(command, -9)
+
+    monkeypatch.setattr(replay.subprocess, "run", kill)
     existing = tmp_path / "model.json"
     existing.write_text("keep me")
     result = replay.run_model_in_child(tmp_path / "national.h5", tmp_path)
@@ -753,6 +847,7 @@ def test_a_killed_model_child_is_recorded(tmp_path, monkeypatch):
         "returncode": -9,
         "killed_by_signal": 9,
         "stderr_status": "withheld",
+        "diagnostics": {**replay.diagnostic_counts(), "stderr lines": 1},
         "seconds": result["seconds"],
     }
 
@@ -787,75 +882,49 @@ def test_wic_pair_records_a_killed_and_a_refusing_measure(tmp_path, monkeypatch)
     assert "difference" not in result
 
 
-def test_exit_outcomes_tell_a_refusal_from_a_crash():
-    refusal = "this release has no takes_up_wic_if_eligible input"
-    fatal = "fatal: failed to initialize a dependency"
-    assert replay.exit_outcome(0, "") == "ran"
-    assert replay.exit_outcome(1, fatal + "\n") == "crashed"
-    assert replay.exit_outcome(1, "warning: x\n" + fatal + "\n") == "crashed"
-    assert replay.exit_outcome(1, "warning: x\n" + refusal + "\n\n") == "refused"
-    assert replay.exit_outcome(1, "Traceback (most recent call last):\n" + refusal + "\n") == "crashed"
-    assert replay.exit_outcome(1, refusal + "\n" + fatal + "\n") == "crashed"
-    assert replay.exit_outcome(2, refusal) == "crashed"
-    assert replay.exit_outcome(-9, "") == "crashed"
-    assert replay.exit_outcome(1, "") == "crashed"
-
-
-@pytest.mark.parametrize("warning", [False, True])
-def test_wic_pair_records_dependency_system_exit_as_a_crash(tmp_path, monkeypatch, warning):
+@pytest.mark.parametrize("exit_code", [1, 0, "this release has no takes_up_wic_if_eligible input"])
+def test_wic_pair_records_dependency_system_exit_as_a_crash(tmp_path, monkeypatch, capfd, exit_code):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    (scripts / "measure.py").write_text(
-        "import sys\n"
-        + ("print('warning: optional dependency skipped', file=sys.stderr)\n" if warning else "")
-        + "print('fatal: failed to initialize a dependency', file=sys.stderr)\n"
-        "raise SystemExit(1)\n"
+    (scripts / "measure.py").write_text("import stand_in_dependency\n")
+    (scripts / "stand_in_dependency.py").write_text(
+        "import logging, sys, warnings\n"
+        "print('county 99991 stdout')\n"
+        "print('county 99991 stderr', file=sys.stderr)\n"
+        "with warnings.catch_warnings(record=True):\n"
+        "    warnings.warn('county 99991 warning')\n"
+        "logging.getLogger('stand_in_dependency').warning('county 99991 logging')\n"
+        "print('this release has no takes_up_wic_if_eligible input', file=sys.stderr)\n"
+        f"raise SystemExit({exit_code!r})\n"
     )
     monkeypatch.setattr(replay, "ROOT", tmp_path)
     result = replay.part_wic_pair(tmp_path / "national.h5", "national", tmp_path / "out" / "parts")
     for part in result["parts"].values():
-        assert (part["returncode"], part["outcome"], part["stderr_status"]) == (1, "crashed", "withheld")
-    assert "fatal" not in json.dumps(result)
-
-
-def test_exit_outcome_recognizes_the_refusals_in_measure_source():
-    source = ast.parse((ROOT / "scripts" / "measure.py").read_text())
-    functions = {fn.name: fn for fn in source.body if isinstance(fn, ast.FunctionDef)}
-
-    def log_safe_context(function):
-        return next(
-            node.args[0].value for node in ast.walk(functions[function])
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "log_safe"
+        assert (part["returncode"], part["outcome"], part["stderr_status"]) == (
+            exit_code if isinstance(exit_code, int) else 1, "crashed", "withheld",
         )
+        assert part["diagnostics"] == {
+            "stdout lines": 1, "stderr lines": 2, "warnings": {"UserWarning": 1},
+            "logging": {"stand_in_dependency": {"WARNING": 1}},
+        }
+    captured = capfd.readouterr()
+    assert "99991" not in json.dumps(result) + captured.out + captured.err
+    assert "this release has no" not in json.dumps(result) + captured.out + captured.err
 
-    load_context = log_safe_context("measure_wic_as_loaded")
-    stored_context = log_safe_context("measure_wic_with_stored_draw")
-    sample = vars(replay.measure) | {
-        "actual": "1" * 64, "default": {"name": "sample.h5", "sha256": "2" * 64},
-        "side": "stored", "beyond": 1, "array": np.array([], dtype="uint64"),
-        "refused": {"that are not integers": [0.5], "outside the int64 range": [2**64]},
-        "column": "age", "failing": ["stored age differs from the simulation's for 1 people"],
-        "differ": 1, "missing": 1, "types": ["str"], "valid": np.array([False]),
-    }
-    expected = set()
-    for name, fn in functions.items():
-        if name == "log_safe":
-            continue  # The wrapper formats Refusal and exits 2 on unexpected exceptions.
-        for node in ast.walk(fn):
-            if not isinstance(node, ast.Raise) or not isinstance(node.exc, ast.Call):
-                continue
-            call = node.exc
-            if not isinstance(call.func, ast.Name) or call.func.id not in {"Refusal", "SystemExit"}:
-                continue
-            message = eval(compile(ast.Expression(call.args[0]), "measure.py", "eval"), sample)
-            if call.func.id == "SystemExit":
-                expected.add(message)
-            else:
-                expected.add(f"{stored_context}: {message}")
-                if name == "boolean_draw":
-                    expected.add(f"{load_context}: {message}")
-    assert expected
-    assert {line for line in expected if replay.exit_outcome(1, line + "\n") != "refused"} == set()
+
+def test_wic_pair_records_measure_authored_refusal_on_bad_dataset_hash(tmp_path, monkeypatch, capfd):
+    data = tmp_path / "synthetic.txt"
+    data.write_text("county 99991")
+    (tmp_path / "huggingface_hub.py").write_text(f"def hf_hub_download(**kwargs): return {str(data)!r}\n")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+
+    result = replay.part_wic_pair(data, "national", tmp_path / "out" / "parts")
+    for part in result["parts"].values():
+        assert (part["returncode"], part["outcome"], part["payload"]) == (1, "refused", None)
+        assert part["diagnostics"] == replay.diagnostic_counts()
+    captured = capfd.readouterr()
+    assert "99991" not in json.dumps(result) + captured.out + captured.err
+    assert "sha256" not in json.dumps(result) + captured.out + captured.err
 
 
 # ---------------------------------------------------------------------------
@@ -951,16 +1020,20 @@ def fake_parts(code=CODE) -> dict:
                 "year": 2024,
                 "rows": 100,
                 "stored_nulls": 12 if regional else 0,
+                "stored_values": {"true": 10, "false": 78 if regional else 90},
                 "outcome": raised(replay.CLAIMS["wic_message_6_2_3"])
                 if fails
                 else {
                     "raised": False,
                     "applied": {"would_claim_wic": "takes_up_wic_if_eligible"},
                     "set_input_calls": [
-                        {"period": f"2024-{month:02d}", "variable": "takes_up_wic_if_eligible", "values": 100}
+                        {"period": f"2024-{month:02d}", "variable": "takes_up_wic_if_eligible", "values": 100,
+                         "true": 22 if regional else 10, "false": 78 if regional else 90}
                         for month in range(1, 13)
                     ],
-                    "temporary_acs_wic_values": [{"cells_filled": 12, "missing_before": 12, "missing_after": 0}] if regional else [],
+                    "temporary_acs_wic_values": [
+                        {"cells_filled": 12, "cells_filled_true": 12, "missing_before": 12, "missing_after": 0},
+                    ] if regional else [],
                 }
             }
     computes = {"raised": False, "units": 9, "finite": 9}
@@ -1033,6 +1106,43 @@ def test_claim_rejects_weaker_evidence(claim, part, file, env, fields, replaceme
         value["units"] = 202  # Keep the computed threshold record renderable.
     value[fields[-1]] = replacement
     assert replay.summarize(parts)["claims"][claim]["holds"] is False
+
+
+@pytest.mark.parametrize("true, false", [(0, 3_589_209), (3_430_359, 158_850), (3_430_358, 0)])
+def test_regional_mapping_claim_checks_true_and_false_counts(true, false):
+    parts = recorded_parts()
+    attempt = parts[("wic_mapping", "regional", "py-6.2.5")]
+    attempt["diagnostics"] = replay.diagnostic_counts()
+    attempt["stored_values"] = {"true": 7_470, "false": 158_851}
+    calls = attempt["outcome"]["set_input_calls"]
+    for call in calls:
+        call["false"] = call["values"] - call["true"]
+    assert replay.summarize(parts)["claims"][6]["holds"]
+
+    for call in calls:
+        call.update({"true": true, "false": false})
+    assert not replay.summarize(parts)["claims"][6]["holds"]
+
+
+@pytest.mark.parametrize("case", ["regional-mapping", "finite-control-thresholds"])
+def test_defect_rows_follow_failed_claims(case):
+    parts = recorded_parts()
+    if case == "regional-mapping":
+        attempt = parts[("wic_mapping", "regional", "py-6.2.5")]
+        attempt["outcome"]["set_input_calls"] = []
+        claim, defect = 6, 1
+        positive = "py-6.2.5: passes, filling 3,422,888 missing cells"
+        negative = "py-6.2.5: did not reproduce the expected outcome"
+    else:
+        control = parts[("spm_refusal", "regional", "engine-shipped")]["subsets"]["control"]
+        control["model"]["threshold"]["2026"]["finite"] = 0
+        claim, defect = 9, 2
+        positive = "Control subset (200 households): computes 200 units"
+        negative = "did not establish one finite threshold per unit (0 finite of 200 units)"
+    summary = replay.summarize(parts)
+    assert not summary["claims"][claim]["holds"]
+    assert positive not in summary["defects"][defect]["real_code"]
+    assert negative in replay.render_markdown(summary)
 
 
 def test_combine_writes_three_tables_of_five_rows(tmp_path):
@@ -1127,22 +1237,21 @@ def test_answer_when_the_name_rule_passes_the_wic_column():
 
 
 @pytest.mark.parametrize(
-    "returncode, stderr, outcome, text",
+    "returncode, stderr_status, outcome, text",
     [
-        (-9, "", "crashed", "measure.py crashed in wic_loaded (exit -9): no stderr"),
-        (1, "Traceback (most recent call last):\nMemoryError: Unable to allocate 1.2 GiB\n", "crashed", "measure.py crashed in wic_loaded (exit 1): traceback withheld"),
-        (1, "this release has no takes_up_wic_if_eligible input\n", "refused", "measure.py refused 2.2.1 in wic_loaded"),
+        (-9, "empty", "crashed", "measure.py crashed in wic_loaded (exit -9): no stderr"),
+        (1, "traceback", "crashed", "measure.py crashed in wic_loaded (exit 1): traceback withheld"),
+        (1, "withheld", "refused", "measure.py refused 2.2.1 in wic_loaded"),
     ],
 )
-def test_combine_reports_how_measure_ended(returncode, stderr, outcome, text):
+def test_combine_reports_how_measure_ended(returncode, stderr_status, outcome, text):
     parts = fake_parts()
     pair = parts[("wic_pair", "national", "engine-shipped")]
-    assert replay.exit_outcome(returncode, stderr) == outcome
     pair["parts"]["wic_loaded"] = {
         "returncode": returncode,
         "outcome": outcome,
         "payload": None,
-        "stderr_status": replay.stderr_status(stderr),
+        "stderr_status": stderr_status,
     }
     del pair["difference"]
     defect = answers(parts)["wic-pair"]
@@ -1439,6 +1548,10 @@ def test_replay_stamps_the_pr_head_separately_from_the_checkout(event, expected_
     stamp = replay.replay_run_identity({"GITHUB_EVENT_NAME": event, "GITHUB_SHA": "a" * 40, "REPLAY_HEAD_SHA": "b" * 40})
     assert stamp["github_sha"] == "a" * 40
     assert stamp["github_head_sha"] == expected_head
+
+
+def test_render_documents_the_inputs_to_rebuild_the_table():
+    assert "the part files and the timing logs in ``logs/``" in replay.render.__doc__
 
 
 def test_recorded_summary_regenerates():
