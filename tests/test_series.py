@@ -1221,6 +1221,11 @@ def test_the_readme_describes_these_points():
         f"at the step from {before['version']} to {after['version']}, in spm-calculator "
         f"({before['engine']['spm-calculator']} to {after['engine']['spm-calculator']})",
         "`scripts/series_wheels.py` reads each release's wheel by HTTP range requests",
+        f"the change from the previous release and the change from {first['version']}. It sets no tolerance",
+        f"names the first and last points: {first['version']}, the release the default dataset shipped with, and "
+        f"{last['version']}, ",
+        f"The {last['version']} lock equals `envs/head.lock.txt`.",
+        f"Another test requires the {last['version']} point's panel rows to equal the head environment's exactly.",
         "Every point's job runs again after any change to the code the points run or read: "
         + ", ".join(f"`{path}`" for path in (*series_points.SERIES_CODE[:5], series_points.POINTS))
         + " or a point's requirements or lock in `envs/series`.",
@@ -1309,10 +1314,61 @@ def test_the_readme_quotes_the_recorded_series():
     others = [(abs(row["cumulative"][-1]["relative_difference"]), key) for key, row in rows.items() if key not in named]
     largest, (period, metric) = max(others)
     bound = math.ceil(largest * 1000) / 10
-    assert f"every other row moves by at most {bound:.1f}% (`{metric}` in {period})." in readme
+    assert (
+        f"From {versions[0]} to {versions[-1]}, every other row moves by at most {bound:.1f}% (`{metric}` in {period})."
+        in readme
+    )
     unchanged = [key for key, row in rows.items() if len({v["value"] for v in row["values"]}) == 1]
     assert unchanged == [(2024, "social_security_total")]
     assert "Only 2024 Social Security spending (`social_security_total`) holds the same value at every point." in readme
+
+
+# Names the README's series section quotes that live outside this
+# repository, with where they live.
+OUTSIDE_NAMES = {
+    "Simulation.get_branch": "policyengine-core's Simulation class",
+    "system.py": "each policyengine-us wheel's system module",
+}
+
+
+def test_every_name_the_series_section_quotes_exists():
+    """Each backticked name in the README's "Weekly series" section, outside
+    its code blocks, names something real: a file or folder in the tree, a
+    folder git ignores, a recorded combined file, a panel row, the workflow
+    or one of its artifacts."""
+    text = (ROOT / "README.md").read_text()
+    section = text[text.index("## Weekly series") : text.index("## Run one environment yourself")]
+    code = "\n".join(re.findall(r"```.*?```", section, flags=re.S))
+    section = re.sub(r"```.*?```", "", section, flags=re.S)
+    workflow = (ROOT / ".github" / "workflows" / "series.yml").read_text()
+    ignored = (ROOT / ".gitignore").read_text().splitlines()
+    rows = {metric for metric, *_ in measure.PANEL}
+    names = sorted(set(re.findall(r"`([^`\n]+)`", section)))
+    assert names
+    for name in names:
+        if name in OUTSIDE_NAMES:
+            continue
+        if name == "Series":
+            assert workflow.startswith("name: Series\n")
+        elif name == "results-series":
+            assert "name: results-series" in workflow
+        elif name == "series-<version>":
+            assert "name: series-${{ matrix.version }}" in workflow
+        elif name == "out/":
+            assert "out/" in ignored
+        elif name.startswith("out/"):
+            assert "out/" in ignored and name in code, name
+        elif "<version>" in name:
+            for version in VERSIONS:
+                assert (ROOT / name.replace("<version>", version)).is_dir(), name
+        elif name in rows:
+            continue
+        elif "/" in name:
+            assert (ROOT / name).exists(), name
+        elif name in series_combine.FILES:
+            assert (RESULTS / name).is_file(), name
+        else:
+            assert (ROOT / "scripts" / name).is_file(), name
 
 
 def test_the_matrix_lists_the_points():
