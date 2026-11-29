@@ -28,6 +28,7 @@ file.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.metadata as metadata
 import json
@@ -66,8 +67,14 @@ DATASET_FILE = "populace_us_2024.h5"
 DATASET_REVISION = "populace-us-2024-spm-20260915"
 DATASET_SHA256 = "6496cc4393d4d3c6574f76eca231de5898c803b9067645591fd5c4d3e65aee84"
 ENTITY_TABLES = ("person", "household", "tax_unit", "spm_unit", "family", "marital_unit")
-# A stored person input that the join of the WIC draw is checked against.
-CHECK_COLUMN = "age"
+# Stored person inputs that the join of the WIC draw is checked against. Each
+# is an input with no formula in 2.2.2 and 2.154.0, so the simulation holds
+# the stored 2024 value: core's ``build_from_dataset`` passes each stored
+# column to ``set_input`` in stored row order, and the releases uprate only
+# years after the dataset's own (``_apply_uprating`` in
+# ``policyengine_us/data/economic_assumptions.py``). ``person_household_id``
+# takes one value for each household.
+CHECK_COLUMNS = ("age", "person_household_id")
 PERIODS = (2024, 2026)
 
 # (id, variable, kind, unit). ``sum`` is a weighted total; ``count_positive``
@@ -345,8 +352,69 @@ def measure_wic_as_loaded(sim, dataset: Path) -> dict:
     with pd.HDFStore(str(dataset), "r") as store:
         person = store.select("person", columns=["person_id", "would_claim_wic"])
     out["stored_draw_rows"] = int(len(person))
-    out["stored_draw_share_true_unweighted"] = float(person["would_claim_wic"].mean())
+    # Read through boolean_draw, so a missing or malformed cell stops this
+    # part with a count, not with a pandas error that quotes the cell.
+    with log_safe("cannot read the stored draw"):
+        draw = boolean_draw(person["would_claim_wic"].to_numpy())
+    out["stored_draw_share_true_unweighted"] = float(draw.mean())
     return out
+
+
+class Refusal(ValueError):
+    """A refusal whose message this module wrote from counts, type names and
+    column names, never from a stored value."""
+
+
+@contextlib.contextmanager
+def log_safe(context: str):
+    """Stop the part with a message that quotes no stored value.
+
+    A :class:`Refusal` keeps its message. Any other error, such as one from
+    numpy or pandas, may quote the value it failed on, so only its type name
+    is kept. ``from None`` drops the original error from the exit.
+    """
+    try:
+        yield
+    except Refusal as exc:
+        raise SystemExit(f"{context}: {exc}") from None
+    except Exception as exc:
+        raise SystemExit(
+            f"{context}: {type(exc).__name__}, with its message withheld because it may quote a stored value"
+        ) from None
+
+
+def integer_ids(ids, side: str):
+    """``ids`` as int64, refusing any id that is not a whole number.
+
+    A cast with ``astype("int64")`` would turn 2.5 into 2, and numpy's error
+    for a malformed string quotes the string, so each id is checked first. An
+    array of an integer type passes. Otherwise each value must be a Python or
+    numpy integer, or a finite float with no fractional part (an HDF table
+    can store integer ids as floats); a fractional or non-finite float, a
+    string, bytes, a boolean or a missing value is refused. The message
+    counts the refused ids and names their types.
+    """
+    import math
+
+    import numpy as np
+
+    array = np.asarray(ids)
+    if np.issubdtype(array.dtype, np.integer):
+        return array.astype("int64")
+    values = array.tolist()
+
+    def whole(value) -> bool:
+        if isinstance(value, (bool, np.bool_)):
+            return False
+        if isinstance(value, (int, np.integer)):
+            return True
+        return isinstance(value, (float, np.floating)) and math.isfinite(value) and float(value).is_integer()
+
+    refused = [value for value in values if not whole(value)]
+    if refused:
+        types = sorted({type(value).__name__ for value in refused})
+        raise Refusal(f"{side} ids that are not integers: {len(refused)}, of type {', '.join(types)}")
+    return np.array(values, dtype="int64")
 
 
 def join_checks(simulation_ids, stored_ids) -> dict:
@@ -359,12 +427,15 @@ def join_checks(simulation_ids, stored_ids) -> dict:
     - ``same_row_order``: the stored table lists people in the simulation's
       order, id for id, as policyengine's ``_check_order`` requires. When ids
       are 0 to N-1 on both sides, a match on id is only right if this holds or
-      the simulation read the stored ids, so the measurement records it.
+      the simulation read the stored ids, so :func:`checked_join` requires it.
+
+    Raises :class:`Refusal` if an id on either side is not an integer
+    (:func:`integer_ids`).
     """
     import numpy as np
 
-    simulation_ids = np.asarray(simulation_ids).astype("int64")
-    stored_ids = np.asarray(stored_ids).astype("int64")
+    simulation_ids = integer_ids(simulation_ids, "the simulation's")
+    stored_ids = integer_ids(stored_ids, "stored")
     stored_unique = len(np.unique(stored_ids)) == len(stored_ids)
     simulation_unique = len(np.unique(simulation_ids)) == len(simulation_ids)
     same_sets = (
@@ -384,27 +455,69 @@ def join_checks(simulation_ids, stored_ids) -> dict:
 def align_by_id(simulation_ids, stored_ids, stored_values):
     """Stored values in the simulation's row order, matched on a unique id.
 
-    Raises ``ValueError`` unless each side's ids are unique and the two sides
-    hold the same ids: a repeated or missing id would make the match
-    ambiguous. :func:`join_checks` reports the same conditions as values.
+    Raises :class:`Refusal`, a ``ValueError``, unless every id is an integer,
+    each side's ids are unique and the two sides hold the same ids: a repeated
+    or missing id would make the match ambiguous. :func:`join_checks` reports
+    the same conditions as values.
     """
     import numpy as np
 
-    simulation_ids = np.asarray(simulation_ids).astype("int64")
-    stored_ids = np.asarray(stored_ids).astype("int64")
+    simulation_ids = integer_ids(simulation_ids, "the simulation's")
+    stored_ids = integer_ids(stored_ids, "stored")
     stored_values = np.asarray(stored_values)
     if len(stored_ids) != len(stored_values):
-        raise ValueError("stored ids and stored values differ in length")
+        raise Refusal("stored ids and stored values differ in length")
     checks = join_checks(simulation_ids, stored_ids)
     if not checks["stored_ids_unique"]:
-        raise ValueError("stored ids repeat")
+        raise Refusal("stored ids repeat")
     if not checks["simulation_ids_unique"]:
-        raise ValueError("the simulation's ids repeat")
+        raise Refusal("the simulation's ids repeat")
     if not checks["same_id_sets"]:
-        raise ValueError("the stored ids and the simulation's ids are not the same set")
+        raise Refusal("the stored ids and the simulation's ids are not the same set")
     order = np.argsort(stored_ids, kind="stable")
     position = np.searchsorted(stored_ids[order], simulation_ids)
     return stored_values[order][position]
+
+
+def checked_join(simulation_ids, stored_ids, stored_checks: dict, simulated_checks: dict) -> dict:
+    """:func:`join_checks`, once the stored rows are shown to be the
+    simulation's people, with the number of people whose stored value of each
+    check column differs from the simulation's.
+
+    Raises :class:`Refusal`, a ``ValueError``, unless every id is an integer,
+    no id repeats on either side, both sides hold the same ids, the stored
+    table lists them in the simulation's order, and every check column's
+    stored value, matched on id, equals the simulation's for every person.
+    Any reordering of people who share every checked value still passes: the
+    order check compares ids, and the check columns cannot tell such people
+    apart. The messages give counts, type names and column names, never a
+    stored value.
+    """
+    import numpy as np
+
+    checks = join_checks(simulation_ids, stored_ids)
+    if not checks["stored_ids_unique"]:
+        raise Refusal("stored ids repeat")
+    if not checks["simulation_ids_unique"]:
+        raise Refusal("the simulation's ids repeat")
+    if not checks["same_id_sets"]:
+        raise Refusal("the stored ids and the simulation's ids are not the same set")
+    if not checks["same_row_order"]:
+        raise Refusal("the stored table lists the ids in another order than the simulation")
+    if set(stored_checks) != set(simulated_checks) or not stored_checks:
+        raise Refusal("the stored and simulated check columns differ")
+    differ = {}
+    for column in sorted(stored_checks):
+        simulated = np.asarray(simulated_checks[column])
+        if len(simulated) != len(simulation_ids):
+            raise Refusal(f"the simulation's {column} has another length than its ids")
+        stored = align_by_id(simulation_ids, stored_ids, stored_checks[column])
+        differ[column] = int((stored != simulated).sum())
+    checks["check_column_rows_that_differ"] = differ
+    failing = [f"stored {column} differs from the simulation's for {count} people" for column, count in differ.items() if count]
+    if failing:
+        raise Refusal("; ".join(failing) + " after the join")
+    return checks
 
 
 def boolean_draw(values) -> "np.ndarray":
@@ -412,18 +525,24 @@ def boolean_draw(values) -> "np.ndarray":
 
     ``astype(bool)`` would turn a missing value into ``True``. ACS-based
     files do store missing WIC draws, so a measurement refuses them rather
-    than read them as take-up.
+    than read them as take-up. A value other than true or false (or 1 and 0,
+    which equal them) is refused too. It raises :class:`Refusal`, whose
+    messages give counts and type names, never a stored value; both WIC parts
+    read the draw through it inside :func:`log_safe`, so no cell reaches the
+    workflow log.
     """
-    import numpy as np
     import pandas as pd
 
     series = pd.Series(values)
     missing = int(series.isna().sum())
     if missing:
-        raise ValueError(f"the stored draw has {missing} missing values")
-    unique = set(pd.unique(series).tolist())
-    if not unique <= {True, False, 0, 1}:
-        raise ValueError(f"the stored draw holds values other than true and false: {sorted(map(str, unique))[:5]}")
+        raise Refusal(f"the stored draw has {missing} missing values")
+    valid = series.map(lambda value: value in (True, False)).astype(bool)
+    if not valid.all():
+        types = sorted({type(value).__name__ for value in series[~valid].tolist()})
+        raise Refusal(
+            f"stored draw values that are neither true nor false: {int((~valid).sum())}, of type {', '.join(types)}"
+        )
     return series.to_numpy().astype(bool)
 
 
@@ -434,9 +553,13 @@ def measure_wic_with_stored_draw(dataset: Path) -> dict:
     A release that does not define that variable cannot read it. This applies
     the stored draw to ``takes_up_wic_if_eligible`` for each month of 2024 on
     a fresh simulation, before any benefit is calculated. It matches people on
-    ``person_id``, which must be unique on both sides and cover the same
-    people, and refuses a missing draw. The stored ``age`` of each matched
-    person must equal the simulation's, so a join on the wrong rows fails.
+    ``person_id``, which must be integers, unique on both sides, cover the
+    same people and come in the same order, and refuses a missing draw. Each
+    matched person's stored ``age`` and ``person_household_id`` must equal the
+    simulation's (:func:`checked_join`), so a join on the wrong rows fails
+    unless every person it moves shares both values with the person whose row
+    it takes. A refusal stops the part through :func:`log_safe`, so its
+    message quotes no stored value.
     """
     import pandas as pd
 
@@ -446,26 +569,18 @@ def measure_wic_with_stored_draw(dataset: Path) -> dict:
     if "takes_up_wic_if_eligible" not in fresh.tax_benefit_system.variables:
         raise SystemExit("this release has no takes_up_wic_if_eligible input")
     with pd.HDFStore(str(dataset), "r") as store:
-        person = store.select("person", columns=["person_id", "would_claim_wic", CHECK_COLUMN])
+        person = store.select("person", columns=["person_id", "would_claim_wic", *CHECK_COLUMNS])
     ids = fresh.calculate("person_id", period).values
+    simulated = {column: fresh.calculate(column, period).values for column in CHECK_COLUMNS}
     stored_ids = person["person_id"].to_numpy()
-    checks = join_checks(ids, stored_ids)
-    try:
-        values = boolean_draw(align_by_id(ids, stored_ids, person["would_claim_wic"].to_numpy()))
-        stored_check = align_by_id(ids, stored_ids, person[CHECK_COLUMN].to_numpy())
-    except ValueError as exc:
-        raise SystemExit(f"cannot apply the stored draw: {exc}")
-    # An independent stored input, matched the same way, must equal what the
-    # simulation holds for every person. A join on the wrong rows would fail
-    # this even when the ids agree as sets.
-    simulated_check = fresh.calculate(CHECK_COLUMN, period).values
-    checks["check_column"] = CHECK_COLUMN
-    checks["check_column_rows_that_differ"] = int((stored_check != simulated_check).sum())
-    if checks["check_column_rows_that_differ"]:
-        raise SystemExit(
-            f"cannot apply the stored draw: stored {CHECK_COLUMN} differs from the simulation's "
-            f"for {checks['check_column_rows_that_differ']} people after the join"
+    with log_safe("cannot apply the stored draw"):
+        checks = checked_join(
+            ids,
+            stored_ids,
+            {column: person[column].to_numpy() for column in CHECK_COLUMNS},
+            simulated,
         )
+        values = boolean_draw(align_by_id(ids, stored_ids, person["would_claim_wic"].to_numpy()))
     out: dict = {
         "person_ids_in_simulation": int(len(ids)),
         "person_ids_stored": int(len(person)),

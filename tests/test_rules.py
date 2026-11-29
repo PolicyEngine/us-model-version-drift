@@ -10,7 +10,12 @@
 - A comparison's difference and ratio follow from its two values, and
   swapping the sides flips the sign of the difference.
 - Aligning stored values by id puts each value on the row with its id, and
-  refuses repeated or unmatched ids.
+  refuses ids that are not integers and repeated or unmatched ids. The join
+  of the WIC draw also refuses a stored table in another order than the
+  simulation's, or a check column whose stored value differs from the
+  simulation's, and counts the people for each column. Its refusals, those
+  of an invalid draw in either WIC part, and any other error in the join
+  quote no stored value.
 - The comparison refuses runs that are incomplete or not alike.
 - Measured results are stale exactly when there is no record or a
   measurement code file's hash differs from the one in the record.
@@ -30,6 +35,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -286,6 +292,331 @@ def test_a_missing_or_non_boolean_draw_is_refused():
     for bad in (np.array([True, None, False], dtype=object), np.array([1.0, np.nan]), np.array([0, 2])):
         with pytest.raises(ValueError):
             measure.boolean_draw(bad)
+
+
+def test_an_invalid_draw_is_reported_by_count_and_type_only():
+    """The refusal reaches the workflow log, so it names how many values are
+    invalid and their types, never a stored value."""
+    import numpy as np
+
+    secret = "malformed-cell-7f3a"
+    with pytest.raises(ValueError) as refused:
+        measure.boolean_draw(np.array([True, secret, False, secret, 2], dtype=object))
+    message = str(refused.value)
+    assert secret not in message and "7f3a" not in message
+    assert message == "stored draw values that are neither true nor false: 3, of type int, str"
+
+
+def people(ages, households):
+    """Synthetic check columns, stored or simulated."""
+    return {"age": list(ages), "person_household_id": list(households)}
+
+
+def test_a_join_in_the_simulations_order_with_matching_checks_passes():
+    ids = [0, 1, 2, 3]
+    checks = measure.checked_join(ids, ids, people([30, 30, 5, 70], [0, 0, 0, 1]), people([30, 30, 5, 70], [0, 0, 0, 1]))
+    assert checks["same_row_order"] is True
+    assert checks["check_column_rows_that_differ"] == {"age": 0, "person_household_id": 0}
+
+
+def test_reversed_ids_with_equal_ages_stop_the_join():
+    """A stored table listing the same ids in another order is refused, even
+    when every checked value would match after the join on id."""
+    ids = [0, 1, 2]
+    same = people([40, 40, 40], [7, 7, 7])
+    assert measure.join_checks(ids, ids[::-1])["same_id_sets"]
+    with pytest.raises(ValueError, match="another order"):
+        measure.checked_join(ids, ids[::-1], same, same)
+
+
+def test_a_swap_across_households_stops_the_join():
+    """Positional ids in the same order, but two people of the same age from
+    different households swapped: the household check catches it and counts
+    the people for each column."""
+    ids = [0, 1, 2]
+    with pytest.raises(ValueError) as refused:
+        measure.checked_join(ids, ids, people([40, 40, 9], [1, 2, 2]), people([40, 40, 9], [2, 1, 2]))
+    assert str(refused.value) == "stored person_household_id differs from the simulation's for 2 people after the join"
+
+
+def test_a_reordering_of_people_who_share_age_and_household_passes():
+    """What the checks cannot see, as the README says: any reordering of
+    people who share every checked value, such as a swap of two, a cycle of
+    three, or two swaps at once. The ids keep the simulation's order, so only
+    the check columns could see the move, and they hold the same values."""
+    ids = list(range(7))
+    ages = [40, 40, 40, 7, 30, 30, 30]
+    households = [5, 5, 5, 5, 6, 6, 6]
+    for order in (
+        [1, 0, 2, 3, 4, 5, 6],  # a swap of two
+        [1, 2, 0, 3, 4, 5, 6],  # a cycle of three
+        [1, 0, 2, 3, 5, 4, 6],  # two swaps in two households
+    ):
+        moved = people([ages[i] for i in order], [households[i] for i in order])
+        checks = measure.checked_join(ids, ids, people(ages, households), moved)
+        assert checks["check_column_rows_that_differ"] == {"age": 0, "person_household_id": 0}
+
+
+@settings(deadline=None)
+@given(st.lists(st.integers(min_value=0, max_value=10**6), min_size=1, max_size=30, unique=True), st.randoms())
+def test_the_join_passes_exactly_when_the_rows_come_in_the_simulations_order(ids, random):
+    """Each stored row carries its own person's values, so every check would
+    pass after a join on id: only the order decides."""
+    shuffled = list(ids)
+    random.shuffle(shuffled)
+    stored = people([i % 90 for i in shuffled], [i // 3 for i in shuffled])
+    simulated = people([i % 90 for i in ids], [i // 3 for i in ids])
+    if shuffled == ids:
+        checks = measure.checked_join(ids, shuffled, stored, simulated)
+        assert checks["check_column_rows_that_differ"] == {"age": 0, "person_household_id": 0}
+    else:
+        with pytest.raises(ValueError, match="another order"):
+            measure.checked_join(ids, shuffled, stored, simulated)
+
+
+@settings(deadline=None)
+@given(st.lists(st.integers(min_value=0, max_value=5), min_size=1, max_size=20), st.data())
+def test_the_join_counts_each_check_columns_differences(households, data):
+    ids = list(range(len(households)))
+    ages = data.draw(st.lists(st.integers(0, 3), min_size=len(ids), max_size=len(ids)))
+    other_ages = data.draw(st.lists(st.integers(0, 3), min_size=len(ids), max_size=len(ids)))
+    other_households = data.draw(st.lists(st.integers(0, 5), min_size=len(ids), max_size=len(ids)))
+    differ = {
+        "age": sum(a != b for a, b in zip(ages, other_ages)),
+        "person_household_id": sum(a != b for a, b in zip(households, other_households)),
+    }
+    stored, simulated = people(ages, households), people(other_ages, other_households)
+    if any(differ.values()):
+        with pytest.raises(ValueError) as refused:
+            measure.checked_join(ids, ids, stored, simulated)
+        for column, count in differ.items():
+            assert (f"stored {column} differs from the simulation's for {count} people" in str(refused.value)) == (count > 0)
+    else:
+        assert measure.checked_join(ids, ids, stored, simulated)["check_column_rows_that_differ"] == differ
+
+
+def test_ids_that_are_not_integers_are_refused_by_count_and_type():
+    """A cast to int64 would truncate 0.4 to 0, and numpy's error for a
+    malformed string quotes it: the join refuses both, counting the ids and
+    naming their types, before any cast."""
+    import numpy as np
+
+    secret = "malformed-id-9c1e"
+    for stored, refusal in (
+        ([0.4, 1.4, 2.4], "stored ids that are not integers: 3, of type float"),
+        (["0", "1", secret], "stored ids that are not integers: 3, of type str"),
+        (np.array([0, 1, secret], dtype=object), "stored ids that are not integers: 1, of type str"),
+        ([b"0", b"1", secret.encode()], "stored ids that are not integers: 3, of type bytes"),
+        ([True, False, True], "stored ids that are not integers: 3, of type bool"),
+        (np.array([0, None, 2.5], dtype=object), "stored ids that are not integers: 2, of type NoneType, float"),
+    ):
+        for refuse in (
+            lambda: measure.join_checks([0, 1, 2], stored),
+            lambda: measure.align_by_id([0, 1, 2], stored, [True, False, True]),
+            lambda: measure.checked_join([0, 1, 2], stored, people([1, 2, 3], [0, 0, 1]), people([1, 2, 3], [0, 0, 1])),
+        ):
+            with pytest.raises(measure.Refusal) as refused:
+                refuse()
+            assert str(refused.value) == refusal
+            assert secret not in str(refused.value) and "9c1e" not in str(refused.value)
+    with pytest.raises(measure.Refusal, match="^the simulation's ids that are not integers: 2, of type float$"):
+        measure.join_checks([0.5, 1.5], [0, 1])
+    for ids in ([0.0, float("nan")], [0.0, float("inf")], np.array([0.0, 1.25])):
+        with pytest.raises(measure.Refusal, match="^stored ids that are not integers: 1, of type (float|float64)$"):
+            measure.integer_ids(ids, "stored")
+    # Integer types pass, whether a numpy integer array or numpy integers in
+    # an object array, and so do floats with no fractional part, which an HDF
+    # table can hold for integer ids.
+    for ids in (
+        np.array([3, 1], dtype="int32"),
+        np.array([np.int64(3), 1], dtype=object),
+        np.array([3.0, 1.0]),
+        [3.0, np.float64(1.0)],
+    ):
+        assert measure.integer_ids(ids, "stored").tolist() == [3, 1]
+        assert measure.integer_ids(ids, "stored").dtype == np.int64
+    assert measure.join_checks([0, 1, 2], np.array([0.0, 1.0, 2.0]))["same_row_order"] is True
+
+
+def test_the_join_refuses_repeated_or_unmatched_ids_before_the_checks():
+    same = people([1, 2, 3], [0, 0, 1])
+    for simulation_ids, stored_ids, refusal in (
+        ([0, 1, 2], [0, 1, 1], "stored ids repeat"),
+        ([0, 0, 2], [0, 1, 2], "the simulation's ids repeat"),
+        ([0, 1, 3], [0, 1, 2], "not the same set"),
+    ):
+        with pytest.raises(ValueError, match=refusal):
+            measure.checked_join(simulation_ids, stored_ids, same, same)
+
+
+class FakeSimulation:
+    """Stands in for ``Microsimulation()``: it holds the given person columns,
+    whatever the period, and returns each as a series with ``values``,
+    ``sum`` and ``mean``."""
+
+    def __init__(self, columns):
+        self.columns = columns
+        self.tax_benefit_system = types.SimpleNamespace(variables={"takes_up_wic_if_eligible": None})
+
+    def calculate(self, variable, period):
+        import numpy as np
+        import pandas as pd
+
+        return pd.Series(np.asarray(self.columns[variable]))
+
+
+def fake_store(table):
+    """Stands in for ``pandas.HDFStore`` on a dataset holding ``table`` as its
+    person table."""
+
+    class Store:
+        def __init__(self, path, mode):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def select(self, key, columns):
+            assert key == "person"
+            return table[columns]
+
+    return Store
+
+
+def test_a_measurement_with_reversed_ids_and_equal_ages_stops(monkeypatch):
+    """The WIC measurement on a synthetic dataset whose stored table lists the
+    simulation's ids in reverse, every person the same age in one household:
+    it exits before applying any draw. In the simulation's order the same
+    table reaches the draw, whose invalid value the message counts without
+    quoting it."""
+    import pandas as pd
+
+    ids = [0, 1, 2, 3]
+    stored = pd.DataFrame(
+        {
+            "person_id": ids[::-1],
+            "would_claim_wic": ["secret-cell", True, False, True],
+            "age": [33.0] * 4,
+            "person_household_id": [9] * 4,
+        }
+    )
+    simulation = FakeSimulation({"person_id": ids, "age": [33.0] * 4, "person_household_id": [9] * 4})
+    monkeypatch.setattr(measure, "build_simulation", lambda: simulation)
+    monkeypatch.setattr(pd, "HDFStore", fake_store(stored))
+    with pytest.raises(SystemExit, match="another order") as stopped:
+        measure.measure_wic_with_stored_draw(Path("data.h5"))
+    assert "secret-cell" not in str(stopped.value.code)
+    monkeypatch.setattr(pd, "HDFStore", fake_store(stored.iloc[::-1].reset_index(drop=True)))
+    with pytest.raises(SystemExit, match="neither true nor false: 1, of type str") as stopped:
+        measure.measure_wic_with_stored_draw(Path("data.h5"))
+    assert "secret-cell" not in str(stopped.value.code)
+
+
+def stand_ins(monkeypatch, stored, simulation_columns):
+    """Point the WIC parts at a synthetic stored person table and simulation."""
+    import pandas as pd
+
+    simulation = FakeSimulation(simulation_columns)
+    monkeypatch.setattr(measure, "build_simulation", lambda: simulation)
+    monkeypatch.setattr(pd, "HDFStore", fake_store(pd.DataFrame(stored)))
+    return simulation
+
+
+def test_a_measurement_whose_simulation_swaps_people_across_households_stops(monkeypatch):
+    """Two people of the same age from different households trade places in
+    the simulation, with the ids in order: only ``person_household_id`` can
+    see it, so the measurement must check that column."""
+    stand_ins(
+        monkeypatch,
+        {
+            "person_id": [0, 1, 2, 3],
+            "would_claim_wic": [True, False, True, False],
+            "age": [40.0, 9.0, 40.0, 9.0],
+            "person_household_id": [1, 1, 2, 2],
+        },
+        {"person_id": [0, 1, 2, 3], "age": [40.0, 9.0, 40.0, 9.0], "person_household_id": [2, 1, 1, 2]},
+    )
+    assert "person_household_id" in measure.CHECK_COLUMNS
+    with pytest.raises(SystemExit) as stopped:
+        measure.measure_wic_with_stored_draw(Path("data.h5"))
+    assert stopped.value.code == (
+        "cannot apply the stored draw: stored person_household_id differs from the simulation's for 2 people after the join"
+    )
+
+
+def test_a_measurement_with_malformed_stored_ids_stops_without_quoting_them(monkeypatch):
+    """A stored ``person_id`` that is a malformed string, or a fraction that
+    a cast would truncate onto the simulation's id, stops the measurement with
+    a count and a type name."""
+    simulation = {"person_id": [0, 1, 2, 3], "age": [33.0] * 4, "person_household_id": [9] * 4}
+    for stored_ids, refusal in (
+        (["0", "1", "SECRETCELL", "3"], "4, of type str"),
+        ([0.4, 1.4, 2.4, 3.4], "4, of type float"),
+    ):
+        stand_ins(
+            monkeypatch,
+            {"person_id": stored_ids, "would_claim_wic": [True] * 4, "age": [33.0] * 4, "person_household_id": [9] * 4},
+            simulation,
+        )
+        with pytest.raises(SystemExit) as stopped:
+            measure.measure_wic_with_stored_draw(Path("data.h5"))
+        assert stopped.value.code == f"cannot apply the stored draw: stored ids that are not integers: {refusal}"
+        assert "SECRETCELL" not in stopped.value.code
+
+
+def test_an_unexpected_error_in_the_join_is_reported_by_type_only(monkeypatch):
+    """An error the join did not write itself may quote a stored value, so the
+    exit names only its type, and carries no chained error."""
+
+    def failing_join(*args):
+        raise ValueError("invalid literal for int() with base 10: 'SECRETCELL'")
+
+    stand_ins(
+        monkeypatch,
+        {"person_id": [0, 1], "would_claim_wic": [True, False], "age": [1.0, 2.0], "person_household_id": [3, 3]},
+        {"person_id": [0, 1], "age": [1.0, 2.0], "person_household_id": [3, 3]},
+    )
+    monkeypatch.setattr(measure, "checked_join", failing_join)
+    with pytest.raises(SystemExit) as stopped:
+        measure.measure_wic_with_stored_draw(Path("data.h5"))
+    assert stopped.value.code == (
+        "cannot apply the stored draw: ValueError, with its message withheld because it may quote a stored value"
+    )
+    assert stopped.value.__cause__ is None and stopped.value.__suppress_context__
+    for error, kept in ((TypeError("SECRETCELL"), "TypeError, with its message withheld"), (measure.Refusal("3 ids"), "3 ids")):
+        with pytest.raises(SystemExit) as stopped:
+            with measure.log_safe("context"):
+                raise error
+        assert stopped.value.code.startswith(f"context: {kept}")
+        assert "SECRETCELL" not in stopped.value.code
+
+
+def test_wic_as_loaded_reads_the_draw_through_its_checks(monkeypatch):
+    """The first WIC part reads the stored draw too. A malformed cell stops it
+    with a count and a type name, not a pandas error that quotes the cell; a
+    missing value stops it as well; a valid draw gives the unweighted share of
+    true rows."""
+    import pandas as pd
+
+    simulation = {"wic": [10.0, 0.0, 5.0, 0.0], "takes_up_wic_if_eligible": [True] * 4}
+    for draw, refusal in (
+        ([True, "SECRETCELL", False, True], "stored draw values that are neither true nor false: 1, of type str"),
+        ([True, None, False, True], "the stored draw has 1 missing values"),
+    ):
+        stand_ins(monkeypatch, {"person_id": [0, 1, 2, 3], "would_claim_wic": draw}, simulation)
+        with pytest.raises(SystemExit) as stopped:
+            measure.measure_wic_as_loaded(FakeSimulation(simulation), Path("data.h5"))
+        assert stopped.value.code == f"cannot read the stored draw: {refusal}"
+        assert "SECRETCELL" not in stopped.value.code
+    draw = [True, False, True, True]
+    stand_ins(monkeypatch, {"person_id": [0, 1, 2, 3], "would_claim_wic": draw}, simulation)
+    out = measure.measure_wic_as_loaded(FakeSimulation(simulation), Path("data.h5"))
+    assert out["stored_draw_rows"] == 4
+    assert out["stored_draw_share_true_unweighted"] == 0.75 == float(pd.Series(draw).mean())
+    assert out["wic_as_loaded"] == 15.0 and out["take_up_share_as_loaded"] == 1.0
 
 
 def test_the_panel_is_well_formed():

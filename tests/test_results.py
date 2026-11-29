@@ -19,14 +19,15 @@
 - The contract's classes follow from the recorded definitions under the
   classification rule, table by table.
 - The stored WIC draw was applied to every person, matched on a unique id,
-  with no missing draw, and the matched people's stored age equals the
-  simulation's.
+  with the stored table in the simulation's order and no missing draw, and
+  the matched people's stored age and household id equal the simulation's.
 - Two separate processes agree on WIC as loaded, and three earlier runs
   gave exactly this run's value for every row they measured.
 """
 
 import json
 import math
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -86,6 +87,15 @@ def test_both_environments_name_the_recorded_run_and_code():
     assert record["checked_out"] == sorted({stamp["run"]["github_sha"] for stamp in stamps})
     for stamp in stamps:
         assert stamp["run"]["github_event_name"] == record["event"]
+
+
+def test_the_measure_workflow_quotes_no_recorded_duration():
+    """The workflow's comment gives the usual length and points to the record
+    for the recorded run's times; the README quotes that run's duration
+    through a test (tests/test_readme.py)."""
+    head = (ROOT / ".github" / "workflows" / "measure.yml").read_text().split("\non:", 1)[0]
+    assert "about 35 minutes" in head and "results/provenance.json" in head
+    assert not re.search(r"took \d+", head)
 
 
 def test_every_result_file_is_the_recorded_runs_artifact():
@@ -186,14 +196,26 @@ def test_stored_draw_was_applied_to_every_person(run):
     values = wic(run)
     join = values["join"]
     assert join["stored_ids_unique"] and join["simulation_ids_unique"] and join["same_id_sets"]
-    assert join["check_column"] == measure.CHECK_COLUMN
-    assert join["check_column_rows_that_differ"] == 0
+    assert join["same_row_order"]
+    assert join["check_column_rows_that_differ"] == {column: 0 for column in measure.CHECK_COLUMNS}
+    assert set(measure.CHECK_COLUMNS) == {"age", "person_household_id"}
     assert values["stored_draw_missing"] == 0
     assert values["person_ids_in_simulation"] == values["person_ids_stored"] == values["stored_draw_rows"]
     true_rows = values["stored_draw_true_rows_applied"]
     assert true_rows / values["stored_draw_rows"] == pytest.approx(values["stored_draw_share_true_unweighted"], abs=1e-12)
     assert 0 < values["take_up_share_with_stored_draw"] < values["take_up_share_as_loaded"] <= 1
     assert 0 < values["wic_with_stored_draw"] < values["wic_as_loaded"]
+
+
+@pytest.mark.parametrize("run", RUNS)
+def test_the_join_checks_stored_person_inputs(run):
+    """Each column the WIC join is checked against is stored in the person
+    table, and the release defines it as an input, so the simulation holds the
+    stored value."""
+    contract = load(run, "contract.json")
+    for column in measure.CHECK_COLUMNS:
+        assert column in contract["tables"]["person"], column
+        assert contract["definitions"][column] == "input", column
 
 
 @pytest.mark.parametrize("run", RUNS)

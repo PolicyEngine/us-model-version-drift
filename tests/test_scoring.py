@@ -9,12 +9,16 @@
   verdict says whether the error, recomputed from the target and the estimate,
   is within the tolerance.
 - The counterfactual withholds only columns the baseline engine does not read,
-  and is needed exactly when the tested engine newly reads one.
+  and is needed exactly when the tested engine newly reads one. The count
+  step finds the baseline's reads in its committed contract, by Microcosm's
+  rule, refuses a column both engines read before the counterfactual scores,
+  and counts one column for the committed pair.
 - Scoring writes a new output folder; rendering may rewrite an existing one.
 - The wheels fetched for scoring carry the versions the measured run recorded.
 - The committed tables rebuild byte for byte from the committed ``drift.json``,
   the scores came from the scoring code in this tree, and they used the
-  measured releases and dataset.
+  measured releases and dataset. A measurement on another dataset revision,
+  repository or file, even of the same bytes, makes them stale.
 - Microcosm's batched scorer and this repository's whole-file panel give the
   same 2024 totals, for exactly the 13 totals both compute.
 - Every committed score file still has the hash the record holds. Recording
@@ -29,6 +33,7 @@
 import copy
 import json
 import math
+import re
 import sys
 import types
 from pathlib import Path
@@ -272,6 +277,7 @@ def fake_microcosm(monkeypatch, read_columns):
     recert = types.ModuleType("microcosm.data.compatibility_recertification")
     stored_inputs = types.ModuleType("microcosm.data.stored_inputs")
     stored_inputs.US_STORED_NON_VARIABLE_COLUMNS = {"tax_unit_role_input": "reason"}
+    stored_inputs.MODEL_NAMED_COLUMN_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
     def h5_stored_tables(path):
         calls["h5"] = path
         return {"person": ("tax_unit_role_input",)}
@@ -302,19 +308,128 @@ def fake_microcosm(monkeypatch, read_columns):
     return calls
 
 
-@pytest.mark.parametrize("columns", ([], ["tax_unit_role_input"], ["b", "a"]))
-def test_the_count_mode_prints_one_output_line(monkeypatch, capsys, columns):
+def contract(defined=(), undefined=()):
+    """A measured release's contract.json: every column stored in the person
+    table, the release defining ``defined`` as inputs and not ``undefined``."""
+    return {
+        "tables": {"person": sorted([*defined, *undefined]), "household": []},
+        "definitions": {**{c: "input" for c in defined}, **{c: None for c in undefined}},
+    }
+
+
+def baseline_contract(tmp_path, register_read=()):
+    """A baseline contract whose release defines the register columns
+    ``register_read``, so it reads them, and another defined column outside
+    the register, which it does not."""
+    path = tmp_path / "contract.json"
+    path.write_text(json.dumps(contract(defined=("age", *register_read), undefined=("would_claim_wic",))))
+    return path
+
+
+@pytest.mark.parametrize(
+    "tested, baseline, printed",
+    (
+        # Today's pair: the baseline reads no register column.
+        (["tax_unit_role_input"], (), "newly_read=1\n"),
+        (["b", "a"], (), "newly_read=2\n"),
+        # The tested engine reads nothing: nothing to withhold.
+        ([], (), "newly_read=0\n"),
+        # A column only the baseline reads is not newly read.
+        ([], ("tax_unit_role_input",), "newly_read=0\n"),
+    ),
+)
+def test_the_count_mode_prints_one_output_line(monkeypatch, capsys, tmp_path, tested, baseline, printed):
     """The Score workflow appends the mode's standard output to
-    $GITHUB_OUTPUT: one ``newly_read=<n>`` line, with what the engine prints
-    sent to standard error."""
-    calls = fake_microcosm(monkeypatch, columns)
-    assert critical_targets.main(["--count-newly-read", "data.h5"]) == 0
-    printed = capsys.readouterr()
-    assert printed.out == f"newly_read={len(columns)}\n"
-    assert "loading the engine" in printed.err
+    $GITHUB_OUTPUT: one ``newly_read=<n>`` line, counted relative to the
+    baseline, with what the engine prints sent to standard error."""
+    calls = fake_microcosm(monkeypatch, tested)
+    argv = ["--count-newly-read", "data.h5", "--baseline-contract", str(baseline_contract(tmp_path, baseline))]
+    assert critical_targets.main(argv) == 0
+    output = capsys.readouterr()
+    assert output.out == printed
+    assert "loading the engine" in output.err
     tables, variables, register = calls["changes"]
     assert calls["h5"] == Path("data.h5") and tables == {"person": ("tax_unit_role_input",)}
     assert variables == frozenset({"tax_unit_role_input"}) and register == {"tax_unit_role_input": "reason"}
+
+
+def test_the_count_mode_refuses_a_column_both_engines_read(monkeypatch, capsys, tmp_path):
+    """Issue #4: the early refusal. The step fails before its job scores,
+    with the message Combine gives, and writes no output line."""
+    fake_microcosm(monkeypatch, ["tax_unit_role_input"])
+    argv = ["--count-newly-read", "data.h5", "--baseline-contract", str(baseline_contract(tmp_path, ("tax_unit_role_input",)))]
+    with pytest.raises(SystemExit, match=re.escape("the baseline engine already reads ['tax_unit_role_input']")) as refused:
+        critical_targets.main(argv)
+    with pytest.raises(SystemExit) as combine:
+        critical_targets.newly_read_columns(reading("tax_unit_role_input"), reading("tax_unit_role_input"))
+    assert str(refused.value.code) == str(combine.value.code)
+    assert "newly_read=" not in capsys.readouterr().out
+
+
+def test_the_count_mode_refuses_another_model_named_pattern(monkeypatch, tmp_path):
+    """The rule restated here follows Microcosm's pattern; a pinned Microcosm
+    with another pattern stops the count."""
+    fake_microcosm(monkeypatch, [])
+    sys.modules["microcosm.data.stored_inputs"].MODEL_NAMED_COLUMN_PATTERN = re.compile(r"[a-z][a-z0-9]*")
+    with pytest.raises(SystemExit, match="model-named pattern"):
+        critical_targets.main(["--count-newly-read", "data.h5", "--baseline-contract", str(baseline_contract(tmp_path))])
+
+
+def test_register_reads_follow_microcosms_rule():
+    """A stored column counts as read exactly when it is model-named, the
+    release defines it and the register lists it."""
+    tables = {"person": ["a_input", "B_raw", "unlisted", "undefined_listed"], "tax_unit": ["a_input", "_x"]}
+    defined = {"a_input", "B_raw", "unlisted", "_x"}
+    register = {"a_input", "B_raw", "undefined_listed", "_x"}
+    assert critical_targets.register_reads(tables, defined, register) == ["a_input"]
+    measured = contract(defined=("a_input", "unlisted"), undefined=("undefined_listed",))
+    assert critical_targets.measured_reads(measured, register) == ["a_input"]
+
+
+def committed_register_columns() -> set[str]:
+    """The register entries among the stored columns, as Microcosm's scorer
+    recorded them for each engine: the entries the engine does not define
+    (``registered_non_variables``) and those it reads."""
+    scores = json.loads((SCORED / "drift.json").read_text())["scores"]
+    found = []
+    for side in ("baseline", "tested", "counterfactual"):
+        engine = scores[side]["engine"]
+        found.append(set(engine["stored_input_verdict"]["registered_non_variables"]) | read_columns_of(engine))
+    assert found[0] == found[1] == found[2]
+    return found[0]
+
+
+def read_columns_of(engine: dict) -> set[str]:
+    return {item["column"] for item in engine["column_changes"]["read"]}
+
+
+def test_the_committed_pair_newly_reads_one_column():
+    """The count, from the two committed contracts and the register entries
+    Microcosm recorded, with no H5: the rule restated here gives each engine
+    the reads Microcosm's scorer found under it, and the pair newly reads
+    exactly ``tax_unit_role_input``."""
+    register = committed_register_columns()
+    scores = json.loads((SCORED / "drift.json").read_text())["scores"]
+    pinned, head = (json.loads((ROOT / "results" / run / "contract.json").read_text()) for run in ("pinned", "head"))
+    baseline_reads = critical_targets.measured_reads(pinned, register)
+    tested_reads = critical_targets.measured_reads(head, register)
+    assert baseline_reads == sorted(read_columns_of(scores["baseline"]["engine"])) == []
+    assert tested_reads == sorted(read_columns_of(scores["tested"]["engine"])) == ["tax_unit_role_input"]
+    assert critical_targets.newly_read_from(tested_reads, baseline_reads) == ["tax_unit_role_input"]
+    assert critical_targets.BASELINE_CONTRACT == ROOT / "results" / "pinned" / "contract.json"
+
+
+def test_the_count_mode_on_the_committed_pair_prints_one(monkeypatch, capsys):
+    """The mode as the Score workflow runs it, with the committed baseline
+    contract, the register entries Microcosm recorded, and a stand-in for the
+    installed head engine that reads what Microcosm found it reads."""
+    calls = fake_microcosm(monkeypatch, ["tax_unit_role_input"])
+    sys.modules["microcosm.data.stored_inputs"].US_STORED_NON_VARIABLE_COLUMNS = dict.fromkeys(committed_register_columns(), "reason")
+    workflow = (ROOT / ".github" / "workflows" / "score.yml").read_text()
+    assert "--baseline-contract results/pinned/contract.json" in workflow
+    assert critical_targets.main(["--count-newly-read", "data.h5", "--baseline-contract", str(ROOT / "results" / "pinned" / "contract.json")]) == 0
+    assert capsys.readouterr().out == "newly_read=1\n"
+    assert calls["h5"] == Path("data.h5")
 
 
 @pytest.mark.parametrize(
@@ -571,6 +686,49 @@ def test_scores_are_stale_when_the_measured_releases_change(tmp_path):
     environment["packages"]["policyengine-us"] = "9.9.9"
     (tmp_path / "results" / "head" / "environment.json").write_text(json.dumps(environment))
     assert provenance.scores_differ_from_measured(tmp_path) != []
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    (
+        # Another release folder's tag, with the same bytes.
+        ("revision", "populace-us-2024-spm-20260909"),
+        ("repo", "policyengine/populace-us-mirror"),
+        ("file", "populace_us_2024_copy.h5"),
+    ),
+)
+def test_scores_are_stale_when_the_measured_dataset_moves_with_the_same_bytes(tmp_path, field, value):
+    """A measurement of the same bytes from another revision, repository or
+    file makes the scores stale, so the Score workflow runs on the pull
+    request and its preflight refuses the measurement, rather than the run
+    skipping."""
+    for run in ("pinned", "head"):
+        (tmp_path / "results" / run).mkdir(parents=True)
+        (tmp_path / "results" / run / "environment.json").write_bytes((ROOT / "results" / run / "environment.json").read_bytes())
+    (tmp_path / "results" / "critical-targets").mkdir()
+    (tmp_path / "results" / "critical-targets" / "critical_targets.json").write_bytes((SCORED / "critical_targets.json").read_bytes())
+    assert provenance.scores_differ_from_measured(tmp_path) == []
+    for run in ("pinned", "head"):
+        path = tmp_path / "results" / run / "environment.json"
+        environment = json.loads(path.read_text())
+        environment["dataset"][field] = value
+        assert environment["dataset"]["sha256"] == prepare_scoring.DATASET_SHA256
+        path.write_text(json.dumps(environment))
+    found = provenance.scores_differ_from_measured(tmp_path)
+    assert found == prepare_scoring.measured_dataset_failures(
+        {run: json.loads((tmp_path / "results" / run / "environment.json").read_text()) for run in ("pinned", "head")}
+    )
+    assert len(found) == 2 and all(f"read the {'repository' if field == 'repo' else field} {value}" in item for item in found)
+    with pytest.raises(ValueError):
+        prepare_scoring.check_measured(tmp_path)
+    # The record and code hashes of this tree, copied: only the measurement
+    # differs, and the scores are stale.
+    kind = provenance.KINDS["score"]
+    for path in kind["code"]:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_bytes((ROOT / path).read_bytes())
+    (tmp_path / kind["record"]).write_text(json.dumps({"code_sha256": provenance.code_hashes("score", tmp_path)}))
+    assert provenance.is_stale("score", tmp_path)
 
 
 def test_every_scoring_job_names_the_recorded_run_and_code():

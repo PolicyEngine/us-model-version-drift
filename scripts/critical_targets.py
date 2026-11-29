@@ -13,9 +13,12 @@ versions for that check, which is the only use the function makes of them.
 
 Scoring refuses an ``--out`` that exists, so the folder the workflow uploads
 holds only what this run wrote; ``--render`` rebuilds the tables in place.
-``--count-newly-read`` tells the Score workflow whether the tested engine
-newly reads a stored column, and so whether its counterfactual job has
-anything to withhold; Microcosm's scorer refuses that variant when it has not.
+``--count-newly-read`` tells the Score workflow how many stored columns the
+tested engine newly reads relative to the baseline, and so whether its
+counterfactual job has anything to withhold; Microcosm's scorer refuses that
+variant when it has not. It finds the baseline's reads in the committed
+measurement, without installing the baseline, and refuses, before the
+counterfactual scores, a column both engines read.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -35,7 +39,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from prepare_scoring import stamp  # noqa: E402
 from rules import relative_difference  # noqa: E402
 
+ROOT = Path(__file__).resolve().parents[1]
 TABLE_1_4 = "soi_table_1_4_national_dollar_rows"
+# The committed measurement of the baseline release: its stored tables and
+# how it defines each stored column's name.
+BASELINE_CONTRACT = ROOT / "results" / "pinned" / "contract.json"
+
+# Microcosm's rule for the stored columns an engine reads although its
+# register of stored non-variable columns says engines ignore them, as
+# ``stored_column_changes`` applies it at microcosm 85d513bb
+# (packages/microcosm-data/src/microcosm/data/compatibility_recertification.py:313-316):
+# a stored column is read when it is model-named, the engine defines a
+# variable of that name (inputs and formulas alike), and the register lists
+# it. Model-named means a full match of ``MODEL_NAMED_COLUMN_PATTERN``
+# (packages/microcosm-data/src/microcosm/data/stored_inputs.py:139, applied by
+# ``is_model_named`` at :528-534); the register is
+# ``US_STORED_NON_VARIABLE_COLUMNS`` (stored_inputs.py:323). The count mode
+# checks that Microcosm's pattern is still this one.
+MODEL_NAMED = re.compile(r"[a-z][a-z0-9_]*")
 
 
 def versions(scores: dict) -> dict[str, str]:
@@ -48,7 +69,33 @@ def read_columns(scores: dict) -> set[str]:
     return {item["column"] for item in scores["engine"]["column_changes"]["read"]}
 
 
-def newly_read_columns(tested: dict, baseline: dict) -> list[str]:
+def register_reads(tables: dict, defined, register) -> list[str]:
+    """The stored columns of ``tables`` that an engine defining ``defined``
+    reads although ``register`` says engines ignore them, by Microcosm's rule
+    (``MODEL_NAMED`` above). Pure."""
+    columns = {column for stored in tables.values() for column in stored}
+    return sorted(
+        column
+        for column in columns
+        if isinstance(column, str) and MODEL_NAMED.fullmatch(column) and column in defined and column in register
+    )
+
+
+def measured_reads(contract: dict, register) -> list[str]:
+    """The stored columns a measured release reads although ``register`` says
+    engines ignore them, from its ``contract.json``: the stored tables
+    (``tables``) and how the release defines each stored column's name
+    (``definitions``: "input", "computed", or null when it defines none). The
+    rule needs only whether each stored name is a variable, so the contract
+    stands in for the engine. The contract read the variables of the
+    measurement's ``Microsimulation()``, and Microcosm reads those of
+    ``policyengine_us.system.system``; for the committed pair both give the
+    reads Microcosm's scorer recorded (``tests/test_scoring.py``). Pure."""
+    defined = {column for column, kind in contract["definitions"].items() if kind is not None}
+    return register_reads(contract["tables"], defined, register)
+
+
+def newly_read_from(tested_reads, baseline_reads) -> list[str]:
     """Stored columns the tested engine reads and the baseline engine does not.
 
     Microcosm's ``column_changes.read`` is relative to its register, not to
@@ -56,9 +103,10 @@ def newly_read_columns(tested: dict, baseline: dict) -> list[str]:
     column in the tested engine's list. A column the baseline reads too would
     then be withheld, and its effect labelled as the effect of what the tested
     engine newly reads, so this refuses that case. Otherwise the result is
-    exactly the list the counterfactual withheld, which ``combine_drift`` needs.
+    exactly the list the counterfactual withholds, which ``combine_drift``
+    needs.
     """
-    tested_reads, baseline_reads = read_columns(tested), read_columns(baseline)
+    tested_reads, baseline_reads = set(tested_reads), set(baseline_reads)
     shared = sorted(tested_reads & baseline_reads)
     if shared:
         raise SystemExit(
@@ -66,6 +114,11 @@ def newly_read_columns(tested: dict, baseline: dict) -> list[str]:
             "tested engine as newly read; its effect would be mislabelled"
         )
     return sorted(tested_reads - baseline_reads)
+
+
+def newly_read_columns(tested: dict, baseline: dict) -> list[str]:
+    """:func:`newly_read_from` for two score documents."""
+    return newly_read_from(read_columns(tested), read_columns(baseline))
 
 
 def installed_engine_reads(h5: Path) -> list[str]:
@@ -82,6 +135,23 @@ def installed_engine_reads(h5: Path) -> list[str]:
         stored_input_register=stored_inputs.US_STORED_NON_VARIABLE_COLUMNS,
     )
     return sorted(item["column"] for item in changes["read"])
+
+
+def committed_baseline_reads(contract_path: Path) -> list[str]:
+    """The stored columns the baseline release reads although Microcosm's
+    register says engines ignore them, from its committed measurement
+    (:func:`measured_reads`) and Microcosm's register, without installing the
+    baseline. The scoring jobs check, by hash, that the H5 they score is the
+    file that measurement read."""
+    from microcosm.data import stored_inputs
+
+    if stored_inputs.MODEL_NAMED_COLUMN_PATTERN.pattern != MODEL_NAMED.pattern:
+        raise SystemExit(
+            f"Microcosm's model-named pattern is {stored_inputs.MODEL_NAMED_COLUMN_PATTERN.pattern!r}, not "
+            f"{MODEL_NAMED.pattern!r}: update the rule in scripts/critical_targets.py"
+        )
+    contract = json.loads(Path(contract_path).read_text())
+    return measured_reads(contract, stored_inputs.US_STORED_NON_VARIABLE_COLUMNS)
 
 
 def refuse_existing(out: Path) -> None:
@@ -414,8 +484,15 @@ def main(argv: list[str] | None = None) -> int:
         metavar="H5",
         help=(
             "print newly_read=<n>, the number of the H5's stored columns that the installed engine reads although "
-            "Microcosm's register says engines ignore them"
+            "Microcosm's register says engines ignore them and the baseline release does not read; refuse a column "
+            "both read"
         ),
+    )
+    parser.add_argument(
+        "--baseline-contract",
+        type=Path,
+        default=BASELINE_CONTRACT,
+        help="for --count-newly-read: the baseline release's committed contract.json",
     )
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--tested", type=Path)
@@ -428,9 +505,13 @@ def main(argv: list[str] | None = None) -> int:
         # The workflow appends standard output to $GITHUB_OUTPUT, so anything
         # the engine prints while it loads goes to standard error instead.
         with contextlib.redirect_stdout(sys.stderr):
-            columns = installed_engine_reads(args.count_newly_read)
-            print(f"the installed engine reads {names(columns)}")
-        print(f"newly_read={len(columns)}")
+            tested_reads = installed_engine_reads(args.count_newly_read)
+            baseline_reads = committed_baseline_reads(args.baseline_contract)
+            print(f"the installed engine reads {names(tested_reads)}")
+            print(f"the baseline release, by {args.baseline_contract}, reads {names(baseline_reads)}")
+        # The same refusal Combine makes, here before the counterfactual scores.
+        newly_read = newly_read_from(tested_reads, baseline_reads)
+        print(f"newly_read={len(newly_read)}")
         return 0
     if args.out is None:
         parser.error("--render and scoring need --out")

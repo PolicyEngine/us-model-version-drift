@@ -116,6 +116,15 @@ def test_previous_measurement_links():
     quoted("Head changed both packages, so a move can come from either.")
 
 
+def checked_columns(join: dict) -> dict[str, int]:
+    """The stored person inputs a recorded join compared with the
+    simulation's, each with the number of people whose values differed. A run
+    recorded before the join also checked ``person_household_id`` named its
+    one column under ``check_column``."""
+    differ = join["check_column_rows_that_differ"]
+    return dict(differ) if isinstance(differ, dict) else {join["check_column"]: differ}
+
+
 def test_wic_table_and_shares():
     wic = {run: {**load(run, "wic-loaded.json"), **load(run, "wic-stored.json")} for run in RUNS}
     loaded = " | ".join(bn(wic[run]["wic_as_loaded"]) for run in RUNS)
@@ -143,15 +152,30 @@ def test_wic_table_and_shares():
     assert len(people) == 1
     quoted(f"the table and the simulation hold the same {people.pop():,} ids")
     quoted(f"| WIC, 2024 | {PINNED} | {HEAD} |")
+    columns = set()
     for run in RUNS:
         join = wic[run]["join"]
         assert join["stored_ids_unique"] and join["simulation_ids_unique"] and join["same_id_sets"], run
         assert join["same_row_order"], run
-        assert join["check_column"] == "age" and join["check_column_rows_that_differ"] == 0, run
+        differ = checked_columns(join)
+        assert differ and not any(differ.values()), run
+        columns.add(tuple(differ))
         assert wic[run]["stored_draw_missing"] == 0, run
+    # The README states only the checks the recorded run made: a run recorded
+    # by older measurement code checked fewer columns than the code now does.
+    assert len(columns) == 1, "the README names one set of checked columns for both releases"
+    names = [f"`{column}`" for column in columns.pop()]
+    agree = f"{names[0]} equals" if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]} equal"
     quoted(
         "Under both releases, no id repeats in the stored table or in the simulation",
-        "and the stored table lists them in the simulation's order. Each matched person's stored `age` equals the simulation's",
+        "and the stored table lists them in the simulation's order. "
+        f"Each matched person's stored {agree} the simulation's, and every matched person has a stored draw.",
+        # What the measurement code refuses, and the reorderings its checks
+        # cannot see.
+        "The measurement code stops if an id is not an integer or repeats",
+        "the stored table lists them in another order",
+        "or the stored `age` or `person_household_id` differs for any person. Any reordering of people who share both "
+        "their age and their household would still pass these checks.",
     )
 
 
@@ -427,6 +451,18 @@ def test_moves_since_the_previous_head():
         "for promotion",
         "Times vary a lot",
         "comes to",
+        # The WIC join now requires the row order and checks two columns.
+        "It records the row order but does not require it.",
+        "or the stored age differs for any person",
+        # The Medicaid adult group's coverage condition, stated more widely
+        # than 2.154.0 applies it, and a direction the source does not show.
+        "to a parent or caretaker relative whose child under the state's age limit",
+        "can move it either way",
+        # Wording a verification replaced: Medicare enrollment is modeled, not
+        # reported, and the join's checks miss any reordering within a group
+        # of people who share age and household, not only a swap of two.
+        "such as employer coverage or Medicare",
+        "Two people of the same age in the same household, swapped",
     ),
 )
 def test_superseded_figures_are_gone(figure):
@@ -604,6 +640,16 @@ def relative(a: float, b: float) -> float:
     return 0.0 if a == b else abs(a - b) / max(abs(a), abs(b))
 
 
+def within(estimate: float, target: float, tolerance: float) -> bool:
+    """Microcosm's verdict: an estimate is within tolerance when its error
+    relative to the target, ``(estimate - target) / abs(target)``, does not
+    exceed the tolerance in size (``combine_drift`` in microcosm's
+    ``compatibility_recertification.py`` at 85d513bb, lines 2207-2210, with
+    ``_relative`` at 2064-2067). ``tests/test_scoring.py`` checks the
+    committed verdicts by the same rule."""
+    return abs((estimate - target) / abs(target)) <= tolerance
+
+
 def test_earlier_scoring_runs():
     """The README compares the earlier runs with this one only for the side
     that scored the same release, and the earlier runs with one another on
@@ -620,8 +666,12 @@ def test_earlier_scoring_runs():
     last = {row["metric_id"]: row for row in json.loads((SCORED / "earlier" / EARLIER_SCORES).read_text())["rows"]}
     assert runs[-1]["workflow_run"] == json.loads((SCORED / "earlier" / EARLIER_SCORES).read_text())["workflow_run"]
     worst = {"baseline": 0.0, "tested": 0.0}
+    # Each run's verdicts for the tested release, with and without the column,
+    # recomputed from its estimates, targets and tolerances.
+    verdicts = {"tested": [], "without_newly_read_inputs": []}
     for run in runs:
         assert {row["metric_id"] for row in run["rows"]} == set(last) == set(now)
+        recomputed = {key: {} for key in verdicts}
         for row in run["rows"]:
             worst["baseline"] = max(worst["baseline"], relative(now[row["metric_id"]]["baseline"], row["baseline"]))
             for key in ("tested", "without_newly_read_inputs"):
@@ -629,7 +679,20 @@ def test_earlier_scoring_runs():
             if row["within_tolerance"] is not None:
                 assert now[row["metric_id"]]["within_tolerance"]["baseline"] == row["within_tolerance"]["baseline"]
                 assert last[row["metric_id"]]["within_tolerance"] == row["within_tolerance"]
+                for key in verdicts:
+                    recomputed[key][row["metric_id"]] = within(row[key], row["target"], row["tolerance"])
+                # The stored verdicts are the scorer's, by the same rule.
+                assert row["within_tolerance"]["tested"] is recomputed["tested"][row["metric_id"]], row["metric_id"]
+                assert row["within_tolerance"]["baseline"] is within(row["baseline"], row["target"], row["tolerance"])
+        for key in verdicts:
+            verdicts[key].append(recomputed[key])
     assert 0 < worst["baseline"] < 1e-15 and 0 < worst["tested"] < 1e-15
+    # The runs gave one another the same verdicts, with and without the
+    # column, as the README says; each judged every row with a tolerance.
+    judged = sum(1 for row in last.values() if row["within_tolerance"] is not None)
+    for key, each in verdicts.items():
+        assert all(len(run) == judged for run in each), key
+        assert all(run == each[0] for run in each), key
     dates = sorted(run["date"][:10] for run in runs)
     # The runs whose installs were not constrained came first, and the
     # repository keeps their freezes.
