@@ -67,6 +67,9 @@ DATASET_SHA256 = "6496cc4393d4d3c6574f76eca231de5898c803b9067645591fd5c4d3e65aee
 REPOSITORY = "policyengine/populace-us"
 REVISION = "0ff35303e4e5c10bf1cfb2da8f65c83d7dfa9ab3"
 RELEASE_FOLDER = "releases/microcosm-us-2024-national/populace-us-2024-spm-20260915"
+# The revision tag a measurement must have read: the release folder's last
+# path component, exactly.
+RELEASE_TAG = RELEASE_FOLDER.rsplit("/", 1)[-1]
 PUBLISHED_DIAGNOSTICS_SHA256 = "870449b44e86b13b25bcea1a57f0e7af37f4d4db18be815eea3acdf9fe6eb40e"
 PARENT_MANIFEST_SHA256 = "dd949ba3c4c7a56aff8442c6db5a031d2c84c3da59f5d14832f468c358604506"
 
@@ -90,10 +93,12 @@ def measured_dataset_failures(environments: dict[str, dict]) -> list[str]:
 
     ``environments`` maps each run's name to its ``environment.json``. Each
     run must have read this script's file, by hash, from this repository, at
-    the revision tag that names this script's release folder. The tag is the
-    folder's last part, so a measurement on another release refuses scoring
-    here rather than letting the jobs score this folder's file. Empty when
-    every run matches.
+    the revision tag that names this script's release folder: a revision equal
+    to the folder's last path component (``RELEASE_TAG``). A path suffix of the
+    folder, any other revision with a slash, and an empty revision all differ
+    from it, so a measurement on another release refuses scoring here rather
+    than letting the jobs score this folder's file. Empty when every run
+    matches.
     """
     found = []
     for run, environment in sorted(environments.items()):
@@ -105,8 +110,11 @@ def measured_dataset_failures(environments: dict[str, dict]) -> list[str]:
         if dataset.get("repo") != REPOSITORY:
             found.append(f"the {run} measurement read the repository {dataset.get('repo')}, not {REPOSITORY}")
         revision = dataset.get("revision")
-        if not isinstance(revision, str) or not revision or not RELEASE_FOLDER.endswith(f"/{revision}"):
-            found.append(f"the {run} measurement read the revision {revision}, not the release folder {RELEASE_FOLDER}")
+        if revision != RELEASE_TAG:
+            found.append(
+                f"the {run} measurement read the revision {revision!r}, not {RELEASE_TAG!r}, the last part of the "
+                f"release folder {RELEASE_FOLDER}"
+            )
     return found
 
 

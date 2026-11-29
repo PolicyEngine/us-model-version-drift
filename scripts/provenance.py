@@ -95,9 +95,12 @@ def scores_differ_from_measured(root: Path = ROOT) -> list[str]:
     Besides the releases and the dataset's hash, this reports every way the
     committed measurement's dataset differs from the one the Score workflow
     downloads (``prepare_scoring.measured_dataset_failures``: its hash, file,
-    repository or revision). A measurement on another revision, even of the
-    same bytes, then makes the scores stale, so the Score workflow runs and
-    its preflight refuses it, rather than skipping on a pull request.
+    repository or revision, which must equal the release folder's last path
+    component exactly). A measurement on another revision, even of the same
+    bytes, then makes the scores stale, so the Score workflow runs and its
+    preflight refuses it, rather than skipping on a pull request. A path
+    suffix of the folder, any other revision with a slash, and an empty
+    revision count as another revision.
     """
     path = root / "results" / "critical-targets" / "critical_targets.json"
     if not path.exists():

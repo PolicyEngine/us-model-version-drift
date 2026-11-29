@@ -1,21 +1,27 @@
-"""The figures the README quotes recompute from the committed results.
+"""The figures the README quotes recompute from the committed files.
 
-Each test computes figures from ``results/`` and requires the README to quote
-them as written. When a new measurement changes a figure, a test here fails
-until the README changes with it. Figures the README takes from the releases'
-source, such as Medicare spending per enrollee, are not results and are not
-checked here.
+Each test computes figures from ``results/``, or from the committed inputs
+that chose a run's releases and dataset (``envs/`` and the Measure workflow),
+and requires the README to quote them as written. When a new measurement
+changes a figure, a test here fails until the README changes with it. Figures
+the README takes from the releases' source, such as Medicare spending per
+enrollee or a regulation's age limit, are not results, and no committed file
+holds them. ``SOURCE_FIGURES`` lists each with the release and file it comes
+from, and test_source_figures quotes them and checks the arithmetic between
+them and the results.
 """
 
 import json
 import math
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 RESULTS = ROOT / "results"
 README = (ROOT / "README.md").read_text()
 RUNS = ("pinned", "head")
@@ -75,26 +81,94 @@ def bn(value: float, places: int = 2) -> str:
     return f"${abs(value) / 1e9:,.{places}f}bn"
 
 
+ONES = (
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+)
+TENS = {2: "twenty", 3: "thirty", 4: "forty"}
+ORDINAL = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh")
+SUPERSCRIPT = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def spelled(count: int) -> str:
+    """A count as the README spells it, from zero to 49."""
+    if count < 20:
+        return ONES[count]
+    tens, ones = divmod(count, 10)
+    return TENS[tens] if ones == 0 else f"{TENS[tens]}-{ONES[ones]}"
+
+
+def comment(path: Path) -> str:
+    """The comment lines of a requirements file, joined into one line."""
+    return " ".join(line[1:].strip() for line in path.read_text().splitlines() if line.startswith("#"))
+
+
+# The policyengine bundle whose United States model line pinned.txt holds.
+BUNDLE = re.search(r"the policyengine (\S+) bundle", comment(ROOT / "envs" / "pinned.txt")).group(1)
+
+
 def test_environments():
     for run in RUNS:
         packages = load(run, "environment.json")["packages"]
         quoted(f"| `{run}` | {packages['policyengine-us']} | {packages['policyengine-core']} | {packages['spm-calculator']} |")
-    # The day and version come from the requirements file that chose them.
-    day, version = re.search(
-        r"The newest policyengine-us on PyPI on (\S+) \((\S+), uploaded", (ROOT / "envs" / "head.txt").read_text()
+    # The time, day and version come from the requirements file that chose
+    # them, which also names the core release.
+    note = comment(ROOT / "envs" / "head.txt")
+    time, day, version = re.search(
+        r"The newest policyengine-us on PyPI at (\d\d:\d\d UTC) on (\d{4}-\d\d-\d\d), when this file chose it "
+        r"\((\S+), uploaded",
+        note,
     ).groups()
     assert version == HEAD
     core = load("head", "environment.json")["packages"]["policyengine-core"]
+    assert f"with policyengine-core {core}: its floor, and the newest core release then" in note
     quoted(
-        f"`head` holds {HEAD}, the newest policyengine-us on PyPI on {day}, and policyengine-core {core}, the newest "
-        f"core release that day and the lowest that {HEAD} accepts"
+        f"`head` holds {HEAD}, the newest policyengine-us on PyPI at {time} on {day}, when this repository chose it, "
+        f"and policyengine-core {core}, the newest core release then and the lowest that {HEAD} accepts"
     )
+    quoted(f"`pinned` holds the releases the `policyengine` {BUNDLE} package names for the United States.")
 
 
 def test_release_labels():
     """Every policyengine-us release the README names is one the results
     name, so a label cannot go stale after the next measurement."""
     assert set(re.findall(r"\b2\.\d+\.\d+\b", README)) == {PINNED, HEAD, EARLIER_HEAD}
+
+
+# The README's level-two sections that this measurement writes. A section that
+# another change adds, such as a series of releases or a replay of a shipped
+# defect, names the versions it installs, and that change's tests check them.
+MEASUREMENT_SECTIONS = (
+    "Results",
+    "What this does not show",
+    "Method",
+    "Measure again",
+    "Score again",
+    "Run one environment yourself",
+)
+
+
+def sections(text: str) -> dict[str, str]:
+    """The README's level-two sections by heading, with the text before the
+    first heading under ``""``."""
+    parts = re.split(r"^## (.+)$", text, flags=re.MULTILINE)
+    return {"": parts[0], **dict(zip(parts[1::2], parts[2::2]))}
+
+
+def test_versions():
+    """The versions of any package that the title and the measurement's
+    sections name equal exactly the set the committed files record: the two
+    environments, the previous head, the policyengine bundle pinned.txt
+    names, and the parent build's engine. A version the committed files do
+    not record fails, and so does a recorded one these sections leave out."""
+    found = sections(README)
+    assert set(MEASUREMENT_SECTIONS) <= set(found), "a measurement section was renamed or removed"
+    text = "".join(found[name] for name in ("", *MEASUREMENT_SECTIONS))
+    environments = [load(run, "environment.json")["packages"] for run in RUNS]
+    parent = scored("critical_targets.json")["inputs"]["estimates_from"]
+    recorded = {packages[name] for packages in environments for name in ("policyengine-us", "policyengine-core", "spm-calculator")}
+    recorded |= {EARLIER_HEAD, EARLIER_CORE, BUNDLE, parent["policyengine-us"], parent["policyengine-core"]}
+    assert set(re.findall(r"(?<![\d.])\d+\.\d+\.\d+(?!\.?\d)", text)) == recorded
 
 
 def test_previous_measurement_links():
@@ -157,32 +231,102 @@ def test_wic_table_and_shares():
     people = {wic[run]["person_ids_in_simulation"] for run in RUNS}
     assert len(people) == 1
     quoted(f"the table and the simulation hold the same {people.pop():,} ids")
-    quoted(f"| WIC, 2024 | {PINNED} | {HEAD} |")
+    periods = {wic[run]["period"] for run in RUNS}
+    assert len(periods) == 1
+    period = periods.pop()
+    quoted(
+        f"| WIC, {period} | {PINNED} | {HEAD} |",
+        f"This repository applied the stored draw for one year and one total: WIC in {period}.",
+    )
+
+
+def wic_period() -> int:
+    """The one year both runs applied the stored draw for."""
+    periods = {load(run, "wic-loaded.json")["period"] for run in RUNS}
+    assert len(periods) == 1
+    return periods.pop()
+
+
+def test_wic_join():
+    """The checks each recorded join made, from ``results/*/wic-stored.json``,
+    and what the measurement code refuses, as the README describes them. The
+    ids the join keyed on are test_wic_join_ids's."""
+    joins = {run: load(run, "wic-stored.json") for run in RUNS}
     columns = set()
     for run in RUNS:
-        join = wic[run]["join"]
+        join = joins[run]["join"]
         assert join["stored_ids_unique"] and join["simulation_ids_unique"] and join["same_id_sets"], run
         assert join["same_row_order"], run
         differ = checked_columns(join)
         assert differ and not any(differ.values()), run
         columns.add(tuple(differ))
-        assert wic[run]["stored_draw_missing"] == 0, run
-    # The README states only the checks the recorded run made: a run recorded
-    # by older measurement code checked fewer columns than the code now does.
+        assert joins[run]["stored_draw_missing"] == 0, run
+    # A run recorded by older measurement code checked fewer columns than the
+    # code now does.
     assert len(columns) == 1, "the README names one set of checked columns for both releases"
+    people = {joins[run]["person_ids_in_simulation"] for run in RUNS}
+    assert len(people) == 1
     names = [f"`{column}`" for column in columns.pop()]
     agree = f"{names[0]} equals" if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]} equal"
+    # The width of the signed integers the measurement code compares ids as.
+    import measure
+
+    bits = measure.INT64_MAX.bit_length() + 1
+    assert (measure.INT64_MIN, measure.INT64_MAX) == (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1)
     quoted(
-        "Under both releases, no id repeats in the stored table or in the simulation",
-        "and the stored table lists them in the simulation's order. "
-        f"Each matched person's stored {agree} the simulation's, and every matched person has a stored draw.",
-        # What the measurement code refuses, and the reorderings its checks
-        # cannot see.
-        "The measurement code stops if an id is not a whole number or repeats",
-        "the stored table lists them in another order",
-        "or the stored `age` or `person_household_id` differs for any person. Any reordering of people who share both "
-        "their age and their household would still pass these checks.",
+        f"copied `would_claim_wic` into `takes_up_wic_if_eligible` for each month of {wic_period()}, matching each "
+        "stored `person_id` to ",
+        "no id repeats in the stored table or in the simulation, the table and the simulation hold the same "
+        f"{people.pop():,} ids, and the stored table lists them in the simulation's order. Each matched person's "
+        f"stored {agree} the simulation's, and every matched person has a stored draw.",
+        # What the measurement code refuses (integer_ids and checked_join in
+        # scripts/measure.py), and the reordering the order check catches.
+        f"The measurement code stops if an id is not a whole number a {bits}-bit integer holds, or repeats,",
+        "the two sets of ids differ, the stored table lists them in another order, a person lacks a draw, a draw "
+        f"holds a value other than true or false, or the stored {' or '.join(names)} differs for any person. A "
+        "reordering that keeps each person's id with their row fails the order check.",
+        # The same refusals, in the Method section.
+        f"or whose ids are not whole numbers a {bits}-bit integer holds, or whose ids or their order differ from the "
+        "ids",
+        "or whose ages or household ids, matched on those ids, differ from the simulation's.",
     )
+
+
+# The README's words for the ids a recorded join matched the stored draw to.
+# A run recorded before the join keyed on the ids policyengine-core carries
+# with each loaded row names no ``simulation_ids``: it keyed on the modeled
+# ``person_id``.
+JOINED_ON = {
+    "population": 'the id policyengine-core carries with each loaded row (`simulation.populations["person"].ids`)',
+    "modeled_person_id": "the modeled `person_id`",
+}
+
+
+def test_wic_join_ids():
+    """The ids each recorded join matched the stored draw to, from
+    ``results/*/wic-stored.json``. A join on the carried ids also compared
+    the modeled ``person_id`` with them, and the README then says so and
+    names the reordering its checks cannot see. A run recorded before that
+    join names no ``simulation_ids``, and the README must then name the
+    modeled ``person_id``. So this fails while the README describes a newer
+    join than the recorded run made."""
+    joins = {run: load(run, "wic-stored.json")["join"] for run in RUNS}
+    keys = {join.get("simulation_ids", "modeled_person_id") for join in joins.values()}
+    assert len(keys) == 1, "the README names one set of ids for both releases"
+    (key,) = keys
+    quoted(f"for each month of {wic_period()}, matching each stored `person_id` to {JOINED_ON[key]}.")
+    if key == "population":
+        for run, join in joins.items():
+            differ = join["modeled_person_id_rows_that_differ"]
+            assert type(differ) is int and differ == 0, run
+        quoted(
+            "Under both releases, the modeled `person_id` equals those ids row for row, no id repeats",
+            "or repeats, the modeled `person_id` differs from the carried ids in any row, the two sets of ids differ",
+            "A loader that reordered people who share their age and household, and assigned both the carried ids and "
+            "the modeled `person_id` by row position, would still pass.",
+            "differ from the ids policyengine-core carries with the simulation's rows",
+            "So do a simulation whose modeled `person_id` differs from those ids,",
+        )
 
 
 def test_column_contract():
@@ -202,8 +346,88 @@ def test_column_contract():
         f"{contracts[run]['counts']['not_a_variable'] + contracts[run]['counts']['raw_field']} under {release(run)}" for run in RUNS
     )
     quoted(f"({unmatched})")
+    tables = {tuple(sorted(contracts[run]["tables"])) for run in RUNS}
+    assert len(tables) == 1
+    quoted(f"The dataset stores {contracts['pinned']['stored_columns']} distinct columns across {spelled(len(tables.pop()))} tables.")
     neither = set(contracts["pinned"]["not_a_variable"]) & set(contracts["head"]["not_a_variable"])
-    quoted(f"Neither release defines {len(neither)} of the model-style names")
+    named = {"would_claim_wic", "medicare_part_b_premiums", "filing_status_input"}
+    assert named <= neither
+    lineage = neither - named
+    assert all(re.search(r"^source_|_source_id$|_support_channel$|_support_clone_index$", name) for name in lineage)
+    quoted(
+        f"Neither release defines {len(neither)} of the model-style names. {spelled(len(lineage)).capitalize()} hold "
+        "source and lineage identifiers; `would_claim_wic`, `medicare_part_b_premiums` and `filing_status_input` make "
+        f"up the other {spelled(len(named))}."
+    )
+
+
+def test_loader_warning():
+    """policyengine-core's one warning for each load counts the unmatched
+    columns and names the first ten, each a raw field."""
+    contracts = {run: load(run, "contract.json") for run in RUNS}
+    warnings, listed = set(), set()
+    for run in RUNS:
+        contract = contracts[run]
+        warnings.add(contract["loader_messages_total"])
+        (message,) = contract["loader_messages_sample"]
+        count, names, more = re.search(r"contains (\d+) column\(s\) .* were ignored: (.*), … \((\d+) more\)$", message).groups()
+        names = names.split(", ")
+        unmatched = contract["counts"]["not_a_variable"] + contract["counts"]["raw_field"]
+        assert int(count) == unmatched == len(names) + int(more), run
+        assert names == sorted(names) and set(names) <= set(contract["classes"]["raw_field"]), run
+        listed.add(len(names))
+    assert len(warnings) == len(listed) == 1
+    first = spelled(listed.pop())
+    quoted(
+        f"policyengine-core logs {spelled(warnings.pop())} warning for each load.",
+        f"names the first {first} in sorted order. All {first} name raw Census fields.",
+    )
+
+
+def test_definitions_that_changed():
+    """The stored columns whose definition the README says changed between
+    the releases, from each contract's recorded definitions."""
+    defined = {run: load(run, "contract.json")["definitions"] for run in RUNS}
+    mortgage = ("first_home_mortgage_interest", "second_home_mortgage_interest")
+    assert all(defined["head"][column] is None and defined["pinned"][column] == "input" for column in mortgage)
+    quoted(
+        f"{HEAD} defines neither `first_home_mortgage_interest` nor `second_home_mortgage_interest`. {PINNED} "
+        "defines both as inputs."
+    )
+    assert defined["head"]["tax_unit_role_input"] == "input" and defined["pinned"]["tax_unit_role_input"] is None
+    quoted(f"{HEAD} defines `tax_unit_role_input` as an input. {PINNED} does not define it.")
+    social = [
+        column
+        for column in defined["pinned"]
+        if column.startswith("social_security_") and defined["pinned"][column] == "input" and defined["head"][column] == "computed"
+    ]
+    order = ["social_security_retirement", "social_security_disability", "social_security_survivors", "social_security_dependents"]
+    assert sorted(social) == sorted(order)
+    quoted(
+        f"{PINNED} defines {spelled(len(social))} stored Social Security columns as inputs "
+        f"({', '.join(f'`{column}`' for column in order)}). {HEAD} gives all {spelled(len(social))} a formula"
+    )
+    assert defined["pinned"]["weeks_worked"] == "computed" and defined["head"]["weeks_worked"] == "input"
+    quoted(f"{PINNED} gives `weeks_worked` a formula", f"so for 2024 it reads the stored value. {HEAD} defines it as an input.")
+
+
+def test_spm_inputs():
+    """The columns each release's SPM module requires a dataset to supply and
+    forbids it to store, and which of them the dataset stores."""
+    contracts = {run: load(run, "contract.json") for run in RUNS}
+    assert contracts["pinned"]["declared"] == contracts["head"]["declared"]
+    declared = contracts["pinned"]["declared"]
+    required, rejected = declared["DATASET_SOURCE_INPUTS"], declared["REJECTED_DATASET_INPUTS"]
+    for run in RUNS:
+        stored = set(contracts[run]["definitions"])
+        assert set(required) <= stored and not set(rejected) & stored, run
+        assert not contracts[run]["required_source_inputs_missing"] and not contracts[run]["rejected_inputs_stored"], run
+    (column,) = required
+    quoted(
+        f"`policyengine_us.spm` in each release lists {spelled(len(required))} column a dataset must supply, `{column}` "
+        f"(`DATASET_SOURCE_INPUTS`), and {len(rejected)} a dataset must not store (`REJECTED_DATASET_INPUTS`). The "
+        f"dataset stores the first and none of the {len(rejected)}."
+    )
 
 
 ROWS = {
@@ -223,7 +447,15 @@ ROWS = {
 def test_panel_table():
     rows = {period: panel(period) for period in (2024, 2026)}
     assert len(rows[2024]) == 20
-    quoted(f"The table gives the change from `pinned` to `head` for ten of the {len(rows[2024])} rows")
+    quoted(f"The table gives the change from `pinned` to `head` for {spelled(len(ROWS))} of the {len(rows[2024])} rows")
+    # Every row but the counts reports dollars.
+    counts = {period: sorted(metric_id for metric_id, row in rows[period].items() if row["unit"] != "usd") for period in rows}
+    assert counts[2024] == counts[2026] == ["medicaid_enrollment", "people_in_spm_poverty", "snap_units"]
+    quoted(
+        f"Each row reports a weighted total in dollars, except {spelled(len(counts[2024]))} counts: SPM units that "
+        "receive SNAP, people enrolled in Medicaid, and people in poverty."
+    )
+    quoted(f"| Row | {' | '.join(str(period) for period in sorted(rows))} |")
     for label, metric_id in ROWS.items():
         changes = " | ".join(pct(rows[period][metric_id]["relative_difference"]) for period in (2024, 2026))
         quoted(f"| {label} | {changes} |")
@@ -244,7 +476,13 @@ def test_stability_counts():
     assert unmoved == FIXED
     assert panel(2024)["social_security_total"]["difference"] == 0
     count = sum(map(len, FIXED.values()))
-    quoted(f"{('One', 'Two', 'Three')[count - 1]} row{'s' if count > 1 else ''} cannot move between these releases")
+    (year,) = [period for period, fixed in FIXED.items() if fixed]
+    assert FIXED[year] == {"social_security_total"}
+    quoted(
+        f"{('One', 'Two', 'Three')[count - 1]} row{'s' if count > 1 else ''} cannot move between these releases: "
+        f"Social Security in {year}, which equals the stored values under both.",
+        f"Both releases give the same total Social Security in {year}.",
+    )
     counts = {}
     for period, fixed in FIXED.items():
         ratios = [row["relative_difference"] for metric_id, row in panel(period).items() if metric_id not in fixed and row["relative_difference"] is not None]
@@ -290,8 +528,10 @@ def test_medicaid_spending_and_enrollment():
 def test_part_d_surcharge():
     rows = {period: panel(period)["medicare_part_d_irmaa_total"] for period in (2024, 2026)}
     assert rows[2024]["baseline"] == 0 and rows[2024]["relative_difference"] is None
-    assert [row["relative_difference"] for row in panel(2024).values()].count(None) == 1
+    without = [row["relative_difference"] for row in panel(2024).values()].count(None)
+    assert without == 1
     quoted(
+        f"{spelled(without).capitalize()} 2024 row has no ratio.",
         f"{PINNED} puts Medicare's income-related surcharge on Part D premiums "
         f"(`income_adjusted_part_d_premium_surcharge`) at $0 and {HEAD} at {bn(rows[2024]['tested'])}.",
         f"so {PINNED} sets every surcharge to zero",
@@ -304,7 +544,7 @@ def test_dollar_and_people_changes():
     rows = panel(2024)
     poverty = rows["people_in_spm_poverty"]
     quoted(
-        f"federal income tax rose ${rows['income_tax_net']['difference'] / 1e9:.0f}bn",
+        f"In dollars and people for 2024: federal income tax rose ${rows['income_tax_net']['difference'] / 1e9:.0f}bn",
         f"state income tax fell ${-rows['state_income_tax_total']['difference'] / 1e9:.0f}bn",
         f"fell from {poverty['baseline'] / 1e6:.1f} million to {poverty['tested'] / 1e6:.1f} million",
     )
@@ -378,15 +618,35 @@ def test_earlier_row_count():
     first, *rest = sorted(earlier, key=lambda each: each["workflow_run"])
     assert all(len(each["rows"][run]) == len(now) for each in rest for run in RUNS)
     assert {row["period"] for row in first["rows"]["head"]} == {2024, 2026} and len(first["rows"]["head"]) < len(now)
+    # The first run held two panel years in one process and stopped partway
+    # into the second: both releases have fewer of that year's rows than a
+    # complete run, and its note says both runners shut down then.
+    years = sorted({row["period"] for run in RUNS for row in first["rows"][run]})
+    complete = {year: sum(period == year for period, _ in now) for year in years}
+
+    def short(run: str, year: int) -> bool:
+        return sum(row["period"] == year for row in first["rows"][run]) < complete[year]
+
+    (stopped,) = [year for year in years if any(short(run, year) for run in RUNS)]
+    assert all(short(run, stopped) for run in RUNS)
+    assert "in one process" in first["note"] and f"both runners shut down partway into {stopped}" in first["note"]
+    # The day each other run's note gives. The first run's note gives none, so
+    # the README dates only the others.
+    dated = {each["workflow_run"]: re.search(r"\bon (\d{4}-\d\d-\d\d)\b", each["note"]) for each in earlier}
+    days = sorted(match.group(1) for match in dated.values() if match)
+    assert [run for run, match in dated.items() if not match] == [first["workflow_run"]]
+    assert len(days) == len(rest)
     quoted(
-        f"{('One', 'Two', 'Three', 'Four', 'Five')[len(earlier) - 1]} earlier runs, from 2026-11-17 to 2026-11-21 and "
-        f"under earlier versions of this code, measured the same panel with {EARLIER_HEAD} as head. "
-        f"The first, {first['workflow_run']}, stopped partway into 2026 (see the last section).",
+        f"{('One', 'Two', 'Three', 'Four', 'Five')[len(earlier) - 1]} earlier runs, under earlier versions of this "
+        f"code, measured the same panel with {EARLIER_HEAD} as head. The first, {first['workflow_run']}, stopped "
+        f"partway into {stopped} (see the last section); the other {spelled(len(rest))} ran from {days[0]} to "
+        f"{days[-1]}.",
         f"Of the rows they measured, {sum(rows.values())} in all, the {rows['pinned']} under {PINNED} equal this "
         "run's in every digit",
         f"The other {rows['head']} rows came from {EARLIER_HEAD}, and each equals the matching row of the last of those "
         f"runs in every digit; the subsection on {EARLIER_HEAD} and {HEAD} compares that run with this one.",
-        f"[{first['workflow_run']}]({first['url']}), held two panel years in one process",
+        f"The first run, [{first['workflow_run']}]({first['url']}), held {spelled(len(years))} panel years in one "
+        f"process, and both runners shut down partway into the {ORDINAL[years.index(stopped)]} year.",
     )
 
 
@@ -403,12 +663,19 @@ def test_a_repeat_of_this_head():
     before = {run: {(row["period"], row["id"]): row["value"] for row in repeat["rows"][run]} for run in RUNS}
     assert before == now
     every = sum(len(rows) for rows in before.values())
+    # The note names the day the run was recorded and the commit that held its
+    # results, which changed the measurement code.
+    day, commit = re.search(r"recorded on (\d{4}-\d\d-\d\d) \(results/provenance\.json at commit (\w+)\)", repeat["note"]).groups()
+    # Every earlier run measured the pinned release, and gave this run's rows
+    # for it (test_earlier_row_count and the check above).
+    runs = sorted((RESULTS / "earlier").glob("*.json"))
+    assert runs[-1].name == REPEAT_RUN
     quoted(
-        f"A fifth, [{repeat['workflow_run']}]({repeat['url']}), measured {HEAD} as head on 2026-11-26, under the "
-        "measurement code before commit f9c791c.",
+        f"A {ORDINAL[len(runs) - 1]}, [{repeat['workflow_run']}]({repeat['url']}), measured {HEAD} as head on {day}, "
+        f"under the measurement code before commit {commit}.",
         f"Its {every} rows equal this run's in every digit.",
         f"The earlier runs in `results/earlier/` gave exactly this run's panel rows for each release both measured: "
-        f"{PINNED} in all five, and {HEAD} in run {repeat['workflow_run']}.",
+        f"{PINNED} in all {spelled(len(runs))}, and {HEAD} in run {repeat['workflow_run']}.",
     )
 
 
@@ -433,12 +700,18 @@ def test_moves_since_the_previous_head():
     shown = {(f"{change[(period, 'medicaid_total')] * 100:.1f}%", bn(old), bn(new)) for period, (old, new) in spending.items()}
     assert len(shown) == 1, "the README quotes one figure for both years"
     rise, old, new = shown.pop()
-    # The previous head gave the pinned release's total, so the rise from the
-    # pinned release came in this step.
+    # The previous head's total matches the pinned release's at the displayed
+    # precision, and the README states how far apart the two are in dollars.
     assert {bn(now["pinned"][(period, "medicaid_total")]) for period in (2024, 2026)} == {old}
+    gaps = {period: before["head"][(period, "medicaid_total")] - now["pinned"][(period, "medicaid_total")] for period in (2024, 2026)}
+    widest = max(abs(gap) for gap in gaps.values())
+    limit = math.ceil(widest / 1000) * 1000
+    assert 0 < widest < limit
+    signed = ", ".join(f"{'−' if gap < 0 else '+'}${abs(gap):,.0f} in {period}" for period, gap in gaps.items())
     quoted(
-        f"Medicaid spending rose {rise} in both years, from {old} to {new}. {EARLIER_HEAD} gave the same total as "
-        f"{PINNED}, so the whole rise since {PINNED} came with {HEAD}, for the reason the aggregate panel gives."
+        f"Medicaid spending rose {rise} in both years, from {old} to {new}. {EARLIER_HEAD}'s total differed from "
+        f"{PINNED}'s by less than ${limit:,} in either year ({signed}), so the step from {EARLIER_HEAD} to {HEAD} "
+        f"accounts for the rise since {PINNED} to within that amount, for the reason the aggregate panel gives."
     )
     enrolled = {period: change[(period, "medicaid_enrollment")] for period in (2024, 2026)}
     assert all(value < 0 for value in enrolled.values())
@@ -493,10 +766,156 @@ def test_moves_since_the_previous_head():
         # of people who share age and household, not only a swap of two.
         "such as employer coverage or Medicare",
         "Two people of the same age in the same household, swapped",
+        # Wording the second review replaced. The join keys on the ids the
+        # loader carries with each row, and a reordering that keeps those ids
+        # with their rows fails; filing a return does not take a child out of
+        # the modeled tax unit; 2.144.4's Medicaid total equals 2.2.2's only
+        # to the displayed precision; 2.154.0 was the newest release at the
+        # time it was chosen, not all day; no committed file holds the
+        # publication gate's count or the runners' memory.
+        "matching people on `person_id`",
+        "Any reordering of people who share both their age and their household would still pass",
+        "who files their own return",
+        "gave the same total as",
+        "the whole rise since",
+        "the newest policyengine-us on PyPI on 2026-11-26",
+        "the newest core release that day",
+        "13 of the 18 exact requirements",
+        "16 GB",
+        # The Score workflow's rules before the second review: a revision that
+        # ended the release folder's path passed, and a column both releases
+        # read stopped the count even when the head release read nothing new.
+        "a revision that names the pinned release folder",
+        "If both releases read a column, the count stops the job",
+        # Wording the second review's verification replaced. The checks miss
+        # any reordering of people who share age and household, not only a
+        # swap of two, and only when the loader assigns both the carried ids
+        # and the modeled person_id by row position; and no committed file
+        # dates the first earlier run.
+        "A loader that swapped two people who share their age and household",
+        "from 2026-11-17 to 2026-11-21 and under earlier versions of this code",
+        "if an id is not a whole number or repeats",
     ),
 )
 def test_superseded_figures_are_gone(figure):
     assert figure not in README
+
+
+def test_dataset_and_runtime():
+    """The dataset, its revision, tag and size, the bundle the pinned release
+    comes from, and the runtime, from each run's environment, pinned.txt and
+    the Measure workflow."""
+    environments = {run: load(run, "environment.json") for run in RUNS}
+    assert environments["pinned"]["dataset"] == environments["head"]["dataset"]
+    dataset = environments["head"]["dataset"]
+    sha = dataset["sha256"]
+    assert all(environments[run]["release_default_dataset_sha256"] == sha for run in RUNS)
+    defaults = {environments[run]["release_default_dataset"] for run in RUNS}
+    assert len(defaults) == 1
+    tag = defaults.pop().rsplit("@", 1)[1]
+    quoted(
+        f"the Microcosm US default dataset, `{dataset['file']}` (sha256 `{sha[:8]}…{sha[-5:]}`). Each release checks the "
+        "file it loads against that hash.",
+        f"read at version {BUNDLE}).",
+        f"Each run downloads the dataset from the Hugging Face dataset `{dataset['repo']}` at revision "
+        f"`{dataset['revision']}` and checks its hash.",
+        f"Each release loads its default from the tag `{tag}` and verifies the file against that hash",
+        f"A run downloads about {round(dataset['bytes'] / 1e6, -1):.0f} MB.",
+    )
+    pythons = {".".join(environments[run]["python"].split(".")[:2]) for run in RUNS}
+    assert len(pythons) == 1
+    python = pythons.pop()
+    workflow = (ROOT / ".github" / "workflows" / "measure.yml").read_text()
+    assert f"uv venv --python {python} .venv" in workflow
+    assert set(re.findall(r"runs-on: (\S+)", workflow)) == {"ubuntu-latest"}
+    quoted(
+        f"The environments run Python {python}; `results/*/environment.json` records its patch version",
+        f"uv venv --python {python} .venv",
+        "On a GitHub-hosted `ubuntu-latest` runner",
+    )
+
+
+def test_panel_years():
+    periods = sorted({row["period"] for row in load("comparison.json")["panel"]})
+    assert len(periods) == 2
+    quoted(
+        f"Each release extends the {periods[0]} file to {periods[1]} with its own uprating factors. The {periods[1]} rows "
+        "therefore mix differences in rules with differences in uprating.",
+        f"--part panel --period {periods[0]}",
+    )
+
+
+def test_medicare_spending_ratio():
+    """The README takes each release's Medicare spending per enrollee from
+    its source; the ratio it states follows from the two figures it quotes."""
+    old = re.search(r"values spending per enrollee at \$([\d,]+) in \d{4}", README).group(1)
+    new, more = re.search(r"spending per enrollee, \$([\d,]+) in \d{4}, (\d+)% more", README).groups()
+    assert round((int(new.replace(",", "")) / int(old.replace(",", "")) - 1) * 100) == int(more)
+
+
+# The figures the README takes from a release's source, each with the release
+# and the file in its policyengine_us package that holds the figure. No
+# committed file holds a release's source, so no test can recompute these.
+# The list names the file to check each against, and the README cannot change
+# a figure unless this list changes with it. Each release must be one the
+# results record, so a new measurement fails test_source_figures until each
+# figure is checked against the release it measured.
+SOURCE_FIGURES = (
+    # The 2021 value, which applies until the next entry, in 2025.
+    ("2.2.2", "parameters/calibration/gov/hhs/medicare/per_capita_cost.yaml",
+     "values spending per enrollee at $11,080 in 2024, a 2021 figure for Parts A and B"),
+    ("2.154.0", "parameters/calibration/gov/hhs/medicare/per_capita_cost.yaml",
+     "all Medicare spending per enrollee, $16,779 in 2024"),
+    # Each YYYY-01-01 entry holds federal fiscal year YYYY; later years reuse
+    # the latest.
+    ("2.154.0", "parameters/calibration/gov/hhs/medicaid/totals/spending.yaml",
+     "labels them fiscal 2023, and adds each state's spending for fiscal 2024"),
+    ("2.154.0", "parameters/calibration/gov/hhs/medicaid/totals/spending.yaml", "which it reads for 2024 and later years"),
+    # The formula reads the year two before the benefit year; its
+    # documentation says the value may be zero.
+    ("2.2.2", "variables/gov/hhs/medicare/eligibility/medicare_irmaa_magi_two_years_prior.py",
+     "The surcharge depends on income from two years earlier."),
+    ("2.2.2", "variables/input/weeks_worked.py", "gives `weeks_worked` a formula that starts in 2025"),
+    ("2.154.0", "variables/gov/hhs/medicaid/eligibility/categories/adult/meets_medicaid_adult_group_child_coverage_requirement.py",
+     "condition on children's coverage (42 CFR 435.119(c))"),
+    ("2.154.0", "variables/gov/hhs/medicaid/eligibility/categories/adult/is_adult_for_medicaid_nfc.py",
+     "the adult group (42 CFR 435.119)"),
+    # 19 in every state but New Jersey.
+    ("2.154.0", "parameters/gov/hhs/medicaid/eligibility/categories/adult/child_coverage/age_limit.yaml",
+     "younger than the state's age limit (19, or 21 in New Jersey)"),
+    ("2.154.0", "parameters/gov/hhs/medicaid/eligibility/undocumented/aged.yaml", "in New York, at 65 or older from 2024"),
+    ("2.154.0", "parameters/gov/hhs/medicaid/eligibility/regardless_of_immigration_status/child_age_limit.yaml",
+     "New Jersey's coverage, from 2023, of children under 19"),
+)
+
+
+def test_source_figures():
+    """The figures the README takes from the releases' source, as
+    SOURCE_FIGURES lists them, and the arithmetic between them and the
+    results."""
+    for version, path, figure in SOURCE_FIGURES:
+        assert version in (PINNED, HEAD), path
+        quoted(figure)
+    # The Part D surcharge reads income from two years before the year it
+    # charges, so on the panel's first year it reads a year before the file.
+    lookback = 2
+    (sentence,) = [figure for _, path, figure in SOURCE_FIGURES if path.endswith("medicare_irmaa_magi_two_years_prior.py")]
+    assert f"income from {spelled(lookback)} years earlier" in sentence
+    first, last = sorted({row["period"] for row in load("comparison.json")["panel"]})
+    quoted(
+        f"{PINNED} reads it from {first - lookback}, a year this {first} file has no inputs for",
+        f"In {last}, when the surcharge reads {last - lookback} income",
+    )
+    # The example falls under New Jersey's age limit and at or above every
+    # other state's, so it turns on tax-unit membership alone.
+    other, new_jersey = map(int, re.search(r"age limit \((\d+), or (\d+) in New Jersey\)", README).groups())
+    (example,) = map(int, re.findall(r"a (\d+)-year-old in New Jersey who lives with a parent but belongs to a "
+                                     r"separate modeled tax unit does not", README))
+    assert other <= example < new_jersey
+    # The issue's link text and address name the same issue.
+    text, address = re.search(r"\[PolicyEngine/microcosm#(\d+)\]\(https://github\.com/PolicyEngine/microcosm/issues/"
+                              r"(\d+)\) tracks the stored column", README).groups()
+    assert text == address
 
 
 SCORED = RESULTS / "critical-targets"
@@ -519,6 +938,51 @@ def test_scoring_run_and_counts():
         f"Both releases keep all {exact['rows']} scored target rows of Microcosm's "
         f"{len(result['exact_requirement_ids'])} exact critical requirements within tolerance",
         f"Both also keep within ±{tolerances.pop() * 100:.0f}% all {table['rows']} national dollar rows of SOI Table 1.4",
+    )
+
+
+def test_scoring_inputs():
+    """The Microcosm commit, the parent build and its engine, the SPM
+    geography and the scored year, as ``critical_targets.json`` records them."""
+    result = scored("critical_targets.json")
+    parent = result["inputs"]["estimates_from"]
+    letter = re.match(r"populace-us-\d{4}-build([a-z])-", parent["build_id"]).group(1).upper()
+    manifest = parent["manifest"]["url"].rsplit("/", 1)[1]
+    built = datetime.fromisoformat(parent["built_at"])
+    quoted(
+        f"at microcosm commit `{result['microcosm_commit'][:7]}`",
+        f"Microcosm's build {letter} of {built:%B %Y} (`{parent['build_id']}`), which `{manifest}` in the release names.",
+        f"So the build's own estimates in the tables come from build {letter}, which used policyengine-us "
+        f"{parent['policyengine-us']} and policyengine-core {parent['policyengine-core']}.",
+    )
+    spm = result["spm"]
+    assert result["inputs"]["derived_diagnostics"]["added"] == {"build.post_export_scoring": {"spm": spm}}
+    quoted(f"`scripts/prepare_scoring.py` adds `{json.dumps(spm)}`")
+    quoted(f"only for the rows Microcosm names, in {result['period']}.")
+
+
+def test_unscored_row():
+    result = scored("critical_targets.json")
+    rows = result["unscored_critical_rows"]
+    (row,) = rows
+    assert row["requirement_id"] == "itemized_deduction_amount"
+    table, scope = row["target_name"].split(".")[2:4]
+    others = [each for each in result["exact"]["rows"] if each["requirement_id"] == row["requirement_id"]]
+    quoted(
+        f"{spelled(len(rows)).capitalize()} row has no score. The itemized-deduction requirement also covers the total "
+        f"from SOI Table {table.removeprefix('table_').replace('_', '.')} ({scope.replace('_', ' ')}), and Microcosm's "
+        f"scorer cannot reproduce that row. The requirement's {spelled(len(others))} other rows have scores."
+    )
+
+
+def test_singleton_filing_status_cell():
+    """The README counts the filing-status cells that hold one tax unit, and
+    so expose that unit's weight. Only the count reaches a message."""
+    table = scored("drift.json")["filing_status"]
+    single = sum(cell["tax_units"] == 1 for side in table.values() for row in side.values() for cell in row.values())
+    quoted(
+        f"{spelled(single).capitalize()} cell of the filing-status table in `results/critical-targets/drift.json` counts "
+        "a single tax unit, so its weighted total equals that unit's weight"
     )
 
 
@@ -563,8 +1027,15 @@ def test_programme_totals():
     (alone,) = set(headline) - panel_ids
     part_b = headline[alone]
     assert alone == "medicare_part_b_irmaa_total" and part_b["baseline"] == 0 < part_b["tested"]
+    # The widest gap between a scorer total and the panel's, as a power of ten
+    # it stays below.
+    worst = max(relative(headline[metric_id][side], panel(2024)[metric_id][side]) for metric_id in shared for side in ("baseline", "tested"))
+    assert 0 < worst
+    places = math.floor(-math.log10(worst))
     quoted(
-        f"{len(shared)} of the scorer's {len(headline)} programme and income totals also appear as rows",
+        f"{len(shared)} of the scorer's {len(headline)} programme and income totals also appear as rows of this "
+        f"repository's {scored('critical_targets.json')['period']} panel. Each equals the panel's to within one part in "
+        f"10{str(places).translate(SUPERSCRIPT)} under both releases",
         f"and a test checks all {len(shared)}",
         f"The scorer puts it at $0 under {PINNED} and {bn(part_b['tested'])} under {HEAD}",
     )
@@ -790,13 +1261,19 @@ def test_a_repeat_scoring_of_this_head():
         if worst == 0
         else f"every estimate agrees with this run's to within {math.ceil(worst * 1e16)} parts in 10¹⁶"
     )
+    # The commit that held the run's scores, which changed the scoring code.
+    (commit,) = re.search(r"provenance\.json at commit (\w+)\)", repeat["note"]).groups()
+    # Every earlier scoring run scored the pinned release, and agreed with this
+    # run on it (test_earlier_scoring_runs and the check above).
+    runs = sorted((SCORED / "earlier").glob("run-*-rows.json"))
+    assert max(runs, key=lambda path: int(path.name.split("-")[1])).name == REPEAT_SCORES
     quoted(
-        f"A sixth, [{repeat['workflow_run']}]({repeat['url']}), scored {PINNED} against {HEAD} on 2026-11-26, under "
-        "the scoring code before commit f9c791c.",
+        f"A {ORDINAL[len(runs) - 1]}, [{repeat['workflow_run']}]({repeat['url']}), scored {PINNED} against {HEAD} on "
+        f"{repeat['date'][:10]}, under the scoring code before commit {commit}.",
         f"For both releases, and for {HEAD} without `tax_unit_role_input`, it gave the same verdict for every row as "
         f"this run, and {agreement}.",
         f"the earlier scoring runs in `results/critical-targets/earlier/` agree with this one for each release both "
-        f"scored: {PINNED} in all six, and {HEAD} in run {repeat['workflow_run']}.",
+        f"scored: {PINNED} in all {spelled(len(runs))}, and {HEAD} in run {repeat['workflow_run']}.",
     )
 
 

@@ -21,6 +21,9 @@
 - The stored WIC draw was applied to every person, matched on a unique id,
   with the stored table in the simulation's order and no missing draw, and
   the matched people's stored age and household id equal the simulation's.
+  The join keyed on the ids core carried with each loaded row, and the
+  modeled person_id equals them on every row. Those ids have the stored
+  person_id column's dtype, as core's copy of the column predicts.
 - Two separate processes agree on WIC as loaded, and every earlier run
   gave exactly this run's value for every row it measured under the
   release this run measured.
@@ -196,6 +199,10 @@ def wic(run: str) -> dict:
 def test_stored_draw_was_applied_to_every_person(run):
     values = wic(run)
     join = values["join"]
+    assert join["simulation_ids"] == "population"
+    assert join["modeled_person_id_rows_that_differ"] == 0
+    assert isinstance(join["stored_person_id_dtype"], str)
+    assert join["simulation_ids_dtype"] == join["stored_person_id_dtype"]
     assert join["stored_ids_unique"] and join["simulation_ids_unique"] and join["same_id_sets"]
     assert join["same_row_order"]
     assert join["check_column_rows_that_differ"] == {column: 0 for column in measure.CHECK_COLUMNS}

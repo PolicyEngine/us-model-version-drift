@@ -15,10 +15,17 @@ Scoring refuses an ``--out`` that exists, so the folder the workflow uploads
 holds only what this run wrote; ``--render`` rebuilds the tables in place.
 ``--count-newly-read`` tells the Score workflow how many stored columns the
 tested engine newly reads relative to the baseline, and so whether its
-counterfactual job has anything to withhold; Microcosm's scorer refuses that
-variant when it has not. It finds the baseline's reads in the committed
-measurement, without installing the baseline, and refuses, before the
-counterfactual scores, a column both engines read.
+counterfactual job scores. It finds the baseline's reads in the committed
+measurement, without installing the baseline. Microcosm's scorer refuses the
+counterfactual variant when the tested engine reads no registered column, and
+otherwise withholds every registered column it reads, whether the baseline
+reads it or not; the count lets the job score only when that list equals the
+newly read columns. When the tested engine newly reads nothing, even if it
+reads a column the baseline reads too, the count is zero: the job scores
+nothing, and Combine accepts the two as-stored scores alone, as Microcosm's
+combiner does for an empty list of newly read columns. When it newly reads a
+column and also reads one the baseline reads, the count refuses before the
+counterfactual scores, and Combine refuses too (:func:`newly_read_from`).
 """
 
 from __future__ import annotations
@@ -100,20 +107,28 @@ def newly_read_from(tested_reads, baseline_reads) -> list[str]:
 
     Microcosm's ``column_changes.read`` is relative to its register, not to
     the baseline, and its ``without_newly_read_inputs`` variant withholds every
-    column in the tested engine's list. A column the baseline reads too would
-    then be withheld, and its effect labelled as the effect of what the tested
-    engine newly reads, so this refuses that case. Otherwise the result is
-    exactly the list the counterfactual withholds, which ``combine_drift``
-    needs.
+    column in the tested engine's list. Three cases follow, with ``new`` the
+    columns only the tested engine reads and ``shared`` those both read:
+
+    - ``new`` empty: the result is empty, whatever ``shared`` holds. The
+      counterfactual job scores nothing, and ``combine_drift``, given no newly
+      read columns, accepts the two as-stored scores with no counterfactual.
+    - ``new`` non-empty and ``shared`` empty: the result is ``new``, exactly
+      the list the counterfactual withholds, which ``combine_drift`` needs.
+    - both non-empty: this refuses. The counterfactual would withhold the
+      shared columns as well, and the effect it reports for the newly read
+      columns would include theirs. The message names both lists of columns.
     """
     tested_reads, baseline_reads = set(tested_reads), set(baseline_reads)
+    new = sorted(tested_reads - baseline_reads)
     shared = sorted(tested_reads & baseline_reads)
-    if shared:
+    if new and shared:
         raise SystemExit(
-            f"the baseline engine already reads {shared}, which Microcosm's counterfactual withholds from the "
-            "tested engine as newly read; its effect would be mislabelled"
+            f"the tested engine newly reads {new} and also reads {shared}, which the baseline engine already "
+            f"reads; Microcosm's counterfactual would withhold both, and the effect it reports for {new} would "
+            f"include that of {shared}"
         )
-    return sorted(tested_reads - baseline_reads)
+    return new
 
 
 def newly_read_columns(tested: dict, baseline: dict) -> list[str]:
@@ -484,8 +499,8 @@ def main(argv: list[str] | None = None) -> int:
         metavar="H5",
         help=(
             "print newly_read=<n>, the number of the H5's stored columns that the installed engine reads although "
-            "Microcosm's register says engines ignore them and the baseline release does not read; refuse a column "
-            "both read"
+            "Microcosm's register says engines ignore them and the baseline release does not read; refuse when it "
+            "newly reads a column and also reads one the baseline reads"
         ),
     )
     parser.add_argument(
@@ -509,7 +524,9 @@ def main(argv: list[str] | None = None) -> int:
             baseline_reads = committed_baseline_reads(args.baseline_contract)
             print(f"the installed engine reads {names(tested_reads)}")
             print(f"the baseline release, by {args.baseline_contract}, reads {names(baseline_reads)}")
-        # The same refusal Combine makes, here before the counterfactual scores.
+        # Zero when the installed engine newly reads nothing, even if it reads
+        # a column the baseline reads too; otherwise the same refusal Combine
+        # makes, here before the counterfactual scores.
         newly_read = newly_read_from(tested_reads, baseline_reads)
         print(f"newly_read={len(newly_read)}")
         return 0
@@ -533,6 +550,10 @@ def main(argv: list[str] | None = None) -> int:
     diagnostics_sha256 = hashlib.sha256(args.diagnostics.read_bytes()).hexdigest()
     if diagnostics_sha256 != inputs["derived_diagnostics"]["sha256"]:
         raise SystemExit("the derived diagnostics here differ from the ones the scoring jobs read")
+    # With no newly read columns, the counterfactual job scored nothing, and
+    # ``combine_drift`` accepts the baseline and tested as-stored scores alone:
+    # its rows then carry no counterfactual estimate or effects, and its
+    # embedded scores no counterfactual document.
     newly_read = newly_read_columns(tested, baseline)
     counterfactual = None
     if newly_read:

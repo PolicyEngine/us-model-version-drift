@@ -3,7 +3,9 @@
 - Deriving the scorer's diagnostics adds the SPM selection and changes nothing
   else: undoing it gives back the input, for any diagnostics.
 - Scoring reads the dataset the committed measurement read, from the release
-  folder named for its revision, and refuses to start otherwise.
+  folder whose last path component equals its revision exactly, and refuses
+  to start otherwise: a path suffix of the folder, any revision with a slash
+  and an empty revision all stop it, and make the scores stale.
 - The tables carry Microcosm's verdicts unchanged, whatever the errors, and the
   tally's counts follow from those verdicts. In the committed tables each
   verdict says whether the error, recomputed from the target and the estimate,
@@ -11,8 +13,12 @@
 - The counterfactual withholds only columns the baseline engine does not read,
   and is needed exactly when the tested engine newly reads one. The count
   step finds the baseline's reads in its committed contract, by Microcosm's
-  rule, refuses a column both engines read before the counterfactual scores,
-  and counts one column for the committed pair.
+  rule, and counts one column for the committed pair. When the tested engine
+  newly reads nothing, the count is zero and Combine passes Microcosm's
+  combiner the two as-stored scores alone, whatever columns both engines
+  read. When it newly reads a column and also reads one the baseline reads,
+  the count refuses before the counterfactual scores, and Combine refuses
+  too, naming both lists.
 - Scoring writes a new output folder; rendering may rewrite an existing one.
 - The wheels fetched for scoring carry the versions the measured run recorded.
 - The committed tables rebuild byte for byte from the committed ``drift.json``,
@@ -39,7 +45,7 @@ import types
 from pathlib import Path
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,6 +120,11 @@ def test_scoring_downloads_from_the_measured_release_folder(capsys):
         # The folder ends in "-20260915", not in a part named "20260915".
         ("revision", "20260915"),
         ("revision", None),
+        # A path suffix of the folder ends it after a slash, but is not its
+        # last part; nor is the whole folder, or an empty revision.
+        ("revision", "microcosm-us-2024-national/populace-us-2024-spm-20260915"),
+        ("revision", prepare_scoring.RELEASE_FOLDER),
+        ("revision", ""),
         ("repo", "policyengine/populace-uk"),
         ("file", "populace_us_2025.h5"),
     ),
@@ -249,17 +260,47 @@ def test_newly_read_columns_when_the_baseline_reads_none():
     assert critical_targets.newly_read_columns(reading("b", "a"), reading()) == ["a", "b"]
 
 
-def test_a_column_the_baseline_also_reads_is_refused():
-    """Microcosm's counterfactual would withhold it from the tested engine too,
-    and label its effect as the newly read columns' effect."""
-    with pytest.raises(SystemExit, match="already reads \\['a'\\]"):
-        critical_targets.newly_read_columns(reading("a", "b"), reading("a"))
+MIXED_REFUSAL = (
+    "the tested engine newly reads {new} and also reads {shared}, which the baseline engine already reads"
+)
+
+
+@pytest.mark.parametrize(
+    "tested, baseline, new, shared",
+    (
+        (("a", "b"), ("a",), ["b"], ["a"]),
+        (("a", "b", "c", "d"), ("a", "c", "e"), ["b", "d"], ["a", "c"]),
+    ),
+)
+def test_newly_reading_one_column_while_sharing_another_is_refused(tested, baseline, new, shared):
+    """Microcosm's counterfactual would withhold the shared columns from the
+    tested engine too, and the effect it reports for the newly read ones would
+    include theirs. The message names both lists: column names, no values."""
+    with pytest.raises(SystemExit, match=re.escape(MIXED_REFUSAL.format(new=new, shared=shared))):
+        critical_targets.newly_read_columns(reading(*tested), reading(*baseline))
 
 
 def test_an_engine_that_newly_reads_nothing_needs_no_counterfactual():
     assert critical_targets.newly_read_columns(reading(), reading()) == []
     # A column only the baseline reads is not one the tested engine newly reads.
     assert critical_targets.newly_read_columns(reading(), reading("a")) == []
+    # Columns both engines read, with nothing new: no counterfactual, and no
+    # refusal, as Microcosm's combiner accepts an empty difference.
+    assert critical_targets.newly_read_columns(reading("a"), reading("a")) == []
+    assert critical_targets.newly_read_columns(reading("a", "b"), reading("a", "b", "c")) == []
+
+
+@given(st.sets(st.sampled_from("abcdef")), st.sets(st.sampled_from("abcdef")))
+def test_the_three_cases_of_newly_read_columns(tested, baseline):
+    """For any two sets of reads: empty when nothing is new, whatever is
+    shared; exactly the new columns when nothing is shared; refused when
+    both are non-empty."""
+    new, shared = sorted(tested - baseline), sorted(tested & baseline)
+    if new and shared:
+        with pytest.raises(SystemExit, match=re.escape(MIXED_REFUSAL.format(new=new, shared=shared))):
+            critical_targets.newly_read_from(tested, baseline)
+    else:
+        assert critical_targets.newly_read_from(tested, baseline) == new
 
 
 def test_the_committed_counterfactual_withheld_what_the_tested_engine_newly_reads():
@@ -270,9 +311,12 @@ def test_the_committed_counterfactual_withheld_what_the_tested_engine_newly_read
     assert newly_read == ["tax_unit_role_input"]
 
 
-def fake_microcosm(monkeypatch, read_columns):
-    """Stand-ins for the Microcosm modules the counting mode imports, which
-    record what it passes them."""
+def fake_microcosm(monkeypatch, read_columns, combines=False, exact_ids=()):
+    """Stand-ins for the Microcosm modules the counting and combining modes
+    import, which record what they pass them. With ``combines``, the stand-in
+    for ``combine_drift`` records its arguments and returns
+    :func:`microcosm_drift`; otherwise it fails, for tests of refusals that
+    must come first."""
     calls = {}
     recert = types.ModuleType("microcosm.data.compatibility_recertification")
     stored_inputs = types.ModuleType("microcosm.data.stored_inputs")
@@ -290,15 +334,21 @@ def fake_microcosm(monkeypatch, read_columns):
         calls["changes"] = (tables, engine_variables, stored_input_register)
         return {"ignored": [], "read": [{"column": c, "tables": ["person"]} for c in read_columns]}
 
-    def combine_drift(**_):
-        raise AssertionError("the refusals come before Microcosm combines anything")
+    def combine_drift(**kwargs):
+        if not combines:
+            raise AssertionError("the refusals come before Microcosm combines anything")
+        calls["combine"] = kwargs
+        return microcosm_drift(**kwargs)
 
     stored_inputs.h5_stored_tables = h5_stored_tables
     stored_inputs.installed_us_engine = installed_us_engine
     recert.stored_column_changes = stored_column_changes
     recert.combine_drift = combine_drift
+    recert.drift_summary = lambda drift: {"rows": len(drift["rows"])}
     requirements = types.ModuleType("microcosm.data.us_critical_targets")
-    requirements.US_EXACT_CRITICAL_TARGET_FIT_REQUIREMENTS = ()
+    requirements.US_EXACT_CRITICAL_TARGET_FIT_REQUIREMENTS = tuple(
+        types.SimpleNamespace(requirement_id=name) for name in exact_ids
+    )
     data = types.ModuleType("microcosm.data")
     data.compatibility_recertification, data.stored_inputs, data.us_critical_targets = recert, stored_inputs, requirements
     package = types.ModuleType("microcosm")
@@ -336,6 +386,11 @@ def baseline_contract(tmp_path, register_read=()):
         ([], (), "newly_read=0\n"),
         # A column only the baseline reads is not newly read.
         ([], ("tax_unit_role_input",), "newly_read=0\n"),
+        # Issue #4's empty difference: both engines read the same column and
+        # the tested engine newly reads nothing. Zero, not a refusal, so the
+        # counterfactual job scores nothing and Combine takes the as-stored
+        # scores alone.
+        (["tax_unit_role_input"], ("tax_unit_role_input",), "newly_read=0\n"),
     ),
 )
 def test_the_count_mode_prints_one_output_line(monkeypatch, capsys, tmp_path, tested, baseline, printed):
@@ -353,17 +408,58 @@ def test_the_count_mode_prints_one_output_line(monkeypatch, capsys, tmp_path, te
     assert variables == frozenset({"tax_unit_role_input"}) and register == {"tax_unit_role_input": "reason"}
 
 
-def test_the_count_mode_refuses_a_column_both_engines_read(monkeypatch, capsys, tmp_path):
-    """Issue #4: the early refusal. The step fails before its job scores,
-    with the message Combine gives, and writes no output line."""
-    fake_microcosm(monkeypatch, ["tax_unit_role_input"])
+def test_the_count_mode_refuses_a_new_column_beside_a_shared_one(monkeypatch, capsys, tmp_path):
+    """Issue #4: the early refusal, when the tested engine newly reads a column
+    and also reads one the baseline reads. The step fails before its job
+    scores, with the message Combine gives, naming both lists, and writes no
+    output line."""
+    fake_microcosm(monkeypatch, ["tax_unit_role_input", "newly_read_input"])
     argv = ["--count-newly-read", "data.h5", "--baseline-contract", str(baseline_contract(tmp_path, ("tax_unit_role_input",)))]
-    with pytest.raises(SystemExit, match=re.escape("the baseline engine already reads ['tax_unit_role_input']")) as refused:
+    message = MIXED_REFUSAL.format(new=["newly_read_input"], shared=["tax_unit_role_input"])
+    with pytest.raises(SystemExit, match=re.escape(message)) as refused:
         critical_targets.main(argv)
     with pytest.raises(SystemExit) as combine:
-        critical_targets.newly_read_columns(reading("tax_unit_role_input"), reading("tax_unit_role_input"))
+        critical_targets.newly_read_columns(
+            reading("tax_unit_role_input", "newly_read_input"), reading("tax_unit_role_input")
+        )
     assert str(refused.value.code) == str(combine.value.code)
     assert "newly_read=" not in capsys.readouterr().out
+
+
+def workflow_step(job: str, name: str) -> str:
+    """The text of the step called ``name`` in one job of score.yml."""
+    for text in job.split("\n      - ")[1:]:
+        if text.startswith(f"name: {name}\n"):
+            return text
+    raise AssertionError(f"score.yml has no step called {name!r}")
+
+
+def test_the_workflow_scores_the_counterfactual_only_on_a_nonzero_count():
+    """Issue #4's three cases rest on these gates in score.yml, which GitHub
+    evaluates, not this code. The count runs in the counterfactual job alone,
+    under ``shell: bash``, which GitHub runs with ``-e -o pipefail``, so a
+    refusal fails the step through ``tee``; the job then fails, and Combine,
+    which needs every scoring job, does not run. Otherwise the count appends
+    its one line to $GITHUB_OUTPUT, the scorer runs in that job only when the
+    line does not say zero, and the job still uploads what it recorded.
+    Combine passes ``--counterfactual`` only when that job uploaded scores."""
+    workflow = (ROOT / ".github" / "workflows" / "score.yml").read_text()
+    score, combine = workflow.split("\n  score:\n", 1)[1].split("\n  combine:\n", 1)
+    assert "          - name: head-without-newly-read\n            run: head\n            variant: without_newly_read_inputs\n" in score
+    count = workflow_step(score, "Count the stored columns the tested engine newly reads")
+    assert "\n        id: reads\n" in count and "\n        shell: bash\n" in count
+    assert "\n        if: matrix.variant == 'without_newly_read_inputs'\n" in count
+    assert count.rstrip().endswith('--baseline-contract results/pinned/contract.json | tee -a "$GITHUB_OUTPUT"')
+    scorer = workflow_step(score, "Score")
+    assert "\n        if: matrix.variant == 'as_stored' || steps.reads.outputs.newly_read != '0'\n" in scorer
+    upload = score.split("\n      - uses: actions/upload-artifact@", 1)[1]
+    assert "\n        if:" not in upload and "if-no-files-found: error" in upload
+    assert "\n    needs: score\n" in combine
+    combiner = workflow_step(combine, "Combine")
+    assert "\n        shell: bash\n" in combiner
+    assert "counterfactual=()\n" in combiner
+    assert "if [ -e downloads/scores-head-without-newly-read/scores.json ]; then" in combiner
+    assert '"${counterfactual[@]}"' in combiner
 
 
 def test_the_count_mode_refuses_another_model_named_pattern(monkeypatch, tmp_path):
@@ -437,13 +533,19 @@ def test_the_count_mode_on_the_committed_pair_prints_one(monkeypatch, capsys):
     (
         ((), (), True, "nothing to withhold"),
         (("a",), (), False, "pass its counterfactual"),
-        (("a",), ("a",), True, "already reads"),
+        # The empty difference: both engines read "a", so the counterfactual
+        # job scores nothing, and a counterfactual here has nothing to withhold.
+        (("a",), ("a",), True, "nothing to withhold"),
+        # A new column beside a shared one: refused with or without one.
+        (("a", "b"), ("a",), True, re.escape(MIXED_REFUSAL.format(new=["b"], shared=["a"]))),
+        (("a", "b"), ("a",), False, re.escape(MIXED_REFUSAL.format(new=["b"], shared=["a"]))),
     ),
 )
 def test_combining_refuses_a_counterfactual_that_does_not_fit(monkeypatch, tmp_path, tested, baseline, counterfactual, refusal):
     """The Score workflow passes the counterfactual whenever its job scored.
     Combining needs one exactly when the tested engine newly reads a column
-    the baseline does not."""
+    the baseline does not, and refuses a new column beside a shared one
+    before Microcosm combines anything."""
     fake_microcosm(monkeypatch, [])
     (tmp_path / "diagnostics.json").write_text("{}")
     sha256 = prepare_scoring.sha256_of(tmp_path / "diagnostics.json")
@@ -461,6 +563,131 @@ def test_combining_refuses_a_counterfactual_that_does_not_fit(monkeypatch, tmp_p
     with pytest.raises(SystemExit, match=refusal):
         critical_targets.main([*argv, f"--out={tmp_path / 'out'}"])
     assert not (tmp_path / "out").exists()
+
+
+# The rows the stand-in combiner writes: an exact requirement, a Table 1.4
+# row and a programme total, each with its target and tolerance.
+STAND_IN_ROWS = (("eitc_amount", 100.0, 0.15), (critical_targets.TABLE_1_4, 50.0, 0.25), ("snap_total", None, None))
+
+
+def scored_document(version, reads, variant="as_stored", withheld=(), metrics=(100.0, 50.0, 1e11)):
+    """A score document: its engine reads ``reads``, it records its variant
+    as Microcosm's scorer does, and it holds one value per stand-in row."""
+    document = score_document(version)
+    document["engine"]["column_changes"]["read"] = [{"column": c, "tables": ["person"]} for c in reads]
+    document["variant"] = {"id": variant, "withheld_columns": sorted(withheld)}
+    document["metrics"] = {name: value for (name, _, _), value in zip(STAND_IN_ROWS, metrics)}
+    return document
+
+
+def microcosm_drift(*, baseline, tested, counterfactual, newly_read_columns, dataset_sha256, **_):
+    """A stand-in for Microcosm's ``combine_drift`` at 85d513bb that keeps
+    the parts this repository relies on
+    (packages/microcosm-data/src/microcosm/data/compatibility_recertification.py):
+    the baseline and tested scores must be ``as_stored``; a counterfactual
+    must be given exactly when there are newly read columns and must withhold
+    exactly them (:2117-2148); and only with one does each row carry the
+    counterfactual estimate and the two effects, and the drift embed it
+    (:2211-2242)."""
+    if bool(newly_read_columns) != (counterfactual is not None):
+        raise ValueError("a counterfactual goes with newly read columns, and only with them")
+    sides = [("baseline", baseline, "as_stored"), ("tested", tested, "as_stored")]
+    if counterfactual is not None:
+        sides.append(("counterfactual", counterfactual, "without_newly_read_inputs"))
+    for label, document, variant in sides:
+        withheld = sorted(newly_read_columns) if variant == "without_newly_read_inputs" else []
+        if document["variant"] != {"id": variant, "withheld_columns": withheld}:
+            raise ValueError(f"{label} scores must be the {variant!r} variant")
+    rows = []
+    for name, target, tolerance in STAND_IN_ROWS:
+        base, new = baseline["metrics"][name], tested["metrics"][name]
+        if target is None:
+            row = {"metric_id": name, "label": name, "unit": "usd", "requirement_id": None, "baseline": base, "tested": new}
+            row.update(difference=new - base, relative_difference=(new - base) / abs(base))
+        else:
+            within = tuple(abs(value - target) / target <= tolerance for value in (base, new))
+            row = drift_row(name, target, base, new, tolerance, within)
+        if counterfactual is not None:
+            withheld = counterfactual["metrics"][name]
+            row.update(
+                without_newly_read_inputs=withheld, newly_read_inputs_effect=new - withheld, other_engine_changes_effect=withheld - base
+            )
+        rows.append(row)
+    scores = {"baseline": dict(baseline), "tested": dict(tested)}
+    if counterfactual is not None:
+        scores["counterfactual"] = dict(counterfactual)
+    return {
+        "dataset_sha256": dataset_sha256,
+        "unscored_critical_rows": [],
+        "newly_read_columns": sorted(newly_read_columns),
+        "rows": rows,
+        "scores": scores,
+    }
+
+
+@pytest.mark.parametrize(
+    "tested, baseline, counterfactual",
+    (
+        # Issue #4's empty difference: both engines read the column, and the
+        # tested engine newly reads nothing.
+        (("tax_unit_role_input",), ("tax_unit_role_input",), False),
+        # Neither engine reads a register column.
+        ((), (), False),
+        # Today's pair: one column newly read, none shared.
+        (("tax_unit_role_input",), (), True),
+    ),
+)
+def test_combining_hands_microcosm_the_scores_each_case_needs(monkeypatch, tmp_path, tested, baseline, counterfactual):
+    """Combine through the entry point the workflow calls. With nothing newly
+    read, whatever both engines read, it passes Microcosm's combiner the two
+    as-stored scores, no counterfactual and no newly read columns, which that
+    combiner accepts; its rows then carry no counterfactual estimate or
+    effect, and the tables show none. With a column newly read and none
+    shared, it passes the counterfactual and exactly that column."""
+    calls = fake_microcosm(monkeypatch, [], combines=True, exact_ids=("eitc_amount",))
+    new = sorted(set(tested) - set(baseline))
+    (tmp_path / "diagnostics.json").write_text("{}")
+    files = {
+        "baseline": scored_document("1.0.0", baseline, metrics=(100.0, 50.0, 1e11)),
+        "tested": scored_document("2.0.0", tested, metrics=(110.0, 52.0, 9e10)),
+        "inputs": {
+            "derived_diagnostics": {"sha256": prepare_scoring.sha256_of(tmp_path / "diagnostics.json")},
+            "dataset": {"sha256": "ab" * 32, "households": 10},
+            "estimates_from": {"build_id": "b", "policyengine-us": "1", "policyengine-core": "2"},
+        },
+    }
+    if counterfactual:
+        files["counterfactual"] = scored_document("2.0.0", tested, "without_newly_read_inputs", new, (104.0, 51.0, 9.5e10))
+    for name, document in files.items():
+        (tmp_path / f"{name}.json").write_text(json.dumps(document))
+    argv = [f"--{name}={tmp_path / f'{name}.json'}" for name in (*files, "diagnostics")]
+    out = tmp_path / "out"
+    assert critical_targets.main([*argv, f"--out={out}"]) == 0
+    passed = calls["combine"]
+    assert passed["newly_read_columns"] == new
+    assert (passed["baseline"], passed["tested"], passed["counterfactual"]) == (
+        files["baseline"],
+        files["tested"],
+        files.get("counterfactual"),
+    )
+    drift = json.loads((out / "drift.json").read_text())
+    result = json.loads((out / "critical_targets.json").read_text())
+    text = (out / "critical_targets.md").read_text()
+    assert result["newly_read_columns"] == drift["newly_read_columns"] == new
+    effects = [
+        (row["newly_read_inputs_effect"], row.get("other_engine_changes_effect"))
+        for row in result["exact"]["rows"] + result["table_1_4"]["rows"] + result["headline"]
+    ]
+    if counterfactual:
+        assert sorted(drift["scores"]) == ["baseline", "counterfactual", "tested"]
+        assert effects == [(6.0, 4.0), (1.0, 1.0), (-5e9, None)]
+        assert "- Stored columns the tested engine newly reads: `tax_unit_role_input`" in text
+    else:
+        assert sorted(drift["scores"]) == ["baseline", "tested"]
+        assert not any({"without_newly_read_inputs", "newly_read_inputs_effect"} & set(row) for row in drift["rows"])
+        assert effects == [(None, None), (None, None), (None, None)]
+        assert "- Stored columns the tested engine newly reads: none" in text
+        assert text.rstrip().endswith("| snap_total | $100.0bn | $90.0bn | -10.0% | n/a |")
 
 
 def test_scoring_refuses_an_existing_output_folder(tmp_path):
@@ -693,6 +920,11 @@ def test_scores_are_stale_when_the_measured_releases_change(tmp_path):
     (
         # Another release folder's tag, with the same bytes.
         ("revision", "populace-us-2024-spm-20260909"),
+        # A path suffix of the release folder, a revision with a slash, and
+        # an empty revision: none is the folder's last part.
+        ("revision", "microcosm-us-2024-national/populace-us-2024-spm-20260915"),
+        ("revision", "other/populace-us-2024-spm-20260915"),
+        ("revision", ""),
         ("repo", "policyengine/populace-us-mirror"),
         ("file", "populace_us_2024_copy.h5"),
     ),
@@ -718,7 +950,8 @@ def test_scores_are_stale_when_the_measured_dataset_moves_with_the_same_bytes(tm
     assert found == prepare_scoring.measured_dataset_failures(
         {run: json.loads((tmp_path / "results" / run / "environment.json").read_text()) for run in ("pinned", "head")}
     )
-    assert len(found) == 2 and all(f"read the {'repository' if field == 'repo' else field} {value}" in item for item in found)
+    shown = f"revision {value!r}" if field == "revision" else f"{'repository' if field == 'repo' else field} {value}"
+    assert len(found) == 2 and all(f"read the {shown}" in item for item in found)
     with pytest.raises(ValueError):
         prepare_scoring.check_measured(tmp_path)
     # The record and code hashes of this tree, copied: only the measurement
@@ -729,6 +962,63 @@ def test_scores_are_stale_when_the_measured_dataset_moves_with_the_same_bytes(tm
         (tmp_path / path).write_bytes((ROOT / path).read_bytes())
     (tmp_path / kind["record"]).write_text(json.dumps({"code_sha256": provenance.code_hashes("score", tmp_path)}))
     assert provenance.is_stale("score", tmp_path)
+
+
+# The release folder's last path component, the one revision scoring accepts.
+LAST_PART = prepare_scoring.RELEASE_FOLDER.rsplit("/", 1)[-1]
+
+
+@pytest.fixture(scope="module")
+def measured_copy(tmp_path_factory):
+    """A copy of the committed measurement and scores, the scoring code, and
+    a record of that code's hashes: in it, only the measured dataset can
+    make the scores stale."""
+    root = tmp_path_factory.mktemp("measured")
+    for path in [f"results/{run}/environment.json" for run in ("pinned", "head")] + [
+        "results/critical-targets/critical_targets.json",
+        *provenance.KINDS["score"]["code"],
+    ]:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes((ROOT / path).read_bytes())
+    (root / provenance.KINDS["score"]["record"]).write_text(json.dumps({"code_sha256": provenance.code_hashes("score", root)}))
+    return root
+
+
+def measured_on(root: Path, revision) -> None:
+    """Both committed measurements, as if each had read the dataset at ``revision``."""
+    for run in ("pinned", "head"):
+        environment = json.loads((ROOT / "results" / run / "environment.json").read_text())
+        environment["dataset"]["revision"] = revision
+        (root / "results" / run / "environment.json").write_text(json.dumps(environment))
+
+
+def test_the_revision_must_be_the_release_folders_last_part(measured_copy):
+    """The committed measurement read the folder's last part, and with it the
+    copy's scores are fresh and the preflight passes."""
+    assert LAST_PART == prepare_scoring.RELEASE_TAG == "populace-us-2024-spm-20260915"
+    assert all(env["dataset"]["revision"] == LAST_PART for env in measured_environments().values())
+    measured_on(measured_copy, LAST_PART)
+    assert prepare_scoring.check_measured(measured_copy) == prepare_scoring.folder_url()
+    assert not provenance.is_stale("score", measured_copy)
+
+
+@settings(deadline=None, max_examples=50)
+@example(revision="microcosm-us-2024-national/populace-us-2024-spm-20260915")
+@example(revision=prepare_scoring.RELEASE_FOLDER)
+@example(revision="/populace-us-2024-spm-20260915")
+@example(revision="populace-us-2024-spm-20260915/")
+@given(revision=st.builds(lambda head, tail: f"{head}/{tail}", st.text(max_size=30), st.text(max_size=30)))
+def test_any_revision_with_a_slash_stops_scoring_and_stales_the_scores(measured_copy, revision):
+    """Round 2: a path suffix of the release folder passed the preflight and
+    left the scores fresh. No revision with a slash equals the folder's last
+    part, so each one stops the preflight and makes the scores stale, while
+    the same copy with the last part is fresh."""
+    measured_on(measured_copy, LAST_PART)
+    assert not provenance.is_stale("score", measured_copy)
+    measured_on(measured_copy, revision)
+    with pytest.raises(ValueError, match="read the revision"):
+        prepare_scoring.check_measured(measured_copy)
+    assert provenance.is_stale("score", measured_copy)
 
 
 def test_every_scoring_job_names_the_recorded_run_and_code():

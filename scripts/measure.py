@@ -19,10 +19,26 @@ folder never mixes two runs:
 Every figure comes from ``policyengine_us.Microsimulation()`` on the release's
 own default dataset. Nothing is imputed or approximated here.
 
-A part exits with an error when it cannot measure everything it should: a
-panel row that fails, a stored draw that does not line up with the
-simulation's people, or a release whose default dataset is not the measured
-file.
+A part exits with an error when it cannot measure everything it should, and
+its status tells a refusal from a failure:
+
+- Status 1, with a message this module wrote from counts, type names, column
+  names, file names and hashes, and no traceback: a refusal. A release
+  whose default dataset is not the measured file, a release that
+  neutralizes the WIC take-up input, a stored draw that does not line up
+  with the simulation's people, or a panel row with no value because the
+  release lacks its variable or the value is not finite.
+- Status 2: any other error. In a part's own work (the simulation build, the
+  HDF reads, the calculations and the writes) it prints its type name only,
+  with no traceback, since its message may quote a stored value
+  (:func:`log_safe`). A panel row whose calculation raised keeps its type
+  name only too, and the part exits 2 once it has written every row.
+  Fetching and certifying the dataset, and making the output folder, read no
+  stored value, so an error there keeps its traceback.
+
+Python's own exits stay as they are: an error while this module loads exits
+1 with a traceback, and a process killed by a signal exits with that
+signal's status.
 """
 
 from __future__ import annotations
@@ -36,8 +52,10 @@ import logging
 import math
 import os
 import platform
+import re
 import sys
 import time
+import traceback
 import warnings
 from pathlib import Path
 
@@ -194,6 +212,23 @@ def stored_columns(path: Path) -> dict[str, list[str]]:
     return out
 
 
+# policyengine-core 3.34.10 and 3.37.2 warn when an input reaches a
+# neutralized variable, and the warning quotes the input array itself
+# (``Holder.set_input`` in ``policyengine_core/holders/holder.py``, lines
+# 638-642 in both). The array's printed form shows stored values.
+NEUTRALIZED_INPUT = re.compile(r"(The value you provided \().*(\) will be ignored\.)", re.DOTALL)
+
+
+def loader_message(text: str) -> str:
+    """A loader message with any input array it quotes withheld.
+
+    Of what the two cores and the two releases log or warn while they build a
+    simulation, only core's warning about an input to a neutralized variable
+    quotes data; the rest name columns, parameters, files and counts.
+    """
+    return NEUTRALIZED_INPUT.sub(r"\1withheld\2", text)
+
+
 class Captured(logging.Handler):
     """Collect what the loader says while it builds the simulation."""
 
@@ -203,7 +238,7 @@ class Captured(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            self.messages.append(f"{record.name}: {record.getMessage()}")
+            self.messages.append(loader_message(f"{record.name}: {record.getMessage()}"))
         except Exception:  # pragma: no cover - never fail a run on a log line
             pass
 
@@ -219,7 +254,7 @@ def build_simulation(captured: Captured | None = None):
             warnings.simplefilter("always")
             sim = Microsimulation()
         if handler is not None:
-            handler.messages.extend(f"warning: {w.category.__name__}: {w.message}" for w in caught)
+            handler.messages.extend(loader_message(f"warning: {w.category.__name__}: {w.message}") for w in caught)
     finally:
         if handler is not None:
             logging.getLogger().removeHandler(handler)
@@ -321,7 +356,9 @@ def measure_panel(sim, period: int) -> dict:
                 else:
                     row.update(value=None, error=f"not a finite number: {value}")
             except Exception as exc:  # record every row, then fail the part
-                row.update(value=None, error=f"{type(exc).__name__}: {str(exc)[:400]}")
+                # The row reaches the result file and the workflow log, and
+                # the error's message may quote a stored value.
+                row.update(value=None, error=withheld(exc))
         row["seconds"] = round(time.time() - started, 1)
         print(json.dumps(row), flush=True)
         rows.append(row)
@@ -331,6 +368,19 @@ def measure_panel(sim, period: int) -> dict:
 def panel_errors(payload: dict) -> list[str]:
     """The rows of one measured panel year that hold no value."""
     return [f"{row['id']}: {row['error']}" for row in payload["rows"] if row["error"] is not None]
+
+
+def panel_rows_that_raised(payload: dict) -> list[str]:
+    """The ids of the rows whose calculation raised an error.
+
+    These are failures, not refusals: the part exits 2 for them, as
+    :func:`log_safe` does for any other error. A row this module refused,
+    for a variable the release lacks or a value that is not finite, holds a
+    message this module wrote; only :func:`withheld` writes ``WITHHELD``.
+    """
+    return [
+        row["id"] for row in payload["rows"] if row["error"] is not None and row["error"].endswith(WITHHELD)
+    ]
 
 
 def measure_wic_as_loaded(sim, dataset: Path) -> dict:
@@ -365,55 +415,119 @@ class Refusal(ValueError):
     column names, never from a stored value."""
 
 
+WITHHELD = "with its message withheld because it may quote a stored value"
+
+
+def withheld(exc: BaseException) -> str:
+    """An error by its type name alone, for a message that may quote a
+    stored value."""
+    return f"{type(exc).__name__}, {WITHHELD}"
+
+
 @contextlib.contextmanager
 def log_safe(context: str):
     """Stop the part with a message that quotes no stored value.
 
-    A :class:`Refusal` keeps its message. Any other error, such as one from
-    numpy or pandas, may quote the value it failed on, so only its type name
-    is kept. ``from None`` drops the original error from the exit.
+    A :class:`Refusal` keeps its message and exits with status 1, as this
+    module's own ``SystemExit("...")`` messages do: those are not an
+    ``Exception``, so they pass through unchanged. Any other error, such as
+    one from numpy, pandas or policyengine-core, may quote the value it failed
+    on (cores 3.34.10 and 3.37.2 print the input array in their length and
+    dtype errors), so only its type name reaches stderr, with no traceback,
+    and the part exits with status 2. ``from None`` drops the original error from the exit.
+
+    The two statuses keep a refusal apart from a failure for a caller that
+    runs a part as a subprocess: ``exit_outcome`` in ``scripts/replay.py``
+    (branch ``replay-register``) reads exit 1 with a message and no traceback
+    as a refusal, and any other exit as a crash.
     """
     try:
         yield
     except Refusal as exc:
         raise SystemExit(f"{context}: {exc}") from None
     except Exception as exc:
-        raise SystemExit(
-            f"{context}: {type(exc).__name__}, with its message withheld because it may quote a stored value"
-        ) from None
+        print(f"{context}: {withheld(exc)}", file=sys.stderr, flush=True)
+        raise SystemExit(2) from None
+
+
+# The range an int64 holds, and the largest magnitude below which a float
+# holds every integer. A cast with ``astype("int64")`` wraps a uint64 above the
+# int64 maximum onto a negative id (the uint64 maximum becomes -1) and turns a
+# float beyond the int64 range into an arbitrary id, so two different ids
+# could compare equal after it.
+INT64_MIN, INT64_MAX = -(2**63), 2**63 - 1
+# A float64 holds every integer below 2**53, a float32 every one below 2**24;
+# from there on a whole float may stand for a neighbouring integer.
+FLOAT_EXACT_LIMIT = 2**53
+
+
+def float_exact_limit(dtype) -> int:
+    """The magnitude below which a float of ``dtype`` holds every integer."""
+    import numpy as np
+
+    return 2 ** (np.finfo(dtype).nmant + 1)
 
 
 def integer_ids(ids, side: str):
-    """``ids`` as int64, refusing any id that is not a whole number.
+    """``ids`` as int64, refusing any id the cast cannot hold exactly.
 
-    A cast with ``astype("int64")`` would turn 2.5 into 2, and numpy's error
-    for a malformed string quotes the string, so each id is checked first. An
-    array of an integer type passes. Otherwise each value must be a Python or
-    numpy integer, or a finite float with no fractional part (an HDF table
-    can store integer ids as floats); a fractional or non-finite float, a
-    string, bytes, a boolean or a missing value is refused. The message
-    counts the refused ids and names their types.
+    A cast with ``astype("int64")`` would turn 2.5 into 2, wrap the uint64
+    maximum onto -1, and numpy's error for a malformed string quotes the
+    string, so each id is checked first. An array of a signed integer type
+    passes; one of an unsigned type passes when no id exceeds the int64
+    maximum. Otherwise each value must be a Python or numpy integer in the
+    int64 range, or a finite float with no fractional part (an HDF table can
+    store integer ids as floats) whose magnitude is below the point where its
+    float type stops holding every integer: 2**53 for a float64, 2**24 for a
+    float32 (:func:`float_exact_limit`). A fractional or non-finite
+    float, a string, bytes, a boolean or a missing value is refused. A list
+    is read as Python objects, since numpy would turn a list holding 2**63
+    and -1 into floats. Each message counts the refused ids and names their
+    types.
     """
     import math
 
     import numpy as np
 
-    array = np.asarray(ids)
+    array = ids if isinstance(ids, np.ndarray) else np.asarray(ids, dtype=object)
     if np.issubdtype(array.dtype, np.integer):
+        if array.dtype.kind == "u" and array.size:
+            beyond = int((array > INT64_MAX).sum())
+            if beyond:
+                raise Refusal(f"{side} ids outside the int64 range: {beyond}, of type {array.dtype.name}")
         return array.astype("int64")
     values = array.tolist()
 
-    def whole(value) -> bool:
-        if isinstance(value, (bool, np.bool_)):
-            return False
-        if isinstance(value, (int, np.integer)):
-            return True
-        return isinstance(value, (float, np.floating)) and math.isfinite(value) and float(value).is_integer()
+    not_integer, outside, inexact = (
+        "that are not integers",
+        "outside the int64 range",
+        "at or beyond the point where their float type stops holding every integer",
+    )
+    array_limit = float_exact_limit(array.dtype) if array.dtype.kind == "f" else FLOAT_EXACT_LIMIT
 
-    refused = [value for value in values if not whole(value)]
-    if refused:
-        types = sorted({type(value).__name__ for value in refused})
-        raise Refusal(f"{side} ids that are not integers: {len(refused)}, of type {', '.join(types)}")
+    def refusal(value) -> str | None:
+        if isinstance(value, (bool, np.bool_)):
+            return not_integer
+        if isinstance(value, (int, np.integer)):
+            return None if INT64_MIN <= int(value) <= INT64_MAX else outside
+        if not (isinstance(value, (float, np.floating)) and math.isfinite(value) and float(value).is_integer()):
+            return not_integer
+        limit = float_exact_limit(value.dtype) if isinstance(value, np.floating) else array_limit
+        return None if abs(float(value)) < limit else inexact
+
+    refused: dict[str, list] = {reason: [] for reason in (not_integer, outside, inexact)}
+    for value in values:
+        reason = refusal(value)
+        if reason is not None:
+            refused[reason].append(value)
+    if any(refused.values()):
+        raise Refusal(
+            "; ".join(
+                f"{side} ids {reason}: {len(found)}, of type {', '.join(sorted({type(v).__name__ for v in found}))}"
+                for reason, found in refused.items()
+                if found
+            )
+        )
     return np.array(values, dtype="int64")
 
 
@@ -429,8 +543,8 @@ def join_checks(simulation_ids, stored_ids) -> dict:
       are 0 to N-1 on both sides, a match on id is only right if this holds or
       the simulation read the stored ids, so :func:`checked_join` requires it.
 
-    Raises :class:`Refusal` if an id on either side is not an integer
-    (:func:`integer_ids`).
+    Raises :class:`Refusal` if an id on either side is not an integer or
+    falls outside what int64 holds exactly (:func:`integer_ids`).
     """
     import numpy as np
 
@@ -455,10 +569,11 @@ def join_checks(simulation_ids, stored_ids) -> dict:
 def align_by_id(simulation_ids, stored_ids, stored_values):
     """Stored values in the simulation's row order, matched on a unique id.
 
-    Raises :class:`Refusal`, a ``ValueError``, unless every id is an integer,
-    each side's ids are unique and the two sides hold the same ids: a repeated
-    or missing id would make the match ambiguous. :func:`join_checks` reports
-    the same conditions as values.
+    Raises :class:`Refusal`, a ``ValueError``, unless every id is an integer
+    that int64 holds exactly (:func:`integer_ids`), each side's ids are
+    unique and the two sides hold the same ids: a repeated or missing id
+    would make the match ambiguous. :func:`join_checks` reports the same
+    conditions as values.
     """
     import numpy as np
 
@@ -484,14 +599,23 @@ def checked_join(simulation_ids, stored_ids, stored_checks: dict, simulated_chec
     simulation's people, with the number of people whose stored value of each
     check column differs from the simulation's.
 
-    Raises :class:`Refusal`, a ``ValueError``, unless every id is an integer,
-    no id repeats on either side, both sides hold the same ids, the stored
-    table lists them in the simulation's order, and every check column's
-    stored value, matched on id, equals the simulation's for every person.
-    Any reordering of people who share every checked value still passes: the
-    order check compares ids, and the check columns cannot tell such people
-    apart. The messages give counts, type names and column names, never a
-    stored value.
+    Raises :class:`Refusal`, a ``ValueError``, unless every id is an integer
+    that int64 holds exactly, no id repeats on either side, both sides hold
+    the same ids, the stored table lists them in the simulation's order, and
+    every check column's stored value, matched on id, equals the simulation's
+    for every person. The messages give counts, type names and column names,
+    never a stored value.
+
+    :func:`measure_wic_with_stored_draw` passes as ``simulation_ids`` the ids
+    policyengine-core carries with each loaded row
+    (``populations["person"].ids``), so a loader that moves a row moves its id
+    with it, and the order check sees the move. What the checks still cannot
+    see: a loader that reorders people who share every checked value, and
+    assigns both the population's ids and the modeled ``person_id`` by row
+    position, still passes. Both then keep the stored order, and the check
+    columns cannot tell those people apart. A loader that regenerated only
+    the population's ids, and still passed the moved stored ``person_id`` to
+    ``set_input``, stops at :func:`modeled_ids_rows_that_differ`.
     """
     import numpy as np
 
@@ -518,6 +642,30 @@ def checked_join(simulation_ids, stored_ids, stored_checks: dict, simulated_chec
     if failing:
         raise Refusal("; ".join(failing) + " after the join")
     return checks
+
+
+def modeled_ids_rows_that_differ(population_ids, modeled_ids) -> int:
+    """The number of people whose modeled ``person_id`` differs from the id
+    policyengine-core carries with their row, which must be 0.
+
+    Both releases compute ``person_id`` from row position
+    (``np.arange``), and the simulation holds the stored column only because
+    core passes it to ``set_input``, which casts it to the variable's int32.
+    The modeled ids must equal the carried ids row for row, so the two cannot
+    disagree about who sits on a row.
+
+    Raises :class:`Refusal` unless both are integers that int64 holds exactly
+    (:func:`integer_ids`), of one length, equal on every row; the message
+    gives a count.
+    """
+    population = integer_ids(population_ids, "the simulation's")
+    modeled = integer_ids(modeled_ids, "the simulation's modeled")
+    if len(modeled) != len(population):
+        raise Refusal("the modeled person_id has another length than the simulation's ids")
+    differ = int((modeled != population).sum())
+    if differ:
+        raise Refusal(f"the modeled person_id differs from the simulation's ids for {differ} people")
+    return differ
 
 
 def boolean_draw(values) -> "np.ndarray":
@@ -552,25 +700,51 @@ def measure_wic_with_stored_draw(dataset: Path) -> dict:
     The dataset stores each person's WIC take-up draw as ``would_claim_wic``.
     A release that does not define that variable cannot read it. This applies
     the stored draw to ``takes_up_wic_if_eligible`` for each month of 2024 on
-    a fresh simulation, before any benefit is calculated. It matches people on
-    ``person_id``, which must be integers, unique on both sides, cover the
-    same people and come in the same order, and refuses a missing draw. Each
+    a fresh simulation, before any benefit is calculated.
+
+    It matches people on the ids policyengine-core carries with each loaded
+    row, ``populations["person"].ids``, as policyengine's ``_check_order``
+    does. Core 3.34.10 and 3.37.2 set them in ``build_from_dataset`` from the
+    stored ``person_id``, in stored row order, so a loader that moves a row
+    moves its id with it. The ids must be integers that int64 holds exactly,
+    unique on both sides, cover the same people and come in the same order.
+    The modeled ``person_id``, which both releases compute from row position,
+    must equal them row for row (:func:`modeled_ids_rows_that_differ`). Each
     matched person's stored ``age`` and ``person_household_id`` must equal the
-    simulation's (:func:`checked_join`), so a join on the wrong rows fails
-    unless every person it moves shares both values with the person whose row
-    it takes. A refusal stops the part through :func:`log_safe`, so its
-    message quotes no stored value.
+    simulation's (:func:`checked_join`), and a missing draw is refused. The
+    join payload records which ids it used (``simulation_ids``), the dtype
+    names of the stored ``person_id`` and of the population's ids, and the
+    count of rows whose modeled ``person_id`` differs. A release that
+    neutralizes ``takes_up_wic_if_eligible`` is refused before the draw is
+    applied.
+
+    What the checks still cannot see: a loader that reorders people who share
+    every checked value, and assigns both the population's ids and the
+    modeled ``person_id`` by row position, still passes. A refusal stops the
+    part through
+    :func:`log_safe`, so its message quotes no stored value.
     """
+    import numpy as np
     import pandas as pd
 
     period = 2024
     months = [f"{period}-{m:02d}" for m in range(1, 13)]
     fresh = build_simulation()
-    if "takes_up_wic_if_eligible" not in fresh.tax_benefit_system.variables:
+    take_up = fresh.tax_benefit_system.variables.get("takes_up_wic_if_eligible")
+    if take_up is None:
         raise SystemExit("this release has no takes_up_wic_if_eligible input")
+    # Core ignores an input to a neutralized variable, and its warning quotes
+    # the input array (``Holder.set_input``: lines 250-254 in core 3.32.10,
+    # 638-642 in 3.34.10 and 3.37.2, the only warning there). The draw's
+    # set_input runs after the build, outside the capture that withholds such
+    # arrays, so the warning would print the stored draw, and the measurement
+    # would not hold it.
+    if take_up.is_neutralized:
+        raise SystemExit("this release neutralizes takes_up_wic_if_eligible, so the stored draw cannot be applied")
     with pd.HDFStore(str(dataset), "r") as store:
         person = store.select("person", columns=["person_id", "would_claim_wic", *CHECK_COLUMNS])
-    ids = fresh.calculate("person_id", period).values
+    ids = fresh.populations["person"].ids
+    modeled_ids = fresh.calculate("person_id", period).values
     simulated = {column: fresh.calculate(column, period).values for column in CHECK_COLUMNS}
     stored_ids = person["person_id"].to_numpy()
     with log_safe("cannot apply the stored draw"):
@@ -580,6 +754,13 @@ def measure_wic_with_stored_draw(dataset: Path) -> dict:
             {column: person[column].to_numpy() for column in CHECK_COLUMNS},
             simulated,
         )
+        checks["simulation_ids"] = "population"
+        # Type names only. Core copies the stored column into the
+        # population's ids with np.array, which keeps its dtype, so the two
+        # should match; the repository records neither otherwise.
+        checks["stored_person_id_dtype"] = np.asarray(stored_ids).dtype.name
+        checks["simulation_ids_dtype"] = np.asarray(ids).dtype.name
+        checks["modeled_person_id_rows_that_differ"] = modeled_ids_rows_that_differ(ids, modeled_ids)
         values = boolean_draw(align_by_id(ids, stored_ids, person["would_claim_wic"].to_numpy()))
     out: dict = {
         "person_ids_in_simulation": int(len(ids)),
@@ -620,55 +801,77 @@ def main() -> int:
     args = parser.parse_args()
     if args.part == "panel" and args.period is None:
         parser.error("--part panel needs --period")
-    args.out.mkdir(parents=True, exist_ok=True)
 
     started = time.time()
-    dataset = fetch_dataset()
-    default = require_measured_default()
+    # These stay outside log_safe: their messages quote the output folder,
+    # the dataset's file name, revision and hashes, and the release's dataset
+    # name, never a stored value, since nothing here reads the file beyond
+    # hashing its bytes. An error keeps its traceback and exits 2, as every
+    # error that is not a refusal does. The refusals of fetch_dataset and
+    # require_measured_default, SystemExit("..."), are not an Exception: they
+    # exit 1 with their message.
+    try:
+        args.out.mkdir(parents=True, exist_ok=True)
+        dataset = fetch_dataset()
+        default = require_measured_default()
+    except Exception:
+        traceback.print_exc()
+        return 2
     failures: list[str] = []
+    raised: list[str] = []
 
-    if args.part == "contract":
-        environment = {
-            "label": args.label,
-            "packages": package_versions(),
-            "python": sys.version.split()[0],
-            "platform": platform.platform(),
-            "dataset": {
-                "repo": DATASET_REPO,
-                "file": DATASET_FILE,
-                "revision": DATASET_REVISION,
-                "sha256": DATASET_SHA256,
-                "bytes": dataset.stat().st_size,
-            },
-            "release_default_dataset": default["name"],
-            "release_default_dataset_sha256": default["sha256"],
-            # Which run made these files, and with what code: the files
-            # themselves say so, so nobody has to remember where they came from.
-            "run": run_identity(os.environ),
-            "code_sha256": file_hashes(ROOT, MEASUREMENT_CODE),
-        }
-        write(args.out / "environment.json", environment)
-        print(json.dumps(environment, indent=2), flush=True)
-        captured = Captured()
-        sim = build_simulation(captured)
-        write(args.out / "contract.json", measure_contract(sim, stored_columns(dataset), captured.messages))
-    elif args.part == "panel":
-        payload = measure_panel(build_simulation(), args.period)
-        payload["seconds"] = round(time.time() - started, 1)
-        write(args.out / f"panel-{args.period}.json", payload)
-        failures = panel_errors(payload)
-    elif args.part == "wic_loaded":
-        payload = measure_wic_as_loaded(build_simulation(), dataset)
-        write(args.out / "wic-loaded.json", payload)
-        print(json.dumps(payload, indent=2), flush=True)
-    else:
-        payload = measure_wic_with_stored_draw(dataset)
-        write(args.out / "wic-stored.json", payload)
-        print(json.dumps(payload, indent=2), flush=True)
+    # Everything that builds a simulation, reads the file, calculates or
+    # writes runs inside log_safe: an error from the loader or the model may
+    # quote a stored value, and this process's stderr reaches the workflow
+    # log, and a caller that runs a part as a subprocess may keep it in a
+    # result file.
+    with log_safe(f"cannot measure the {args.part} part"):
+        if args.part == "contract":
+            environment = {
+                "label": args.label,
+                "packages": package_versions(),
+                "python": sys.version.split()[0],
+                "platform": platform.platform(),
+                "dataset": {
+                    "repo": DATASET_REPO,
+                    "file": DATASET_FILE,
+                    "revision": DATASET_REVISION,
+                    "sha256": DATASET_SHA256,
+                    "bytes": dataset.stat().st_size,
+                },
+                "release_default_dataset": default["name"],
+                "release_default_dataset_sha256": default["sha256"],
+                # Which run made these files, and with what code: the files
+                # themselves say so, so nobody has to remember where they came from.
+                "run": run_identity(os.environ),
+                "code_sha256": file_hashes(ROOT, MEASUREMENT_CODE),
+            }
+            write(args.out / "environment.json", environment)
+            print(json.dumps(environment, indent=2), flush=True)
+            captured = Captured()
+            sim = build_simulation(captured)
+            write(args.out / "contract.json", measure_contract(sim, stored_columns(dataset), captured.messages))
+        elif args.part == "panel":
+            payload = measure_panel(build_simulation(), args.period)
+            payload["seconds"] = round(time.time() - started, 1)
+            write(args.out / f"panel-{args.period}.json", payload)
+            failures = panel_errors(payload)
+            raised = panel_rows_that_raised(payload)
+        elif args.part == "wic_loaded":
+            payload = measure_wic_as_loaded(build_simulation(), dataset)
+            write(args.out / "wic-loaded.json", payload)
+            print(json.dumps(payload, indent=2), flush=True)
+        else:
+            payload = measure_wic_with_stored_draw(dataset)
+            write(args.out / "wic-stored.json", payload)
+            print(json.dumps(payload, indent=2), flush=True)
     print(f"{args.part} done in {round(time.time() - started, 1)} s", flush=True)
     if failures:
         print("rows without a value:\n  " + "\n  ".join(failures), file=sys.stderr, flush=True)
-        return 1
+        # A row whose calculation raised is a failure, so the part exits 2,
+        # as log_safe does: a caller that reads exit 1 with a message and no
+        # traceback as a refusal must not read a crash as one.
+        return 2 if raised else 1
     return 0
 
 

@@ -10,12 +10,28 @@
 - A comparison's difference and ratio follow from its two values, and
   swapping the sides flips the sign of the difference.
 - Aligning stored values by id puts each value on the row with its id, and
-  refuses ids that are not integers and repeated or unmatched ids. The join
-  of the WIC draw also refuses a stored table in another order than the
-  simulation's, or a check column whose stored value differs from the
-  simulation's, and counts the people for each column. Its refusals, those
-  of an invalid draw in either WIC part, and any other error in the join
-  quote no stored value.
+  refuses ids that are not integers, ids the int64 cast cannot hold exactly
+  (a uint64 above the int64 maximum, an integer outside the int64 range, a
+  float its type cannot hold exactly), and repeated or unmatched ids. The
+  join of the WIC draw also refuses a stored table in another order than the simulation's,
+  or a check column whose stored value differs from the simulation's, and
+  counts the people for each column. It keys on the ids core carries with
+  each loaded row, so a swap whose modeled ids were regenerated from row
+  position stops it, and it refuses modeled ids that differ from the
+  carried ones. It records the dtype names of the stored and carried ids.
+  Its refusals, those of an invalid draw in either WIC part, and any other
+  error in the join quote no stored value.
+- A part's status tells a refusal from a failure, and no stored value
+  reaches stderr from a part's work. A refusal exits 1 with its message, as
+  the module's own exits do, and so does a panel row that the module refused
+  (a variable the release lacks, a value that is not finite). Any other
+  error exits 2: in the simulation build, an HDF read, a calculation or a
+  write with its type name only and no traceback; a panel row whose
+  calculation raised with its type name only, once every row is written;
+  and an error fetching or certifying the dataset, which reads no stored
+  value, with its traceback. A loader warning that quotes an input array
+  has it withheld, and a release that neutralizes the WIC take-up input,
+  whose warning would quote the draw, is refused before the draw is applied.
 - The comparison refuses runs that are incomplete or not alike.
 - Measured results are stale exactly when there is no record or a
   measurement code file's hash differs from the one in the record.
@@ -438,6 +454,81 @@ def test_ids_that_are_not_integers_are_refused_by_count_and_type():
     assert measure.join_checks([0, 1, 2], np.array([0.0, 1.0, 2.0]))["same_row_order"] is True
 
 
+def test_the_uint64_maximum_never_matches_minus_one():
+    """``astype("int64")`` wraps the uint64 maximum onto -1, so a stored
+    uint64 maximum and a simulated -1 would pass every identity check. The
+    join refuses the stored id instead, by count and type."""
+    import numpy as np
+
+    stored = np.array([np.iinfo(np.uint64).max, 1], dtype=np.uint64)
+    refusal = "^stored ids outside the int64 range: 1, of type uint64$"
+    for refuse in (
+        lambda: measure.integer_ids(stored, "stored"),
+        lambda: measure.join_checks([-1, 1], stored),
+        lambda: measure.align_by_id([-1, 1], stored, [True, False]),
+        lambda: measure.checked_join([-1, 1], stored, people([3, 4], [0, 0]), people([3, 4], [0, 0])),
+    ):
+        with pytest.raises(measure.Refusal, match=refusal):
+            refuse()
+    with pytest.raises(measure.Refusal, match="^the simulation's ids outside the int64 range: 1, of type uint64$"):
+        measure.join_checks(stored, [-1, 1])
+    # A uint64 array within the int64 range passes, up to the int64 maximum.
+    within = np.array([2**63 - 1, 0], dtype=np.uint64)
+    assert measure.integer_ids(within, "stored").tolist() == [2**63 - 1, 0]
+
+
+def test_integers_outside_the_int64_range_are_refused():
+    """A Python or numpy integer outside [-2**63, 2**63 - 1] has no exact
+    int64. A list is read as Python objects, so numpy cannot first turn
+    2**63 and -1 into floats; the message counts the ids and names their
+    types."""
+    import numpy as np
+
+    for ids, refusal in (
+        ([2**63, 1], "stored ids outside the int64 range: 1, of type int"),
+        ([-(2**63) - 1, 0], "stored ids outside the int64 range: 1, of type int"),
+        ([2**64, -1], "stored ids outside the int64 range: 1, of type int"),
+        ([2**63, -1, 2**70], "stored ids outside the int64 range: 2, of type int"),
+        (np.array([np.uint64(2**64 - 1), 0], dtype=object), "stored ids outside the int64 range: 1, of type uint64"),
+    ):
+        with pytest.raises(measure.Refusal) as refused:
+            measure.integer_ids(ids, "stored")
+        assert str(refused.value) == refusal
+    assert measure.integer_ids([2**63 - 1, -(2**63)], "stored").tolist() == [2**63 - 1, -(2**63)]
+
+
+def test_floats_a_float_type_cannot_hold_exactly_are_refused():
+    """A float64 holds every integer below 2**53 and a float32 every one below
+    2**24. From there on a whole float may stand for another id than it shows
+    (2**53 + 1 rounds to 2**53, and float32 16777217 to 16777216), and beyond
+    2**63 the cast gives an arbitrary id."""
+    import numpy as np
+
+    beyond = "at or beyond the point where their float type stops holding every integer"
+    for ids, refusal in (
+        ([2.0**53, 0.0], f"stored ids {beyond}: 1, of type float"),
+        ([2.0**53 + 2, 0.0], f"stored ids {beyond}: 1, of type float"),
+        (np.array([2.0**63, 1.0]), f"stored ids {beyond}: 1, of type float"),
+        (np.array([-(2.0**60), 1.0], dtype=object), f"stored ids {beyond}: 1, of type float"),
+        ([np.float64(2.0**64), 3.0], f"stored ids {beyond}: 1, of type float64"),
+        (np.array([16777217, 1], dtype="float32"), f"stored ids {beyond}: 1, of type float"),
+        (np.array([2049, 1], dtype="float16"), f"stored ids {beyond}: 1, of type float"),
+        ([np.float32(2.0**24), np.float32(1.0)], f"stored ids {beyond}: 1, of type float32"),
+        (
+            [0.5, 2**63, 2.0**60],
+            "stored ids that are not integers: 1, of type float; "
+            "stored ids outside the int64 range: 1, of type int; "
+            f"stored ids {beyond}: 1, of type float",
+        ),
+    ):
+        with pytest.raises(measure.Refusal) as refused:
+            measure.integer_ids(ids, "stored")
+        assert str(refused.value) == refusal
+    assert measure.integer_ids([2.0**53 - 1, -(2.0**53 - 1)], "stored").tolist() == [2**53 - 1, -(2**53 - 1)]
+    assert measure.integer_ids(np.array([2.0**24 - 1, 0], dtype="float32"), "stored").tolist() == [2**24 - 1, 0]
+    assert measure.integer_ids(np.array([2047, 0], dtype="float16"), "stored").tolist() == [2047, 0]
+
+
 def test_the_join_refuses_repeated_or_unmatched_ids_before_the_checks():
     same = people([1, 2, 3], [0, 0, 1])
     for simulation_ids, stored_ids, refusal in (
@@ -452,17 +543,38 @@ def test_the_join_refuses_repeated_or_unmatched_ids_before_the_checks():
 class FakeSimulation:
     """Stands in for ``Microsimulation()``: it holds the given person columns,
     whatever the period, and returns each as a series with ``values``,
-    ``sum`` and ``mean``."""
+    ``sum`` and ``mean``. ``populations["person"].ids`` holds the ids core
+    would carry with each loaded row: ``population_ids`` if given, else the
+    ``person_id`` column. ``set_input`` ignores an input to a neutralized
+    variable and warns with the input array, as core's
+    ``Holder.set_input`` does."""
 
-    def __init__(self, columns):
-        self.columns = columns
-        self.tax_benefit_system = types.SimpleNamespace(variables={"takes_up_wic_if_eligible": None})
+    def __init__(self, columns, population_ids=None):
+        import numpy as np
+
+        self.columns = dict(columns)
+        take_up = types.SimpleNamespace(is_neutralized=False)
+        self.tax_benefit_system = types.SimpleNamespace(variables={"takes_up_wic_if_eligible": take_up})
+        carried = population_ids if population_ids is not None else self.columns.get("person_id", [])
+        self.populations = {"person": types.SimpleNamespace(ids=np.asarray(carried))}
 
     def calculate(self, variable, period):
         import numpy as np
         import pandas as pd
 
         return pd.Series(np.asarray(self.columns[variable]))
+
+    def set_input(self, variable, period, values):
+        import warnings
+
+        if self.tax_benefit_system.variables[variable].is_neutralized:
+            warnings.warn(
+                f"You cannot set a value for the variable {variable}, as it has been neutralized. "
+                f"The value you provided ({values}) will be ignored.",
+                Warning,
+            )
+            return
+        self.columns[variable] = values
 
 
 def fake_store(table):
@@ -515,11 +627,11 @@ def test_a_measurement_with_reversed_ids_and_equal_ages_stops(monkeypatch):
     assert "secret-cell" not in str(stopped.value.code)
 
 
-def stand_ins(monkeypatch, stored, simulation_columns):
+def stand_ins(monkeypatch, stored, simulation_columns, population_ids=None):
     """Point the WIC parts at a synthetic stored person table and simulation."""
     import pandas as pd
 
-    simulation = FakeSimulation(simulation_columns)
+    simulation = FakeSimulation(simulation_columns, population_ids)
     monkeypatch.setattr(measure, "build_simulation", lambda: simulation)
     monkeypatch.setattr(pd, "HDFStore", fake_store(pd.DataFrame(stored)))
     return simulation
@@ -567,9 +679,135 @@ def test_a_measurement_with_malformed_stored_ids_stops_without_quoting_them(monk
         assert "SECRETCELL" not in stopped.value.code
 
 
-def test_an_unexpected_error_in_the_join_is_reported_by_type_only(monkeypatch):
-    """An error the join did not write itself may quote a stored value, so the
-    exit names only its type, and carries no chained error."""
+# The reviewer's case: two members of one household, of the same age, whose
+# rows a loader swapped. Core carries each row's stored id with it, so the
+# population's ids read 1, 0, 2, 3; the modeled person_id, computed from row
+# position, reads 0, 1, 2, 3 and so hides the swap. Person 0 draws true and
+# person 1 false, so a join on the wrong rows moves the draw.
+SWAPPED_STORED = {
+    "person_id": [0, 1, 2, 3],
+    "would_claim_wic": [True, False, True, False],
+    "age": [40.0, 40.0, 9.0, 9.0],
+    "person_household_id": [5, 5, 5, 5],
+}
+SWAPPED_SIMULATION = {
+    "person_id": [0, 1, 2, 3],
+    "age": [40.0, 40.0, 9.0, 9.0],
+    "person_household_id": [5, 5, 5, 5],
+}
+SWAPPED_POPULATION_IDS = [1, 0, 2, 3]
+
+
+def test_the_carried_ids_catch_a_swap_whose_modeled_ids_were_regenerated(monkeypatch):
+    """Keyed on the regenerated modeled ids, the swap passes every check;
+    keyed on the ids core carried with the rows, the order check sees it, and
+    the measurement stops before applying any draw."""
+    stored = {column: SWAPPED_STORED[column] for column in measure.CHECK_COLUMNS}
+    simulated = {column: SWAPPED_SIMULATION[column] for column in measure.CHECK_COLUMNS}
+    modeled = SWAPPED_SIMULATION["person_id"]
+    assert measure.checked_join(modeled, SWAPPED_STORED["person_id"], stored, simulated)["same_row_order"]
+    with pytest.raises(measure.Refusal, match="another order"):
+        measure.checked_join(SWAPPED_POPULATION_IDS, SWAPPED_STORED["person_id"], stored, simulated)
+    stand_ins(monkeypatch, SWAPPED_STORED, SWAPPED_SIMULATION, SWAPPED_POPULATION_IDS)
+    with pytest.raises(SystemExit) as stopped:
+        measure.measure_wic_with_stored_draw(Path("data.h5"))
+    assert stopped.value.code == (
+        "cannot apply the stored draw: the stored table lists the ids in another order than the simulation"
+    )
+
+
+def test_modeled_ids_that_differ_from_the_carried_ids_are_refused():
+    """The modeled person_id must equal the carried ids row for row, through
+    the same integer checks; a refusal counts the rows."""
+    import numpy as np
+
+    assert measure.modeled_ids_rows_that_differ([4, 7, 9], np.array([4.0, 7.0, 9.0])) == 0
+    for population, modeled, refusal in (
+        ([0, 1, 2, 3], [0, 1, 3, 2], "the modeled person_id differs from the simulation's ids for 2 people"),
+        ([0, 1, 2], [0, 1], "the modeled person_id has another length than the simulation's ids"),
+        ([0, 1], [0.5, 1], "the simulation's modeled ids that are not integers: 1, of type float"),
+        (
+            [-1, 1],
+            np.array([np.iinfo(np.uint64).max, 1], dtype=np.uint64),
+            "the simulation's modeled ids outside the int64 range: 1, of type uint64",
+        ),
+    ):
+        with pytest.raises(measure.Refusal) as refused:
+            measure.modeled_ids_rows_that_differ(population, modeled)
+        assert str(refused.value) == refusal
+
+
+def test_a_measurement_whose_modeled_ids_differ_from_the_carried_ids_stops(monkeypatch):
+    """The stored table matches the carried ids, row for row and value for
+    value, but the modeled person_id puts two people the other way round."""
+    stand_ins(
+        monkeypatch,
+        SWAPPED_STORED,
+        {**SWAPPED_SIMULATION, "person_id": [0, 1, 3, 2]},
+        population_ids=[0, 1, 2, 3],
+    )
+    with pytest.raises(SystemExit) as stopped:
+        measure.measure_wic_with_stored_draw(Path("data.h5"))
+    assert stopped.value.code == (
+        "cannot apply the stored draw: the modeled person_id differs from the simulation's ids for 2 people"
+    )
+
+
+def test_a_passing_measurement_records_which_ids_the_join_used(monkeypatch):
+    """On a table in the simulation's order whose modeled ids equal the
+    carried ones, the draw reaches each person's own row, and the join
+    payload names the carried ids, records the dtype names of the stored and
+    carried ids, and counts no differing modeled id."""
+    import numpy as np
+
+    simulation_columns = {**SWAPPED_SIMULATION, "wic": [10.0, 0.0, 6.0, 0.0], "takes_up_wic_if_eligible": [True] * 4}
+    simulation = stand_ins(monkeypatch, SWAPPED_STORED, simulation_columns)
+    out = measure.measure_wic_with_stored_draw(Path("data.h5"))
+    assert out["join"]["simulation_ids"] == "population"
+    assert out["join"]["modeled_person_id_rows_that_differ"] == 0
+    assert out["join"]["stored_person_id_dtype"] == out["join"]["simulation_ids_dtype"] == "int64"
+    assert out["join"]["same_row_order"] is True
+    assert simulation.columns["takes_up_wic_if_eligible"].tolist() == SWAPPED_STORED["would_claim_wic"]
+    assert out["stored_draw_true_rows_applied"] == 2 and out["take_up_share_with_stored_draw"] == 0.5
+    # Carried ids of another integer dtype pass the same checks, and the
+    # payload names each side's dtype as it was.
+    stand_ins(monkeypatch, SWAPPED_STORED, simulation_columns, np.array([0, 1, 2, 3], dtype=np.int32))
+    join = measure.measure_wic_with_stored_draw(Path("data.h5"))["join"]
+    assert (join["stored_person_id_dtype"], join["simulation_ids_dtype"]) == ("int64", "int32")
+
+
+def test_a_release_that_neutralizes_the_take_up_input_is_refused_before_the_draw(monkeypatch):
+    """Core ignores an input to a neutralized variable and warns with the
+    input array in the message. The draw's set_input runs after the build,
+    outside the capture that withholds such arrays, so the warning would
+    print the stored draw. The measurement refuses such a release before it
+    applies the draw: nothing is warned and the input keeps its value."""
+    import warnings
+
+    simulation = stand_ins(
+        monkeypatch,
+        SWAPPED_STORED,
+        {**SWAPPED_SIMULATION, "wic": [10.0, 0.0, 6.0, 0.0], "takes_up_wic_if_eligible": [True] * 4},
+    )
+    simulation.tax_benefit_system.variables["takes_up_wic_if_eligible"].is_neutralized = True
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(SystemExit) as stopped:
+            measure.measure_wic_with_stored_draw(Path("data.h5"))
+    assert stopped.value.code == (
+        "this release neutralizes takes_up_wic_if_eligible, so the stored draw cannot be applied"
+    )
+    assert [str(w.message) for w in caught] == []
+    assert simulation.columns["takes_up_wic_if_eligible"] == [True] * 4
+
+
+WITHHELD = "with its message withheld because it may quote a stored value"
+
+
+def test_an_unexpected_error_in_the_join_is_reported_by_type_only(monkeypatch, capsys):
+    """An error the join did not write itself may quote a stored value, so
+    only its type reaches stderr, the part exits with status 2, and the exit
+    carries no chained error."""
 
     def failing_join(*args):
         raise ValueError("invalid literal for int() with base 10: 'SECRETCELL'")
@@ -582,16 +820,52 @@ def test_an_unexpected_error_in_the_join_is_reported_by_type_only(monkeypatch):
     monkeypatch.setattr(measure, "checked_join", failing_join)
     with pytest.raises(SystemExit) as stopped:
         measure.measure_wic_with_stored_draw(Path("data.h5"))
-    assert stopped.value.code == (
-        "cannot apply the stored draw: ValueError, with its message withheld because it may quote a stored value"
-    )
+    assert stopped.value.code == 2
+    assert capsys.readouterr().err == f"cannot apply the stored draw: ValueError, {WITHHELD}\n"
     assert stopped.value.__cause__ is None and stopped.value.__suppress_context__
-    for error, kept in ((TypeError("SECRETCELL"), "TypeError, with its message withheld"), (measure.Refusal("3 ids"), "3 ids")):
-        with pytest.raises(SystemExit) as stopped:
-            with measure.log_safe("context"):
-                raise error
-        assert stopped.value.code.startswith(f"context: {kept}")
-        assert "SECRETCELL" not in stopped.value.code
+    with pytest.raises(SystemExit) as stopped:
+        with measure.log_safe("context"):
+            raise measure.Refusal("3 ids")
+    assert stopped.value.code == "context: 3 ids"
+    assert capsys.readouterr().err == ""
+
+
+# Runs one error through log_safe in its own interpreter, so the test sees
+# the exit status and stderr a workflow step, or a caller that runs a part as
+# a subprocess, would see.
+LOG_SAFE_PROCESS = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import measure
+errors = {
+    "refusal": measure.Refusal("stored ids repeat"),
+    "value_error": ValueError("Unable to set value \\"[SECRETCELL 41 7]\\" for variable \\"age\\""),
+    "system_exit": SystemExit("this release has no takes_up_wic_if_eligible input"),
+}
+with measure.log_safe("cannot apply the stored draw"):
+    raise errors[sys.argv[2]]
+"""
+
+
+def test_log_safe_keeps_a_refusal_apart_from_a_failure():
+    """A refusal exits 1 with its message, as the module's own
+    ``SystemExit("...")`` does. Any other error exits 2 with its type name
+    only: no stored value, no traceback. scripts/replay.py (branch
+    replay-register) reads exit 1 with a message and no traceback as a
+    refusal and any other exit as a crash, so the statuses keep the two
+    apart."""
+    for error, status, stderr in (
+        ("refusal", 1, "cannot apply the stored draw: stored ids repeat\n"),
+        ("value_error", 2, f"cannot apply the stored draw: ValueError, {WITHHELD}\n"),
+        ("system_exit", 1, "this release has no takes_up_wic_if_eligible input\n"),
+    ):
+        done = subprocess.run(
+            [sys.executable, "-c", LOG_SAFE_PROCESS, str(ROOT / "scripts"), error],
+            capture_output=True,
+            text=True,
+        )
+        assert (done.returncode, done.stderr) == (status, stderr), error
+        assert "Traceback" not in done.stderr and "SECRETCELL" not in done.stderr + done.stdout
 
 
 def test_wic_as_loaded_reads_the_draw_through_its_checks(monkeypatch):
@@ -617,6 +891,231 @@ def test_wic_as_loaded_reads_the_draw_through_its_checks(monkeypatch):
     assert out["stored_draw_rows"] == 4
     assert out["stored_draw_share_true_unweighted"] == 0.75 == float(pd.Series(draw).mean())
     assert out["wic_as_loaded"] == 15.0 and out["take_up_share_as_loaded"] == 1.0
+
+
+def test_a_failed_panel_row_keeps_the_error_type_only(monkeypatch, capsys):
+    """A panel row's error reaches the result file and the workflow log, so
+    it keeps the exception's type name only. A value that is not finite is
+    an aggregate, and its message may quote it."""
+    import math
+
+    def weighted(sim, variable, period, kind):
+        if variable == "snap":
+            raise ValueError("Unable to set value \"[SECRETCELL 41 7]\" for variable \"snap\"")
+        return math.inf if variable == "ssi" else 1.0
+
+    monkeypatch.setattr(measure, "weighted", weighted)
+    simulation = FakeSimulation({})
+    simulation.tax_benefit_system.variables = {variable: None for _, variable, _, _ in measure.PANEL}
+    rows = {row["id"]: row for row in measure.measure_panel(simulation, 2024)["rows"]}
+    assert rows["snap_total"]["error"] == rows["snap_units"]["error"] == f"ValueError, {WITHHELD}"
+    assert rows["ssi_total"]["error"] == "not a finite number: inf"
+    assert rows["eitc_total"]["error"] is None and rows["eitc_total"]["value"] == 1.0
+    assert "SECRETCELL" not in capsys.readouterr().out
+
+
+class FailingStore:
+    """Stands in for ``pandas.HDFStore`` on a file whose read fails with a
+    message that quotes a stored value."""
+
+    def __init__(self, path, mode):
+        raise ValueError("cannot convert 'SECRETCELL' to int64")
+
+
+def failing_calculation(simulation, variable):
+    """Make one of ``simulation``'s calculations fail with a message that
+    quotes a stored value."""
+    calculate = simulation.calculate
+
+    def calculate_or_fail(name, period):
+        if name == variable:
+            raise ValueError("Unable to set value \"[SECRETCELL 41 7]\" for variable \"age\"")
+        return calculate(name, period)
+
+    simulation.calculate = calculate_or_fail
+
+
+def failing_build():
+    raise ValueError("Unable to set value \"[SECRETCELL 41 7]\" for variable \"age\"")
+
+
+def stub_main(monkeypatch, folder, part, build):
+    """Point ``main()`` at one part on synthetic stand-ins, with no download
+    and no release, writing into ``folder / "out"``."""
+    folder.mkdir(parents=True, exist_ok=True)
+    dataset = folder / "data.h5"
+    dataset.write_bytes(b"")
+    monkeypatch.setattr(measure, "fetch_dataset", lambda: dataset)
+    monkeypatch.setattr(measure, "require_measured_default", lambda: {"name": "x", "sha256": measure.DATASET_SHA256})
+    monkeypatch.setattr(measure, "build_simulation", build)
+    period = ["--period", "2024"] if part == "panel" else []
+    monkeypatch.setattr(sys, "argv", ["measure.py", "--label", "t", "--out", str(folder / "out"), "--part", part, *period])
+
+
+def run_part(monkeypatch, tmp_path, part, build):
+    """Run ``main()`` for one part on synthetic stand-ins and return how it
+    exited."""
+    stub_main(monkeypatch, tmp_path, part, build)
+    with pytest.raises(SystemExit) as stopped:
+        measure.main()
+    return stopped.value
+
+
+def test_a_panel_row_whose_calculation_raised_exits_2(monkeypatch, tmp_path, capsys):
+    """A panel row whose calculation raised is a failure, not a refusal: the
+    part writes every row, names the error's type only, and exits 2, so a
+    caller that reads exit 1 with a message and no traceback as a refusal
+    (``exit_outcome`` in scripts/replay.py, branch replay-register) reads it
+    as a crash. Rows the module refused, for a variable the release lacks or
+    a value that is not finite, exit 1."""
+
+    def weighted(sim, variable, period, kind):
+        if variable == "snap":
+            raise ValueError("Unable to set value \"[SECRETCELL 41 7]\" for variable \"snap\"")
+        return math.inf if variable == "ssi" else 1.0
+
+    def build(defined):
+        simulation = FakeSimulation({})
+        simulation.tax_benefit_system.variables = {variable: None for variable in defined}
+        return lambda captured=None: simulation
+
+    monkeypatch.setattr(measure, "weighted", weighted)
+    every = [variable for _, variable, _, _ in measure.PANEL]
+    stub_main(monkeypatch, tmp_path / "raised", "panel", build(every))
+    assert measure.main() == 2
+    captured = capsys.readouterr()
+    assert f"\n  snap_total: ValueError, {WITHHELD}\n" in captured.err
+    assert "\n  ssi_total: not a finite number: inf" in captured.err
+    assert "Traceback" not in captured.err and "SECRETCELL" not in captured.out + captured.err
+    written = json.loads((tmp_path / "raised" / "out" / "panel-2024.json").read_text())
+    assert [row["id"] for row in written["rows"]] == [row[0] for row in measure.PANEL]
+    assert measure.panel_rows_that_raised(written) == ["snap_total", "snap_units"]
+    # Without snap, its rows are refused as undefined, and with ssi's value
+    # not finite, every failing row is one the module refused.
+    stub_main(monkeypatch, tmp_path / "refused", "panel", build([v for v in every if v != "snap"]))
+    assert measure.main() == 1
+    captured = capsys.readouterr()
+    assert "\n  snap_total: variable not defined in this release" in captured.err
+    assert "\n  ssi_total: not a finite number: inf" in captured.err
+    assert measure.panel_rows_that_raised(json.loads((tmp_path / "refused" / "out" / "panel-2024.json").read_text())) == []
+
+
+@pytest.mark.parametrize("step", ("the output folder", "fetch_dataset", "require_measured_default"))
+def test_an_error_fetching_or_certifying_the_dataset_exits_2_with_its_traceback(monkeypatch, tmp_path, capsys, step):
+    """Making the output folder, fetching the dataset and certifying the
+    release's default read no stored value, so an error there keeps its
+    traceback, and it exits 2, as every error that is not a refusal does.
+    The refusals of fetch_dataset and require_measured_default still exit 1
+    with their message."""
+    stub_main(monkeypatch, tmp_path, "wic_loaded", lambda captured=None: failing_build())
+    if step == "the output folder":
+        (tmp_path / "out").write_text("")
+        error = "FileExistsError: "
+    else:
+
+        def fail():
+            raise OSError("connection reset while fetching populace_us_2024.h5")
+
+        monkeypatch.setattr(measure, step, fail)
+        error = "OSError: connection reset while fetching populace_us_2024.h5\n"
+    assert measure.main() == 2
+    err = capsys.readouterr().err
+    assert err.startswith("Traceback (most recent call last):\n") and error in err
+    if step != "the output folder":
+        refusal = f"{step} refused: sha256 abc, expected def"
+
+        def refuse():
+            raise SystemExit(refusal)
+
+        monkeypatch.setattr(measure, step, refuse)
+        with pytest.raises(SystemExit) as stopped:
+            measure.main()
+        assert stopped.value.code == refusal
+
+
+@pytest.mark.parametrize("part", measure.PARTS)
+def test_a_failed_simulation_build_names_the_error_type_only(monkeypatch, tmp_path, capsys, part):
+    """The simulation build runs inside log_safe in every part: core's own
+    errors quote the input arrays they fail on."""
+    stopped = run_part(monkeypatch, tmp_path, part, lambda captured=None: failing_build())
+    assert stopped.code == 2 and stopped.__cause__ is None and stopped.__suppress_context__
+    captured = capsys.readouterr()
+    assert captured.err == f"cannot measure the {part} part: ValueError, {WITHHELD}\n"
+    assert "SECRETCELL" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize(
+    "part, breaks",
+    (
+        ("wic_loaded", "the HDF read"),
+        ("wic_stored", "the HDF read"),
+        ("wic_stored", "a check column's calculation"),
+        ("wic_stored", "the person_id calculation"),
+        ("wic_loaded", "the write"),
+    ),
+)
+def test_a_failed_read_calculation_or_write_names_the_error_type_only(monkeypatch, tmp_path, capsys, part, breaks):
+    """The HDF reads, the id and check-column calculations and the writes
+    run inside log_safe too."""
+    import pandas as pd
+
+    stored = {"person_id": [0, 1], "would_claim_wic": [True, False], "age": [1.0, 2.0], "person_household_id": [3, 3]}
+    simulation = stand_ins(
+        monkeypatch,
+        stored,
+        {**stored, "wic": [1.0, 0.0], "takes_up_wic_if_eligible": [True, True]},
+    )
+    if breaks == "the HDF read":
+        monkeypatch.setattr(pd, "HDFStore", FailingStore)
+    elif breaks == "a check column's calculation":
+        failing_calculation(simulation, "age")
+    elif breaks == "the person_id calculation":
+        failing_calculation(simulation, "person_id")
+    else:
+
+        def failing_write(path, payload):
+            raise OSError("SECRETCELL")
+
+        monkeypatch.setattr(measure, "write", failing_write)
+    stopped = run_part(monkeypatch, tmp_path, part, lambda captured=None: simulation)
+    assert stopped.code == 2
+    captured = capsys.readouterr()
+    assert captured.err.endswith(f"cannot measure the {part} part: {'OSError' if breaks == 'the write' else 'ValueError'}, {WITHHELD}\n")
+    assert "SECRETCELL" not in captured.out + captured.err
+
+
+def test_a_loader_warning_that_quotes_an_input_array_has_it_withheld(monkeypatch):
+    """Core 3.34.10 and 3.37.2 warn about an input to a neutralized variable
+    with the input array in the message. The contract keeps loader messages,
+    so it withholds that array; messages naming columns and counts stay as
+    they are."""
+    import logging
+    import warnings
+
+    neutralized = (
+        "You cannot set a value for the variable snap, as it has been neutralized. "
+        "The value you provided ([SECRETCELL 41.   7.  ...\n 2.   0.   3. ]) will be ignored."
+    )
+    unknown = "The dataset contains 2 column(s) that do not match any variable in the tax-benefit system and were ignored: A_AGE, AGI"
+
+    class Microsimulation:
+        def __init__(self):
+            warnings.warn(neutralized, Warning)
+            logging.getLogger("policyengine_core").warning(neutralized)
+            logging.warning(unknown)
+
+    release = types.ModuleType("policyengine_us")
+    release.Microsimulation = Microsimulation
+    monkeypatch.setitem(sys.modules, "policyengine_us", release)
+    captured = measure.Captured()
+    measure.build_simulation(captured)
+    withheld = neutralized.split("([")[0] + "(withheld) will be ignored."
+    assert captured.messages == [
+        f"policyengine_core: {withheld}",
+        f"root: {unknown}",
+        f"warning: Warning: {withheld}",
+    ]
+    assert measure.loader_message(unknown) == unknown
 
 
 def test_the_panel_is_well_formed():
