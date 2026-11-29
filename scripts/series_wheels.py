@@ -14,11 +14,11 @@ points.json instead.
 
 A member that defines the class does not show that the release registers the
 variable. Each point's job checks both facts again at run time:
-``series.py stamp`` calls ``measure.require_measured_default``, and
+``series_points.py stamp`` calls ``measure.require_measured_default``, and
 ``measure.py --part panel`` fails the part when the release's system lacks a
 panel variable.
 
-This file sits outside the series code list (``series.SERIES_CODE``): it
+This file sits outside the series code list (``series_points.SERIES_CODE``): it
 writes points.json, which is on that list, but no point's run reads it.
 Standard library only.
 """
@@ -39,7 +39,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import measure  # noqa: E402
-import series  # noqa: E402
+import series_points  # noqa: E402
 
 SYSTEM = "policyengine_us/system.py"
 VARIABLES = "policyengine_us/variables/"
@@ -167,7 +167,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--write", action="store_true", help="write what the wheels hold into points.json")
     args = parser.parse_args()
-    path = series.ROOT / series.POINTS
+    path = series_points.ROOT / series_points.POINTS
     document = json.loads(path.read_text())
     variables = panel_variables()
     found = []

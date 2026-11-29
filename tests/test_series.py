@@ -11,14 +11,21 @@
   request; its reading is tested here offline, on made-up wheels.
 - The combiner's changes recompute independently, an unchanged value gives an
   exact zero, and it refuses points that are incomplete or unlike.
-- The series kind of provenance covers its code, and its results are the
-  recorded run's artifacts. Until a series run is recorded, the result tests
-  at the end of this file fail, as the repository's other result tests do.
+- The series kind of provenance covers the code the point jobs run and read,
+  and its record holds the recorded run's point artifacts. The combiner is
+  not on that code list: the combined files sit beside the points' folders,
+  outside the record, and rebuild byte for byte from the recorded points'
+  files with the combiner in the tree. Until a series run is recorded, the
+  result tests at the end of this file fail, as the repository's other
+  result tests do.
 """
 
+import ast
 import io
 import json
 import math
+import re
+import shutil
 import string
 import subprocess
 import sys
@@ -36,15 +43,16 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import measure  # noqa: E402
 import provenance  # noqa: E402
-import series  # noqa: E402
+import series_combine  # noqa: E402
+import series_points  # noqa: E402
 import series_wheels  # noqa: E402
 from rules import stamped_by_one_run  # noqa: E402
 
 RESULTS = ROOT / "results" / "series"
-POINTS = series.points()
+POINTS = series_points.points()
 VERSIONS = [point["version"] for point in POINTS]
-UPLOADS = series.load_json(series.UPLOADS)["releases"]
-PINNED = (ROOT / series.PINNED_LOCK).read_text()
+UPLOADS = series_points.load_json(series_points.UPLOADS)["releases"]
+PINNED = (ROOT / series_points.PINNED_LOCK).read_text()
 
 
 def pins(path: Path) -> dict[str, str]:
@@ -68,18 +76,18 @@ def test_the_uploads_snapshot_is_trimmed():
     for entry in UPLOADS:
         assert set(entry) == {"version", "upload_time", "yanked"}, entry
         assert entry["version"].startswith("2.") and isinstance(entry["yanked"], bool)
-        assert series.utc(entry["upload_time"]) >= datetime(2026, 9, 1, tzinfo=timezone.utc)
-        series.version_key(entry["version"])
+        assert series_points.utc(entry["upload_time"]) >= datetime(2026, 9, 1, tzinfo=timezone.utc)
+        series_points.version_key(entry["version"])
     versions = [entry["version"] for entry in UPLOADS]
     assert len(set(versions)) == len(versions)
-    assert {"2.2.1", "2.2.2", series.LAST_POINT} <= set(versions)
+    assert {"2.2.1", "2.2.2", series_points.LAST_POINT} <= set(versions)
 
 
 def test_the_monday_points_recompute_from_the_snapshot():
-    days = series.mondays()
+    days = series_points.mondays()
     assert days[0] == "2026-09-21" and days[-1] == "2026-11-23" and len(days) == 10
     assert all(date.fromisoformat(day).weekday() == 0 for day in days)
-    chosen = series.monday_points(UPLOADS, days)
+    chosen = series_points.monday_points(UPLOADS, days)
     recorded = [point for point in POINTS if point["rule"] == "monday"]
     assert [(p["monday"], p["version"], p["upload_time"]) for p in recorded] == [
         (c["monday"], c["version"], c["upload_time"]) for c in chosen
@@ -91,24 +99,24 @@ def test_the_first_and_last_points_are_named_in_the_code():
     assert len(POINTS) == 12
     assert [point["index"] for point in POINTS] == list(range(1, 13))
     first, last = POINTS[0], POINTS[-1]
-    assert (first["version"], first["rule"], first["monday"]) == (series.FIRST_POINT, "first", None)
-    assert (last["version"], last["rule"], last["monday"]) == (series.LAST_POINT, "head", None)
+    assert (first["version"], first["rule"], first["monday"]) == (series_points.FIRST_POINT, "first", None)
+    assert (last["version"], last["rule"], last["monday"]) == (series_points.LAST_POINT, "head", None)
     head = pins(ROOT / "envs" / "head.txt")
-    assert head["policyengine-us"] == series.LAST_POINT
+    assert head["policyengine-us"] == series_points.LAST_POINT
     assert head["policyengine-core"] == last["engine"]["policyengine-core"]
     uploaded = {entry["version"]: entry["upload_time"] for entry in UPLOADS}
     for before, after in zip(POINTS, POINTS[1:]):
         assert key(before["version"]) < key(after["version"])
-        assert series.utc(before["upload_time"]) < series.utc(after["upload_time"])
+        assert series_points.utc(before["upload_time"]) < series_points.utc(after["upload_time"])
     for point in POINTS:
         assert point["upload_time"] == uploaded[point["version"]]
-        cutoff = series.utc(point["upload_time"]).replace(microsecond=0) + timedelta(minutes=10)
-        assert series.utc(point["engine_cutoff"]) == cutoff, point["version"]
+        cutoff = series_points.utc(point["upload_time"]).replace(microsecond=0) + timedelta(minutes=10)
+        assert series_points.utc(point["engine_cutoff"]) == cutoff, point["version"]
 
 
 def test_the_backport_is_not_a_point():
     """2.2.2, on release/2.2.x, was uploaded after higher releases had been."""
-    uploaded = {entry["version"]: series.utc(entry["upload_time"]) for entry in UPLOADS}
+    uploaded = {entry["version"]: series_points.utc(entry["upload_time"]) for entry in UPLOADS}
     assert any(key(v) > key("2.2.2") and t < uploaded["2.2.2"] for v, t in uploaded.items())
     assert "2.2.2" not in VERSIONS
 
@@ -158,30 +166,30 @@ def test_each_monday_point_is_the_highest_release_uploaded_before_it(history):
     expected = []
     for day in days:
         midnight = datetime.combine(date.fromisoformat(day), datetime.min.time(), timezone.utc)
-        before = [u for u in uploads if series.utc(u["upload_time"]) < midnight]
+        before = [u for u in uploads if series_points.utc(u["upload_time"]) < midnight]
         expected.append(max(before, key=lambda u: key(u["version"])) if before else None)
     if any(entry is None or entry["yanked"] for entry in expected):
         with pytest.raises(ValueError):
-            series.monday_points(uploads, days)
+            series_points.monday_points(uploads, days)
         return
-    chosen = series.monday_points(uploads, days)
+    chosen = series_points.monday_points(uploads, days)
     assert [c["version"] for c in chosen] == [entry["version"] for entry in expected]
     yanked = {u["version"] for u in uploads if u["yanked"]}
     for day, point in zip(days, chosen):
         assert point["version"] not in backports and point["version"] not in yanked
-        assert series.utc(point["upload_time"]) < datetime.combine(date.fromisoformat(day), datetime.min.time(), timezone.utc)
+        assert series_points.utc(point["upload_time"]) < datetime.combine(date.fromisoformat(day), datetime.min.time(), timezone.utc)
 
 
 def test_a_version_that_appears_twice_is_refused():
     entry = {"version": "2.0.0", "upload_time": "2026-09-01T00:00:00Z", "yanked": False}
     with pytest.raises(ValueError):
-        series.monday_points([entry, dict(entry)], ["2026-09-07"])
+        series_points.monday_points([entry, dict(entry)], ["2026-09-07"])
     yanked = {"version": "2.1.0", "upload_time": "2026-09-02T00:00:00Z", "yanked": True}
     with pytest.raises(ValueError, match="yanked"):
-        series.monday_points([entry, yanked], ["2026-09-07"])
-    assert series.monday_points([entry, yanked], ["2026-09-02"])[0]["version"] == "2.0.0"
+        series_points.monday_points([entry, yanked], ["2026-09-07"])
+    assert series_points.monday_points([entry, yanked], ["2026-09-02"])[0]["version"] == "2.0.0"
     with pytest.raises(ValueError):
-        series.version_key("2.0.0rc1")
+        series_points.version_key("2.0.0rc1")
 
 
 # The environments.
@@ -189,40 +197,40 @@ def test_a_version_that_appears_twice_is_refused():
 
 @pytest.mark.parametrize("version", VERSIONS)
 def test_each_lock_is_the_pinned_lock_with_the_engine_substituted(version):
-    point = series.point_named(version)
-    lock = (ROOT / series.SERIES / f"{version}.lock.txt").read_text()
-    assert lock == series.build_lock(PINNED, series.point_pins(point))
-    pinned_lines, lines = series.lock_pins(PINNED), series.lock_pins(lock)
+    point = series_points.point_named(version)
+    lock = (ROOT / series_points.SERIES / f"{version}.lock.txt").read_text()
+    assert lock == series_points.build_lock(PINNED, series_points.point_pins(point))
+    pinned_lines, lines = series_points.lock_pins(PINNED), series_points.lock_pins(lock)
     assert [name for name, _ in lines] == [name for name, _ in pinned_lines], "the same packages in the same order"
     before, after = dict(pinned_lines), dict(lines)
     moved = {name for name in after if after[name] != before[name]}
-    assert moved <= set(series.ENGINE) | set(point["forced"])
+    assert moved <= set(series_points.ENGINE) | set(point["forced"])
     assert set(point["forced"]) <= moved, "a forced package leaves its pinned version"
-    for name in series.ENGINE:
+    for name in series_points.ENGINE:
         assert after[name] == point["engine"][name]
-    requirements = (ROOT / series.SERIES / f"{version}.txt").read_text()
-    assert requirements == series.requirements(point, len(POINTS))
-    wanted = pins(ROOT / series.SERIES / f"{version}.txt")
-    assert wanted == {**point["engine"], **{name: after[name] for name in wanted if name not in series.ENGINE}}
+    requirements = (ROOT / series_points.SERIES / f"{version}.txt").read_text()
+    assert requirements == series_points.requirements(point, len(POINTS))
+    wanted = pins(ROOT / series_points.SERIES / f"{version}.txt")
+    assert wanted == {**point["engine"], **{name: after[name] for name in wanted if name not in series_points.ENGINE}}
 
 
 def test_the_head_point_lock_is_the_head_lock():
-    lock = ROOT / series.SERIES / f"{series.LAST_POINT}.lock.txt"
+    lock = ROOT / series_points.SERIES / f"{series_points.LAST_POINT}.lock.txt"
     assert lock.read_bytes() == (ROOT / "envs" / "head.lock.txt").read_bytes()
 
 
 def test_only_forced_packages_leave_their_pinned_versions():
-    pinned = dict(series.lock_pins(PINNED))
+    pinned = dict(series_points.lock_pins(PINNED))
     for point in POINTS:
-        assert set(point["engine"]) == set(series.ENGINE)
-        assert set(point["forced"]).isdisjoint(series.ENGINE)
+        assert set(point["engine"]) == set(series_points.ENGINE)
+        assert set(point["forced"]).isdisjoint(series_points.ENGINE)
         assert set(point["forced_because"]) == set(point["forced"])
         for name, version in point["forced"].items():
             assert name in pinned and version != pinned[name], (point["version"], name)
 
 
 SERIES_FILES = sorted(
-    [series.UPLOADS, series.POINTS] + [f"{series.SERIES}/{v}{suffix}" for v in VERSIONS for suffix in (".txt", ".lock.txt")]
+    [series_points.UPLOADS, series_points.POINTS] + [f"{series_points.SERIES}/{v}{suffix}" for v in VERSIONS for suffix in (".txt", ".lock.txt")]
 )
 
 
@@ -230,28 +238,28 @@ def test_envs_series_holds_the_points_files_only():
     """The series code list takes envs/series's files from points.json, so
     this test is what keeps any other file out of the folder. It passes over
     Finder's .DS_Store, which .gitignore keeps out of the repository."""
-    listed = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / series.SERIES).iterdir() if p.name != ".DS_Store")
+    listed = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / series_points.SERIES).iterdir() if p.name != ".DS_Store")
     assert listed == SERIES_FILES
     assert ".DS_Store" in (ROOT / ".gitignore").read_text().splitlines()
 
 
 def test_a_stray_file_in_envs_series_leaves_the_series_code_alone(tmp_path):
-    folder = tmp_path / series.SERIES
+    folder = tmp_path / series_points.SERIES
     folder.mkdir(parents=True)
-    (tmp_path / series.POINTS).write_bytes((ROOT / series.POINTS).read_bytes())
+    (tmp_path / series_points.POINTS).write_bytes((ROOT / series_points.POINTS).read_bytes())
     (folder / ".DS_Store").write_bytes(b"\0")
     (folder / "notes.txt").write_text("")
-    assert series.series_code(tmp_path) == series.SERIES_CODE
+    assert series_points.series_code(tmp_path) == series_points.SERIES_CODE
 
 
 def test_the_lock_builder_refuses_what_the_pinned_lock_lacks():
     pinned = "a==1\nb==2\n"
-    assert series.build_lock(pinned, {"b": "3"}) == "a==1\nb==3\n"
+    assert series_points.build_lock(pinned, {"b": "3"}) == "a==1\nb==3\n"
     with pytest.raises(ValueError, match="holds no c"):
-        series.build_lock(pinned, {"c": "3"})
+        series_points.build_lock(pinned, {"c": "3"})
     for bad in ("a==1\na==2\n", "a>=1\n", "a==1\n\n", " a==1\n", "a===1\n"):
         with pytest.raises(ValueError):
-            series.build_lock(bad, {})
+            series_points.build_lock(bad, {})
 
 
 names = st.text(string.ascii_lowercase + "-", min_size=1, max_size=8).filter(lambda s: s[0] != "-")
@@ -263,7 +271,7 @@ def test_the_lock_builder_substitutes_line_for_line(locked, data):
     order = data.draw(st.permutations(sorted(locked)))
     pinned = "".join(f"{name}=={locked[name]}\n" for name in order)
     chosen = data.draw(st.dictionaries(st.sampled_from(order), versions))
-    lines = series.lock_pins(series.build_lock(pinned, chosen))
+    lines = series_points.lock_pins(series_points.build_lock(pinned, chosen))
     assert [name for name, _ in lines] == list(order)
     for name, version in lines:
         assert version == chosen.get(name, locked[name])
@@ -272,7 +280,7 @@ def test_the_lock_builder_substitutes_line_for_line(locked, data):
 def test_points_json_records_that_every_point_certifies_the_measured_dataset():
     """These fields are what series_wheels.py read from PyPI; run it to check
     them again. Each point's job checks the same fact at run time."""
-    document = series.load_json(series.POINTS)
+    document = series_points.load_json(series_points.POINTS)
     assert "system.py" in document["dataset_source"] and "range request" in document["dataset_source"]
     assert "scripts/series_wheels.py" in document["dataset_source"]
     for point in POINTS:
@@ -284,7 +292,7 @@ def test_points_json_records_a_class_for_every_panel_variable():
     """As read by series_wheels.py: a file in each wheel defines a class for
     every panel variable. measure.py checks at run time that the release's
     system registers each one."""
-    document = series.load_json(series.POINTS)
+    document = series_points.load_json(series_points.POINTS)
     assert document["panel_variables_checked"] == series_wheels.panel_variables()
     assert "central directory" in document["panel_variables_source"]
     assert "scripts/series_wheels.py" in document["panel_variables_source"]
@@ -437,7 +445,7 @@ def test_the_combiner_reports_each_value_and_change():
         )
         for i, point in enumerate(points)
     }
-    result = series.combine(points, measured, PINNED_FAKE)
+    result = series_combine.combine(points, measured, PINNED_FAKE)
     rows = {row["id"]: row for row in result["rows"]}
     assert [r["id"] for r in result["rows"]] == ["x_total", "x_units"]
     total = rows["x_total"]
@@ -448,7 +456,7 @@ def test_the_combiner_reports_each_value_and_change():
     units = rows["x_units"]
     assert units["steps"][0]["difference"] == 5.0 and units["steps"][0]["relative_difference"] is None
     assert units["steps"][1]["difference"] == 0.0 and units["steps"][1]["relative_difference"] == 0.0
-    text = series.markdown(result)
+    text = series_combine.markdown(result)
     assert "| x_total | dollars | $0.00bn | $0.00bn | $0.00bn |" in text
     assert "| x_units | people | n/a | 0 |" in text, "a change from zero, then an exact zero"
     assert "| x_total | dollars | 0 | +50.00% |" in text
@@ -457,7 +465,7 @@ def test_the_combiner_reports_each_value_and_change():
 def test_the_combiner_labels_every_package_change():
     points = fake_points(4, forced={0: {"pytest": "8.0.0"}})
     measured = {point["version"]: fake_files(point, [(2024, "x_total", "usd", 1.0)]) for point in points}
-    result = series.combine(points, measured, PINNED_FAKE)
+    result = series_combine.combine(points, measured, PINNED_FAKE)
     changes = [{c["package"]: (c["from"], c["to"]) for c in step["changes"]} for step in result["steps"]]
     assert changes == [
         {"policyengine-us": ("2.0.0", "2.1.0"), "policyengine-core": ("3.0.0", "3.1.0"), "pytest": ("8.0.0", "9.0.0")},
@@ -465,7 +473,7 @@ def test_the_combiner_labels_every_package_change():
         {"policyengine-us": ("2.2.0", "2.3.0"), "policyengine-core": ("3.1.0", "3.2.0")},
     ]
     assert result["steps"][1]["unchanged_engine"] == [{"package": "policyengine-core", "version": "3.1.0"}]
-    text = series.markdown(result)
+    text = series_combine.markdown(result)
     assert "| 1 → 2 | 2.0.0 → 2.1.0 | 3.0.0 → 3.1.0 | 1.0.0, unchanged | pytest 8.0.0 → 9.0.0 |" in text
     assert "| 2 → 3 | 2.1.0 → 2.2.0 | 3.1.0, unchanged | 1.0.0 → 1.1.0 | none |" in text
     assert "at one step (2.1.0 → 2.2.0), spm-calculator" in text
@@ -491,7 +499,7 @@ def test_the_combiner_changes_recompute_independently(count, metrics, data):
         point["version"]: fake_files(point, [(2026, f"m{m}", "usd", grid[m][i]) for m in range(metrics)])
         for i, point in enumerate(points)
     }
-    result = series.combine(points, measured, PINNED_FAKE)
+    result = series_combine.combine(points, measured, PINNED_FAKE)
     assert [row["id"] for row in result["rows"]] == [f"m{m}" for m in range(metrics)]
     for m, row in enumerate(result["rows"]):
         values = grid[m]
@@ -572,45 +580,58 @@ def test_the_combiner_refuses_points_that_are_incomplete_or_unlike(case):
         point["version"]: fake_files(point, [(2024, "a_total", "usd", 1.0), (2024, "b_total", "usd", 2.0)])
         for point in points
     }
-    series.combine(points, json.loads(json.dumps(measured)), PINNED_FAKE)
+    series_combine.combine(points, json.loads(json.dumps(measured)), PINNED_FAKE)
     spoil(case, points, measured)
     with pytest.raises(ValueError):
-        series.combine(points, measured, PINNED_FAKE)
+        series_combine.combine(points, measured, PINNED_FAKE)
 
 
-def lay_out_points(folder: Path, value=lambda index, period, metric: 1e9 * (index + period - 2000) + metric) -> None:
+def made_up_value(index: int, period: int, metric: int) -> float:
+    return 1e9 * (index + period - 2000) + metric
+
+
+def lay_out_points(folder: Path, value=made_up_value) -> None:
     """Files for every real point, as its job would write them, with made-up values."""
     for point in POINTS:
-        out = folder / point["version"]
-        out.mkdir(parents=True)
-        lock = (ROOT / series.SERIES / f"{point['version']}.lock.txt").read_text()
-        (out / "freeze.txt").write_text(lock)
-        environment = {
-            "label": point["version"],
-            "series_point": point["index"],
-            "packages": dict(point["engine"]),
-            "dataset": {"repo": measure.DATASET_REPO, "file": measure.DATASET_FILE, "revision": measure.DATASET_REVISION, "sha256": measure.DATASET_SHA256},
-            "release_default_dataset": point["default_dataset"],
-            "release_default_dataset_sha256": point["default_dataset_sha256"],
-        }
-        (out / "environment.json").write_text(json.dumps(environment))
-        for period in measure.PERIODS:
-            rows = [
-                {"period": period, "id": m, "variable": v, "kind": k, "unit": u, "value": float(value(point["index"], period, i)), "error": None}
-                for i, (m, v, k, u) in enumerate(measure.PANEL)
-            ]
-            (out / f"panel-{period}.json").write_text(json.dumps({"period": period, "rows": rows}))
+        write_point(folder / point["version"], point, value)
+
+
+def write_point(out: Path, point: dict, value=made_up_value) -> None:
+    """One real point's files, as its job would write them, with made-up values."""
+    out.mkdir(parents=True)
+    lock = (ROOT / series_points.SERIES / f"{point['version']}.lock.txt").read_text()
+    (out / "freeze.txt").write_text(lock)
+    environment = {
+        "label": point["version"],
+        "series_point": point["index"],
+        "packages": dict(point["engine"]),
+        "dataset": {"repo": measure.DATASET_REPO, "file": measure.DATASET_FILE, "revision": measure.DATASET_REVISION, "sha256": measure.DATASET_SHA256},
+        "release_default_dataset": point["default_dataset"],
+        "release_default_dataset_sha256": point["default_dataset_sha256"],
+    }
+    (out / "environment.json").write_text(json.dumps(environment))
+    for period in measure.PERIODS:
+        rows = [
+            {"period": period, "id": m, "variable": v, "kind": k, "unit": u, "value": float(value(point["index"], period, i)), "error": None}
+            for i, (m, v, k, u) in enumerate(measure.PANEL)
+        ]
+        (out / f"panel-{period}.json").write_text(json.dumps({"period": period, "rows": rows}))
+
+
+COMBINER = ROOT / "scripts" / "series_combine.py"
+
+
+def run_combiner(folder: Path, out: Path) -> subprocess.CompletedProcess:
+    """The combiner in this tree, as the workflow and the README run it."""
+    return subprocess.run([sys.executable, str(COMBINER), str(folder), "--out", str(out)], capture_output=True, text=True)
 
 
 def test_the_combiner_command_on_the_real_points(tmp_path):
     lay_out_points(tmp_path / "points")
-    done = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "series.py"), "combine", str(tmp_path / "points"), "--out", str(tmp_path / "out")],
-        capture_output=True,
-        text=True,
-    )
+    done = run_combiner(tmp_path / "points", tmp_path / "out")
     assert done.returncode == 0, done.stderr
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["series.csv", "series.json", "series.md"]
+    assert sorted(series_combine.FILES) == ["series.csv", "series.json", "series.md"]
     text = (tmp_path / "out" / "series.md").read_text()
     pinned = pins(ROOT / "envs" / "pinned.txt")
     first = POINTS[0]
@@ -641,35 +662,36 @@ def test_the_combiner_command_on_the_real_points(tmp_path):
 def test_the_combiner_command_refuses_a_folder_for_no_point(tmp_path):
     lay_out_points(tmp_path / "points")
     (tmp_path / "points" / "9.9.9").mkdir()
-    done = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "series.py"), "combine", str(tmp_path / "points"), "--out", str(tmp_path / "out")],
-        capture_output=True,
-        text=True,
-    )
+    done = run_combiner(tmp_path / "points", tmp_path / "out")
     assert done.returncode != 0 and "9.9.9" in done.stderr
 
 
 # Provenance and the workflow.
 
+WORKFLOW = (ROOT / ".github" / "workflows" / "series.yml").read_text()
+MEASURE_WORKFLOW = (ROOT / ".github" / "workflows" / "measure.yml").read_text()
+
 
 def test_the_series_kind_names_its_code_record_and_artifacts():
     kind = provenance.KINDS["series"]
-    assert kind["code"] is series.SERIES_CODE
+    assert kind["code"] is series_points.SERIES_CODE
     assert kind["code"] == (
-        "scripts/series.py",
+        "scripts/series_points.py",
         "scripts/measure.py",
         "scripts/rules.py",
         "envs/pinned.lock.txt",
         ".github/workflows/series.yml",
-        *SERIES_FILES,
+        *[path for path in SERIES_FILES if path != series_points.UPLOADS],
     )
     assert all((ROOT / path).is_file() for path in kind["code"])
+    assert "scripts/series_combine.py" not in kind["code"], "a combiner edit must leave the recorded points current"
     assert "scripts/series_wheels.py" not in kind["code"], "no point's run reads the wheel checker"
+    assert series_points.UPLOADS not in kind["code"], "no point's run reads the uploads snapshot"
     assert kind["record"] == "results/series/provenance.json"
-    assert kind["artifacts"] == {
-        **{f"series-{v}": (f"results/series/{v}", "**/*") for v in VERSIONS},
-        "results-series": ("results/series", "**/*"),
-    }
+    assert kind["folder"] == "results/series"
+    assert kind["artifacts"] == {f"series-{v}": (f"results/series/{v}", "**/*") for v in VERSIONS}
+    assert "results-series" not in kind["artifacts"], "recording leaves the run's combined artifact alone"
+    assert kind["outside"] == ("results/series/series.json", "results/series/series.csv", "results/series/series.md")
     assert kind["stamped"] == tuple(f"results/series/{v}/environment.json" for v in VERSIONS)
     assert provenance.KINDS["measure"]["code"] is measure.MEASUREMENT_CODE
 
@@ -690,56 +712,137 @@ def test_the_series_is_stale_exactly_when_its_code_differs(tmp_path):
         assert provenance.is_stale("series", tmp_path), path
         (tmp_path / path).write_text(original)
     assert not provenance.is_stale("series", tmp_path)
+    # The combiner, the uploads snapshot and the combined files decide no
+    # point's files, so an edit to any of them leaves the record current.
+    for path in ("scripts/series_combine.py", series_points.UPLOADS, *kind["outside"]):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("before\n")
+        (tmp_path / path).write_text("after an edit\n")
+        assert not provenance.is_stale("series", tmp_path), path
+
+
+def job(name: str) -> str:
+    """One job's text in the series workflow."""
+    jobs = re.split(r"(?m)^  (?=\w[\w-]*:\n)", WORKFLOW[WORKFLOW.index("\njobs:\n") :])
+    found = [text for text in jobs if text.startswith(f"{name}:\n")]
+    assert len(found) == 1, name
+    return found[0]
+
+
+def local_imports(path: Path) -> set[str]:
+    """The modules in scripts/ that a script imports, at any depth."""
+    found, todo = set(), [path]
+    while todo:
+        for node in ast.walk(ast.parse(todo.pop().read_text())):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                names = [node.module]
+            else:
+                continue
+            for name in names:
+                module = ROOT / "scripts" / f"{name.split('.')[0]}.py"
+                if module.is_file() and module.relative_to(ROOT).as_posix() not in found:
+                    found.add(module.relative_to(ROOT).as_posix())
+                    todo.append(module)
+    return found
+
+
+def test_the_code_list_holds_every_script_a_point_job_runs():
+    """Each script the point jobs run, the matrix that picks them, and every
+    module in scripts/ those import, at any depth, is on the series code list.
+    The combiner is not among them: only the combine job runs it."""
+    point = set(re.findall(r"scripts/\w+\.py", job("point")))
+    stale = set(re.findall(r"scripts/\w+\.py", job("stale")))
+    assert point == {"scripts/series_points.py", "scripts/measure.py"}
+    assert stale == {"scripts/provenance.py", "scripts/series_points.py"}
+    ran = point | stale - {"scripts/provenance.py"}
+    imported = set().union(*(local_imports(ROOT / path) for path in ran))
+    assert imported == {"scripts/measure.py", "scripts/rules.py"}
+    assert ran | imported <= set(provenance.KINDS["series"]["code"])
+    assert "scripts/series_combine.py" not in ran | imported
+    assert set(re.findall(r"scripts/\w+\.py", job("combine"))) == {"scripts/series_combine.py"}
+    assert "scripts/series_points.py" in local_imports(ROOT / "scripts" / "series_combine.py")
 
 
 def lay_out_artifacts(base: Path, root: Path) -> dict[str, Path]:
-    """Each series artifact under base/<artifact>, and its committed copy under root."""
+    """Each point's artifact under base/<artifact> and its committed copy
+    under root, with the combined files beside the points' folders."""
     downloaded = {}
     for artifact, (folder, _) in provenance.KINDS["series"]["artifacts"].items():
         downloaded[artifact] = base / artifact
-        names = ("series.json", "series.md") if artifact == "results-series" else ("environment.json", "panel-2024.json")
-        for name in names:
+        for name in ("environment.json", "panel-2024.json"):
             for target in (downloaded[artifact] / name, root / folder / name):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(f"{artifact}/{name}")
+    for name in provenance.KINDS["series"]["outside"]:
+        (root / name).write_text(f"combined: {name}")
     return downloaded
 
 
-@pytest.mark.parametrize(
-    "change",
-    ("none", "stray top-level file", "stray nested file", "folder for no point", "edit", "remove", "linked point folder"),
+LEFT_ALONE = ("none", "edit a combined file", "remove a combined file")
+REFUSED = (
+    "stray top-level file",
+    "stray nested file",
+    "folder for no point",
+    "folder for the combined artifact",
+    "edit",
+    "remove",
+    "linked point folder",
 )
-def test_recording_the_series_takes_exactly_its_artifacts_files(change):
+
+
+@pytest.mark.parametrize("change", LEFT_ALONE + REFUSED)
+def test_recording_the_series_takes_exactly_its_points_files(change):
+    """Recording takes exactly the points' artifacts' files, and the record
+    check later compares exactly those. Both refuse any other file under
+    results/series, at any depth, except the three combined files, which
+    they leave alone: the rebuild test covers those."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         root = tmp / "repo"
         downloaded = lay_out_artifacts(tmp / "artifacts", root)
         recorded = provenance.match_artifacts("series", downloaded, root)
-        assert len(recorded) == 2 * len(VERSIONS) + 2
-        assert recorded["results/series/series.json"] and f"results/series/{VERSIONS[0]}/environment.json" in recorded
-        assert provenance.committed("series", root)["results/series/series.md"] == "results-series"
-        assert provenance.committed("series", root)[f"results/series/{VERSIONS[0]}/panel-2024.json"] == f"series-{VERSIONS[0]}"
+        assert len(recorded) == 2 * len(VERSIONS)
+        assert f"results/series/{VERSIONS[0]}/environment.json" in recorded
+        assert not set(provenance.KINDS["series"]["outside"]) & set(recorded)
+        have = provenance.committed("series", root)
+        assert set(have) == set(recorded)
+        assert have[f"results/series/{VERSIONS[0]}/panel-2024.json"] == f"series-{VERSIONS[0]}"
+        (root / provenance.KINDS["series"]["record"]).write_text(json.dumps({"files": recorded}))
+        assert provenance.files_differ_from_record("series", root) == []
         series_folder = root / "results" / "series"
-        if change == "none":
-            return
-        if change == "stray top-level file":
+        if change == "edit a combined file":
+            (series_folder / "series.md").write_text("changed")
+        elif change == "remove a combined file":
+            (series_folder / "series.csv").unlink()
+        elif change == "stray top-level file":
             (series_folder / "notes.txt").write_text("")
+            assert provenance.committed("series", root)["results/series/notes.txt"] is None
         elif change == "stray nested file":
             (series_folder / VERSIONS[3] / "sub").mkdir()
             (series_folder / VERSIONS[3] / "sub" / "x.json").write_text("{}")
         elif change == "folder for no point":
             (series_folder / "9.9.9").mkdir()
             (series_folder / "9.9.9" / "panel-2024.json").write_text("{}")
+        elif change == "folder for the combined artifact":
+            (series_folder / "results-series").mkdir()
+            (series_folder / "results-series" / "series.md").write_text("combined")
         elif change == "edit":
-            (series_folder / "series.md").write_text("changed")
+            (series_folder / VERSIONS[2] / "panel-2024.json").write_text("changed")
         elif change == "remove":
             (series_folder / VERSIONS[-1] / "environment.json").unlink()
-        else:
+        elif change == "linked point folder":
             real = tmp / "elsewhere"
             (series_folder / VERSIONS[0]).rename(real)
             (series_folder / VERSIONS[0]).symlink_to(real)
-        with pytest.raises(ValueError):
-            provenance.match_artifacts("series", downloaded, root)
+        if change in REFUSED:
+            with pytest.raises(ValueError):
+                provenance.match_artifacts("series", downloaded, root)
+            assert provenance.files_differ_from_record("series", root), change
+        else:
+            assert provenance.match_artifacts("series", downloaded, root) == recorded
+            assert provenance.files_differ_from_record("series", root) == []
 
 
 RECORD_RECIPE = [
@@ -747,8 +850,8 @@ RECORD_RECIPE = [
     "gh run download <run id> -R PolicyEngine/us-model-version-drift -D out/series-run",
     "rm -rf results/series && mkdir -p results/series",
     'for dir in out/series-run/series-*; do cp -R "$dir" "results/series/${dir#out/series-run/series-}"; done',
-    "cp out/series-run/results-series/* results/series/",
     "python scripts/provenance.py record series --run <run id>",
+    "python scripts/series_combine.py results/series --out results/series",
 ]
 
 
@@ -759,56 +862,135 @@ def readme_block(after: str) -> list[str]:
     return text[start : text.index("```", start)].splitlines()
 
 
-def download_made_up_run(folder: Path, run: str) -> dict[str, Path]:
-    """Every series artifact as ``gh run download`` lays them out, one folder
-    each, with made-up contents that name the run."""
+def download_made_up_run(folder: Path, run: int) -> dict[str, Path]:
+    """Every artifact a series run uploads, as ``gh run download`` lays them
+    out, one folder each: each point's files, with made-up values that differ
+    from run to run, and the combined artifact, with made-up contents. Returns
+    the points' artifacts, the ones recording downloads."""
     downloaded = {}
-    for artifact in provenance.KINDS["series"]["artifacts"]:
+    for point in POINTS:
+        artifact = f"series-{point['version']}"
         downloaded[artifact] = folder / artifact
-        downloaded[artifact].mkdir(parents=True)
-        names = ("series.json", "series.csv", "series.md") if artifact == "results-series" else ("environment.json", "freeze.txt", "panel-2024.json", "panel-2026.json")
-        for name in names:
-            (downloaded[artifact] / name).write_text(f"{run}: {artifact}/{name}\n")
+        write_point(downloaded[artifact], point, lambda index, period, metric: made_up_value(index, period, metric) + run)
+    (folder / "results-series").mkdir()
+    for name in series_combine.FILES:
+        (folder / "results-series" / name).write_text(f"run {run}: results-series/{name}\n")
     return downloaded
 
 
 def test_the_readme_record_recipe_replaces_the_series_each_time(tmp_path):
     """The README's recording commands, run in a scratch folder twice: once
     with no results/series and once over a recorded one. The download and
-    the record steps are stood in for; the shell runs the rest as written.
-    Each time, results/series must hold exactly the run's artifacts, with no
-    artifact folder nested inside a point's folder."""
+    the record steps are stood in for, the combiner in this tree runs as the
+    last line says, and the shell runs the rest as written. Each time,
+    results/series must hold exactly the run's points' files, with no
+    artifact folder nested inside a point's folder, and beside them the
+    combined files the combiner writes from those files, not the copies in
+    the run's results-series artifact."""
     assert readme_block("To record a run") == RECORD_RECIPE
     assert "out/" in (ROOT / ".gitignore").read_text().splitlines(), "the downloads stay out of git"
     root = tmp_path / "repo"
     root.mkdir()
-    for run in ("first run", "second run"):
+    series_folder = root / "results" / "series"
+    for run in (1, 2):
         downloaded = recorded = None
         for line in RECORD_RECIPE:
             if line.startswith("gh run download "):
                 downloaded = download_made_up_run(root / "out" / "series-run", run)
             elif line.startswith("python scripts/provenance.py record series "):
                 recorded = provenance.match_artifacts("series", downloaded, root)
+            elif line == "python scripts/series_combine.py results/series --out results/series":
+                done = run_combiner(series_folder, series_folder)
+                assert done.returncode == 0, done.stderr
             else:
                 subprocess.run(["bash", "-c", line], cwd=root, check=True)
-        assert len(recorded) == 4 * len(VERSIONS) + 3, run
-        assert all((root / name).read_text().startswith(f"{run}: ") for name in recorded), run
-        folders = {p.relative_to(root).as_posix() for p in (root / "results" / "series").rglob("*") if p.is_dir()}
+        assert len(recorded) == 4 * len(VERSIONS), run
+        assert provenance.match_artifacts("series", downloaded, root) == recorded, "the combined files sit outside the record"
+        folders = {p.relative_to(root).as_posix() for p in series_folder.rglob("*") if p.is_dir()}
         assert folders == {f"results/series/{v}" for v in VERSIONS}, run
+        on_disk = {p.relative_to(root).as_posix() for p in series_folder.rglob("*") if p.is_file()}
+        assert on_disk == set(recorded) | set(provenance.KINDS["series"]["outside"]), run
+        assert combined_files_differ(root, recorded, tmp_path / f"rebuilt-{run}") == [], run
+        for name in series_combine.FILES:
+            assert not (series_folder / name).read_text().startswith("run "), "not the run's results-series copy"
+        first = json.loads((series_folder / "series.json").read_text())["rows"][0]["values"][0]["value"]
+        assert first == made_up_value(1, measure.PERIODS[0], 0) + run, "this run's values"
         # A file left in a point's folder by hand goes with the next replacement.
-        (root / "results" / "series" / VERSIONS[0] / "notes.txt").write_text("")
+        (series_folder / VERSIONS[0] / "notes.txt").write_text("")
 
 
-def test_the_measure_and_score_records_are_unchanged_by_nesting():
-    """No measure or score artifact folder sits inside another, so the nested
-    rule leaves those kinds' files as they were."""
-    for kind in ("measure", "score"):
-        folders = [folder for folder, _ in provenance.KINDS[kind]["artifacts"].values()]
-        assert not any(a != b and Path(a).is_relative_to(b) for a in folders for b in folders)
+def test_no_artifact_folder_sits_inside_another():
+    """In every kind the artifacts' folders sit apart, so a committed file
+    belongs to one artifact at most. Only the series names a folder that
+    holds its artifacts' folders, so the measure and score files are listed
+    as they always were."""
+    for kind, spec in provenance.KINDS.items():
+        folders = [folder for folder, _ in spec["artifacts"].values()]
+        assert not any(a != b and Path(a).is_relative_to(b) for a in folders for b in folders), kind
+    assert [kind for kind, spec in provenance.KINDS.items() if "folder" in spec] == ["series"]
+    kind = provenance.KINDS["series"]
+    for folder, _ in kind["artifacts"].values():
+        assert Path(folder).parent.as_posix() == kind["folder"]
+    for name in kind["outside"]:
+        assert Path(name).parent.as_posix() == kind["folder"]
 
 
-WORKFLOW = (ROOT / ".github" / "workflows" / "series.yml").read_text()
-MEASURE_WORKFLOW = (ROOT / ".github" / "workflows" / "measure.yml").read_text()
+def combined_files_differ(root: Path, files, scratch: Path) -> list[str]:
+    """How the combined files under ``root`` differ from what the combiner in
+    this tree writes from the named point files alone, copied to ``scratch``."""
+    points = scratch / "points"
+    for name in files:
+        target = points / Path(name).relative_to("results/series")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / name, target)
+    done = run_combiner(points, scratch / "out")
+    if done.returncode != 0:
+        return [f"the combiner refuses the recorded points: {done.stderr.strip()}"]
+    found = []
+    for name in provenance.KINDS["series"]["outside"]:
+        path = root / name
+        if path.is_symlink():
+            found.append(f"a symbolic link, not a file: {name}")
+        elif not path.is_file():
+            found.append(f"missing: {name}")
+        elif path.read_bytes() != (scratch / "out" / path.name).read_bytes():
+            found.append(f"differs from the rebuilt file: {name}")
+    return found
+
+
+@pytest.mark.parametrize("change", ("none", "edited", "missing", "linked", "a point's value moved", "another combiner wording"))
+def test_the_rebuild_check_catches_combined_files_that_do_not_match(tmp_path, change):
+    """The check the recorded series must pass, on made-up points: the
+    combined files must be regular files, equal byte for byte to what the
+    combiner in this tree writes from the recorded points' files."""
+    root = tmp_path / "repo"
+    series_folder = root / "results" / "series"
+    lay_out_points(series_folder)
+    files = sorted(provenance.committed("series", root))
+    assert len(files) == 4 * len(VERSIONS)
+    assert run_combiner(series_folder, series_folder).returncode == 0
+    assert sorted(provenance.committed("series", root)) == files, "the combined files sit outside the record"
+    if change == "edited":
+        (series_folder / "series.csv").write_text((series_folder / "series.csv").read_text() + "\n")
+    elif change == "missing":
+        (series_folder / "series.json").unlink()
+    elif change == "linked":
+        real = tmp_path / "series.md"
+        real.write_bytes((series_folder / "series.md").read_bytes())
+        (series_folder / "series.md").unlink()
+        (series_folder / "series.md").symlink_to(real)
+    elif change == "a point's value moved":
+        path = series_folder / VERSIONS[-1] / "panel-2026.json"
+        payload = json.loads(path.read_text())
+        payload["rows"][0]["value"] += 1.0
+        path.write_text(json.dumps(payload))
+    elif change == "another combiner wording":
+        # The committed series.md came from a combiner whose wording differs
+        # from this tree's by one character.
+        text = (series_folder / "series.md").read_text()
+        (series_folder / "series.md").write_text(text.replace(" ", "  ", 1))
+    found = combined_files_differ(root, files, tmp_path / "scratch")
+    assert (found == []) == (change == "none"), found
 
 
 def test_the_workflow_measures_each_point_as_measure_does():
@@ -818,17 +1000,17 @@ def test_the_workflow_measures_each_point_as_measure_does():
         "  group: series-${{ github.ref }}",
         "  cancel-in-progress: true",
         "        shell: bash\n        run: python3 scripts/provenance.py check series | tee -a \"$GITHUB_OUTPUT\"",
-        "        run: python3 scripts/series.py matrix | tee -a \"$GITHUB_OUTPUT\"",
+        "        run: python3 scripts/series_points.py matrix | tee -a \"$GITHUB_OUTPUT\"",
         "      fail-fast: false",
         "        version: ${{ fromJSON(needs.stale.outputs.versions) }}",
         "    if: github.event_name == 'workflow_dispatch' || needs.stale.outputs.stale == 'true'",
         "        run: diff \"$POINT.lock.txt\" \"$OUT/freeze.txt\"",
-        "        run: .venv/bin/python scripts/series.py stamp --version ${{ matrix.version }} --out \"$OUT\"",
+        "        run: .venv/bin/python scripts/series_points.py stamp --version ${{ matrix.version }} --out \"$OUT\"",
         "        run: .venv/bin/python scripts/measure.py --label ${{ matrix.version }} --out \"$OUT\" --part panel --period 2024",
         "        run: .venv/bin/python scripts/measure.py --label ${{ matrix.version }} --out \"$OUT\" --part panel --period 2026",
         "          name: series-${{ matrix.version }}",
         "          pattern: series-*",
-        "        run: python3 scripts/series.py combine points --out out/series >> \"$GITHUB_STEP_SUMMARY\"",
+        "        run: python3 scripts/series_combine.py points --out out/series >> \"$GITHUB_STEP_SUMMARY\"",
         "          name: results-series",
     ):
         assert line in WORKFLOW, line
@@ -850,17 +1032,17 @@ def test_the_stamp_records_the_run_and_the_series_code(tmp_path, monkeypatch):
     monkeypatch.setattr(measure, "require_measured_default", lambda: {"name": point["default_dataset"], "sha256": measure.DATASET_SHA256})
     monkeypatch.setenv("GITHUB_REPOSITORY", provenance.REPOSITORY)
     monkeypatch.setenv("GITHUB_RUN_ID", "12345")
-    written = series.stamp(point["version"], tmp_path / "out")
+    written = series_points.stamp(point["version"], tmp_path / "out")
     assert json.loads((tmp_path / "out" / "environment.json").read_text()) == written
     assert written["label"] == point["version"] and written["series_point"] == point["index"]
     assert written["code_sha256"] == provenance.code_hashes("series")
     assert stamped_by_one_run([written], provenance.REPOSITORY, 12345) == provenance.code_hashes("series")
     assert written["dataset"]["sha256"] == written["release_default_dataset_sha256"] == measure.DATASET_SHA256
     with pytest.raises(FileExistsError):
-        series.stamp(point["version"], tmp_path / "out")
+        series_points.stamp(point["version"], tmp_path / "out")
     monkeypatch.setattr(measure, "package_versions", lambda: dict(POINTS[5]["engine"]))
     with pytest.raises(SystemExit):
-        series.stamp(point["version"], tmp_path / "other")
+        series_points.stamp(point["version"], tmp_path / "other")
 
 
 WORDS = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
@@ -880,12 +1062,12 @@ def test_the_readme_describes_these_points():
     assert forced == POINTS[: len(forced)] and {json.dumps(p["forced"]) for p in forced} == {'{"pytest": "8.4.2"}'}
     last_forced, first_free = POINTS[len(forced) - 1], POINTS[len(forced)]
     pinned = pins(ROOT / "envs" / "pinned.txt")
-    pinned_pytest = dict(series.lock_pins(PINNED))["pytest"]
+    pinned_pytest = dict(series_points.lock_pins(PINNED))["pytest"]
     for figure in (
         f"under {len(POINTS)} policyengine-us releases, from {first['version']} (uploaded {first['upload_time'][:10]}) "
         f"to {last['version']} (uploaded {last['upload_time'][:10]})",
         f"The rule picks the other {WORDS[len(POINTS) - 2]}: the highest release uploaded before 00:00 UTC on each "
-        f"Monday from {series.FIRST_MONDAY} to {series.LAST_MONDAY}.",
+        f"Monday from {series_points.FIRST_MONDAY} to {series_points.LAST_MONDAY}.",
         "The rule never picks the backport 2.2.2, the pinned side above.",
         f"Only pytest moves: to 8.4.2 at the first {WORDS[len(forced)]} points",
         f"at the step from {before['version']} to {after['version']}, in spm-calculator "
@@ -893,9 +1075,10 @@ def test_the_readme_describes_these_points():
         f"At the step from {last_forced['version']} to {first_free['version']}, pytest also moves, from "
         f"{last_forced['forced']['pytest']} back to its pinned {pinned_pytest}.",
         "`scripts/series_wheels.py` reads each release's wheel by HTTP range requests",
-        f"Every point's job runs again after any change to the series code: "
-        + ", ".join(f"`{path}`" for path in series.SERIES_CODE[:4])
-        + f", `{series.SERIES_CODE[4]}` or a file in `envs/series`.",
+        "Every point's job runs again after any change to the code the points run or read: "
+        + ", ".join(f"`{path}`" for path in (*series_points.SERIES_CODE[:5], series_points.POINTS))
+        + " or a point's requirements or lock in `envs/series`.",
+        "An edit to the combiner, `scripts/series_combine.py`, reruns no point: the record holds the points' files only.",
         f"A run takes {len(POINTS)} jobs, each of which downloads the 830 MB dataset",
         f"The change from {first['version']} starts at policyengine-core {first['engine']['policyengine-core']} and "
         f"spm-calculator {first['engine']['spm-calculator']}.",
@@ -906,7 +1089,7 @@ def test_the_readme_describes_these_points():
 
 
 def test_the_matrix_lists_the_points():
-    done = subprocess.run([sys.executable, str(ROOT / "scripts" / "series.py"), "matrix"], capture_output=True, text=True, check=True)
+    done = subprocess.run([sys.executable, str(ROOT / "scripts" / "series_points.py"), "matrix"], capture_output=True, text=True, check=True)
     assert done.stdout == "versions=" + json.dumps(VERSIONS, separators=(",", ":")) + "\n"
 
 
@@ -951,7 +1134,8 @@ def test_every_series_file_is_the_recorded_runs_artifact():
     assert provenance.files_differ_from_record("series") == []
     assert set(record["files"]) == set(provenance.committed("series"))
     on_disk = {p.relative_to(ROOT).as_posix() for p in RESULTS.rglob("*") if not p.is_dir()}
-    assert on_disk == set(record["files"]) | {provenance.KINDS["series"]["record"]}
+    kind = provenance.KINDS["series"]
+    assert on_disk == set(record["files"]) | {kind["record"]} | set(kind["outside"])
     for version in VERSIONS:
         assert f"results/series/{version}/environment.json" in record["files"]
 
@@ -960,12 +1144,12 @@ def test_each_point_installed_its_lock():
     require_recorded()
     for point in POINTS:
         version = point["version"]
-        lock = ROOT / series.SERIES / f"{version}.lock.txt"
+        lock = ROOT / series_points.SERIES / f"{version}.lock.txt"
         assert (RESULTS / version / "freeze.txt").read_bytes() == lock.read_bytes(), version
         locked = pins(lock)
         for name, installed in load(version, "environment.json")["packages"].items():
             assert locked[name] == installed, (version, name)
-        for name in series.ENGINE:
+        for name in series_points.ENGINE:
             assert locked[name] == point["engine"][name]
 
 
@@ -993,16 +1177,13 @@ def test_each_point_measured_exactly_the_panel():
             assert row["error"] is None and isinstance(row["value"], float) and math.isfinite(row["value"]), (version, row)
 
 
-def test_the_series_regenerates_byte_for_byte(tmp_path):
-    require_recorded()
-    done = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "series.py"), "combine", str(RESULTS), "--out", str(tmp_path)],
-        capture_output=True,
-        text=True,
-    )
-    assert done.returncode == 0, done.stderr
-    for name in ("series.json", "series.csv", "series.md"):
-        assert (tmp_path / name).read_bytes() == (RESULTS / name).read_bytes(), name
+def test_the_combined_files_regenerate_byte_for_byte_from_the_recorded_points(tmp_path):
+    """The combined files sit outside the record. In its place, the combiner
+    in this tree must write them, byte for byte, from the recorded points'
+    files alone. After an edit to the combiner, this fails until someone
+    rebuilds and commits them; no point needs measuring again."""
+    record = require_recorded()
+    assert combined_files_differ(ROOT, record["files"], tmp_path) == []
 
 
 def test_the_head_point_equals_the_head_measurement():
@@ -1011,11 +1192,11 @@ def test_the_head_point_equals_the_head_measurement():
     must agree exactly, as the earlier Measure runs agree with each other."""
     require_recorded()
     head = json.loads((ROOT / "results" / "head" / "environment.json").read_text())
-    point = load(series.LAST_POINT, "environment.json")
-    for name in series.ENGINE:
+    point = load(series_points.LAST_POINT, "environment.json")
+    for name in series_points.ENGINE:
         assert head["packages"][name] == point["packages"][name], f"results/head holds {name} {head['packages'][name]}"
     assert head["dataset"]["sha256"] == point["dataset"]["sha256"]
     fields = ("period", "id", "variable", "kind", "unit", "value")
-    ours = sorted(tuple(row[f] for f in fields) for row in point_rows(RESULTS / series.LAST_POINT))
+    ours = sorted(tuple(row[f] for f in fields) for row in point_rows(RESULTS / series_points.LAST_POINT))
     theirs = sorted(tuple(row[f] for f in fields) for row in point_rows(ROOT / "results" / "head"))
     assert ours == theirs
