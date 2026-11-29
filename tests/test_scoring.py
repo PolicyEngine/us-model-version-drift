@@ -1078,13 +1078,17 @@ EARLIER_RUNS = {
     # The first run to test 2.154.0, recorded at commit 97060b5 under the
     # scoring code before f9c791c.
     45806827463: "2026-11-26T11:02:06Z",
+    # The second run to test 2.154.0, recorded at commit 4e6b5c6 under the
+    # scoring code before a6e1858.
+    46204427795: "2026-11-29T00:02:08Z",
 }
 # The two earlier runs whose installs were not constrained.
 UNCONSTRAINED_RUNS = tuple(EARLIER_RUNS)[:2]
 # Every earlier run scored policyengine-us 2.2.2 as the baseline; each names
 # the release it tested.
 EARLIER_RELEASES = {
-    run: {"baseline": "2.2.2", "tested": "2.154.0" if run == 45806827463 else "2.144.4"} for run in EARLIER_RUNS
+    run: {"baseline": "2.2.2", "tested": "2.154.0" if run in (45806827463, 46204427795) else "2.144.4"}
+    for run in EARLIER_RUNS
 }
 
 

@@ -246,10 +246,16 @@ EARLIER = {
     # The first run of 2.154.0, recorded at commit 686bffe under the
     # measurement code before f9c791c.
     "run-45800841504-panel-rows.json": COMPLETE,
+    # The second run of 2.154.0, recorded at commit 4e6b5c6 under the
+    # measurement code before a6e1858.
+    "run-46204427789-panel-rows.json": COMPLETE,
 }
 # The policyengine-us release each environment held in each earlier run.
 EARLIER_RELEASES = {
-    name: {"pinned": "2.2.2", "head": "2.154.0" if name == "run-45800841504-panel-rows.json" else "2.144.4"}
+    name: {
+        "pinned": "2.2.2",
+        "head": "2.154.0" if name in ("run-45800841504-panel-rows.json", "run-46204427789-panel-rows.json") else "2.144.4",
+    }
     for name in EARLIER
 }
 

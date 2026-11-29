@@ -51,9 +51,10 @@ PINNED, HEAD = release("pinned"), release("head")
 # the commit that held its results; every earlier run before it held that head
 # release (EARLIER_RELEASES in tests/test_results.py).
 EARLIER_RUN = "run-44907751024-panel-rows.json"
-# The first run of this head release, under earlier measurement code, kept in
-# results/earlier/ as well. Its note names the head release it measured.
-REPEAT_RUN = "run-45800841504-panel-rows.json"
+# The earlier runs of this head release, each under earlier measurement code,
+# kept in results/earlier/ as well. Each note names the head release it
+# measured.
+REPEAT_RUNS = ("run-45800841504-panel-rows.json", "run-46204427789-panel-rows.json")
 EARLIER_NOTE = re.search(
     r"\(results/provenance\.json at commit (\w+)\), with policyengine-us (\S+) and policyengine-core (\S+) as head",
     json.loads((RESULTS / "earlier" / EARLIER_RUN).read_text())["note"],
@@ -64,9 +65,9 @@ REPOSITORY = "https://github.com/PolicyEngine/us-model-version-drift"
 # The last Score run that tested another release, kept in
 # results/critical-targets/earlier/. Its note names the releases it scored.
 EARLIER_SCORES = "run-45207756243-rows.json"
-# The first Score run that tested this head release, under earlier scoring
-# code. Its note names the releases it scored.
-REPEAT_SCORES = "run-45806827463-rows.json"
+# The earlier Score runs that tested this head release, each under earlier
+# scoring code. Each note names the releases it scored.
+REPEAT_SCORES = ("run-45806827463-rows.json", "run-46204427795-rows.json")
 EARLIER_SCORE_RELEASES = re.search(
     r"which scored policyengine-us (\d+\.\d+\.\d+) against (\d+\.\d+\.\d+)",
     json.loads((RESULTS / "critical-targets" / "earlier" / EARLIER_SCORES).read_text())["note"],
@@ -563,15 +564,17 @@ def test_run_times():
         earlier = json.loads(path.read_text())
         if "panel_seconds" in earlier:
             runs.append({run: [earlier["panel_seconds"][run][str(period)] for period in (2024, 2026)] for run in RUNS})
-    assert len(runs) == 5
-    assert load("earlier", REPEAT_RUN)["panel_seconds"] == {run: dict(zip(("2024", "2026"), r)) for run, r in runs[-1].items()}
-    quoted(f"Across this run and the {('one', 'two', 'three', 'four')[len(runs) - 2]} earlier runs in `results/earlier/` that finished both years")
+    repeats = [load("earlier", name)["panel_seconds"] for name in REPEAT_RUNS]
+    # The repeats sort last among the earlier runs, in the order REPEAT_RUNS lists them.
+    assert [{run: dict(zip(("2024", "2026"), r)) for run, r in each.items()} for each in runs[-len(repeats):]] == repeats
+    previous = len(runs) - 1 - len(repeats)
+    quoted(f"Across this run and the {spelled(len(runs) - 1)} earlier runs in `results/earlier/` that finished both years")
     span = {run: (min(s for r in runs for s in r[run]), max(s for r in runs for s in r[run])) for run in RUNS}
     # The head span mixes two releases, and the README says which.
     quoted(
         f"a panel year took {span['pinned'][0]:.0f} to {span['pinned'][1]:.0f} seconds on {PINNED} "
         f"and {span['head'][0]:.0f} to {span['head'][1]:.0f} seconds on the head release "
-        f"({EARLIER_HEAD} in three of the earlier runs, {HEAD} in the fourth and in this one)"
+        f"({EARLIER_HEAD} in {spelled(previous)} of the earlier runs, {HEAD} in the other {spelled(len(repeats))} and in this one)"
     )
     ratios = [r["head"][i] / r["pinned"][i] for r in runs for i in range(2)]
     quoted(f"the head release took between {min(ratios):.1f} and {max(ratios):.1f} times as long as {PINNED}.")
@@ -599,7 +602,7 @@ def test_earlier_row_count():
     head release. The README counts their rows by release and claims equal
     digits only for the release both measured."""
     earlier = [
-        json.loads(path.read_text()) for path in sorted((RESULTS / "earlier").glob("*.json")) if path.name != REPEAT_RUN
+        json.loads(path.read_text()) for path in sorted((RESULTS / "earlier").glob("*.json")) if path.name not in REPEAT_RUNS
     ]
     rows = {run: sum(len(each["rows"][run]) for each in earlier) for run in RUNS}
     assert EARLIER_HEAD != HEAD
@@ -650,32 +653,42 @@ def test_earlier_row_count():
     )
 
 
-def test_a_repeat_of_this_head():
-    """The first run of this head release, under the measurement code before
-    the WIC join's checks changed, gave this run's rows in every digit."""
-    repeat = load("earlier", REPEAT_RUN)
-    assert f"with policyengine-us {HEAD} and" in repeat["note"]
-    assert repeat["workflow_run"] != load("provenance.json")["workflow_run"]
+def test_repeats_of_this_head():
+    """Each earlier run of this head release, each under the measurement code
+    before a later commit changed it, gave this run's rows in every digit."""
     now = {
         run: {(row["period"], row["id"]): row[side] for row in load("comparison.json")["panel"]}
         for run, side in (("pinned", "baseline"), ("head", "tested"))
     }
-    before = {run: {(row["period"], row["id"]): row["value"] for row in repeat["rows"][run]} for run in RUNS}
-    assert before == now
-    every = sum(len(rows) for rows in before.values())
-    # The note names the day the run was recorded and the commit that held its
-    # results, which changed the measurement code.
-    day, commit = re.search(r"recorded on (\d{4}-\d\d-\d\d) \(results/provenance\.json at commit (\w+)\)", repeat["note"]).groups()
+    repeats = [load("earlier", name) for name in REPEAT_RUNS]
+    links, commits, counts = [], [], set()
+    for repeat in repeats:
+        assert f"with policyengine-us {HEAD} and" in repeat["note"]
+        assert repeat["workflow_run"] != load("provenance.json")["workflow_run"]
+        before = {run: {(row["period"], row["id"]): row["value"] for row in repeat["rows"][run]} for run in RUNS}
+        assert before == now, repeat["workflow_run"]
+        counts.add(sum(len(rows) for rows in before.values()))
+        # The note names the day the run was recorded and the last commit that
+        # held its results, the commit that changed the measurement code.
+        day, commit = re.search(
+            r"recorded on (\d{4}-\d\d-\d\d) \(results/provenance\.json at commit (\w+)\)", repeat["note"]
+        ).groups()
+        links.append(f"[{repeat['workflow_run']}]({repeat['url']}) on {day}")
+        commits.append(commit)
+    # REPEAT_RUNS lists every kept run of this head release.
+    runs = sorted((RESULTS / "earlier").glob("*.json"))
+    named = [path.name for path in runs if f"with policyengine-us {HEAD} and" in json.loads(path.read_text())["note"]]
+    assert sorted(named) == sorted(REPEAT_RUNS)
+    (every,) = counts
     # Every earlier run measured the pinned release, and gave this run's rows
     # for it (test_earlier_row_count and the check above).
-    runs = sorted((RESULTS / "earlier").glob("*.json"))
-    assert runs[-1].name == REPEAT_RUN
     quoted(
-        f"A {ORDINAL[len(runs) - 1]}, [{repeat['workflow_run']}]({repeat['url']}), measured {HEAD} as head on {day}, "
-        f"under the measurement code before commit {commit}.",
-        f"Its {every} rows equal this run's in every digit.",
+        f"{spelled(len(repeats)).capitalize()} more, {' and '.join(links)}, measured {HEAD} as head under earlier "
+        f"measurement code (before commits {' and '.join(commits)}).",
+        f"Each of their {every} rows equals this run's in every digit.",
         f"The earlier runs in `results/earlier/` gave exactly this run's panel rows for each release both measured: "
-        f"{PINNED} in all {spelled(len(runs))}, and {HEAD} in run {repeat['workflow_run']}.",
+        f"{PINNED} in all {spelled(len(runs))}, and {HEAD} in runs "
+        f"{' and '.join(str(repeat['workflow_run']) for repeat in repeats)}.",
     )
 
 
@@ -1164,7 +1177,7 @@ def test_earlier_scoring_runs():
         (
             json.loads(path.read_text())
             for path in (SCORED / "earlier").glob("run-*-rows.json")
-            if path.name != REPEAT_SCORES
+            if path.name not in REPEAT_SCORES
         ),
         key=lambda run: run["workflow_run"],
     )
@@ -1225,55 +1238,64 @@ def test_earlier_scoring_runs():
         f"run's to within {math.ceil(worst['baseline'] * 1e16)} parts in 10¹⁶; a test checks them to 1 part in 10¹⁵.",
         f"For {EARLIER_HEAD}, with and without `tax_unit_role_input`, the {COUNT[len(runs) - 1]} runs gave one another "
         f"the same verdicts and agree to within {math.ceil(worst['tested'] * 1e16)} parts in 10¹⁶.",
-        f"The next subsection compares the last run's {EARLIER_HEAD} scores with this run's {HEAD} scores.",
+        f"The next subsection compares the last {EARLIER_HEAD} run's scores with this run's {HEAD} scores.",
     )
 
 
-def test_a_repeat_scoring_of_this_head():
-    """The first Score run that tested this head release, under the scoring
-    code before commit f9c791c, against this run: every estimate, with and
-    without the newly read column, and every verdict."""
-    repeat = json.loads((SCORED / "earlier" / REPEAT_SCORES).read_text())
-    assert f"which scored policyengine-us {PINNED} against {HEAD}." in repeat["note"]
-    assert repeat["workflow_run"] != scored("provenance.json")["workflow_run"]
+def test_repeat_scorings_of_this_head():
+    """The earlier Score runs that tested this head release, each under the
+    scoring code before a later commit changed it, against this run: every
+    estimate, with and without the newly read column, and every verdict."""
     now = {row["metric_id"]: row for row in scored("drift.json")["rows"]}
-    assert {row["metric_id"] for row in repeat["rows"]} == set(now)
+    repeats = [json.loads((SCORED / "earlier" / name).read_text()) for name in REPEAT_SCORES]
     worst = 0.0
-    judged = 0
-    for row in repeat["rows"]:
-        current = now[row["metric_id"]]
-        for key in ("baseline", "tested", "without_newly_read_inputs"):
-            worst = max(worst, relative(current[key], row[key]))
-        for key in ("requirement_id", "target", "tolerance"):
-            assert current.get(key) == row[key], (row["metric_id"], key)
-        if row["within_tolerance"] is None:
-            assert current.get("within_tolerance") is None, row["metric_id"]
-            continue
-        judged += 1
-        assert current["within_tolerance"] == row["within_tolerance"], row["metric_id"]
-        # The counterfactual has no stored verdict; recompute it from both runs.
-        assert within(current["without_newly_read_inputs"], row["target"], row["tolerance"]) is within(
-            row["without_newly_read_inputs"], row["target"], row["tolerance"]
-        ), row["metric_id"]
-    assert judged > 0 and worst < 1e-15
+    links, commits = [], []
+    for repeat in repeats:
+        assert f"which scored policyengine-us {PINNED} against {HEAD}." in repeat["note"]
+        assert repeat["workflow_run"] != scored("provenance.json")["workflow_run"]
+        assert {row["metric_id"] for row in repeat["rows"]} == set(now)
+        judged = 0
+        for row in repeat["rows"]:
+            current = now[row["metric_id"]]
+            for key in ("baseline", "tested", "without_newly_read_inputs"):
+                worst = max(worst, relative(current[key], row[key]))
+            for key in ("requirement_id", "target", "tolerance"):
+                assert current.get(key) == row[key], (row["metric_id"], key)
+            if row["within_tolerance"] is None:
+                assert current.get("within_tolerance") is None, row["metric_id"]
+                continue
+            judged += 1
+            assert current["within_tolerance"] == row["within_tolerance"], row["metric_id"]
+            # The counterfactual has no stored verdict; recompute it from both runs.
+            assert within(current["without_newly_read_inputs"], row["target"], row["tolerance"]) is within(
+                row["without_newly_read_inputs"], row["target"], row["tolerance"]
+            ), row["metric_id"]
+        assert judged > 0
+        # The last commit that held the run's scores, the commit that changed
+        # the scoring code.
+        (commit,) = re.search(r"provenance\.json at commit (\w+)\)", repeat["note"]).groups()
+        links.append(f"[{repeat['workflow_run']}]({repeat['url']}) on {repeat['date'][:10]}")
+        commits.append(commit)
+    assert worst < 1e-15
     agreement = (
         "every estimate equals this run's"
         if worst == 0
         else f"every estimate agrees with this run's to within {math.ceil(worst * 1e16)} parts in 10¹⁶"
     )
-    # The commit that held the run's scores, which changed the scoring code.
-    (commit,) = re.search(r"provenance\.json at commit (\w+)\)", repeat["note"]).groups()
+    # REPEAT_SCORES lists every kept scoring run of this head release.
+    runs = sorted((SCORED / "earlier").glob("run-*-rows.json"))
+    named = [path.name for path in runs if f"against {HEAD}." in json.loads(path.read_text())["note"]]
+    assert sorted(named) == sorted(REPEAT_SCORES)
     # Every earlier scoring run scored the pinned release, and agreed with this
     # run on it (test_earlier_scoring_runs and the check above).
-    runs = sorted((SCORED / "earlier").glob("run-*-rows.json"))
-    assert max(runs, key=lambda path: int(path.name.split("-")[1])).name == REPEAT_SCORES
     quoted(
-        f"A {ORDINAL[len(runs) - 1]}, [{repeat['workflow_run']}]({repeat['url']}), scored {PINNED} against {HEAD} on "
-        f"{repeat['date'][:10]}, under the scoring code before commit {commit}.",
-        f"For both releases, and for {HEAD} without `tax_unit_role_input`, it gave the same verdict for every row as "
-        f"this run, and {agreement}.",
+        f"{spelled(len(repeats)).capitalize()} more, {' and '.join(links)}, scored {PINNED} against {HEAD} under "
+        f"earlier scoring code (before commits {' and '.join(commits)}).",
+        f"For both releases, and for {HEAD} without `tax_unit_role_input`, each gave the same verdict for every row "
+        f"as this run, and {agreement}.",
         f"the earlier scoring runs in `results/critical-targets/earlier/` agree with this one for each release both "
-        f"scored: {PINNED} in all {spelled(len(runs))}, and {HEAD} in run {repeat['workflow_run']}.",
+        f"scored: {PINNED} in all {spelled(len(runs))}, and {HEAD} in runs "
+        f"{' and '.join(str(repeat['workflow_run']) for repeat in repeats)}.",
     )
 
 
