@@ -204,7 +204,15 @@ The `Replay` workflow asks whether Microcosm's stored-input register, a rule on 
 - **The WIC pair.** The national default stores the WIC take-up draw as `would_claim_wic`, a name 2.2.1 does not define. The replay records the register's verdict and runs `scripts/measure.py`'s two WIC parts under 2.2.1.
 - **The regional file.** policyengine 6.2.2 to 6.3.3 sent state and district regions to `populace_us_2024_acs_local.h5`. The replay counts the file's missing `would_claim_wic` values and runs policyengine's own WIC mapping on them under 6.2.3 and 6.2.5. It also checks that the file stores every source input 2.2.1 declares, counts SPM units with no classified adult under spm-calculator's rule, and runs the real model on small subsets of whole households, built and deleted on the runner.
 
-Every part writes counts, names, verdicts and exception messages, never rows. Nobody has recorded a run yet, and the tests in `tests/test_replay.py` that read a recorded run fail until someone does. The workflow starts on a pull request whenever the replay code no longer matches the committed replay, and by hand:
+Replayed on 2026-11-29: [workflow run 46285157555](https://github.com/PolicyEngine/us-model-version-drift/actions/runs/46285157555). [`results/replay/replay.md`](results/replay/replay.md) lists every check, and every cell comes from the part files beside it. The name rule catches the WIC pair, flags the regional file's WIC column only by its retired name, and misses the SPM units with no classified adult:
+
+- **WIC pair (national default, policyengine-us 2.2.1).** The name rule catches it: it refuses `would_claim_wic` under 2.2.1. Value checks: 0 missing of 166,321 stored draws; WIC as loaded $11.52bn, with the stored draw $6.63bn.
+- **Regional file (a): missing WIC decisions.** The name rule flags the column only by its retired name: stored as `takes_up_wic_if_eligible`, the same column passes it. A null count catches it: 3,422,888 stored values are missing. policyengine 6.2.3 raises on them, and 6.2.5 fills them.
+- **Regional file (b): SPM units with no classified adult.** The name rule misses it. The reverse source-input check catches the missing column (`is_spm_independent_minor_role`). The composition count shows what the role cannot fix: of 5,274 units with no classified adult, 1,946 have no member aged 15 or over, so supplying the role alone cannot clear those.
+
+All 10 claims the replay checks hold (`results/replay/replay.json`), among them that 2.2.1 refuses the SPM threshold for 2026 with `SPM_COMPOSITION_REQUIRED` on a failing subset and computes it on a control subset.
+
+Every part writes counts, names, verdicts and exception messages, never rows. The workflow starts on a pull request whenever the replay code no longer matches the committed replay, and by hand:
 
 ```bash
 gh workflow run replay.yml --ref <branch>

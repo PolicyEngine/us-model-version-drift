@@ -1190,3 +1190,38 @@ def test_the_shipped_runtime_is_the_one_policyengine_pinned():
     )
     assert f"The US runtime policyengine {same[0]} to {same[-1]} pin" in comment
     assert f"{later[0]} to {later[-1]} kept policyengine-us" in comment and f"policyengine-core {core}" in comment
+
+
+def test_the_readme_quotes_the_recorded_replay():
+    """The README's replay findings come from the recorded run: its date and
+    link, each defect's answer, the WIC pair's value checks, the regional
+    mapping outcomes and the count of claims that hold."""
+    readme = " ".join((ROOT / "README.md").read_text().split())
+    record = json.loads((ROOT / "results" / "replay" / "provenance.json").read_text())
+    summary = json.loads((ROOT / "results" / "replay" / "replay.json").read_text())["summary"]
+    defects = {defect["id"]: defect for defect in summary["defects"]}
+    claims = {claim["claim"]: claim for claim in summary["claims"]}
+    assert f"Replayed on {record['started'][:10]}: [workflow run {record['workflow_run']}]({record['url']})." in readme
+    assert list(defects) == ["wic-pair", "regional-wic-nulls", "regional-spm-composition"]
+    for defect in defects.values():
+        assert f"**{defect['title']}.** {defect['answer']}" in readme, defect["id"]
+    # The summary sentence follows each answer's verdict on the name rule.
+    assert defects["wic-pair"]["answer"].startswith("The name rule catches it")
+    assert defects["regional-wic-nulls"]["answer"].startswith("The name rule flags the column only by its retired name")
+    assert defects["regional-spm-composition"]["answer"].startswith("The name rule misses it")
+    assert (
+        "The name rule catches the WIC pair, flags the regional file's WIC column only by its retired name, and "
+        "misses the SPM units with no classified adult:" in readme
+    )
+    assert f"Value checks: {defects['wic-pair']['values']}." in readme
+    assert claims["policyengine 6.2.3 raises the quoted ValueError on the regional file"]["holds"]
+    assert claims["policyengine 6.2.5 maps the regional file's WIC column"]["holds"]
+    assert "policyengine 6.2.3 raises on them, and 6.2.5 fills them." in readme
+    assert claims["2.2.1 refuses spm_unit_spm_threshold for 2026 with SPM_COMPOSITION_REQUIRED on the failing subset"]["holds"]
+    assert claims["The control subset computes the threshold"]["holds"]
+    assert all(claim["holds"] for claim in claims.values())
+    assert (
+        f"All {len(claims)} claims the replay checks hold (`results/replay/replay.json`), among them that 2.2.1 "
+        "refuses the SPM threshold for 2026 with `SPM_COMPOSITION_REQUIRED` on a failing subset and computes it on a "
+        "control subset." in readme
+    )
