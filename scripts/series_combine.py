@@ -155,6 +155,7 @@ def combine(series_points: list[dict], measured: Mapping[str, Mapping], pinned: 
             "policyengine-core": point["engine"]["policyengine-core"],
             "spm-calculator": point["engine"]["spm-calculator"],
             "forced": point.get("forced", {}),
+            "engine_rule_deviation": point.get("engine_rule_deviation"),
         }
         for point in series_points
     ]
@@ -295,6 +296,22 @@ def describe(changes: list[dict], name: str, unchanged: list[dict]) -> str:
     return "n/a"
 
 
+def core_cell(point: Mapping) -> str:
+    """A point's policyengine-core, with the engine rule's core when the
+    point runs another."""
+    deviation = point.get("engine_rule_deviation")
+    if deviation and deviation["package"] == "policyengine-core":
+        return f"{point['policyengine-core']} (rule: {deviation['rule']})"
+    return point["policyengine-core"]
+
+
+def numbered(indexes: list[int]) -> str:
+    words = [str(i) for i in indexes]
+    if len(words) == 1:
+        return f"Point {words[0]} runs"
+    return f"Points {', '.join(words[:-1])} and {words[-1]} run"
+
+
 def markdown(series: Mapping) -> str:
     first, last = series["points"][0], series["points"][-1]
     pinned = series["pinned"]
@@ -321,6 +338,30 @@ def markdown(series: Mapping) -> str:
         )
     dataset = series["dataset"]
     columns = [str(point["index"]) for point in series["points"]]
+    deviating = [point for point in series["points"] if point.get("engine_rule_deviation")]
+    if any(point.get("engine_rule_deviation", {})["package"] != "policyengine-core" for point in deviating):
+        raise ValueError("an engine rule deviation outside policyengine-core")
+    cores = sorted(
+        {(point["policyengine-core"], point["engine_rule_deviation"]["runs_upload_time"][:10]) for point in deviating}
+    )
+    deviation = (
+        [
+            f"- {numbered([point['index'] for point in deviating])} policyengine-core "
+            + " or ".join(f"{core} (on PyPI from {day})" for core, day in cores)
+            + " instead of the core the engine rule picks, which the points table gives in brackets: under the "
+            "rule's core, each point's panel ran out of memory on a GitHub-hosted runner, with its RAM capped and "
+            "its swap full. `envs/series/points.json` gives the run, the memory peaks and the reason."
+        ]
+        if deviating
+        else []
+    )
+    if any(point["forced"] for point in series["points"]):
+        outside = (
+            "- Every package outside the engine stays at its version in `envs/pinned.lock.txt`, except the forced "
+            "packages the points table lists, which a point's engine requires."
+        )
+    else:
+        outside = "- Every package outside the engine stays at its version in `envs/pinned.lock.txt`."
     lines = [
         "# Weekly series",
         "",
@@ -334,12 +375,12 @@ def markdown(series: Mapping) -> str:
         "bytes at every point. Every release certifies that hash for its own default dataset "
         f"(`{series['release_default_dataset']}`).",
         f"- {core}, and, {spm}. The table of steps lists every package whose installed version changes{also}.",
-        f"- The change from point 1 starts at {first['version']}, with policyengine-core {first['policyengine-core']} "
+        f"- The change from point 1 starts at {first['version']}, with policyengine-core {core_cell(first)} "
         f"and spm-calculator {first['spm-calculator']}. It does not reconcile with the comparison in "
         f"`results/comparison.md`, whose pinned side runs {pinned['policyengine-us']}, with policyengine-core "
         f"{pinned['policyengine-core']} and spm-calculator {pinned['spm-calculator']}.",
-        "- Every package outside the engine stays at its version in `envs/pinned.lock.txt`, except the forced "
-        "packages the points table lists, which a point's engine requires.",
+        *deviation,
+        outside,
         "- A change of `0` means exactly zero. A change from zero has no ratio, so the tables show `n/a`.",
         "",
         "## Points",
@@ -351,7 +392,7 @@ def markdown(series: Mapping) -> str:
         forced = ", ".join(f"{name} {version}" for name, version in sorted(point["forced"].items())) or "none"
         lines.append(
             f"| {point['index']} | {point['version']} | {point['upload_time'][:16].replace('T', ' ')} | "
-            f"{point['chosen_as']} | {point['policyengine-core']} | {point['spm-calculator']} | {forced} |"
+            f"{point['chosen_as']} | {core_cell(point)} | {point['spm-calculator']} | {forced} |"
         )
     lines += [
         "",

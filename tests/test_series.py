@@ -229,6 +229,43 @@ def test_only_forced_packages_leave_their_pinned_versions():
             assert name in pinned and version != pinned[name], (point["version"], name)
 
 
+def test_each_engine_rule_deviation_records_its_evidence():
+    """A point that runs another core than the engine rule's says which core
+    the rule picks, and carries what the Series run that killed it showed:
+    the cgroup cap and the swap filled, the row it was in, the row before it
+    and the rows the rule's core finished, in panel order."""
+    workflow = (ROOT / ".github" / "workflows" / "series.yml").read_text()
+    assert workflow.count('echo 14G | sudo tee "$cg/memory.max"') == len(measure.PERIODS)
+    assert "size=$(( avail - 8 < 48 ? avail - 8 : 48 ))" in workflow
+    ids = [metric for metric, *_ in measure.PANEL]
+    deviating = [point for point in POINTS if "engine_rule_deviation" in point]
+    assert deviating
+    assert len({point["engine_rule_deviation"]["job"] for point in deviating}) == len(deviating)
+    for point in deviating:
+        deviation = point["engine_rule_deviation"]
+        assert set(deviation) == {
+            "package", "rule", "runs_upload_time", "because", "run", "job", "last_row", "killed_in",
+            "memory_peak_mib", "swap_peak_mib", "value_changes_between", "rows_under_rule",
+        }
+        assert deviation["package"] == "policyengine-core"
+        runs = point["engine"]["policyengine-core"]
+        key = series_points.version_key
+        assert key(deviation["rule"]) < key(runs)
+        assert series_points.utc(deviation["runs_upload_time"]) > series_points.utc(point["engine_cutoff"])
+        assert all(key(deviation["rule"]) < key(version) <= key(runs) for version in deviation["value_changes_between"])
+        # The kill: RAM at the cap, and swap at the swap file's size less mkswap's header page.
+        assert deviation["memory_peak_mib"] == 14 * 1024 and deviation["swap_peak_mib"] == 48 * 1024 - 1
+        assert ids.index(deviation["killed_in"]) == ids.index(deviation["last_row"]) + 1
+        finished = deviation["rows_under_rule"]
+        assert [row["id"] for row in finished] == ids[: ids.index(deviation["last_row"]) + 1]
+        assert all(isinstance(row["value"], float) and math.isfinite(row["value"]) for row in finished)
+        for text in (f"Series run {deviation['run']}", deviation["killed_in"], deviation["last_row"], "14 GiB memory cap", "48 GiB of swap"):
+            assert text in deviation["because"], (point["version"], text)
+    for point in POINTS:
+        if point not in deviating:
+            assert "engine_rule_deviation" not in point
+
+
 SERIES_FILES = sorted(
     [series_points.UPLOADS, series_points.POINTS] + [f"{series_points.SERIES}/{v}{suffix}" for v in VERSIONS for suffix in (".txt", ".lock.txt")]
 )
@@ -481,6 +518,38 @@ def test_the_combiner_labels_every_package_change():
     assert "whose pinned side runs 2.9.9, with policyengine-core 3.9.9 and spm-calculator 1.9.9" in text
 
 
+def test_the_combiner_reports_an_engine_rule_deviation_and_forced_packages():
+    points = fake_points(3)
+    points[0]["engine_rule_deviation"] = {"package": "policyengine-core", "rule": "2.9.0", "runs_upload_time": "2026-09-20T00:00:00Z"}
+    points[1]["engine_rule_deviation"] = {"package": "policyengine-core", "rule": "3.0.5", "runs_upload_time": "2026-09-21T00:00:00Z"}
+    measured = {point["version"]: fake_files(point, [(2024, "x_total", "usd", 1.0)]) for point in points}
+    result = series_combine.combine(points, measured, PINNED_FAKE)
+    assert [point["engine_rule_deviation"] for point in result["points"]] == [
+        points[0]["engine_rule_deviation"], points[1]["engine_rule_deviation"], None
+    ]
+    text = series_combine.markdown(result)
+    assert "| 1 | 2.0.0 | 2026-09-10 00:00 | point 1 | 3.0.0 (rule: 2.9.0) | 1.0.0 | none |" in text
+    assert "| 3 | 2.2.0 | 2026-09-12 00:00 | point 3 | 3.1.0 | 1.1.0 | none |" in text
+    assert (
+        "- Points 1 and 2 run policyengine-core 3.0.0 (on PyPI from 2026-09-20) or 3.1.0 (on PyPI from 2026-09-21) "
+        "instead of the core the engine rule picks" in text
+    )
+    assert "starts at 2.0.0, with policyengine-core 3.0.0 (rule: 2.9.0) and spm-calculator 1.0.0." in text
+    assert "- Every package outside the engine stays at its version in `envs/pinned.lock.txt`.\n" in text
+    points = fake_points(3, forced={1: {"pytest": "8.0.0"}})
+    points[2]["engine_rule_deviation"] = {"package": "policyengine-core", "rule": "3.0.9", "runs_upload_time": "2026-09-22T00:00:00Z"}
+    measured = {point["version"]: fake_files(point, [(2024, "x_total", "usd", 1.0)]) for point in points}
+    text = series_combine.markdown(series_combine.combine(points, measured, PINNED_FAKE))
+    assert "- Point 3 runs policyengine-core 3.1.0 (on PyPI from 2026-09-22) instead of" in text
+    assert "except the forced packages the points table lists, which a point's engine requires." in text
+    assert "| 2 | 2.1.0 | 2026-09-11 00:00 | point 2 | 3.1.0 | 1.0.0 | pytest 8.0.0 |" in text
+    no_deviation = series_combine.markdown(series_combine.combine(fake_points(2), {p["version"]: fake_files(p, [(2024, "x_total", "usd", 1.0)]) for p in fake_points(2)}, PINNED_FAKE))
+    assert "instead of the core the engine rule picks" not in no_deviation and "(rule:" not in no_deviation
+    points[2]["engine_rule_deviation"]["package"] = "spm-calculator"
+    with pytest.raises(ValueError, match="outside policyengine-core"):
+        series_combine.markdown(series_combine.combine(points, measured, PINNED_FAKE))
+
+
 finite = st.one_of(
     st.sampled_from([0.0, -0.0, 1.0, -3.0, 2.5e9]),
     st.floats(min_value=-1e12, max_value=1e12, allow_nan=False, allow_infinity=False),
@@ -635,9 +704,26 @@ def test_the_combiner_command_on_the_real_points(tmp_path):
     text = (tmp_path / "out" / "series.md").read_text()
     pinned = pins(ROOT / "envs" / "pinned.txt")
     first = POINTS[0]
-    assert "Each step mixes changes in policyengine-us, policyengine-core, and, at one step (2.90.2 → 2.107.4), spm-calculator." in text
+    core_steps = sum(a["engine"]["policyengine-core"] != b["engine"]["policyengine-core"] for a, b in zip(POINTS, POINTS[1:]))
+    assert (
+        f"Each step changes policyengine-us; {core_steps} of the {len(POINTS) - 1} steps also change policyengine-core, "
+        "and, at one step (2.90.2 → 2.107.4), spm-calculator." in text
+    )
+    deviating = [point for point in POINTS if "engine_rule_deviation" in point]
+    assert (
+        "- Points " + ", ".join(str(p["index"]) for p in deviating[:-1]) + f" and {deviating[-1]['index']} run "
+        f"policyengine-core {first['engine']['policyengine-core']} (on PyPI from "
+        f"{first['engine_rule_deviation']['runs_upload_time'][:10]}) instead of the core the engine rule picks" in text
+    )
+    for point in POINTS:
+        core = point["engine"]["policyengine-core"]
+        if point in deviating:
+            core += f" (rule: {point['engine_rule_deviation']['rule']})"
+        assert f"| {point['index']} | {point['version']} | " in text and f" | {core} | {point['engine']['spm-calculator']} | none |" in text
+    assert "- Every package outside the engine stays at its version in `envs/pinned.lock.txt`.\n" in text
     assert (
         f"The change from point 1 starts at {first['version']}, with policyengine-core {first['engine']['policyengine-core']} "
+        f"(rule: {first['engine_rule_deviation']['rule']}) "
         f"and spm-calculator {first['engine']['spm-calculator']}. It does not reconcile with the comparison in "
         f"`results/comparison.md`, whose pinned side runs {pinned['policyengine-us']}, with policyengine-core "
         f"{pinned['policyengine-core']} and spm-calculator {pinned['spm-calculator']}." in text
@@ -648,11 +734,16 @@ def test_the_combiner_command_on_the_real_points(tmp_path):
     assert "### Change from point 1, in the row's unit, 2026" in text
     assert "dollars or people" not in text and "| snap_units | SPM units |" in text
     assert "| 8 → 9 | 2.90.2 → 2.107.4 | 3.34.2 → 3.34.10 | 1.0.0.post1 → 1.1.0 | none |" in text
-    assert "| 3 → 4 | 2.15.11 → 2.24.4 | 3.32.8 → 3.32.16 | 1.0.0.post1, unchanged | pytest 8.4.2 → 9.2.0 |" in text
+    assert "| 1 → 2 | 2.2.1 → 2.6.17 | 3.32.12, unchanged | 1.0.0.post1, unchanged | none |" in text
+    assert "| 3 → 4 | 2.15.11 → 2.24.4 | 3.32.12 → 3.32.16 | 1.0.0.post1, unchanged | none |" in text
     result = json.loads((tmp_path / "out" / "series.json").read_text())
     for step, (before, after) in zip(result["steps"], zip(POINTS, POINTS[1:])):
         core = [c for c in step["changes"] if c["package"] == "policyengine-core"]
-        assert core == [{"package": "policyengine-core", "from": before["engine"]["policyengine-core"], "to": after["engine"]["policyengine-core"]}]
+        if before["engine"]["policyengine-core"] == after["engine"]["policyengine-core"]:
+            assert core == [] and {"package": "policyengine-core", "version": after["engine"]["policyengine-core"]} in step["unchanged_engine"]
+        else:
+            assert core == [{"package": "policyengine-core", "from": before["engine"]["policyengine-core"], "to": after["engine"]["policyengine-core"]}]
+    assert [point.get("engine_rule_deviation") for point in result["points"]] == [point.get("engine_rule_deviation") for point in POINTS]
     lines = (tmp_path / "out" / "series.csv").read_text().splitlines()
     assert len(lines) == 1 + len(POINTS) * len(measure.PANEL) * len(measure.PERIODS)
     for word in ("pass", "fail", "tolerance", "stable", "significant", "drift"):
@@ -1074,22 +1165,56 @@ def test_the_readme_describes_these_points():
     ]
     assert len(spm) == 1
     (before, after), = spm
-    forced = [point for point in POINTS if point["forced"]]
-    assert forced == POINTS[: len(forced)] and {json.dumps(p["forced"]) for p in forced} == {'{"pytest": "8.4.2"}'}
-    last_forced, first_free = POINTS[len(forced) - 1], POINTS[len(forced)]
+    assert not any(point["forced"] for point in POINTS)
+    deviating = [point for point in POINTS if "engine_rule_deviation" in point]
+    assert deviating == POINTS[: len(deviating)] and len(deviating) == 3
+    deviations = [point["engine_rule_deviation"] for point in deviating]
+    (run,), (killed_in,), (last_row,), (core,), (published,) = (
+        {d["run"] for d in deviations},
+        {d["killed_in"] for d in deviations},
+        {d["last_row"] for d in deviations},
+        {point["engine"]["policyengine-core"] for point in deviating},
+        {d["runs_upload_time"][:10] for d in deviations},
+    )
+    (rows,), = {len(d["rows_under_rule"]) for d in deviations},
+    (memory,), (swap,) = {d["memory_peak_mib"] for d in deviations}, {d["swap_peak_mib"] for d in deviations}
+    value_changes = {}
+    for point in deviating:
+        for version in point["engine_rule_deviation"]["value_changes_between"]:
+            value_changes.setdefault(version, []).append(point["version"])
+    (changed_at, changed_for), = value_changes.items()
+    later = POINTS[len(deviating) :]
+    assert all(a["engine"]["policyengine-core"] != b["engine"]["policyengine-core"] for a, b in zip(later, later[1:]))
+    assert all(
+        a["engine"]["policyengine-core"] == b["engine"]["policyengine-core"]
+        and a["engine"]["spm-calculator"] == b["engine"]["spm-calculator"]
+        for a, b in zip(deviating, deviating[1:])
+    )
     pinned = pins(ROOT / "envs" / "pinned.txt")
-    pinned_pytest = dict(series_points.lock_pins(PINNED))["pytest"]
     for figure in (
         f"under {len(POINTS)} policyengine-us releases, from {first['version']} (uploaded {first['upload_time'][:10]}) "
         f"to {last['version']} (uploaded {last['upload_time'][:10]})",
         f"The rule picks the other {WORDS[len(POINTS) - 2]}: the highest release uploaded before 00:00 UTC on each "
         f"Monday from {series_points.FIRST_MONDAY} to {series_points.LAST_MONDAY}.",
         "The rule never picks the backport 2.2.2, the pinned side above.",
-        f"Only pytest moves: to 8.4.2 at the first {WORDS[len(forced)]} points",
+        "Every other package keeps its pinned version unless the engine excludes it, and no point's engine excludes one.",
+        f"- The first {WORDS[len(deviating)]} points depart from that rule. Under their rule cores, policyengine-core "
+        + ", ".join(d["rule"] for d in deviations[:-1])
+        + f" and {deviations[-1]['rule']}, the panel ran out of memory on GitHub-hosted runners.",
+        f"In Series run [{run}](https://github.com/PolicyEngine/us-model-version-drift/actions/runs/{run}), each "
+        f"point's 2024 panel process filled its {memory // 1024} GiB memory cap and all {(swap + 1) // 1024} GiB of "
+        f"swap in `{killed_in}`, the row after `{last_row}`, and the kernel killed it.",
+        f"So these points run policyengine-core {core}, which PyPI published on {published}, after all "
+        f"{WORDS[len(deviating)]} releases.",
+        f"the changelog lists one change that can move a value without raising an error: from {changed_at}, core "
+        "uprates an input variable from the latest known earlier period, which "
+        + " and ".join(changed_for)
+        + " would not otherwise get.",
+        f"with the {rows} rows of 2024 each rule core finished before the kill.",
+        f"- The steps among the first {WORDS[len(deviating)]} points change policyengine-us alone. Each later step "
+        "mixes changes in policyengine-us, in policyengine-core and,",
         f"at the step from {before['version']} to {after['version']}, in spm-calculator "
         f"({before['engine']['spm-calculator']} to {after['engine']['spm-calculator']})",
-        f"At the step from {last_forced['version']} to {first_free['version']}, pytest also moves, from "
-        f"{last_forced['forced']['pytest']} back to its pinned {pinned_pytest}.",
         "`scripts/series_wheels.py` reads each release's wheel by HTTP range requests",
         "Every point's job runs again after any change to the code the points run or read: "
         + ", ".join(f"`{path}`" for path in (*series_points.SERIES_CODE[:5], series_points.POINTS))
