@@ -1,6 +1,6 @@
 # Defect replay
 
-This replay runs Microcosm's stored-input register (`packages/microcosm-data/src/microcosm/data/stored_inputs.py` at `85d513bb5`, file sha256 `76590c408c89…`, register sha256 `f211da96d7be…`) on the real bytes. Every cell comes from the part files beside this one.
+This replay runs Microcosm's stored-input register (`packages/microcosm-data/src/microcosm/data/stored_inputs.py` at `85d513bb5`, file sha256 `76590c408c89…`, register sha256 `f211da96d7be…`) on the real bytes. Its measured results come from the part files beside this one, its expected values from `scripts/replay.py`, and its runner table from the timing logs in `logs/`.
 
 ## WIC pair (national default, policyengine-us 2.2.1)
 
@@ -41,11 +41,11 @@ This replay runs Microcosm's stored-input register (`packages/microcosm-data/src
 | National file: SPM units with no classified adult | 0 | 0 | yes |
 | Regional file: SPM units with no classified adult | 5274 | 5274 | yes |
 | Regional units with no classified adult whose oldest member is under 15 | 1946 | 1946 | yes |
-| policyengine 6.2.3 raises the quoted ValueError on the regional file | "Cannot map stored 'would_claim_wic' onto 'takes_up_wic_if_eligible' for 2024: the stored column has missing values." | "Cannot map stored 'would_claim_wic' onto 'takes_up_wic_if_eligible' for 2024: the stored column has missing values." | yes |
-| policyengine 6.2.5 maps the regional file's WIC column | "passes" | "passes" | yes |
-| The national file maps under 6.2.3 and 6.2.5 | "passes" | "passes" | yes |
+| policyengine 6.2.3 raises the quoted ValueError on the regional file | {"type": "ValueError", "message": "Cannot map stored 'would_claim_wic' onto 'takes_up_wic_if_eligible' for 2024: the stored column has missing values."} | {"type": "ValueError", "message": "Cannot map stored 'would_claim_wic' onto 'takes_up_wic_if_eligible' for 2024: the stored column has missing values."} | yes |
+| policyengine 6.2.5 maps the regional file's WIC column | "applies the mapping and fills every counted missing cell" | {"mapped": true, "filled": 3422888, "missing": 3422888} | yes |
+| The national file maps under 6.2.3 and 6.2.5 | "applies the mapping in both environments" | {"py-6.2.3": true, "py-6.2.5": true} | yes |
 | 2.2.1 refuses spm_unit_spm_threshold for 2026 with SPM_COMPOSITION_REQUIRED on the failing subset | "SPM_COMPOSITION_REQUIRED" | "SPM_COMPOSITION_REQUIRED" | yes |
-| The control subset computes the threshold | "computes" | "computes" | yes |
+| The control subset computes the threshold | "one finite threshold for every control unit" | {"control_units": 200, "finite": 200} | yes |
 
 ## Storage format
 
@@ -56,18 +56,18 @@ This replay runs Microcosm's stored-input register (`packages/microcosm-data/src
 
 ## Runner
 
-| Job | Environment | Part | Peak RSS (MB) | Wall time | Exit |
+| Job | Environment | Part | Peak RSS (MiB) | Wall time | Exit |
 |---|---|---|---|---|---|
-| national | engine-shipped | register | 765 | 0:28.12 | 0 |
-| national | engine-shipped | spm_composition | 150 | 0:01.87 | 0 |
-| national | engine-shipped | spm_refusal | 3,349 | 2:24.62 | 0 |
-| national | py-6.2.3 | wic_mapping | 986 | 0:24.35 | 0 |
-| national | py-6.2.5 | wic_mapping | 986 | 0:24.45 | 0 |
-| national | engine-shipped | wic_nulls | 215 | 0:07.52 | 0 |
-| national | engine-shipped | wic_pair | 15,221 | 15:15.04 | 0 |
-| regional | engine-shipped | register | 742 | 0:30.08 | 0 |
-| regional | engine-shipped | spm_composition | 744 | 0:13.49 | 0 |
-| regional | engine-shipped | spm_refusal | 1,597 | 0:47.15 | 0 |
-| regional | py-6.2.3 | wic_mapping | 1,736 | 0:34.68 | 0 |
-| regional | py-6.2.5 | wic_mapping | 1,736 | 0:37.68 | 0 |
-| regional | engine-shipped | wic_nulls | 1,242 | 0:16.46 | 0 |
+| national | engine-shipped | register | 765 | 0:28.34 | 0 |
+| national | engine-shipped | spm_composition | 150 | 0:01.85 | 0 |
+| national | engine-shipped | spm_refusal | 3,356 | 2:37.11 | 0 |
+| national | py-6.2.3 | wic_mapping | 987 | 0:25.22 | 0 |
+| national | py-6.2.5 | wic_mapping | 987 | 0:25.10 | 0 |
+| national | engine-shipped | wic_nulls | 217 | 0:08.02 | 0 |
+| national | engine-shipped | wic_pair | 15,224 | 15:55.52 | 0 |
+| regional | engine-shipped | register | 743 | 0:25.93 | 0 |
+| regional | engine-shipped | spm_composition | 766 | 0:12.71 | 0 |
+| regional | engine-shipped | spm_refusal | 1,599 | 0:38.66 | 0 |
+| regional | py-6.2.3 | wic_mapping | 1,738 | 0:30.31 | 0 |
+| regional | py-6.2.5 | wic_mapping | 1,738 | 0:32.50 | 0 |
+| regional | engine-shipped | wic_nulls | 1,243 | 0:13.39 | 0 |

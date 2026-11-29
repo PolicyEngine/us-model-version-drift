@@ -1511,13 +1511,8 @@ def assert_recorded_replay_identity(root):
     checkout, = checkouts
     if record["event"] == "pull_request":
         assert all(re.fullmatch(r"refs/pull/[0-9]+/merge", run["github_ref"]) for run in runs)
-        if all("github_head_sha" not in run for run in runs):
-            # Run 46285157555 predates branch-head stamps. GitHub's commit
-            # API lists the PR branch head as the merge checkout's second parent.
-            assert (record["workflow_run"], checkout) == (46285157555, "97335da72baccc145995deb77d4bf03f80bc4412")
-            heads = {"3535e6b6092873fa694f3116f407a52d7c218096"}
-        else:
-            heads = {run["github_head_sha"] for run in runs}
+        heads = {run.get("github_head_sha") for run in runs}
+        assert None not in heads, "a pull-request stamp does not name the branch head"
         assert checkout not in heads
     else:
         heads = {checkout}
