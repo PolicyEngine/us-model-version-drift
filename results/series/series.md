@@ -295,4 +295,3 @@ This file gives the aggregate panel on one dataset under 12 policyengine-us rele
 | premium_tax_credit_total | dollars | $0.99bn | $1.08bn | $1.08bn | $1.22bn | $1.08bn | $1.07bn | $1.12bn | $1.12bn | $0.80bn | $0.79bn | $0.79bn |
 | household_net_income_total | dollars | −$273.36bn | −$275.48bn | −$256.97bn | −$257.03bn | −$257.73bn | −$262.80bn | −$264.87bn | −$228.14bn | −$180.00bn | −$180.46bn | −$180.48bn |
 | people_in_spm_poverty | people | 1.70m | 1.67m | 1.70m | 1.97m | 3.07m | 2.97m | 3.13m | 0.39m | 0.45m | 0.44m | 0.44m |
-

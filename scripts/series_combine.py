@@ -4,7 +4,8 @@ The series measures the panel ``measure.py`` defines under each release that
 ``envs/series/points.json`` names, one job per point (``series_points.py``).
 This combiner reports how each total changed from one point to the next and
 from the first point. It reports changes only, with no tolerance and no
-verdict. It reads only the points' files and the committed ones in
+verdict. It requires a complete panel at each point and matching run and
+code stamps. It reads only the points' files and the committed ones in
 ``envs/``, and it uses no network.
 
 It sits outside the series code list. The recorded points' files are the
@@ -44,13 +45,28 @@ def freeze_versions(text: str) -> dict[str, str]:
 def read_point(folder: Path) -> dict:
     """One point's files as the combiner reads them."""
     missing = [name for name in ("environment.json", "freeze.txt") if not (folder / name).is_file()]
-    panels = sorted(folder.glob("panel-*.json"))
-    if missing or not panels:
-        raise ValueError(f"{folder}: no {', '.join(missing or ['panel-<period>.json'])}")
+    if missing:
+        raise ValueError(f"{folder}: no {', '.join(missing)}")
+    periods = {f"panel-{period}.json": period for period in measure.PERIODS}
+    files = sorted(folder.glob("panel-*.json"))
+    if {path.name for path in files} != periods.keys():
+        raise ValueError(f"{folder}: expected panel files {', '.join(periods)}")
+    panels = []
+    for path in files:
+        panel = json.loads(path.read_text())
+        period = periods[path.name]
+        if panel.get("period") != period:
+            raise ValueError(f"{path}: expected panel period {period}")
+        expected = {(period, *metric) for metric in measure.PANEL}
+        rows = panel["rows"]
+        actual = {tuple(row[key] for key in ("period", "id", "variable", "kind", "unit")) for row in rows}
+        if actual != expected or len(rows) != len(expected):
+            raise ValueError(f"{path}: rows do not match the measurement panel")
+        panels.append(panel)
     return {
         "environment": json.loads((folder / "environment.json").read_text()),
         "freeze": (folder / "freeze.txt").read_text(),
-        "panels": [json.loads(path.read_text()) for path in panels],
+        "panels": panels,
     }
 
 
@@ -429,7 +445,7 @@ def markdown(series: Mapping) -> str:
             for row in rows:
                 lines.append(f"| {row['id']} | {UNIT_NAMES[row['unit']]} | " + " | ".join(cells(row)) + " |")
             lines.append("")
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip("\n")
 
 
 def read_points(folder: Path, root: Path = ROOT) -> tuple[list[dict], dict[str, dict]]:
@@ -444,6 +460,16 @@ def read_points(folder: Path, root: Path = ROOT) -> tuple[list[dict], dict[str, 
     for point in series_points:
         if (folder / point["version"]).is_dir():
             measured[point["version"]] = read_point(folder / point["version"])
+    stamps = [data["environment"] for data in measured.values()]
+    if stamps:
+        code = stamps[0].get("code_sha256")
+        if not code or any(stamp.get("code_sha256") != code for stamp in stamps):
+            raise ValueError("the points have different or missing code hashes")
+        # Compare the run ID and repository across points. GitHub can rerun
+        # individual jobs within the same run with different attempt numbers.
+        for key in ("github_repository", "github_run_id"):
+            if len({(stamp.get("run") or {}).get(key) for stamp in stamps}) > 1:
+                raise ValueError("the points come from different workflow runs")
     return series_points, measured
 
 

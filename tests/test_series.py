@@ -665,7 +665,7 @@ def lay_out_points(folder: Path, value=made_up_value) -> None:
         write_point(folder / point["version"], point, value)
 
 
-def write_point(out: Path, point: dict, value=made_up_value) -> None:
+def write_point(out: Path, point: dict, value=made_up_value, *, run=1) -> None:
     """One real point's files, as its job would write them, with made-up values."""
     out.mkdir(parents=True)
     lock = (ROOT / series_points.SERIES / f"{point['version']}.lock.txt").read_text()
@@ -673,6 +673,8 @@ def write_point(out: Path, point: dict, value=made_up_value) -> None:
     environment = {
         "label": point["version"],
         "series_point": point["index"],
+        "run": {"github_repository": provenance.REPOSITORY, "github_run_id": str(run)},
+        "code_sha256": {"scripts/measure.py": "made-up hash"},
         "packages": dict(point["engine"]),
         "dataset": {"repo": measure.DATASET_REPO, "file": measure.DATASET_FILE, "revision": measure.DATASET_REVISION, "sha256": measure.DATASET_SHA256},
         "release_default_dataset": point["default_dataset"],
@@ -748,6 +750,48 @@ def test_the_combiner_command_on_the_real_points(tmp_path):
     assert len(lines) == 1 + len(POINTS) * len(measure.PANEL) * len(measure.PERIODS)
     for word in ("pass", "fail", "tolerance", "stable", "significant", "drift"):
         assert word not in text.lower(), word
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    (
+        ("missing year", "expected panel files"),
+        ("wrong period", "expected panel period"),
+        ("missing metric", "rows do not match the measurement panel"),
+        ("wrong variable", "rows do not match the measurement panel"),
+        ("mixed runs", "different workflow runs"),
+        ("mixed code", "different or missing code hashes"),
+    ),
+)
+def test_the_combiner_command_refuses_incomplete_or_mixed_point_files(tmp_path, change, message):
+    folder, out = tmp_path / "points", tmp_path / "out"
+    lay_out_points(folder)
+    if change in ("mixed runs", "mixed code"):
+        path = folder / VERSIONS[-1] / "environment.json"
+        stamp = json.loads(path.read_text())
+        if change == "mixed runs":
+            stamp["run"]["github_run_id"] = "2"
+        else:
+            stamp["code_sha256"]["scripts/measure.py"] = "another made-up hash"
+        path.write_text(json.dumps(stamp))
+    else:
+        for version in VERSIONS:
+            path = folder / version / "panel-2026.json"
+            if change == "missing year":
+                path.unlink()
+                continue
+            panel = json.loads(path.read_text())
+            if change == "wrong period":
+                panel["period"] = 2024
+            elif change == "missing metric":
+                panel["rows"].pop()
+            else:
+                panel["rows"][0]["variable"] = "another_variable"
+            path.write_text(json.dumps(panel))
+    done = run_combiner(folder, out)
+    assert done.returncode != 0
+    assert message in done.stderr
+    assert not out.exists()
 
 
 def test_the_combiner_command_refuses_a_folder_for_no_point(tmp_path):
@@ -962,7 +1006,7 @@ def download_made_up_run(folder: Path, run: int) -> dict[str, Path]:
     for point in POINTS:
         artifact = f"series-{point['version']}"
         downloaded[artifact] = folder / artifact
-        write_point(downloaded[artifact], point, lambda index, period, metric: made_up_value(index, period, metric) + run)
+        write_point(downloaded[artifact], point, lambda index, period, metric: made_up_value(index, period, metric) + run, run=run)
     (folder / "results-series").mkdir()
     for name in series_combine.FILES:
         (folder / "results-series" / name).write_text(f"run {run}: results-series/{name}\n")
@@ -1206,14 +1250,14 @@ def test_the_readme_describes_these_points():
         f"swap in `{killed_in}`, the row after `{last_row}`, and the kernel killed it.",
         f"So these points run policyengine-core {core}, which PyPI published on {published}, after all "
         f"{WORDS[len(deviating)]} releases.",
-        f"the changelog lists one change that can move a value without raising an error: from {changed_at}, core "
-        "uprates an input variable from the latest known earlier period, which "
+        f"Core {changed_at} uprates an input variable from the latest known earlier period, which "
         + " and ".join(changed_for)
         + " would not otherwise get.",
         f"with the {rows} rows of 2024 each rule core finished before the kill.",
         f"Core's changelog says that before {core}, `Simulation.get_branch` copied every cached array into each branch",
-        f"Between the rule's cores and {core}, the changelog lists one change",
-        f"{core}'s own entry says results are unchanged unless code writes in place into a cached array after branching.",
+        f"changelog](https://github.com/PolicyEngine/policyengine-core/blob/master/CHANGELOG.md#{core.replace('.', '')}---{published})",
+        f"a case where {core} can change results: an in-place write to a cached array after branching.",
+        "The comparison with the rule cores covers those rows only.",
         "The `Series` workflow measures the " + " and ".join(str(period) for period in measure.PERIODS) + " panel on the same dataset bytes",
         f"and {last['version']}, " + last["why"].replace("(envs/head.txt)", "(`envs/head.txt`)") + ". The rule picks",
         f"- The steps among the first {WORDS[len(deviating)]} points change policyengine-us alone. Each later step "
