@@ -1006,8 +1006,8 @@ def test_the_workflow_measures_each_point_as_measure_does():
         "    if: github.event_name == 'workflow_dispatch' || needs.stale.outputs.stale == 'true'",
         "        run: diff \"$POINT.lock.txt\" \"$OUT/freeze.txt\"",
         "        run: .venv/bin/python scripts/series_points.py stamp --version ${{ matrix.version }} --out \"$OUT\"",
-        "        run: .venv/bin/python scripts/measure.py --label ${{ matrix.version }} --out \"$OUT\" --part panel --period 2024",
-        "        run: .venv/bin/python scripts/measure.py --label ${{ matrix.version }} --out \"$OUT\" --part panel --period 2026",
+        "        run: /usr/bin/time -v .venv/bin/python scripts/measure.py --label ${{ matrix.version }} --out \"$OUT\" --part panel --period 2024",
+        "        run: /usr/bin/time -v .venv/bin/python scripts/measure.py --label ${{ matrix.version }} --out \"$OUT\" --part panel --period 2026",
         "          name: series-${{ matrix.version }}",
         "          pattern: series-*",
         "        run: python3 scripts/series_combine.py points --out out/series >> \"$GITHUB_STEP_SUMMARY\"",
@@ -1015,8 +1015,11 @@ def test_the_workflow_measures_each_point_as_measure_does():
     ):
         assert line in WORKFLOW, line
     assert [p for p in measure.PERIODS] == [2024, 2026]
-    # The point job's timeout is the Measure job's.
-    assert "    timeout-minutes: 150\n" in MEASURE_WORKFLOW and "    timeout-minutes: 150\n" in WORKFLOW
+    # The point job allows more time than the Measure job: a point whose
+    # engine predates policyengine-core 3.32.12 runs partly in swap, which
+    # the job adds before the panel.
+    assert "    timeout-minutes: 150\n" in MEASURE_WORKFLOW and "    timeout-minutes: 330\n" in WORKFLOW
+    assert WORKFLOW.index("sudo swapon /mnt/series.swap") < WORKFLOW.index("--part panel --period 2024")
     assert 'version: "0.13.4"' in WORKFLOW and 'version: "0.13.4"' in MEASURE_WORKFLOW
 
 
