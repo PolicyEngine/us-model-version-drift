@@ -1149,3 +1149,44 @@ def test_recorded_model_counts_equal_the_rules():
     assert whole["model_units_without_adult"][str(replay.SPM_PERIOD)] == (
         parts[("spm_composition", "national", "engine-shipped")]["units_without_adult"]
     )
+
+
+def test_the_shipped_runtime_is_the_one_policyengine_pinned():
+    """envs/replay/engine-shipped.txt holds the engine that policyengine's us
+    extra pinned from 6.2.2 to 6.2.5, and the README and the comments say
+    where the pins moved: PyPI's metadata, committed in
+    envs/policyengine-pins.json."""
+    releases = json.loads((ROOT / "envs" / "policyengine-pins.json").read_text())["releases"]
+    order = sorted(releases, key=lambda v: tuple(int(part) for part in v.split(".")))
+    shipped = {
+        name: version
+        for name, _, version in (
+            line.partition("==")
+            for line in (ROOT / "envs" / "replay" / "engine-shipped.txt").read_text().splitlines()
+            if not line.startswith("#")
+        )
+        if name in ("policyengine-us", "policyengine-core", "spm-calculator")
+    }
+    same = [v for v in order if releases[v]["us_extra"] == shipped]
+    later = [v for v in order if v not in same]
+    # The releases that pin the replayed engine come first and run unbroken.
+    assert same == order[: len(same)] and len(same) >= 2 and later
+    # Every later release keeps the country package and spm-calculator and
+    # moves only core, all to the same version.
+    (core,) = {releases[v]["us_extra"]["policyengine-core"] for v in later}
+    assert all(
+        {k: x for k, x in releases[v]["us_extra"].items() if k != "policyengine-core"}
+        == {k: x for k, x in shipped.items() if k != "policyengine-core"}
+        for v in later
+    )
+    readme = " ".join((ROOT / "README.md").read_text().split())
+    assert (
+        f"the runtime policyengine {same[0]} to {same[-1]} pin ({later[0]} to {later[-1]} moved to core {core})"
+        in readme
+    )
+    comment = " ".join(
+        line.lstrip("# ") for line in (ROOT / "envs" / "replay" / "engine-shipped.txt").read_text().splitlines()
+        if line.startswith("#")
+    )
+    assert f"The US runtime policyengine {same[0]} to {same[-1]} pin" in comment
+    assert f"{later[0]} to {later[-1]} kept policyengine-us" in comment and f"policyengine-core {core}" in comment

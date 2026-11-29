@@ -9,8 +9,10 @@ catches two defects that shipped, and where it does not, what does:
    ``populace_us_2024.h5`` (populace-us-2024-spm-20260915). The file stores
    the WIC take-up draw as ``would_claim_wic``, a name 2.2.1 does not define.
 2. **The regional file.** ``populace_us_2024_acs_local.h5``, which
-   policyengine 6.2.2 to 6.3.3 routed state and district regions to, under
-   policyengine-us 2.2.1, policyengine-core 3.32.10 and spm-calculator 1.0.0.
+   policyengine 6.2.2 to 6.3.3 routed state and district regions to. The
+   replay runs it under policyengine-us 2.2.1, policyengine-core 3.32.10 and
+   spm-calculator 1.0.0, the runtime 6.2.2 to 6.2.5 pin; 6.2.6 to 6.3.3 kept
+   policyengine-us 2.2.1 and spm-calculator 1.0.0 but pinned core 3.33.0.
    Its ``would_claim_wic`` has missing values (a), and it does not store
    ``is_spm_independent_minor_role`` (b).
 
