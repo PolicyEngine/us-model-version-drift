@@ -2138,6 +2138,84 @@ def test_wic_pair_keeps_the_hub_copy_named_h5(tmp_path, monkeypatch):
     assert not hub_log.exists()
 
 
+def test_named_h5_links_a_checked_file_without_the_suffix(tmp_path, monkeypatch):
+    # 2.2.1 loads only a path ending in .h5. A checked file with another
+    # name, here a Hub cache blob given by a relative path, is read through
+    # a link in the stage named after the published file.
+    blob = tmp_path / "blobs" / "0f3c9a"
+    blob.parent.mkdir()
+    blob.write_bytes(b"synthetic")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.chdir(tmp_path)
+    link = replay.named_h5(Path("blobs") / "0f3c9a", "national", stage)
+    assert link == stage / "data" / "populace_us_2024.h5"
+    assert link.is_symlink() and link.resolve() == blob.resolve()
+    assert link.read_bytes() == b"synthetic"
+    # A name that already ends in .h5 comes back as given; nothing else is made.
+    named = tmp_path / "national.h5"
+    named.write_bytes(b"synthetic")
+    assert replay.named_h5(named, "regional", stage) == named
+    assert [path.name for path in stage.iterdir()] == ["data"]
+    assert all(Path(spec["file"]).name.endswith(".h5") for spec in replay.FILES.values())
+
+
+@pytest.mark.parametrize("part", sorted(replay.PARTS))
+def test_every_part_reads_the_checked_file_under_an_h5_name(tmp_path, monkeypatch, part):
+    blob = tmp_path / "0f3c9a"
+    blob.write_bytes(b"synthetic")
+    monkeypatch.setattr(replay, "dataset", lambda file_key, h5: (Path(h5), {"sha256_checked_in_this_part": True}))
+    seen = []
+
+    def capture(path, *args):
+        seen.append(path)
+        return {}
+
+    for name in ("part_register", "part_wic_nulls", "part_wic_mapping", "part_spm_composition",
+                 "part_spm_refusal", "part_wic_pair"):
+        monkeypatch.setattr(replay, name, capture)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    args = replay.build_parser().parse_args(part_args(part, "national", tmp_path / "out", "--h5", str(blob)))
+    replay.measure_part(args, stage)
+    (path,) = seen
+    assert path.name.endswith(".h5") and path.is_relative_to(stage)
+    assert path.read_bytes() == b"synthetic"
+
+
+@pytest.mark.parametrize("hub", ["offline", "other bytes"])
+def test_wic_pair_runs_on_a_checked_file_whose_name_lacks_h5(tmp_path, monkeypatch, hub):
+    # Round 4's case, through the supervisor: --h5 names the Hub cache's
+    # blob itself, verified but with no .h5 suffix. Both parts read it
+    # through the stage's link and never call the Hub; wic_loaded measures
+    # it and wic_stored refuses, as with the .h5 name.
+    data, hub_log = shipped_shape(tmp_path, hub)
+    blob = tmp_path / "hub" / "blobs" / "0f3c9a"
+    blob.parent.mkdir(parents=True)
+    data.rename(blob)
+    before = blob.read_bytes()
+    digest = hashlib.sha256(before).hexdigest()
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "stand_ins"))
+    replay_driver(tmp_path, monkeypatch, f"""
+        from pathlib import Path
+        replay.ROOT = Path({str(tmp_path / 'root')!r})
+        replay.FILES["national"] = {{**replay.FILES["national"], "bytes": {len(before)}, "sha256": {digest!r}}}
+        replay.file_hashes = lambda root, paths: {{path: "0" * 64 for path in paths}}
+    """)
+    job = tmp_path / "out" / "national"
+    assert replay.main(part_args("wic_pair", "national", job / "parts", "--h5", str(blob))) == 0
+    record = json.loads((job / "parts" / replay.part_file("wic_pair", "national", "engine-shipped")).read_text())
+    loaded, stored = record["parts"]["wic_loaded"], record["parts"]["wic_stored"]
+    assert (loaded["returncode"], loaded["outcome"]) == (0, "ran")
+    assert loaded["payload"]["wic_as_loaded"] == 10.0
+    assert (stored["returncode"], stored["outcome"]) == (1, "refused")
+    assert json.loads((job / "wic-pair" / "wic-loaded.json").read_text())["wic_as_loaded"] == 10.0
+    assert not hub_log.exists()
+    # The stage goes, link and all; the file it pointed at stays as it was.
+    assert not list((tmp_path / "stages").glob("replay-stage-*"))
+    assert not blob.is_symlink() and blob.read_bytes() == before
+
+
 def test_wic_pair_crashes_for_a_release_that_resolves_its_default_another_way(tmp_path, monkeypatch):
     # A model with no module-level resolver: the parts stop rather than let
     # it load a file the part did not check.

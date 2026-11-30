@@ -212,8 +212,8 @@ def redirect_default_dataset(module, data: Path, load_system=None) -> None:
     file still runs. A release without that resolver or check stops the
     part before any simulation is built; a build that returns without asking
     the resolver for the default stops the part before anything is measured
-    from it. The resolver returns the path as given, so the file keeps its
-    ``.h5`` name, which 2.2.1 requires. A measure.py without
+    from it. The resolver returns the path as given, which ends in ``.h5``
+    as 2.2.1 requires (:func:`named_h5`). A measure.py without
     ``build_simulation`` builds no simulation and is left as it is; a test
     requires the real one to build every simulation there.
     """
@@ -1537,6 +1537,25 @@ def dataset(file_key: str, h5: str | None) -> tuple[Path, dict]:
     identity = {key: spec[key] for key in ("repo", "file", "revision", "sha256", "bytes")}
     identity["sha256_checked_in_this_part"] = True
     return path, identity
+
+
+def named_h5(path: Path, file_key: str, stage: Path) -> Path:
+    """The checked file under a name that ends in ``.h5``.
+
+    policyengine-us 2.2.1's ``USSingleYearDataset`` loads only a path that
+    ends in ``.h5`` (``policyengine_us/data/dataset_schema.py`` in the 2.2.1
+    wheel), and the parts hand this path to the model. A checked file with
+    another name, such as a Hub cache blob given as ``--h5``, is read
+    through a link in the stage named after the published file; the stage,
+    and the link with it, goes when the part ends. A name that already ends
+    in ``.h5`` is returned as given.
+    """
+    if path.name.endswith(".h5"):
+        return path
+    link = stage / "data" / Path(FILES[file_key]["file"]).name
+    link.parent.mkdir()
+    link.symlink_to(path.absolute())
+    return link
 
 
 def load_register(microcosm: Path):
@@ -2981,7 +3000,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--part", choices=(*PARTS, "combine"))
     parser.add_argument("--file", choices=sorted(FILES))
     parser.add_argument("--env", choices=ENVS, help="the locked environment this process runs in")
-    parser.add_argument("--h5", help="local path of the file; the national file defaults to measure.fetch_dataset()")
+    parser.add_argument(
+        "--h5",
+        help="local path of the file, under any name (a name that does not end in .h5 is read through a .h5 link); "
+        "the national file defaults to measure.fetch_dataset()",
+    )
     parser.add_argument("--microcosm", type=Path, help="the PolicyEngine/microcosm checkout at MICROCOSM_SHA")
     parser.add_argument("--out", type=Path, help="folder for the part's JSON, or the combined results")
     parser.add_argument("--in", dest="inputs", type=Path, help="for combine: the downloaded artifacts")
@@ -3045,6 +3068,7 @@ def measure_part(args: argparse.Namespace, stage: Path) -> dict:
     """Collect one part's measurements and stamp its record (in the worker)."""
     started = time.time()
     path, identity = dataset(args.file, args.h5)
+    path = named_h5(path, args.file, stage)
     if args.part == "register":
         payload = part_register(path, args.file, args.microcosm)
     elif args.part == "wic_nulls":
