@@ -1582,7 +1582,7 @@ def lay_out_points(folder: Path, value=made_up_value) -> None:
         write_point(folder / point["version"], point, value)
 
 
-def write_point(out: Path, point: dict, value=made_up_value) -> None:
+def write_point(out: Path, point: dict, value=made_up_value, *, run=1) -> None:
     """One real point's files, as its job would write them, with made-up values."""
     out.mkdir(parents=True)
     lock = (ROOT / series_points.SERIES / f"{point['version']}.lock.txt").read_text()
@@ -1590,6 +1590,8 @@ def write_point(out: Path, point: dict, value=made_up_value) -> None:
     environment = {
         "label": point["version"],
         "series_point": point["index"],
+        "run": {"github_repository": provenance.REPOSITORY, "github_run_id": str(run)},
+        "code_sha256": {"scripts/measure.py": "made-up hash"},
         "packages": dict(point["engine"]),
         "dataset": {"repo": measure.DATASET_REPO, "file": measure.DATASET_FILE, "revision": measure.DATASET_REVISION, "sha256": measure.DATASET_SHA256},
         "release_default_dataset": point["default_dataset"],
@@ -1665,6 +1667,36 @@ def test_the_combiner_command_on_the_real_points(tmp_path):
     assert len(lines) == 1 + len(POINTS) * len(measure.PANEL) * len(measure.PERIODS)
     for word in ("pass", "fail", "tolerance", "stable", "significant", "drift"):
         assert word not in text.lower(), word
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    (
+        ("wrong period", "expected panel period"),
+        ("mixed runs", "different workflow runs"),
+        ("mixed code", "different or missing code hashes"),
+    ),
+)
+def test_the_combiner_command_refuses_a_mislabelled_panel_or_mixed_point_files(tmp_path, change, message):
+    folder, out = tmp_path / "points", tmp_path / "out"
+    lay_out_points(folder)
+    if change in ("mixed runs", "mixed code"):
+        path = folder / VERSIONS[-1] / "environment.json"
+        stamp = json.loads(path.read_text())
+        if change == "mixed runs":
+            stamp["run"]["github_run_id"] = "2"
+        else:
+            stamp["code_sha256"]["scripts/measure.py"] = "another made-up hash"
+        path.write_text(json.dumps(stamp))
+    else:
+        path = folder / VERSIONS[-1] / "panel-2026.json"
+        panel = json.loads(path.read_text())
+        panel["period"] = 2024
+        path.write_text(json.dumps(panel))
+    done = run_combiner(folder, out)
+    assert done.returncode != 0
+    assert message in done.stderr
+    assert not out.exists()
 
 
 def test_the_combiner_command_refuses_a_folder_for_no_point(tmp_path):
@@ -1927,7 +1959,7 @@ def download_made_up_run(folder: Path, run: int) -> dict[str, Path]:
     for point in POINTS:
         artifact = f"series-{point['version']}"
         downloaded[artifact] = folder / artifact
-        write_point(downloaded[artifact], point, lambda index, period, metric: made_up_value(index, period, metric) + run)
+        write_point(downloaded[artifact], point, lambda index, period, metric: made_up_value(index, period, metric) + run, run=run)
     (folder / "results-series").mkdir()
     for name in series_combine.FILES:
         (folder / "results-series" / name).write_text(f"run {run}: results-series/{name}\n")
