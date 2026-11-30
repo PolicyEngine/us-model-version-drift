@@ -15,6 +15,7 @@ It builds the new ``results/series`` in a scratch folder under ``out/``,
 records and combines it there, and replaces ``results/series`` only when
 every step has passed (:func:`record_series`). The series it replaces stays,
 whole, in a folder under ``out/`` that the command names; nothing deletes it.
+One record of the series runs at a time in a checkout.
 
 ``record`` downloads the run's artifacts from GitHub (through ``gh``) and
 refuses the committed results unless they are exactly those artifacts' files,
@@ -44,10 +45,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -347,43 +351,105 @@ def record_series(run: int, root: Path = ROOT) -> str:
     it or anything in it. stderr names that folder before the series moves,
     so whatever stops the command after that, the folder has been named.
     The scratch folder, which holds only copies this record made, is removed
-    as far as possible; an error removing it changes nothing, though an
-    interrupt then still ends the command, which is why the holding folder
-    is named first. Returns the record's text.
+    as far as possible; an error removing it changes neither the series nor
+    what the record raised, though an interrupt then still ends the command,
+    which is why the holding folder is named first. Returns the record's
+    text.
+
+    One record runs at a time in a checkout: each holds the lock on
+    ``out/`` (:func:`series_lock`) from before its first check of whether
+    ``results/series`` exists until it ends, and another refuses to start
+    while it does. A linked ``out/``, or one inside ``results/series``, is refused
+    before anything moves. What this says about where the series is holds
+    while nothing but this command moves ``results/series`` or ``out/``.
     """
     spec = KINDS["series"]
     scratch = root / "out"
-    scratch.mkdir(exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix="series-record-", dir=scratch))
-    try:
-        downloaded = download(run, list(spec["artifacts"]), tmp / "run")
-        stage = tmp / "stage"
-        for artifact, (folder, _) in spec["artifacts"].items():
-            shutil.copytree(downloaded[artifact], stage / folder, symlinks=True)
-        text = record_of("series", run, stage, downloaded)
-        (stage / spec["record"]).write_text(text)
-        new = stage / spec["folder"]
-        combiner = Path(__file__).resolve().parent / "series_combine.py"
-        done = subprocess.run(
-            [sys.executable, str(combiner), str(new), "--out", str(new)], capture_output=True, text=True
-        )
-        if done.returncode != 0:
-            raise ValueError(f"the combiner refuses the run's points: {done.stderr.strip()}")
-        target = root / spec["folder"]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        previous = swap_in(new, target, Path(tempfile.mkdtemp(prefix="series-previous-", dir=scratch)))
-    finally:
-        discard_scratch(tmp)
-    if previous is not None:
-        print(f"the series this record replaced is kept at {previous}; nothing deletes it", file=sys.stderr)
+    target = root / spec["folder"]
+    with series_lock(scratch, target):
+        tmp = Path(tempfile.mkdtemp(prefix="series-record-", dir=scratch))
+        try:
+            downloaded = download(run, list(spec["artifacts"]), tmp / "run")
+            stage = tmp / "stage"
+            for artifact, (folder, _) in spec["artifacts"].items():
+                shutil.copytree(downloaded[artifact], stage / folder, symlinks=True)
+            text = record_of("series", run, stage, downloaded)
+            (stage / spec["record"]).write_text(text)
+            new = stage / spec["folder"]
+            combiner = Path(__file__).resolve().parent / "series_combine.py"
+            done = subprocess.run(
+                [sys.executable, str(combiner), str(new), "--out", str(new)], capture_output=True, text=True
+            )
+            if done.returncode != 0:
+                raise ValueError(f"the combiner refuses the run's points: {done.stderr.strip()}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            previous = swap_in(new, target, Path(tempfile.mkdtemp(prefix="series-previous-", dir=scratch)))
+        finally:
+            discard_scratch(tmp)
+        if previous is not None:
+            note(f"the series this record replaced is kept at {previous}; nothing deletes it")
     return text
+
+
+@contextmanager
+def series_lock(scratch: Path, target: Path):
+    """Hold this checkout's lock on recording the series: an exclusive
+    ``flock`` on the scratch folder ``out/`` itself, so no file is left
+    behind and the lock goes when the command ends, however it ends. While
+    another process holds it, raises ``ValueError`` and changes nothing.
+
+    Before taking it, refuses a scratch folder that is a symbolic link, or
+    that sits inside ``target`` once paths are resolved: a record holds the
+    series it replaces under ``out/`` itself, and moving ``target`` must not
+    move or cut off the scratch folder."""
+    import fcntl
+
+    if is_link(scratch):
+        raise ValueError(
+            f"{scratch} is a symbolic link; a record holds the series it replaces under out/ itself, "
+            "so out/ must be a folder; nothing was changed"
+        )
+    if scratch.resolve().is_relative_to(target.parent.resolve() / target.name):
+        raise ValueError(f"{scratch} sits inside {target}, which a record replaces; nothing was changed")
+    scratch.mkdir(exist_ok=True)
+    folder = os.open(scratch, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(
+                f"another process holds the lock on {scratch}, as a record of the series does while it "
+                "runs; nothing was changed"
+            ) from None
+        yield
+    finally:
+        os.close(folder)
+
+
+def is_link(path: Path) -> bool:
+    """Whether ``path`` is a symbolic link; a missing path is not, and a
+    permission error is raised."""
+    try:
+        return stat.S_ISLNK(path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def note(message: str) -> None:
+    """Write a line to stderr as far as it can. Only for lines after the
+    holding folder is named: a failed write must not replace what happened."""
+    try:
+        print(message, file=sys.stderr)
+    except Exception:
+        pass
 
 
 def discard_scratch(folder: Path) -> None:
     """Remove one record's scratch folder, which holds only copies the record
-    made, as far as possible; stderr says if the folder is left. Errors
-    removing or checking it are swallowed, so they never replace what the
-    record raised; an interrupt is not, and ends the command."""
+    made, as far as possible; stderr says, as far as it can, if the folder
+    is left. Errors removing or checking it are swallowed, so they change
+    neither the series nor what the record raised; an interrupt is not, and
+    ends the command."""
     try:
         shutil.rmtree(folder, ignore_errors=True)
     except Exception:
@@ -401,24 +467,35 @@ def swap_in(new: Path, target: Path, holding: Path) -> Path | None:
     kept, or None if there was none.
 
     Nothing here deletes the replaced copy or anything in it, and stderr
-    names where it goes before it moves. Should anything stop the swap, an
-    interrupt included:
+    names where it goes before it moves; if that line cannot be written,
+    nothing moves. Should anything stop the swap, an interrupt included:
 
+    - before the replaced copy starts to move, or with no replaced copy,
+      the stop is raised again, and the replaced copy is still at
+      ``target``;
     - while the new copy is not in place, the replaced copy goes back to
       ``target`` and the stop, or an interrupt that ends the undo, is
       raised again;
     - if it cannot go back, an error names where in ``holding`` it is; if
       where it is cannot be checked, an error names both places;
     - once the new copy is in place, the replaced copy stays in
-      ``holding``, stderr says so, and the stop is raised again.
+      ``holding``, stderr says so as far as it can, and the stop is raised
+      again.
 
     Whether the new copy is in place is read from ``new``: once nothing is
     left there, the rename that moved it has happened, whatever else sits at
-    ``target``. ``holding`` is removed when it is left empty, as far as one
-    ``rmdir`` can.
+    ``target``. If ``new`` cannot be checked, the undo is tried anyway: a
+    folder renames only onto a missing or empty one, and the new copy is
+    never empty, so the undo cannot go over it. When the replaced copy is
+    known not to be in ``holding``, ``holding`` is removed if it is empty,
+    as far as one ``rmdir`` can; otherwise it stays.
+
+    All of this holds while nothing but this swap moves ``target``, ``new``
+    or ``holding``; :func:`record_series` keeps other records out with
+    :func:`series_lock`.
     """
     previous = holding / target.name
-    moved = False
+    aside = False
     try:
         if present(target):
             print(
@@ -427,27 +504,31 @@ def swap_in(new: Path, target: Path, holding: Path) -> Path | None:
                 file=sys.stderr,
                 flush=True,
             )
+            # Set before the rename: a stop inside it may come after the move.
+            aside = True
             target.rename(previous)
-            moved = True
         new.rename(target)
     except BaseException as stopped:
+        if not aside:
+            remove_if_empty(holding)
+            raise
         stop = f"the swap stopped ({type(stopped).__name__}: {stopped})"
         try:
             left = present(previous)
-            arrived = not present(new)
         except BaseException as probe:
             raise OSError(
                 f"{stop} and where the committed series is could not be checked "
                 f"({type(probe).__name__}: {probe}); it is at {target} or kept at {previous}"
             ) from stopped
-        if arrived:
-            if left:
-                print(f"{stop} after the new series was in place; the series it replaced is kept at {previous}", file=sys.stderr)
-            else:
-                remove_if_empty(holding)
-            raise
         if not left:
             remove_if_empty(holding)
+            raise
+        try:
+            arrived = not present(new)
+        except BaseException:
+            arrived = False
+        if arrived:
+            note(f"{stop} after the new series was in place; the series it replaced is kept at {previous}")
             raise
         try:
             previous.rename(target)
@@ -466,7 +547,7 @@ def swap_in(new: Path, target: Path, holding: Path) -> Path | None:
             raise
         remove_if_empty(holding)
         raise
-    if moved:
+    if aside:
         return previous
     remove_if_empty(holding)
     return None

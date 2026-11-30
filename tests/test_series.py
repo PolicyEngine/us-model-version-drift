@@ -2082,12 +2082,14 @@ def test_the_readme_record_command_records_the_series_each_time(tmp_path):
     artifact; and the scratch folder under out/ must be gone."""
     assert readme_block("To record a run") == RECORD_RECIPE
     assert readme_block("After an edit to the combiner") == ["python scripts/series_combine.py results/series --out results/series"]
-    # What the README says the record leaves out: the combined files, each by
-    # its exact path, as the series kind names them.
+    # What the README says the record leaves out: the record itself and the
+    # combined files, each by its exact path, as the series kind names them.
     kind = provenance.KINDS["series"]
+    record_name = Path(kind["record"]).relative_to(kind["folder"]).as_posix()
     left_out = [Path(path).relative_to(kind["folder"]).as_posix() for path in kind["outside_files"]]
     assert (
-        f"The record covers every file under `{kind['folder']}`, at any depth, apart from "
+        f"The record covers every file under `{kind['folder']}`, at any depth, apart from the record "
+        f"itself, `{record_name}`, and the combined files "
         + ", ".join(f"`{name}`" for name in left_out[:-1])
         + f" and `{left_out[-1]}`."
     ) in " ".join((ROOT / "README.md").read_text().split())
@@ -2342,14 +2344,13 @@ def test_record_series_keeps_the_replaced_series_under_out(tmp_path, monkeypatch
 
 def test_record_series_leaves_no_holding_folder_on_a_first_record(tmp_path, monkeypatch, capsys):
     """With no committed series there is nothing to hold aside: nothing is
-    left under out/ and stderr names no folder."""
+    left under out/ and the record writes nothing to stderr."""
     root, old = old_series_and_fake_run(tmp_path, monkeypatch)
     shutil.rmtree(old)
     provenance.record_series(2, root)
     assert (old / "provenance.json").exists()
     assert list((root / "out").iterdir()) == []
-    err = capsys.readouterr().err
-    assert "kept at" not in err and "the committed series moves" not in err
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
@@ -2492,7 +2493,7 @@ def test_record_series_names_the_kept_folder_before_the_series_moves(tmp_path, m
             announced.append((target, capsys.readouterr().err))
         return rename(self, target)
 
-    def interrupted(path, ignore_errors=False):
+    def interrupted(*args, **kwargs):
         raise KeyboardInterrupt("in the cleanup")
 
     monkeypatch.setattr(Path, "rename", watched_rename)
@@ -2591,10 +2592,11 @@ def test_record_series_names_both_places_when_a_completed_undo_cannot_be_checked
 
 
 def test_record_series_never_claims_a_series_another_record_put_in_place(tmp_path, monkeypatch):
-    """The pre-read of #6's rework: another record installs its series
-    between this one's two renames. This record's copy cannot go in, its
-    held series cannot go back over the other, and the error names the
-    folder holding it; the other record's series is untouched."""
+    """The pre-read of #6's rework: a series appears at results/series
+    between this record's two renames, as another record's install could
+    before the lock kept other records out. This record's copy cannot go
+    in, its held series cannot go back over the other, and the error names
+    the folder holding it; the other series is untouched."""
     root, old = old_series_and_fake_run(tmp_path, monkeypatch)
     before = snapshot(old)
     rename = Path.rename
@@ -2621,10 +2623,12 @@ def test_record_series_never_claims_a_series_another_record_put_in_place(tmp_pat
     assert snapshot(kept) == before
 
 
-def test_present_counts_only_a_missing_path_as_absent(tmp_path):
+def test_present_counts_only_a_missing_path_as_absent(tmp_path, monkeypatch):
     """present() reads a missing path, or one under a file, as absent, a
     dangling link as present, and raises on a permission error instead of
-    reading it as absence."""
+    reading it as absence: a real one when not run as root, and one under
+    Python 3.14's exists() and is_symlink(), which read it as absence, on
+    any interpreter."""
     assert not provenance.present(tmp_path / "missing")
     (tmp_path / "file").write_text("")
     assert not provenance.present(tmp_path / "file" / "below")
@@ -2639,6 +2643,352 @@ def test_present_counts_only_a_missing_path_as_absent(tmp_path):
                 provenance.present(locked / "inside")
         finally:
             locked.chmod(0o755)
+
+    denied = tmp_path / "denied" / "inside"
+    lstat = Path.lstat
+
+    def denying_lstat(self, *args, **kwargs):
+        if self == denied:
+            raise PermissionError(13, "Permission denied", str(self))
+        return lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", denying_lstat)
+    monkeypatch.setattr(Path, "exists", lambda self, *args, **kwargs: False)
+    monkeypatch.setattr(Path, "is_symlink", lambda self: False)
+    with pytest.raises(PermissionError):
+        provenance.present(denied)
+    monkeypatch.undo()
+
+
+def lock_is_held(folder: Path) -> bool:
+    """Whether another open of ``folder`` is refused its exclusive flock, as
+    a second record's would be."""
+    import fcntl
+
+    descriptor = os.open(folder, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(descriptor)
+
+
+def test_record_series_refuses_while_another_record_holds_the_lock(tmp_path, monkeypatch):
+    """The second pre-read of #6's rework: with two records at once, one
+    could move the committed series out from under the other, and each would
+    then name the wrong places. A record holds an exclusive lock on out/
+    while it runs. Another refuses before any download, creates nothing
+    under out/ and leaves the series as it was; once the lock goes, a record
+    runs."""
+    import fcntl
+
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    download = provenance.download
+    downloads = []
+
+    def counted(*args):
+        downloads.append(args)
+        return download(*args)
+
+    monkeypatch.setattr(provenance, "download", counted)
+    (root / "out").mkdir()
+    holder = os.open(root / "out", os.O_RDONLY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ValueError, match=f"another process holds the lock on {re.escape(str(root / 'out'))}"):
+            provenance.record_series(2, root)
+        assert downloads == []
+        assert list((root / "out").iterdir()) == []
+        assert snapshot(old) == before
+    finally:
+        os.close(holder)
+    provenance.record_series(2, root)
+    assert len(downloads) == 1
+    assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
+
+
+def test_record_series_holds_the_lock_through_the_swap_and_the_cleanup(tmp_path, monkeypatch):
+    """The lock is held when the committed series moves aside, when the new
+    one goes in and while the scratch folder is removed, and it is gone once
+    the record returns."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    rename, rmtree = Path.rename, shutil.rmtree
+    held = []
+
+    def watched_rename(self, target):
+        held.append(("rename", lock_is_held(root / "out")))
+        return rename(self, target)
+
+    def watched_rmtree(path, *args, **kwargs):
+        held.append(("cleanup", lock_is_held(root / "out")))
+        return rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "rename", watched_rename)
+    monkeypatch.setattr(provenance.shutil, "rmtree", watched_rmtree)
+    provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert held == [("rename", True), ("rename", True), ("cleanup", True)]
+    assert not lock_is_held(root / "out")
+    assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
+
+
+def test_record_series_raises_the_install_error_on_a_first_record(tmp_path, monkeypatch, capsys):
+    """The second pre-read: with no committed series, the install fails and
+    every check after it is denied. Nothing was moved aside, so the
+    install's own error is raised, and nothing claims a committed series."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    shutil.rmtree(old)
+    present = provenance.present
+    renames = []
+
+    def failing_rename(self, target):
+        renames.append(self)
+        raise OSError("the install fails")
+
+    def probe(path):
+        if renames:
+            raise PermissionError("no search permission on out/")
+        return present(path)
+
+    monkeypatch.setattr(Path, "rename", failing_rename)
+    monkeypatch.setattr(provenance, "present", probe)
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert isinstance(caught.value, OSError) and str(caught.value) == "the install fails", repr(caught.value)
+    assert len(renames) == 1
+    assert not old.exists()
+    assert "committed series" not in capsys.readouterr().err
+
+
+def test_record_series_refuses_a_linked_out_folder(tmp_path, monkeypatch):
+    """The second pre-read: out/ a link to results/series/../stash. Moving
+    the committed series cut every path through the link, so the install
+    failed and the old series sat whole in results/stash, a place no message
+    named. A linked out/ is now refused before anything downloads or
+    moves."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    stash = root / "results" / "stash"
+    stash.mkdir()
+    (root / "out").symlink_to(Path("results") / "series" / ".." / "stash")
+    with pytest.raises(ValueError, match="is a symbolic link"):
+        provenance.record_series(2, root)
+    assert snapshot(old) == before
+    assert list(stash.iterdir()) == []
+
+
+def test_record_series_refuses_an_out_folder_inside_the_series(tmp_path, monkeypatch):
+    """Moving results/series must not move out/. With results a link that
+    makes results/series the checkout itself, out/ sits inside the folder a
+    record replaces, and the record refuses before anything downloads or
+    moves."""
+    root = tmp_path / "series"
+    root.mkdir()
+    (root / "results").symlink_to("..")
+    downloads = []
+    monkeypatch.setattr(provenance, "download", lambda *args: downloads.append(args))
+    with pytest.raises(ValueError, match="sits inside"):
+        provenance.record_series(2, root)
+    assert downloads == []
+    assert not (root / "out").exists()
+
+
+def test_record_series_puts_the_series_back_when_the_staged_copy_cannot_be_checked(tmp_path, monkeypatch):
+    """The second pre-read: the install fails and checking the staged copy
+    is denied. The committed series is known to be in its holding folder,
+    so the undo is tried anyway, the series goes back, and the install's
+    error is raised."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    rename, present = Path.rename, provenance.present
+    renames = []
+
+    def failing_rename(self, target):
+        renames.append(self)
+        if len(renames) == 2:
+            raise OSError("the second rename fails")
+        return rename(self, target)
+
+    def probe(path):
+        if renames and "series-record-" in str(path):
+            raise PermissionError("no search permission on the staged copy")
+        return present(path)
+
+    monkeypatch.setattr(Path, "rename", failing_rename)
+    monkeypatch.setattr(provenance, "present", probe)
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert isinstance(caught.value, OSError) and str(caught.value) == "the second rename fails", repr(caught.value)
+    assert len(renames) == 3, "the move aside, the install that fails, and the undo"
+    assert snapshot(old) == before
+    assert kept_series(root) == []
+
+
+def test_record_series_never_undoes_over_a_series_that_went_in(tmp_path, monkeypatch):
+    """The install happens and is then interrupted, and the staged copy
+    cannot be checked, so the undo is tried. It cannot go over the new
+    series, which is not empty: the new series stays in place, recorded,
+    the old one whole in its holding folder, and the error names that
+    folder."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    rename, present = Path.rename, provenance.present
+    renames = []
+
+    def rename_then_stop(self, target):
+        renames.append(self)
+        moved = rename(self, target)
+        if len(renames) == 2:
+            raise KeyboardInterrupt("after the install")
+        return moved
+
+    def probe(path):
+        if len(renames) >= 2 and "series-record-" in str(path):
+            raise PermissionError("no search permission on the staged copy")
+        return present(path)
+
+    monkeypatch.setattr(Path, "rename", rename_then_stop)
+    monkeypatch.setattr(provenance, "present", probe)
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert isinstance(caught.value, OSError), repr(caught.value)
+    assert isinstance(caught.value.__cause__, KeyboardInterrupt)
+    assert len(renames) == 3, "the move aside, the install, and the undo the new series refuses"
+    [kept] = kept_series(root)
+    assert "could not go back" in str(caught.value)
+    assert str(caught.value).endswith(f"it is kept at {kept}")
+    assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
+    assert snapshot(kept) == before
+
+
+class StderrThatCloses(io.StringIO):
+    """A stderr that takes lines until its first flush and then refuses every
+    write, as a closed pipe would."""
+
+    def __init__(self):
+        super().__init__()
+        self.flushed = False
+
+    def flush(self):
+        super().flush()
+        self.flushed = True
+
+    def write(self, text):
+        if self.flushed:
+            raise BrokenPipeError("stderr is closed")
+        return super().write(text)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_a_stderr_that_fails_after_the_announcement_changes_no_outcome(tmp_path, monkeypatch, interrupt):
+    """The second pre-read: once the holding folder is named, a stderr that
+    fails can no longer replace what happened. A record that succeeds
+    returns; an interrupt after the install is what is raised. Either way
+    the new series is in place and the old one whole where the announcement
+    said."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    err = StderrThatCloses()
+    rename = Path.rename
+    renames = []
+
+    def rename_then_stop(self, target):
+        renames.append(self)
+        moved = rename(self, target)
+        if interrupt and len(renames) == 2:
+            raise KeyboardInterrupt("after the install")
+        return moved
+
+    monkeypatch.setattr(sys, "stderr", err)
+    monkeypatch.setattr(Path, "rename", rename_then_stop)
+    try:
+        provenance.record_series(2, root)
+    except BaseException as caught:
+        outcome = caught
+    else:
+        outcome = None
+    monkeypatch.undo()
+    if interrupt:
+        assert isinstance(outcome, KeyboardInterrupt), repr(outcome)
+    else:
+        assert outcome is None, repr(outcome)
+    [kept] = kept_series(root)
+    assert err.getvalue() == (
+        f"the committed series moves to {kept} while the new one goes in; if this command stops, "
+        f"it is there, or, if nothing is there, still at {old}\n"
+    )
+    assert snapshot(kept) == before
+    assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
+
+
+def test_scratch_cleanup_errors_never_replace_the_swap_error(tmp_path, monkeypatch):
+    """The first pre-read: an ordinary error from removing the scratch
+    folder, or from checking whether it is left, never replaces the swap's
+    error. The swap fails, the series goes back, and the swap's error is
+    what the record raises."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    rename, present = Path.rename, provenance.present
+    renames = []
+
+    def failing_rename(self, target):
+        renames.append(self)
+        if len(renames) == 2:
+            raise OSError("the second rename fails")
+        return rename(self, target)
+
+    def failing_rmtree(*args, **kwargs):
+        raise OSError("the scratch folder cannot go")
+
+    def probe(path):
+        if path.name.startswith("series-record-"):
+            raise RuntimeError("the scratch folder cannot be checked")
+        return present(path)
+
+    monkeypatch.setattr(Path, "rename", failing_rename)
+    monkeypatch.setattr(provenance.shutil, "rmtree", failing_rmtree)
+    monkeypatch.setattr(provenance, "present", probe)
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert isinstance(caught.value, OSError) and str(caught.value) == "the second rename fails", repr(caught.value)
+    assert snapshot(old) == before
+    assert kept_series(root) == []
+
+
+def test_discard_scratch_removes_only_its_own_folder(tmp_path, monkeypatch):
+    """The deletion guard reads the source; this runs it. Beside a holding
+    folder that keeps an old series, discard_scratch removes the scratch
+    folder, recursively, and nothing else."""
+    out = tmp_path / "out"
+    scratch = out / "series-record-x"
+    (scratch / "stage").mkdir(parents=True)
+    (scratch / "stage" / "copy.json").write_text("{}")
+    held = out / "series-previous-y" / "series"
+    held.mkdir(parents=True)
+    (held / "provenance.json").write_text('"old"')
+    removed = []
+    rmtree = shutil.rmtree
+
+    def watched(path, *args, **kwargs):
+        removed.append(Path(path))
+        return rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(provenance.shutil, "rmtree", watched)
+    provenance.discard_scratch(scratch)
+    monkeypatch.undo()
+    assert removed == [scratch]
+    assert not scratch.exists()
+    assert (held / "provenance.json").read_text() == '"old"'
+    assert [p.name for p in out.iterdir()] == ["series-previous-y"]
 
 
 @pytest.mark.parametrize("kind", ["measure", "score"])
@@ -3290,6 +3640,8 @@ def test_every_name_the_series_section_quotes_exists():
             assert (ROOT / name).exists(), name
         elif name in series_combine.FILES:
             assert (RESULTS / name).is_file(), name
+        elif name == Path(provenance.KINDS["series"]["record"]).name:
+            assert (ROOT / provenance.KINDS["series"]["record"]).is_file(), name
         else:
             assert (ROOT / "scripts" / name).is_file(), name
 
