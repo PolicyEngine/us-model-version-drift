@@ -389,7 +389,7 @@ def record_series(run: int, root: Path = ROOT) -> str:
         finally:
             discard_scratch(tmp)
         if previous is not None:
-            note(f"the series this record replaced is kept at {previous}; nothing deletes it")
+            note(f"the series this record replaced is at {previous}; this command deletes nothing there")
     return text
 
 

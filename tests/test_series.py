@@ -2338,7 +2338,7 @@ def test_record_series_keeps_the_replaced_series_under_out(tmp_path, monkeypatch
     [kept] = kept_series(root)
     assert snapshot(kept) == before
     assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
-    assert f"the series this record replaced is kept at {kept}; nothing deletes it" in capsys.readouterr().err
+    assert f"the series this record replaced is at {kept}; this command deletes nothing there" in capsys.readouterr().err
     assert [p.name for p in (root / "out").iterdir()] == [kept.parent.name]
 
 
