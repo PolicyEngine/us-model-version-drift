@@ -27,8 +27,8 @@ run in workers of their own. One workflow job per file builds every
 environment and runs the parts ``JOBS`` lists:
 
 - ``register``: Microcosm's ``h5_verdict`` under the installed engine, the
-  reverse check that the file stores every name in the engine's
-  ``DATASET_SOURCE_INPUTS``, and the HDF layout read from metadata. No row is
+  reverse check of which names in the engine's ``DATASET_SOURCE_INPUTS`` the
+  file's person table lacks, and the HDF layout read from metadata. No row is
   read.
 - ``wic_nulls``: rows and missing values of ``would_claim_wic``, by
   ``person_support_channel``, read column by column and checked against
@@ -196,14 +196,74 @@ def verified_dataset(path: Path, sha256: str):
     return fetch_dataset
 
 
+def redirect_default_dataset(module, data: Path, load_system=None) -> None:
+    """Make each simulation measure.py builds load its default from the checked file.
+
+    measure.py builds every simulation through ``build_simulation``, as
+    ``policyengine_us.Microsimulation()`` with no dataset. policyengine-us
+    2.2.1 then resolves its ``DEFAULT_DATASET`` through the module-level
+    ``policyengine_us.system._resolve_dataset_path``, a Hub download, and
+    checks the file it gets with ``_verify_default_dataset`` against
+    ``DEFAULT_DATASET_SHA256``. (Read from policyengine-us's source at
+    f88982f25e, the commit that sets version 2.2.1, not from the published
+    wheel.) Before the first build this wraps that resolver: for exactly
+    ``DEFAULT_DATASET`` it returns the file this part checked, hashed again;
+    every other string resolves as before. The release's own check of the
+    file still runs. A release without that resolver or check stops the
+    part before any simulation is built; a build that returns without asking
+    the resolver for the default stops the part before anything is measured
+    from it. The resolver returns the path as given, so the file keeps its
+    ``.h5`` name, which 2.2.1 requires. A measure.py without
+    ``build_simulation`` builds no simulation and is left as it is; a test
+    requires the real one to build every simulation there.
+    """
+    build = getattr(module, "build_simulation", None)
+    if build is None:
+        return
+    fetch = verified_dataset(data, module.DATASET_SHA256)
+    state = {"installed": False, "resolved": 0}
+
+    def install():
+        system = load_system() if load_system is not None else importlib.import_module("policyengine_us.system")
+        resolve = getattr(system, "_resolve_dataset_path", None)
+        default = getattr(system, "DEFAULT_DATASET", None)
+        if not callable(resolve) or not isinstance(default, str) or not callable(getattr(system, "_verify_default_dataset", None)):
+            raise ReplayRefusal("this release resolves or checks its default dataset another way")
+
+        def resolve_checked(dataset):
+            if dataset == default:
+                state["resolved"] += 1
+                return str(fetch())
+            return resolve(dataset)
+
+        system._resolve_dataset_path = resolve_checked
+        state["installed"] = True
+
+    def build_simulation(*args, **kwargs):
+        if not state["installed"]:
+            install()
+        before = state["resolved"]
+        simulation = build(*args, **kwargs)
+        if state["resolved"] == before:
+            raise ReplayRefusal("the simulation did not load the release's default dataset from the checked file")
+        return simulation
+
+    module.build_simulation = build_simulation
+
+
 def run_measure(script: Path, result: Path, data: Path, arguments: list[str]) -> int:
     """Run measure.py's main() on the checked file and record how it ended.
 
-    Only measure.py's Hub download changes: its ``fetch_dataset`` returns the
-    file this part checked (``--h5`` or the Hub's copy), hashed again.
-    ``require_measured_default`` still refuses a release whose certified
-    default is another file, and ``Microsimulation()`` still loads that
-    default itself, as measure.py does on its own.
+    Two downloads change, and each returns the file this part checked
+    (``--h5`` or the Hub's copy), hashed again: measure.py's
+    ``fetch_dataset``, and policyengine-us's resolver for its own default
+    dataset (:func:`redirect_default_dataset`). The wrapper that redirect puts
+    around measure.py's ``build_simulation`` also stops the part if a build
+    does not resolve its default through that file. ``require_measured_default``
+    still refuses a release whose certified default is another file, before
+    any simulation is built, and 2.2.1's ``Microsimulation()`` still checks
+    the file against the release's certified hash (read from source at
+    f88982f25e, not the wheel).
     """
     sys.argv = [str(script), *arguments]
     sys.path.insert(0, str(script.parent))
@@ -212,6 +272,7 @@ def run_measure(script: Path, result: Path, data: Path, arguments: list[str]) ->
     try:
         module = load_measure(script, as_main=True)
         module.fetch_dataset = verified_dataset(data, module.DATASET_SHA256)
+        redirect_default_dataset(module, data)
         returncode = module.main()
         returncode = returncode if isinstance(returncode, int) else 1
         outcome = "ran" if returncode == 0 else "crashed"
@@ -652,7 +713,7 @@ def published(key: str, value, expected: dict) -> dict:
     return {key: json.loads(json.dumps(expected))} if encodes_as(value, expected) else {f"{key}_withheld": True}
 
 
-SET_INPUT_KEYS = frozenset({"variable", "period", "values", "true", "false", "dtype"})
+SET_INPUT_KEYS = frozenset({"variable", "period", "values", "true", "false", "dtype", "compared_with_stored", "differing_from_stored"})
 
 
 def valid_set_input_calls(calls) -> bool:
@@ -664,6 +725,7 @@ def valid_set_input_calls(calls) -> bool:
         and one_of(call.get("period"), INPUT_PERIODS | {WITHHELD_LABEL})
         and one_of(call.get("dtype", WITHHELD_LABEL), DTYPE_NAMES | {WITHHELD_LABEL})
         and all(type(call.get(key, 0)) is int for key in ("values", "true", "false"))
+        and all(call.get(key) is None or type(call[key]) is int for key in ("compared_with_stored", "differing_from_stored"))
         for call in calls
     )
 
@@ -1747,29 +1809,47 @@ class StoredOrderSimulation:
     variable definitions), the stored person ids as the person population
     (what a Microsimulation built from the file would hold, in the same
     order) and records each ``set_input`` call. No Microsimulation is built.
+
+    ``stored_true`` and ``stored_false`` mark, in stored person order, the
+    people whose stored draw is true or false, taken before the mapping
+    runs. Each call counts the people with a stored draw and, of those, the
+    ones whose input is not that draw: an input of another length counts as
+    differing for every one of them.
     """
 
-    def __init__(self, tax_benefit_system, person_ids):
+    def __init__(self, tax_benefit_system, person_ids, stored_true, stored_false):
         from types import SimpleNamespace
+
+        import numpy as np
 
         self.tax_benefit_system = tax_benefit_system
         self.populations = {"person": SimpleNamespace(ids=person_ids)}
         self.input_variables: list[str] = []
         self.branches: dict = {}
         self.calls: list[dict] = []
+        self.stored_true = np.array(stored_true, dtype=bool, copy=True)
+        self.stored_false = np.array(stored_false, dtype=bool, copy=True)
 
     def set_input(self, variable, period, values):
         """Record the call's counts, and its names only when the replay expects them."""
         import numpy as np
 
         values = np.asarray(values)
+        is_true, is_false = values == 1, values == 0
+        compared = self.stored_true | self.stored_false
+        if np.shape(is_true) == compared.shape and np.shape(is_false) == compared.shape:
+            differing = (self.stored_true & ~is_true) | (self.stored_false & ~is_false)
+        else:
+            differing = compared
         self.calls.append(
             {
                 "variable": allowlisted(variable, SET_INPUT_VARIABLES),
                 "period": allowlisted(str(period), INPUT_PERIODS),
                 "values": int(len(values)),
-                "true": int((values == 1).sum()), "false": int((values == 0).sum()),
+                "true": int(is_true.sum()), "false": int(is_false.sum()),
                 "dtype": allowlisted(str(values.dtype), DTYPE_NAMES),
+                "compared_with_stored": int(compared.sum()),
+                "differing_from_stored": int(differing.sum()),
             }
         )
 
@@ -1785,9 +1865,14 @@ def part_wic_mapping(path: Path, file_key: str) -> dict:
     columns = ["person_id", "would_claim_wic", "person_support_channel"]
     frame = read_columns(path, "person", columns)
     stored = frame["would_claim_wic"]
-    stored_values = {"true": int(stored.eq(True).sum()), "false": int(stored.eq(False).sum())}
+    # Taken before the mapping runs, which may change the frame in place.
+    stored_true = stored.eq(True).fillna(False).to_numpy(dtype=bool, copy=True)
+    stored_false = stored.eq(False).fillna(False).to_numpy(dtype=bool, copy=True)
+    stored_values = {"true": int(stored_true.sum()), "false": int(stored_false.sum())}
+    stored_nulls = int(stored.isna().sum())
+    stored_dtype = str(stored.dtype)
     year = time_period(path)
-    simulation = StoredOrderSimulation(system, frame["person_id"].to_numpy())
+    simulation = StoredOrderSimulation(system, frame["person_id"].to_numpy(), stored_true, stored_false)
     fills: list[dict] = []
     original = getattr(legacy_inputs, "_temporary_acs_wic_values", None)
     if original is not None:
@@ -1841,9 +1926,9 @@ def part_wic_mapping(path: Path, file_key: str) -> dict:
         "frame_columns": columns,
         "year": year,
         "rows": int(len(frame)),
-        "stored_nulls": int(stored.isna().sum()),
+        "stored_nulls": stored_nulls,
         "stored_values": stored_values,
-        "stored_dtype": str(stored.dtype),
+        "stored_dtype": stored_dtype,
         "outcome": outcome,
         "source": cites,
         **published("spm_selection", selection, SPM_CONFIG),
@@ -2179,13 +2264,17 @@ def part_wic_pair(path: Path, file_key: str, stage: Path) -> dict:
     record passes the guard (:func:`write_wic_files`).
     """
     result = {"label": "shipped-2.2.1", "folder": WIC_FOLDER, "parts": {}}
+    # The worker gets the path as given, made absolute but not resolved:
+    # the Hub's copy is a link named ``populace_us_2024.h5`` to a blob with
+    # no suffix, and 2.2.1's ``USSingleYearDataset`` loads only a path that
+    # ends in ``.h5``.
     for part, name in WIC_PARTS:
         started = time.time()
         folder = stage / part
         folder.mkdir(parents=True)
         status = folder / "outcome.json"
         returncode, diagnostics = run_worker([
-            "--run-measure", str(ROOT / "scripts" / "measure.py"), str(status), str(Path(path).resolve()),
+            "--run-measure", str(ROOT / "scripts" / "measure.py"), str(status), str(Path(path).absolute()),
             "--label", "shipped-2.2.1", "--out", str(folder / "out"), "--part", part,
         ])
         try:
@@ -2294,10 +2383,13 @@ def time_logs(folder: Path) -> list[dict]:
 
 
 def mapping_values_agree(attempt: dict, fills: list[dict], nulls: int) -> bool:
-    """Match every monthly input's true and false counts to the stored decisions' and the recorded fills'.
+    """Match every monthly input to the stored decisions and the recorded fills.
 
-    It compares counts, not which person holds which draw. A part without
-    its stored counts fails.
+    Each input's true and false counts must equal the stored decisions' plus
+    the fills', and, person by person in stored order, every stored draw
+    must reach the input unchanged: the worker compared every person with a
+    stored draw and found none differing. A part without its stored counts,
+    or a call without those two counts, fails.
     """
     rows = attempt["rows"]
     calls = attempt["outcome"]["set_input_calls"]
@@ -2313,6 +2405,10 @@ def mapping_values_agree(attempt: dict, fills: list[dict], nulls: int) -> bool:
         and all(
             call.get("true") == stored["true"] + filled_true
             and call.get("false") == stored["false"] + filled_false
+            and type(call.get("compared_with_stored")) is int
+            and call["compared_with_stored"] == stored["true"] + stored["false"]
+            and type(call.get("differing_from_stored")) is int
+            and call["differing_from_stored"] == 0
             for call in calls
         )
     )
@@ -2402,7 +2498,8 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         return isinstance(first, dict) and first == second
 
     def values_agree(f, env):
-        """Every monthly input's counts match the stored decisions' and the counted fills'."""
+        """Every monthly input's counts match the stored decisions' and the
+        counted fills', and every stored draw reaches its own person unchanged."""
         fills = outcome(f, env).get("temporary_acs_wic_values") or []
         return (
             filled(f, env) == nulls[f]["nulls"]
@@ -2671,13 +2768,16 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         },
         {
             "claim": "policyengine 6.2.5 maps the regional file's WIC column",
-            "expected": "applies the mapping and fills every counted missing cell",
-            "measured": {"mapped": regional_mapped, "filled": regional_filled, "missing": regional_nulls},
+            "expected": "applies the mapping, fills every counted missing cell and keeps each stored draw on its own person",
+            "measured": {
+                "mapped": regional_mapped, "filled": regional_filled, "missing": regional_nulls,
+                "inputs_agree": values_agree("regional", "py-6.2.5"),
+            },
             "holds": regional_mapping_holds,
         },
         {
             "claim": "The national file maps under 6.2.3 and 6.2.5",
-            "expected": "applies the mapping in both environments",
+            "expected": "applies the mapping in both environments and keeps each stored draw on its own person",
             "measured": national_mapped,
             "holds": all(national_mapped.values()),
         },

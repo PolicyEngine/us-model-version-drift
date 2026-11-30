@@ -614,7 +614,75 @@ def test_model_strings_are_published_only_when_the_replay_expects_them(tmp_path,
     assert "spm_selection" not in record
 
 
+MOVED_DRAWS_MAPPING = """\
+import numpy as np
+
+HOW = {how!r}
+
+def _live_values(table):
+    return table["would_claim_wic"]
+
+def apply_legacy_input_renames(simulation, tables):
+    (year, frames), = tables.items()
+    person = frames["person"]
+    values = person["would_claim_wic"].to_numpy(dtype=bool)
+    if HOW != "kept":
+        # Every total stays; the draws move to other people.
+        values = np.roll(values, 1)
+    if HOW == "moved in place":
+        person.loc[:, "would_claim_wic"] = values
+        values = person["would_claim_wic"].to_numpy(dtype=bool)
+    for month in range(1, 13):
+        simulation.set_input("takes_up_wic_if_eligible", f"{{year}}-{{month:02d}}", values)
+    return {{"would_claim_wic": "takes_up_wic_if_eligible"}}
+
+def apply_legacy_input_renames_to_microsimulation(microsim):
+    return apply_legacy_input_renames(microsim, {{}})
+"""
+
+
+@pytest.mark.parametrize("how, differing", [("kept", 0), ("moved", 4), ("moved in place", 4)])
+def test_mapping_part_counts_draws_that_reach_other_people(tmp_path, monkeypatch, how, differing):
+    # The reviewer's case: eight people, two true draws. The mapping keeps
+    # person order and every monthly total but moves both true draws to
+    # other people, so four people's inputs differ from their stored draws.
+    # "moved in place" also writes the moved draws back into the frame the
+    # mapping was given; the part compares with the draws as stored.
+    files = {**MARKED_POLICYENGINE, "policyengine/tax_benefit_models/us/legacy_inputs.py": MOVED_DRAWS_MAPPING.format(how=how)}
+    for name, text in files.items():
+        (tmp_path / "stand_ins" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "stand_ins" / name).write_text(text)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "stand_ins"))
+    frames = us_frames(8, failing_every=10**6)
+    frames["person"] = frames["person"].iloc[:8].copy()
+    frames["person"]["would_claim_wic"] = [True, False, False, True, False, False, False, False]
+    path = tmp_path / "mock.h5"
+    write_h5(path, frames, "fixed")
+    replay_driver(tmp_path, monkeypatch, f"""
+        from pathlib import Path
+        replay.dataset = lambda *args: (Path({str(path)!r}), {{}})
+    """)
+    out = tmp_path / "out" / "parts"
+    assert replay.main(part_args("wic_mapping", "national", out)) == 0
+    record = json.loads((out / replay.part_file("wic_mapping", "national", "py-6.2.5")).read_text())
+    assert (record["rows"], record["stored_nulls"], record["stored_values"]) == (8, 0, {"true": 2, "false": 6})
+    calls = record["outcome"]["set_input_calls"]
+    assert len(calls) == 12
+    assert {(call["true"], call["false"], call["compared_with_stored"], call["differing_from_stored"]) for call in calls} == {(2, 6, 8, differing)}
+    assert replay.mapping_values_agree(record, [], 0) is (differing == 0)
+
+
+def test_a_call_of_another_length_differs_for_every_stored_draw():
+    simulation = replay.StoredOrderSimulation(None, np.arange(4), [True, False, False, False], [False, True, True, False])
+    simulation.set_input("takes_up_wic_if_eligible", "2024-01", np.array([True, False, False]))
+    simulation.set_input("takes_up_wic_if_eligible", "2024-02", np.array([True, False, 2, False]))
+    simulation.set_input("takes_up_wic_if_eligible", "2024-03", np.array([1, 0, 0, 1]))
+    assert [(call["compared_with_stored"], call["differing_from_stored"]) for call in simulation.calls] == [(3, 3), (3, 1), (3, 0)]
+
+
 @pytest.mark.parametrize("field, value", [
+    ("set_input_calls", [{"variable": "takes_up_wic_if_eligible", "period": "2024-01", "differing_from_stored": "county 99991"}]),
+    ("set_input_calls", [{"variable": "takes_up_wic_if_eligible", "period": "2024-01", "compared_with_stored": True}]),
     ("applied", {"would_claim_wic": "county 99991"}),
     ("applied_withheld", "county 99991"),
     ("set_input_calls", [{"variable": "county_99991", "period": "2024-01", "values": 1, "true": 1, "false": 0}]),
@@ -1863,10 +1931,126 @@ def test_wic_pair_reads_the_checked_file_and_keeps_the_certified_default_check(t
     assert "sha256" not in json.dumps(result) + captured.out + captured.err
 
 
-def test_wic_pair_runs_the_real_measure_on_the_supplied_file(tmp_path, monkeypatch):
-    # The real measure.py past its certified-default check, with the Hub
-    # offline: wic_loaded measures the supplied file, and wic_stored refuses
-    # a release without the take-up input after the same checks.
+def offline_system(hub_calls: list):
+    """A stand-in for policyengine_us.system: a default on the Hub, which is offline."""
+
+    def resolve(dataset):
+        hub_calls.append(dataset)
+        raise OSError("the Hub is offline")
+
+    return types.SimpleNamespace(
+        DEFAULT_DATASET="hf://datasets/owner/repo/file.h5@tag", _resolve_dataset_path=resolve, _verify_default_dataset=lambda path: None,
+    )
+
+
+def test_the_redirect_resolves_only_the_default_to_the_checked_file(tmp_path):
+    data = tmp_path / "national.h5"
+    data.write_bytes(b"synthetic")
+    hub_calls: list = []
+    system = offline_system(hub_calls)
+    check = system._verify_default_dataset
+    loaded = []
+
+    def build():
+        loaded.append(system._resolve_dataset_path(system.DEFAULT_DATASET))
+        return "simulation"
+
+    module = types.SimpleNamespace(build_simulation=build, DATASET_SHA256=hashlib.sha256(b"synthetic").hexdigest())
+    replay.redirect_default_dataset(module, data, load_system=lambda: system)
+    assert module.build_simulation() == module.build_simulation() == "simulation"
+    assert loaded == [str(data), str(data)] and hub_calls == []
+    # The release's own check of the file stays the release's.
+    assert system._verify_default_dataset is check
+    with pytest.raises(OSError, match="offline"):
+        system._resolve_dataset_path("another.h5")
+    assert hub_calls == ["another.h5"]
+
+
+@pytest.mark.parametrize("case", ["no resolver", "no certified check", "a build that skips the default", "the file changed"])
+def test_the_redirect_stops_the_part_rather_than_measure_an_unchecked_file(tmp_path, case):
+    data = tmp_path / "national.h5"
+    data.write_bytes(b"synthetic")
+    system = offline_system([])
+
+    def build():
+        if case != "a build that skips the default":
+            system._resolve_dataset_path(system.DEFAULT_DATASET)
+        return "simulation"
+
+    if case == "no resolver":
+        del system._resolve_dataset_path
+    elif case == "no certified check":
+        del system._verify_default_dataset
+    module = types.SimpleNamespace(build_simulation=build, DATASET_SHA256=hashlib.sha256(b"synthetic").hexdigest())
+    replay.redirect_default_dataset(module, data, load_system=lambda: system)
+    if case == "the file changed":
+        data.write_bytes(b"changed after the part checked it")
+    with pytest.raises(replay.ReplayRefusal):
+        module.build_simulation()
+
+
+def test_measure_builds_every_simulation_in_build_simulation():
+    # The redirect wraps build_simulation, so no other function of the real
+    # measure.py may name Microsimulation.
+    tree = ast.parse((ROOT / "scripts" / "measure.py").read_text())
+    (build,) = (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "build_simulation")
+    named = [
+        node.lineno for node in ast.walk(tree)
+        if (isinstance(node, ast.Name) and node.id == "Microsimulation")
+        or (isinstance(node, ast.Attribute) and node.attr == "Microsimulation")
+        or (isinstance(node, ast.alias) and "Microsimulation" in (node.name, node.asname))
+    ]
+    assert named and all(build.lineno <= line <= build.end_lineno for line in named)
+
+
+# A policyengine_us shaped as 2.2.1's system.py is (read from its source at
+# f88982f25e, not from the wheel): Microsimulation() resolves its default
+# through the module-level _resolve_dataset_path, a Hub download, and checks
+# the file against DEFAULT_DATASET_SHA256.
+SHIPPED_SHAPE_SYSTEM = """\
+import hashlib
+from pathlib import Path
+
+import pandas as pd
+
+DEFAULT_DATASET = "hf://datasets/policyengine/populace-us/populace_us_2024.h5@a-tag"
+DEFAULT_DATASET_SHA256 = {digest!r}
+
+
+def _resolve_dataset_path(dataset_str):
+    from huggingface_hub import hf_hub_download
+
+    return hf_hub_download(repo_id="policyengine/populace-us", filename="populace_us_2024.h5", repo_type="dataset", revision="a-tag")
+
+
+def _verify_default_dataset(file_path):
+    if hashlib.sha256(Path(file_path).read_bytes()).hexdigest() != DEFAULT_DATASET_SHA256:
+        raise ValueError("the default dataset is not the certified build")
+
+
+class Microsimulation:
+    default_dataset = DEFAULT_DATASET
+
+    def __init__(self, dataset=None):
+        uses_country_default = dataset is None
+        dataset = self.default_dataset if dataset is None else dataset
+        local_path = _resolve_dataset_path(dataset)
+        if uses_country_default and dataset == DEFAULT_DATASET:
+            _verify_default_dataset(local_path)
+        if not str(local_path).endswith(".h5"):
+            raise ValueError("File path must end with '.h5' for USSingleYearDataset.")
+        self.rows = len(pd.read_hdf(local_path, "person"))
+        self.tax_benefit_system = type("System", (), {{"variables": {{"wic": None}}}})()
+
+    def calculate(self, variable, period):
+        return pd.Series([1.0, 2.0, 3.0, 4.0])
+"""
+
+
+def shipped_shape(tmp_path, hub: str):
+    """The supplied file, a measure.py pinned to its hash, and stand-ins: the
+    2.2.1-shaped policyengine_us and a Hub that is offline or serves other
+    bytes, logging each call. Returns the file and the Hub's log."""
     data = tmp_path / "national.h5"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -1881,17 +2065,44 @@ def test_wic_pair_runs_the_real_measure_on_the_supplied_file(tmp_path, monkeypat
     shutil.copy(ROOT / "scripts" / "rules.py", scripts)
     stand_ins = tmp_path / "stand_ins"
     (stand_ins / "policyengine_us").mkdir(parents=True)
-    (stand_ins / "policyengine_us" / "__init__.py").write_text(
-        "import pandas as pd\n"
-        "class Microsimulation:\n"
-        "    def __init__(self):\n"
-        "        self.tax_benefit_system = type('System', (), {'variables': {'wic': None}})()\n"
-        "    def calculate(self, variable, period):\n"
-        "        return pd.Series([1.0, 2.0, 3.0, 4.0])\n"
+    (stand_ins / "policyengine_us" / "__init__.py").write_text("from policyengine_us.system import Microsimulation\n")
+    (stand_ins / "policyengine_us" / "system.py").write_text(SHIPPED_SHAPE_SYSTEM.format(digest=digest))
+    hub_log = tmp_path / "hub-calls"
+    other = tmp_path / "other.h5"
+    other.write_bytes(b"other bytes")
+    serve = "raise OSError('offline')" if hub == "offline" else f"return {str(other)!r}"
+    (stand_ins / "huggingface_hub.py").write_text(
+        "from pathlib import Path\n"
+        "def hf_hub_download(**kwargs):\n"
+        f"    with Path({str(hub_log)!r}).open('a') as log:\n"
+        "        log.write('called\\n')\n"
+        f"    {serve}\n"
     )
-    (stand_ins / "policyengine_us" / "system.py").write_text(f"DEFAULT_DATASET = 'populace_us_2024.h5'\nDEFAULT_DATASET_SHA256 = {digest!r}\n")
-    (stand_ins / "huggingface_hub.py").write_text("def hf_hub_download(**kwargs):\n    raise OSError('offline')\n")
-    monkeypatch.setenv("PYTHONPATH", str(stand_ins))
+    return data, hub_log
+
+
+@pytest.mark.parametrize("hub", ["offline", "other bytes"])
+def test_the_shipped_shape_reaches_the_hub_on_its_own(tmp_path, hub):
+    # The control: built directly, the stand-in model asks the Hub for its
+    # default and fails, offline or on the other bytes.
+    _, hub_log = shipped_shape(tmp_path, hub)
+    done = subprocess.run(
+        [sys.executable, "-c", "from policyengine_us import Microsimulation; Microsimulation()"],
+        env={**os.environ, "PYTHONPATH": str(tmp_path / "stand_ins")}, capture_output=True, text=True,
+    )
+    assert done.returncode != 0
+    assert hub_log.read_text().count("called") == 1
+
+
+@pytest.mark.parametrize("hub", ["offline", "other bytes"])
+def test_wic_pair_runs_the_real_measure_on_the_supplied_file(tmp_path, monkeypatch, hub):
+    # The reviewer's case: the real measure.py and a model that resolves its
+    # own default on the Hub, offline or serving other bytes. Both parts
+    # load the supplied file and never call the Hub; wic_loaded measures it,
+    # and wic_stored refuses a release without the take-up input after the
+    # same checks.
+    data, hub_log = shipped_shape(tmp_path, hub)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "stand_ins"))
     monkeypatch.setattr(replay, "ROOT", tmp_path / "root")
     result = replay.part_wic_pair(data, "national", tmp_path / "stage")
     loaded, stored = result["parts"]["wic_loaded"], result["parts"]["wic_stored"]
@@ -1901,7 +2112,44 @@ def test_wic_pair_runs_the_real_measure_on_the_supplied_file(tmp_path, monkeypat
         "wic_as_loaded": 10.0, "stored_draw_rows": 4, "stored_draw_share_true_unweighted": 0.75,
     }
     assert (stored["returncode"], stored["outcome"], stored["payload"]) == (1, "refused", None)
+    assert not hub_log.exists()
     assert replay.record_level_paths(result) == []
+
+
+def test_wic_pair_keeps_the_hub_copy_named_h5(tmp_path, monkeypatch):
+    # The national job's file comes from the Hub cache: snapshots/<commit>/
+    # populace_us_2024.h5 links to blobs/<etag>, which has no suffix. The
+    # model, like 2.2.1, loads only a path ending in .h5, so the worker must
+    # get the link's name, not the blob's.
+    data, hub_log = shipped_shape(tmp_path, "offline")
+    blob = tmp_path / "hub" / "blobs" / "0f3c9a"
+    blob.parent.mkdir(parents=True)
+    data.rename(blob)
+    link = tmp_path / "hub" / "snapshots" / "c0ffee" / "populace_us_2024.h5"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(blob)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "stand_ins"))
+    monkeypatch.setattr(replay, "ROOT", tmp_path / "root")
+    result = replay.part_wic_pair(link, "national", tmp_path / "stage")
+    loaded, stored = result["parts"]["wic_loaded"], result["parts"]["wic_stored"]
+    assert (loaded["returncode"], loaded["outcome"]) == (0, "ran")
+    assert loaded["payload"]["wic_as_loaded"] == 10.0
+    assert (stored["returncode"], stored["outcome"]) == (1, "refused")
+    assert not hub_log.exists()
+
+
+def test_wic_pair_crashes_for_a_release_that_resolves_its_default_another_way(tmp_path, monkeypatch):
+    # A model with no module-level resolver: the parts stop rather than let
+    # it load a file the part did not check.
+    data, hub_log = shipped_shape(tmp_path, "offline")
+    system = tmp_path / "stand_ins" / "policyengine_us" / "system.py"
+    system.write_text(system.read_text().replace("_resolve_dataset_path", "_fetch_default"))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "stand_ins"))
+    monkeypatch.setattr(replay, "ROOT", tmp_path / "root")
+    result = replay.part_wic_pair(data, "national", tmp_path / "stage")
+    for part in result["parts"].values():
+        assert (part["returncode"], part["outcome"], part["payload"]) == (1, "crashed", None)
+    assert not hub_log.exists()
 
 
 def test_wic_pair_crashes_when_the_checked_file_changes(tmp_path, monkeypatch):
@@ -2120,7 +2368,8 @@ def fake_parts(code=None) -> dict:
                     "applied": {"would_claim_wic": "takes_up_wic_if_eligible"},
                     "set_input_calls": [
                         {"period": f"2024-{month:02d}", "variable": "takes_up_wic_if_eligible", "values": 100,
-                         "true": 22 if regional else 10, "false": 78 if regional else 90}
+                         "true": 22 if regional else 10, "false": 78 if regional else 90,
+                         "compared_with_stored": 88 if regional else 100, "differing_from_stored": 0}
                         for month in range(1, 13)
                     ],
                     "temporary_acs_wic_values": [
@@ -2312,6 +2561,40 @@ def test_national_control_fails_when_one_month_loses_its_draws():
     assert not claim["holds"] and claim["measured"] == {"py-6.2.3": True, "py-6.2.5": False}
 
 
+@pytest.mark.parametrize("env", ["py-6.2.3", "py-6.2.5"])
+def test_national_control_fails_when_draws_reach_other_people(env):
+    # The reviewer's case: every monthly total as stored, while the worker
+    # found four people whose input is not their stored draw.
+    parts = fake_parts()
+    assert replay.summarize(parts)["claims"][7]["holds"]
+    for call in parts[("wic_mapping", "national", env)]["outcome"]["set_input_calls"]:
+        call["differing_from_stored"] = 4
+    claim = replay.summarize(parts)["claims"][7]
+    assert not claim["holds"] and claim["measured"][env] is False
+    real_code = answers(parts)["regional-wic-nulls"]["real_code"]
+    assert f"{env}: did not reproduce the expected outcome" in real_code.split("National control: ")[1]
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param({"differing_from_stored": None}, id="no-differing-count"),
+    pytest.param({"compared_with_stored": None}, id="no-compared-count"),
+    pytest.param({"compared_with_stored": 99}, id="a-person-left-uncompared"),
+    pytest.param({"differing_from_stored": False}, id="a-flag-for-a-count"),
+    pytest.param({"compared_with_stored": 100.0}, id="a-float-count"),
+])
+def test_mapping_agreement_needs_both_person_counts(change):
+    parts = fake_parts()
+    attempt = parts[("wic_mapping", "national", "py-6.2.5")]
+    assert replay.mapping_values_agree(attempt, [], 0)
+    (key, value), = change.items()
+    for call in attempt["outcome"]["set_input_calls"]:
+        if value is None:
+            del call[key]
+        else:
+            call[key] = value
+    assert not replay.mapping_values_agree(attempt, [], 0)
+
+
 @pytest.mark.parametrize("stored", [
     pytest.param({"true": 10, "false": 80}, id="counts-that-miss-rows"),
     pytest.param({"true": -5, "false": 105}, id="a-negative-count"),
@@ -2323,7 +2606,7 @@ def test_national_control_fails_on_stored_counts_that_cannot_be_the_files(stored
         attempt = parts[("wic_mapping", "national", env)]
         attempt["stored_values"] = dict(stored)
         for call in attempt["outcome"]["set_input_calls"]:
-            call.update(stored)
+            call.update(stored, compared_with_stored=stored["true"] + stored["false"])
     claim = replay.summarize(parts)["claims"][7]
     assert not claim["holds"] and claim["measured"] == {"py-6.2.3": False, "py-6.2.5": False}
 
