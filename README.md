@@ -208,7 +208,7 @@ The `Series` workflow measures the 2024 and 2026 panel on the same dataset bytes
 - The steps among the first three points change policyengine-us alone. Each later step mixes changes in policyengine-us, in policyengine-core and, at the step from 2.90.2 to 2.107.4, in spm-calculator (1.0.0.post1 to 1.1.0). The series does not split a change among them.
 - The change from 2.2.1 starts at policyengine-core 3.32.12 and spm-calculator 1.0.0.post1. It therefore does not reconcile with the comparison above, whose pinned side runs 2.2.2 with policyengine-core 3.34.10 and spm-calculator 1.1.0.
 
-Recorded on 2026-11-29: [Series run 46288264893](https://github.com/PolicyEngine/us-model-version-drift/actions/runs/46288264893), all 12 points, combined in [`results/series/series.md`](results/series/series.md), which gives every step. Four changes from one point to the next exceed 5%, and one more takes a row from $0:
+Recorded on 2026-11-30: [Series run 46338964829](https://github.com/PolicyEngine/us-model-version-drift/actions/runs/46338964829), all 12 points, combined in [`results/series/series.md`](results/series/series.md), which gives every step. Four changes from one point to the next exceed 5%, and one more takes a row from $0:
 
 - Medicare's net value (`medicare_cost_total`) rises 60.1% in 2024 and 38.3% in 2026 at the step from 2.38.19 to 2.49.7, the step at which the 2024 Part D surcharge (`medicare_part_d_irmaa_total`) goes from $0 to $3.34bn.
 - The count of people in SPM poverty (`people_in_spm_poverty`) falls 6.3% in 2024 and 5.4% in 2026 at the step from 2.90.2 to 2.107.4, the one step that also changes spm-calculator.
