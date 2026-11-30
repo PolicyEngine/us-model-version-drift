@@ -13,12 +13,11 @@ The weekly series is recorded in one step, with no copying beforehand::
 
 It builds the new ``results/series`` in a scratch folder under ``out/``,
 records and combines it there, and replaces ``results/series`` only when
-every step has passed (:func:`record_series`). The series it replaces stays,
-whole, in a folder under ``out/`` that the command names; nothing deletes it.
-One record of the series runs at a time in a checkout, and it refuses to run
-unless ``out``, ``results`` and ``results/series`` are each a real folder or
-absent. These promises hold while nothing else moves ``results/series`` or
-``out/``.
+every step has passed (:func:`record_series`). The series it replaces moves,
+whole, into a folder under ``out/`` whose path the command writes to stderr
+before the move; nothing here deletes it. It refuses to run unless ``out``,
+``results`` and ``results/series`` are each a real folder or absent, and one
+record of the series runs at a time in a checkout.
 
 ``record`` downloads the run's artifacts from GitHub (through ``gh``) and
 refuses the committed results unless they are exactly those artifacts' files,
@@ -351,22 +350,19 @@ def record_series(run: int, root: Path = ROOT) -> str:
 
     The series a record replaces moves, whole, into a folder of its own
     under ``out/`` (``series-previous-*/series``), and nothing here deletes
-    it or anything in it. stderr names that folder before the series moves,
-    so whatever stops the command after that, the folder has been named.
-    The scratch folder, which holds only copies this record made, is removed
-    as far as possible; an error removing it changes neither the series nor
-    what the record raised, though an interrupt then still ends the command,
-    which is why the holding folder is named first. Returns the record's
-    text.
+    it or anything in it; :func:`swap_in` writes that folder's path to
+    stderr before the move. The scratch folder, which holds only copies this
+    record made, is removed as far as possible, and an error removing it is
+    swallowed (:func:`discard_scratch`). Returns the record's text.
 
-    Before anything downloads, :func:`series_lock` checks the layout a
-    record needs: ``root`` is taken canonical, and ``out``, ``results`` and
-    ``results/series`` must each be a real folder or absent, never a
-    symbolic link. One record runs at a time in a checkout: each holds the
-    lock on ``out/`` from before that check until it ends, and another
-    refuses to start while it does. An error gives where the series was
-    when the record stopped. All of this holds while nothing but this
-    command moves ``results/series`` or ``out/``.
+    Before anything downloads, :func:`series_lock` checks the layout and
+    takes the lock: ``root`` is taken canonical, and ``out``, ``results``
+    and ``results/series`` must each be a real folder or absent, never a
+    symbolic link. The lock is held from before the checks of ``results``
+    and ``results/series`` until the swap, the scratch folder's removal and
+    the last note are done, and another record refuses to start while it is
+    held. These promises assume nothing else changes ``results/series`` or
+    anything under ``out/`` while the record runs.
     """
     spec = KINDS["series"]
     root = root.resolve()
@@ -413,9 +409,11 @@ def series_lock(scratch: Path, target: Path):
     ``out/`` keeps out every other record of the same series.
 
     The lock is an exclusive ``flock`` on ``out/`` itself, so no lock file
-    is left behind, and it goes when the command ends, however it ends.
-    While it is held elsewhere, this raises ``ValueError``. Either refusal
-    can leave ``out/`` created, but starts no download or swap."""
+    is left behind. It is released when the ``with`` block ends, however it
+    ends; in :func:`record_series` that is after the swap, the scratch
+    folder's removal and the last note. While it is held elsewhere, this
+    raises ``ValueError``. Either refusal can leave ``out/`` created, but
+    starts no download or swap."""
     import fcntl
 
     folder_or_absent(scratch)
@@ -452,10 +450,14 @@ def folder_or_absent(path: Path) -> None:
 
 
 def note(message: str) -> None:
-    """Write a line to stderr as far as it can. Only for lines after the
-    holding folder is named: a failed write must not replace what happened."""
+    """Write a line to stderr as far as it can, and nothing anywhere else:
+    with no stderr, nothing is written. Ordinary errors writing it are
+    swallowed, so a failed write never replaces what happened."""
     try:
-        print(message, file=sys.stderr)
+        stream = sys.stderr
+        if stream is not None:
+            stream.write(f"{message}\n")
+            stream.flush()
     except Exception:
         pass
 
@@ -472,7 +474,7 @@ def discard_scratch(folder: Path) -> None:
         pass
     try:
         if present(folder):
-            print(f"the scratch folder {folder} is left; it holds only copies this record made", file=sys.stderr)
+            note(f"the scratch folder {folder} is left; it holds only copies this record made")
     except Exception:
         pass
 
@@ -482,36 +484,35 @@ def swap_in(new: Path, target: Path, holding: Path) -> Path | None:
     ``holding``, then ``new`` into place. Returns where the replaced copy is
     kept, or None if there was none.
 
-    The caller makes sure ``target`` is a real folder or absent, and that
-    moving it cuts off no path to ``new`` or ``holding``
-    (:func:`series_lock`). All of this holds while nothing but this swap
-    moves ``target``, ``new`` or ``holding``.
+    The caller passes a fresh, empty ``holding`` folder that is neither
+    ``target`` nor inside it, a ``target`` that is a real folder or absent,
+    and paths that moving ``target`` does not cut off; :func:`record_series`
+    and :func:`series_lock` see to this.
 
     Nothing here deletes the replaced copy or anything in it. Before it
-    moves, a line written and flushed to stderr names where it goes; with no
-    stderr, or if that line cannot be written, nothing moves. Should anything
-    stop the swap, an interrupt included:
+    moves, a line naming where it goes is written to stderr and flushed;
+    with no stderr, or if stderr does not report writing the whole line,
+    nothing moves. With no replaced copy, no line is written.
 
-    - before the replaced copy starts to move, the stop is raised again, and
-      the replaced copy, if there is one, is still at ``target``;
+    If anything stops the swap, an interrupt included:
+
+    - before the replaced copy starts to move, the stop is raised again;
     - while the new copy is not in place, the replaced copy goes back to
-      ``target`` and the stop, or an interrupt that ends the undo, is
+      ``target``, and the stop, or an interrupt that ends the undo, is
       raised again;
-    - if it cannot go back, an error names where in ``holding`` it was when
-      the swap stopped; if where it was cannot be checked, nothing more
-      moves and an error names both places it could be;
+    - if it cannot go back, or where it is cannot be checked, nothing more
+      moves, and an error says where it was when the swap stopped, or the
+      two places it could have been;
     - once the new copy is seen in place, the replaced copy stays in
-      ``holding``, stderr says so as far as it can (:func:`note` swallows
-      ordinary errors), and the stop is raised again.
+      ``holding``, a line on stderr says so if it can, and the stop is
+      raised again.
 
     Whether the new copy is in place is read from ``new``: once nothing is
-    left there, the rename that moved it has happened, whatever else sits at
-    ``target``. If ``new`` cannot be checked, the undo is tried anyway: a
-    folder renames only onto a missing or empty one, and the new copy is
-    never empty, so the undo cannot go over it; if the new copy is in place,
-    the refused undo's error names ``holding``. When the replaced copy is
-    known not to be in ``holding``, ``holding`` is removed if it is empty,
-    as far as one ``rmdir`` can; otherwise it stays.
+    left there, the rename that moved it has happened. If ``new`` cannot be
+    checked, the undo is tried anyway: a folder renames only onto a missing
+    or empty one, and the new copy is never empty, so the undo cannot go
+    over it. ``holding`` is removed if it is left empty on the branches
+    that know the replaced copy is not in it.
     """
     previous = holding / target.name
     aside = False
@@ -520,10 +521,9 @@ def swap_in(new: Path, target: Path, holding: Path) -> Path | None:
             stream = sys.stderr
             if stream is None:
                 raise OSError(f"there is no stderr to name where the committed series would go, so it did not move from {target}")
-            stream.write(
-                f"the committed series moves to {previous} while the new one goes in; if this "
-                f"command stops, it is there, or, if nothing is there, still at {target}\n"
-            )
+            line = f"moving the committed series to {previous} while the new one goes in; this command deletes nothing there\n"
+            if stream.write(line) != len(line):
+                raise OSError(f"stderr did not report writing all of the line naming where the committed series would go, so it did not move from {target}")
             stream.flush()
             # Set before the rename: a stop inside it may come after the move.
             aside = True

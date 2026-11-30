@@ -2503,8 +2503,7 @@ def test_record_series_names_the_kept_folder_before_the_series_moves(tmp_path, m
     monkeypatch.undo()
     assert isinstance(caught.value, KeyboardInterrupt), repr(caught.value)
     [(previous, err)] = announced
-    assert f"the committed series moves to {previous} while the new one goes in" in err
-    assert err.rstrip().endswith(f"still at {old}")
+    assert err == f"moving the committed series to {previous} while the new one goes in; this command deletes nothing there\n"
     assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
     assert kept_series(root) == [previous]
     assert snapshot(previous) == before
@@ -2767,17 +2766,18 @@ def test_record_series_raises_the_install_error_on_a_first_record(tmp_path, monk
 
 
 def spy_on_downloads_and_renames(monkeypatch) -> list:
-    """Record every download and rename the record starts."""
+    """Record every download and rename the record starts, and stop it
+    there: a refused record must start neither."""
     started = []
     download, rename = provenance.download, Path.rename
 
     def counted_download(*args):
         started.append(("download", args))
-        return download(*args)
+        raise AssertionError("a refused record started a download")
 
     def counted_rename(self, target):
         started.append(("rename", self, target))
-        return rename(self, target)
+        raise AssertionError("a refused record started a rename")
 
     monkeypatch.setattr(provenance, "download", counted_download)
     monkeypatch.setattr(Path, "rename", counted_rename)
@@ -2852,24 +2852,29 @@ def test_record_series_refuses_a_series_that_is_not_a_real_folder(tmp_path, monk
     monkeypatch.undo()
     assert started == []
     assert snapshot(saved) == before
-    assert old.is_symlink() if kind == "a link" else old.read_text() == "not a folder"
+    if kind == "a link":
+        assert os.readlink(old) == str(Path("..") / "saved-series")
+    else:
+        assert old.read_text() == "not a folder"
     assert kept_series(root) == []
 
 
 def test_record_series_works_from_a_canonical_root(tmp_path, monkeypatch, capsys):
-    """The third pre-read: a root given through a link. The record takes
-    the root canonical, so the swap's paths and messages never run through
-    a link that moving the series could cut off: the old series is kept,
-    whole, under the checkout's real out/, which stderr names."""
+    """The third pre-read: a root given through a link that runs through
+    results/series, so moving the series cuts it off. The record takes the
+    root canonical, so the swap's paths and messages never run through that
+    link: the old series is kept, whole, under the checkout's real out/,
+    which stderr names."""
     root, old = old_series_and_fake_run(tmp_path, monkeypatch)
     before = snapshot(old)
     via = tmp_path / "via"
-    via.symlink_to(root)
+    via.symlink_to(Path("repo") / "results" / "series" / ".." / "..")
+    assert via.resolve() == root
     provenance.record_series(2, via)
     [kept] = kept_series(root)
     assert snapshot(kept) == before
     err = capsys.readouterr().err
-    assert f"the committed series moves to {kept} while the new one goes in" in err
+    assert f"moving the committed series to {kept} while the new one goes in" in err
     assert f"the series this record replaced is kept at {kept}" in err
     assert str(via) not in err
     assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
@@ -2970,6 +2975,53 @@ def test_record_series_never_undoes_over_a_series_that_went_in(tmp_path, monkeyp
     assert snapshot(kept) == before
 
 
+
+class StderrThatTakesPart(io.StringIO):
+    """A stderr that takes only the first ten characters of each write and
+    says so, as a short write does."""
+
+    def write(self, text):
+        return super().write(text[:10])
+
+
+def test_record_series_moves_nothing_on_a_short_stderr_write(tmp_path, monkeypatch):
+    """The fourth pre-read: a stderr that takes only part of the
+    announcement. The full line naming the holding folder is the condition
+    for the move, so nothing is renamed and the series stays as it was."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    renames = []
+    rename = Path.rename
+
+    def counted(self, target):
+        renames.append(self)
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", counted)
+    monkeypatch.setattr(sys, "stderr", StderrThatTakesPart())
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert isinstance(caught.value, OSError) and "did not report writing all of the line" in str(caught.value), repr(caught.value)
+    assert renames == []
+    assert snapshot(old) == before
+    assert list((root / "out").iterdir()) == []
+
+
+def test_notes_never_go_to_stdout_without_a_stderr(tmp_path, monkeypatch, capsys):
+    """The fourth pre-read: with sys.stderr None, print() sent the left
+    scratch folder's line to stdout, ahead of the record's JSON. note() and
+    discard_scratch() now write to stderr or nowhere."""
+    scratch = tmp_path / "out" / "series-record-x"
+    scratch.mkdir(parents=True)
+    monkeypatch.setattr(provenance.shutil, "rmtree", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys, "stderr", None)
+    provenance.note("a line for stderr")
+    provenance.discard_scratch(scratch)
+    monkeypatch.undo()
+    assert scratch.is_dir()
+    assert capsys.readouterr().out == ""
+
 class StderrThatCloses(io.StringIO):
     """A stderr that takes lines until its first flush and then refuses every
     write, as a closed pipe would."""
@@ -3023,8 +3075,7 @@ def test_a_stderr_that_fails_after_the_announcement_changes_no_outcome(tmp_path,
         assert outcome is None, repr(outcome)
     [kept] = kept_series(root)
     assert err.getvalue() == (
-        f"the committed series moves to {kept} while the new one goes in; if this command stops, "
-        f"it is there, or, if nothing is there, still at {old}\n"
+        f"moving the committed series to {kept} while the new one goes in; this command deletes nothing there\n"
     )
     assert snapshot(kept) == before
     assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
