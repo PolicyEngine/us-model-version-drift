@@ -58,16 +58,16 @@ This replay runs Microcosm's stored-input register (`packages/microcosm-data/src
 
 | Job | Environment | Part | Peak RSS (MiB) | Wall time | Exit |
 |---|---|---|---|---|---|
-| national | engine-shipped | register | 765 | 0:28.34 | 0 |
-| national | engine-shipped | spm_composition | 150 | 0:01.85 | 0 |
-| national | engine-shipped | spm_refusal | 3,356 | 2:37.11 | 0 |
-| national | py-6.2.3 | wic_mapping | 987 | 0:25.22 | 0 |
-| national | py-6.2.5 | wic_mapping | 987 | 0:25.10 | 0 |
-| national | engine-shipped | wic_nulls | 217 | 0:08.02 | 0 |
-| national | engine-shipped | wic_pair | 15,224 | 15:55.52 | 0 |
-| regional | engine-shipped | register | 743 | 0:25.93 | 0 |
-| regional | engine-shipped | spm_composition | 766 | 0:12.71 | 0 |
-| regional | engine-shipped | spm_refusal | 1,599 | 0:38.66 | 0 |
-| regional | py-6.2.3 | wic_mapping | 1,738 | 0:30.31 | 0 |
-| regional | py-6.2.5 | wic_mapping | 1,738 | 0:32.50 | 0 |
-| regional | engine-shipped | wic_nulls | 1,243 | 0:13.39 | 0 |
+| national | engine-shipped | register | 765 | 0:22.97 | 0 |
+| national | engine-shipped | spm_composition | 150 | 0:01.49 | 0 |
+| national | engine-shipped | spm_refusal | 3,356 | 1:41.67 | 0 |
+| national | py-6.2.3 | wic_mapping | 988 | 0:20.09 | 0 |
+| national | py-6.2.5 | wic_mapping | 988 | 0:20.37 | 0 |
+| national | engine-shipped | wic_nulls | 218 | 0:04.98 | 0 |
+| national | engine-shipped | wic_pair | 15,199 | 11:43.08 | 0 |
+| regional | engine-shipped | register | 744 | 0:26.18 | 0 |
+| regional | engine-shipped | spm_composition | 768 | 0:13.36 | 0 |
+| regional | engine-shipped | spm_refusal | 1,600 | 0:38.88 | 0 |
+| regional | py-6.2.3 | wic_mapping | 1,739 | 0:30.44 | 0 |
+| regional | py-6.2.5 | wic_mapping | 1,739 | 0:32.79 | 0 |
+| regional | engine-shipped | wic_nulls | 1,238 | 0:10.92 | 0 |
