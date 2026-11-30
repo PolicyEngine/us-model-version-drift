@@ -2175,9 +2175,11 @@ def test_the_earlier_recipe_lost_the_series_when_its_download_failed(tmp_path):
     assert not (series_folder / "provenance.json").exists()
 
 
-def test_record_series_puts_the_series_back_when_the_swap_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stop", [OSError, KeyboardInterrupt])
+def test_record_series_puts_the_series_back_when_the_swap_fails(tmp_path, monkeypatch, stop):
     """The swap is two renames: the committed series out of the way, then the
-    new copy in. If the second fails, the first is undone."""
+    new copy in. If the second fails or is interrupted, the first is undone
+    before the scratch folder that holds the series is removed."""
     root = tmp_path / "repo"
     artifacts = tmp_path / "artifacts"
     made_up_artifacts(artifacts, 2)
@@ -2200,11 +2202,11 @@ def test_record_series_puts_the_series_back_when_the_swap_fails(tmp_path, monkey
     def failing_rename(self, target):
         renames.append(self)
         if len(renames) == 2:
-            raise OSError("the second rename fails")
+            raise stop("the second rename fails")
         return rename(self, target)
 
     monkeypatch.setattr(Path, "rename", failing_rename)
-    with pytest.raises(OSError, match="the second rename fails"):
+    with pytest.raises(stop, match="the second rename fails"):
         provenance.record_series(2, root)
     assert len(renames) == 3, "the first rename, the one that fails, and the one that undoes the first"
     assert snapshot(old) == before

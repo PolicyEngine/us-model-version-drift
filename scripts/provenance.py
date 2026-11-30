@@ -349,17 +349,22 @@ def record_series(run: int, root: Path = ROOT) -> str:
         )
         if done.returncode != 0:
             raise ValueError(f"the combiner refuses the run's points: {done.stderr.strip()}")
-        # The swap: two renames inside the repository. Should the second
-        # fail, the first is undone.
+        # The swap: two renames inside the repository. Should anything stop
+        # it between them, an interrupt included, the committed series goes
+        # back before the scratch folder, which holds it meanwhile, is removed.
         target = root / spec["folder"]
         target.parent.mkdir(parents=True, exist_ok=True)
         previous = tmp / "previous"
-        if target.exists() or target.is_symlink():
-            target.rename(previous)
+
+        def present(path: Path) -> bool:
+            return path.exists() or path.is_symlink()
+
         try:
+            if present(target):
+                target.rename(previous)
             new.rename(target)
-        except OSError:
-            if previous.exists() or previous.is_symlink():
+        except BaseException:
+            if present(previous) and not present(target):
                 previous.rename(target)
             raise
     return text
