@@ -2348,7 +2348,8 @@ def test_record_series_leaves_no_holding_folder_on_a_first_record(tmp_path, monk
     provenance.record_series(2, root)
     assert (old / "provenance.json").exists()
     assert list((root / "out").iterdir()) == []
-    assert "kept at" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "kept at" not in err and "the committed series moves" not in err
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
@@ -2401,8 +2402,8 @@ def test_record_series_never_splits_a_read_only_series(tmp_path, monkeypatch):
 
 def test_record_series_names_the_held_series_when_a_probe_fails(tmp_path, monkeypatch):
     """Round 4 of #6: the second rename fails, and checking where things are
-    then raises a permission error. The error still names the folder under
-    out/ that holds the committed series, and the series is whole there."""
+    then raises a permission error. The error names both places the committed
+    series can be, and it is whole in the folder under out/."""
     root, old = old_series_and_fake_run(tmp_path, monkeypatch)
     before = snapshot(old)
     rename, present = Path.rename, provenance.present
@@ -2415,8 +2416,8 @@ def test_record_series_names_the_held_series_when_a_probe_fails(tmp_path, monkey
         return rename(self, target)
 
     def probe(path):
-        if len(renames) >= 2 and path == old:
-            raise PermissionError("no search permission on results/")
+        if len(renames) >= 2:
+            raise PermissionError("no search permission on out/")
         return present(path)
 
     monkeypatch.setattr(Path, "rename", failing_rename)
@@ -2427,7 +2428,7 @@ def test_record_series_names_the_held_series_when_a_probe_fails(tmp_path, monkey
     assert isinstance(caught.value, OSError), repr(caught.value)
     message = str(caught.value)
     assert "the swap stopped (OSError: the second rename fails)" in message
-    assert "could not be checked (PermissionError: no search permission on results/)" in message
+    assert "could not be checked (PermissionError: no search permission on out/)" in message
     [kept] = kept_series(root)
     assert message.endswith(f"it is at {old} or kept at {kept}")
     assert snapshot(kept) == before
@@ -2463,11 +2464,181 @@ def test_record_series_keeps_both_copies_when_an_interrupt_follows_the_install(t
 
 def test_record_series_deletes_nothing_it_holds_aside():
     """The swap and its helpers remove at most an empty folder: no recursive
-    or file deletion, so the old series can only move."""
+    or file deletion, so the old series can only move. The one recursive
+    removal, of the scratch folder, takes that folder alone, which the
+    holding folder is never inside."""
     for function in (provenance.record_series, provenance.swap_in, provenance.remove_if_empty):
         source = inspect.getsource(function)
         for call in ("rmtree", "unlink", "os.remove", "removedirs"):
             assert call not in source, (function.__name__, call)
+    source = inspect.getsource(provenance.record_series)
+    assert 'tmp = Path(tempfile.mkdtemp(prefix="series-record-", dir=scratch))' in source
+    assert 'Path(tempfile.mkdtemp(prefix="series-previous-", dir=scratch))' in source
+    assert source.count("discard_scratch(") == 1 and "discard_scratch(tmp)" in source
+
+
+def test_record_series_names_the_kept_folder_before_the_series_moves(tmp_path, monkeypatch, capsys):
+    """The pre-read of #6's rework: stderr names the folder the committed
+    series moves to before the first rename, so an interrupt after the swap
+    returns, here in the scratch folder's cleanup, cannot leave it unnamed.
+    The new series stays in place and the old one whole where named."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    rename = Path.rename
+    announced = []
+
+    def watched_rename(self, target):
+        if self == old:
+            announced.append((target, capsys.readouterr().err))
+        return rename(self, target)
+
+    def interrupted(path, ignore_errors=False):
+        raise KeyboardInterrupt("in the cleanup")
+
+    monkeypatch.setattr(Path, "rename", watched_rename)
+    monkeypatch.setattr(provenance.shutil, "rmtree", interrupted)
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert isinstance(caught.value, KeyboardInterrupt), repr(caught.value)
+    [(previous, err)] = announced
+    assert f"the committed series moves to {previous} while the new one goes in" in err
+    assert err.rstrip().endswith(f"still at {old}")
+    assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
+    assert kept_series(root) == [previous]
+    assert snapshot(previous) == before
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
+def test_a_scratch_folder_that_cannot_go_never_replaces_the_swap_error(tmp_path, monkeypatch, capsys):
+    """A real denial in the scratch folder's cleanup, after a swap that fails
+    and puts the series back: the swap's error is what the command raises,
+    the series is as it was, and stderr names the scratch folder left."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    download = provenance.download
+    locked = []
+
+    def download_and_lock(run, names, dest):
+        found = download(run, names, dest)
+        folder = dest / "locked"
+        folder.mkdir()
+        (folder / "copy.json").write_text("{}")
+        folder.chmod(0o555)
+        locked.append(folder)
+        return found
+
+    rename = Path.rename
+    renames = []
+
+    def failing_rename(self, target):
+        renames.append(self)
+        if len(renames) == 2:
+            raise OSError("the second rename fails")
+        return rename(self, target)
+
+    monkeypatch.setattr(provenance, "download", download_and_lock)
+    monkeypatch.setattr(Path, "rename", failing_rename)
+    try:
+        with pytest.raises(BaseException) as caught:
+            provenance.record_series(2, root)
+    finally:
+        monkeypatch.setattr(Path, "rename", rename)
+        for folder in locked:
+            folder.chmod(0o755)
+    assert isinstance(caught.value, OSError) and str(caught.value) == "the second rename fails", repr(caught.value)
+    assert snapshot(old) == before
+    [left] = (root / "out").glob("series-record-*")
+    assert f"the scratch folder {left} is left; it holds only copies this record made" in capsys.readouterr().err
+    assert kept_series(root) == []
+
+
+def test_record_series_names_both_places_when_a_completed_undo_cannot_be_checked(tmp_path, monkeypatch):
+    """The pre-read of #6's rework: the second rename fails, the undo
+    completes and is then interrupted, and checking where the series is
+    raises a permission error. The error names both places, never only the
+    holding folder, and the series is in fact back."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    rename, present = Path.rename, provenance.present
+    renames = []
+
+    def rename_then_stop(self, target):
+        renames.append(self)
+        if len(renames) == 2:
+            raise OSError("the second rename fails")
+        moved = rename(self, target)
+        if len(renames) == 3:
+            raise KeyboardInterrupt("after the undo")
+        return moved
+
+    def probe(path):
+        if len(renames) >= 3:
+            raise PermissionError("no search permission on out/")
+        return present(path)
+
+    monkeypatch.setattr(Path, "rename", rename_then_stop)
+    monkeypatch.setattr(provenance, "present", probe)
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert isinstance(caught.value, OSError), repr(caught.value)
+    message = str(caught.value)
+    assert "putting the committed series back raised KeyboardInterrupt: after the undo" in message
+    [holding] = (root / "out").glob("series-previous-*")
+    assert message.endswith(f"it is at {old} or kept at {holding / old.name}")
+    assert snapshot(old) == before
+
+
+def test_record_series_never_claims_a_series_another_record_put_in_place(tmp_path, monkeypatch):
+    """The pre-read of #6's rework: another record installs its series
+    between this one's two renames. This record's copy cannot go in, its
+    held series cannot go back over the other, and the error names the
+    folder holding it; the other record's series is untouched."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    rename = Path.rename
+    renames = []
+
+    def rename_then_race(self, target):
+        renames.append(self)
+        moved = rename(self, target)
+        if len(renames) == 1:
+            old.mkdir()
+            (old / "other.json").write_text('"the other record"')
+        return moved
+
+    monkeypatch.setattr(Path, "rename", rename_then_race)
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert isinstance(caught.value, OSError), repr(caught.value)
+    assert len(renames) == 3, "the move aside, the install the other series blocks, and the undo it blocks"
+    assert [p.name for p in old.iterdir()] == ["other.json"]
+    assert (old / "other.json").read_text() == '"the other record"'
+    [kept] = kept_series(root)
+    assert str(caught.value).endswith(f"it is kept at {kept}")
+    assert snapshot(kept) == before
+
+
+def test_present_counts_only_a_missing_path_as_absent(tmp_path):
+    """present() reads a missing path, or one under a file, as absent, a
+    dangling link as present, and raises on a permission error instead of
+    reading it as absence."""
+    assert not provenance.present(tmp_path / "missing")
+    (tmp_path / "file").write_text("")
+    assert not provenance.present(tmp_path / "file" / "below")
+    (tmp_path / "dangling").symlink_to(tmp_path / "missing")
+    assert provenance.present(tmp_path / "dangling")
+    if os.geteuid() != 0:
+        locked = tmp_path / "locked"
+        (locked / "inside").mkdir(parents=True)
+        locked.chmod(0)
+        try:
+            with pytest.raises(PermissionError):
+                provenance.present(locked / "inside")
+        finally:
+            locked.chmod(0o755)
 
 
 @pytest.mark.parametrize("kind", ["measure", "score"])
