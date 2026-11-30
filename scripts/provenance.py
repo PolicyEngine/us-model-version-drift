@@ -331,12 +331,15 @@ def record_series(run: int, root: Path = ROOT) -> str:
     refused combine therefore leaves the committed series, record included,
     as it was. So does a swap that stops part way, unless the series cannot
     be put back; then it stays under ``out/`` and the error names the
-    folder. Returns the record's text.
+    folder, unless a second interrupt or a kill signal ends the command
+    first. An interrupt after the new copy is in place leaves it there,
+    recorded, with all or part of the old copy under ``out/``. Returns the
+    record's text.
     """
     spec = KINDS["series"]
     scratch = root / "out"
     scratch.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="series-record-", dir=scratch) as tmp:
+    with tempfile.TemporaryDirectory(prefix="series-record-", dir=scratch, ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
         downloaded = download(run, list(spec["artifacts"]), tmp / "run")
         stage = tmp / "stage"
@@ -353,9 +356,11 @@ def record_series(run: int, root: Path = ROOT) -> str:
             raise ValueError(f"the combiner refuses the run's points: {done.stderr.strip()}")
         # The swap: two renames inside the repository. Meanwhile the
         # committed series waits in a folder of its own under out/, outside
-        # the scratch folder's cleanup. Should anything stop the swap, an
-        # interrupt included, the series goes back; if it cannot, it stays
-        # in that folder and the error names it.
+        # the scratch folder's cleanup, which is removed once it is empty.
+        # Should anything stop the swap, an interrupt included, the series
+        # goes back; if it cannot, it stays in that folder and the error
+        # names it, unless a second interrupt or a kill signal ends the
+        # command first.
         target = root / spec["folder"]
         target.parent.mkdir(parents=True, exist_ok=True)
         holding = Path(tempfile.mkdtemp(prefix="series-previous-", dir=scratch))
@@ -375,12 +380,14 @@ def record_series(run: int, root: Path = ROOT) -> str:
                 except BaseException:
                     if present(previous):
                         raise OSError(
-                            f"the swap stopped and the committed series could not go back; it is kept at {previous}"
+                            f"the swap stopped ({type(stopped).__name__}: {stopped}) and the committed series "
+                            f"could not go back; it is kept at {previous}"
                         ) from stopped
                     raise
+            raise
+        finally:
             if not present(previous):
                 shutil.rmtree(holding, ignore_errors=True)
-            raise
         shutil.rmtree(holding, ignore_errors=True)
     return text
 

@@ -2177,9 +2177,10 @@ def test_the_earlier_recipe_lost_the_series_when_its_download_failed(tmp_path):
 
 @pytest.mark.parametrize("stop", [OSError, KeyboardInterrupt])
 def test_record_series_puts_the_series_back_when_the_swap_fails(tmp_path, monkeypatch, stop):
-    """The swap is two renames: the committed series out of the way, then the
-    new copy in. If the second fails or is interrupted, the first is undone
-    before the scratch folder that holds the series is removed."""
+    """The swap is two renames: the committed series out of the way, into a
+    holding folder under out/, then the new copy in. If the second fails or
+    is interrupted, the series goes back from that folder, and nothing is
+    left under out/."""
     root = tmp_path / "repo"
     artifacts = tmp_path / "artifacts"
     made_up_artifacts(artifacts, 2)
@@ -2244,15 +2245,58 @@ def test_record_series_keeps_the_series_when_it_cannot_go_back(tmp_path, monkeyp
         return rename(self, target)
 
     monkeypatch.setattr(Path, "rename", failing_rename)
-    with pytest.raises(OSError, match="could not go back; it is kept at") as caught:
+    # BaseException, so a regression that lets the interrupt out fails this
+    # test instead of stopping the pytest session.
+    with pytest.raises(BaseException) as caught:
         provenance.record_series(2, root)
     monkeypatch.setattr(Path, "rename", rename)
+    assert isinstance(caught.value, OSError), repr(caught.value)
+    assert f"the swap stopped ({stop.__name__}: rename 2 fails)" in str(caught.value)
     assert len(renames) == 3
     assert isinstance(caught.value.__cause__, stop)
     kept = Path(str(caught.value).rsplit("it is kept at ", 1)[1])
     assert kept.parent.parent == root / "out" and kept.parent.name.startswith("series-previous-")
     assert not old.exists()
     assert snapshot(kept) == before
+
+
+def test_record_series_cleans_up_when_an_interrupt_follows_the_undo(tmp_path, monkeypatch):
+    """The second rename fails and the undo completes, then an interrupt
+    arrives: the series is back and its empty holding folder is removed."""
+    root = tmp_path / "repo"
+    artifacts = tmp_path / "artifacts"
+    made_up_artifacts(artifacts, 2)
+    old = root / provenance.KINDS["series"]["folder"]
+    (old / VERSIONS[0]).mkdir(parents=True)
+    (old / VERSIONS[0] / "environment.json").write_text("{}")
+    before = snapshot(old)
+
+    def download(run, names, dest):
+        for name in names:
+            shutil.copytree(artifacts / name, dest / name)
+        return {name: dest / name for name in names}
+
+    monkeypatch.setattr(provenance, "download", download)
+    monkeypatch.setattr(provenance, "run_facts", lambda run: {"workflow_run": run})
+    renames = []
+    rename = Path.rename
+
+    def rename_then_stop(self, target):
+        renames.append(self)
+        if len(renames) == 2:
+            raise OSError("the second rename fails")
+        moved = rename(self, target)
+        if len(renames) == 3:
+            raise KeyboardInterrupt("after the undo")
+        return moved
+
+    monkeypatch.setattr(Path, "rename", rename_then_stop)
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.setattr(Path, "rename", rename)
+    assert isinstance(caught.value, KeyboardInterrupt), repr(caught.value)
+    assert snapshot(old) == before
+    assert list((root / "out").iterdir()) == []
 
 
 def test_record_series_leaves_nothing_under_out_after_a_record(tmp_path, monkeypatch):
@@ -2277,20 +2321,35 @@ def test_record_series_leaves_nothing_under_out_after_a_record(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("kind", ["measure", "score"])
-def test_record_checks_local_stamps_before_any_download(tmp_path, monkeypatch, kind):
-    """Measure and Score stamps are committed files: stamps naming another
-    run stop the record before gh is called at all."""
+@pytest.mark.parametrize("stamped_run", ["0", "another"])
+def test_record_checks_local_stamps_before_any_download(tmp_path, monkeypatch, kind, stamped_run):
+    """Measure and Score stamps are committed files under ROOT: stamps naming
+    another run stop the record before gh is called at all. The control,
+    stamps naming the requested run, reaches the download, so the check reads
+    ROOT as it is when main() runs."""
     for path in provenance.KINDS[kind]["stamped"]:
+        stamp = json.loads((provenance.ROOT / path).read_text())
+        stamp["run"]["github_run_id"] = stamped_run
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(provenance.ROOT / path, tmp_path / path)
+        (tmp_path / path).write_text(json.dumps(stamp))
     calls = []
+
+    def download(*args):
+        calls.append(("download", args))
+        raise OSError("the stand-in download stops here")
+
     monkeypatch.setattr(provenance, "ROOT", tmp_path)
-    monkeypatch.setattr(provenance, "download", lambda *args: calls.append(("download", args)))
+    monkeypatch.setattr(provenance, "download", download)
     monkeypatch.setattr(provenance, "gh_api", lambda *args: calls.append(("gh_api", args)))
     monkeypatch.setattr(sys, "argv", ["provenance.py", "record", kind, "--run", "0"])
-    with pytest.raises(SystemExit, match="cannot record run 0"):
-        provenance.main()
-    assert calls == []
+    if stamped_run == "0":
+        with pytest.raises(SystemExit, match="cannot record run 0: the stand-in download stops here"):
+            provenance.main()
+        assert [call[0] for call in calls] == ["download"]
+    else:
+        with pytest.raises(SystemExit, match="cannot record run 0: a result file comes from run another, not 0"):
+            provenance.main()
+        assert calls == []
 
 
 def test_no_artifact_folder_sits_inside_another():
