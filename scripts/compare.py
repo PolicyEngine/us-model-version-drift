@@ -17,6 +17,7 @@ import csv
 import json
 import math
 import sys
+from io import StringIO
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -31,6 +32,10 @@ UNIT_NAMES = {"usd": "dollars", "spm_units": "SPM units", "people": "people"}
 
 def load(directory: Path, name: str) -> dict:
     return json.loads((directory / name).read_text())
+
+
+def finite_number(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def problems(baseline: Path, tested: Path) -> list[str]:
@@ -52,13 +57,13 @@ def problems(baseline: Path, tested: Path) -> list[str]:
             found.append(f"{directory}: a panel row appears twice")
         for row in rows:
             value = row.get("value")
-            if row.get("error") is not None or value is None or not math.isfinite(value):
+            if row.get("error") is not None or not finite_number(value):
                 found.append(f"{directory}: {row['period']} {row['id']} has no value ({row.get('error')})")
         panels.append({(row["period"], row["id"]): row for row in rows})
         wic = load_wic(directory)
         for key in WIC_VALUES:
             value = wic.get(key)
-            if value is None or not math.isfinite(value):
+            if not finite_number(value):
                 found.append(f"{directory}: no {key}")
     for key in sorted(set(panels[0]) ^ set(panels[1])):
         found.append(f"panel row {key} is in one run only")
@@ -87,6 +92,16 @@ def load_wic(directory: Path) -> dict:
     return out
 
 
+def report_values(baseline: float | None, tested: float | None) -> dict:
+    """Report overflowed arithmetic as unavailable in every output format."""
+    row = compare_values(baseline, tested)
+    for field in ("difference", "relative_difference"):
+        value = row[field]
+        if isinstance(value, float) and not math.isfinite(value):
+            row[field] = None
+    return row
+
+
 def panel_rows(baseline: list[dict], tested: list[dict]) -> list[dict]:
     index = {(r["period"], r["id"]): r for r in tested}
     rows = []
@@ -98,7 +113,7 @@ def panel_rows(baseline: list[dict], tested: list[dict]) -> list[dict]:
             "variable": row["variable"],
             "kind": row["kind"],
             "unit": row["unit"],
-            **compare_values(row.get("value"), other.get("value")),
+            **report_values(row.get("value"), other.get("value")),
         }
         rows.append(out)
     return rows
@@ -136,19 +151,26 @@ def amount(value: float | None, unit: str) -> str:
 
 
 def percent(value: float | None) -> str:
-    return "n/a" if value is None else f"{value * 100:+.2f}%".replace("-", "−")
+    if value is None:
+        return "n/a"
+    formatted = f"{value * 100:+.2f}"
+    return "+0.00%" if formatted == "-0.00" else formatted.replace("-", "−") + "%"
 
 
 def wic_gaps(wic: dict) -> dict:
     """WIC as loaded against WIC with the stored draw applied, per side."""
     return {
-        side: compare_values(values.get("wic_with_stored_draw"), values.get("wic_as_loaded"))
+        side: report_values(values.get("wic_with_stored_draw"), values.get("wic_as_loaded"))
         for side, values in wic.items()
     }
 
 
 def names(columns: list[str]) -> str:
     return ", ".join(f"`{c}`" for c in columns) or "none"
+
+
+def panel_cell(value: str) -> str:
+    return " ".join(value.splitlines()).replace("|", r"\|")
 
 
 def markdown(base_env: dict, test_env: dict, rows: list[dict], contract: dict, wic: dict, gaps: dict) -> str:
@@ -271,7 +293,8 @@ def markdown(base_env: dict, test_env: dict, rows: list[dict], contract: dict, w
             if r["period"] != period:
                 continue
             lines.append(
-                f"| {r['id']} | `{r['variable']}` | {UNIT_NAMES[r['unit']]} | {amount(r['baseline'], r['unit'])} | "
+                f"| {panel_cell(str(r['id']))} | `{panel_cell(str(r['variable']))}` | {UNIT_NAMES[r['unit']]} | "
+                f"{amount(r['baseline'], r['unit'])} | "
                 f"{amount(r['tested'], r['unit'])} | {amount(r['difference'], r['unit'])} | "
                 f"{percent(r['relative_difference'])} |"
             )
@@ -297,28 +320,34 @@ def main() -> int:
     wic = {"baseline": load_wic(args.baseline), "tested": load_wic(args.tested)}
     gaps = wic_gaps(wic)
 
-    args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "comparison.json").write_text(
-        json.dumps(
-            {
-                "baseline": base_env,
-                "tested": test_env,
-                "panel": rows,
-                "contract": contract,
-                "wic": wic,
-                "wic_as_loaded_against_stored_draw": gaps,
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n"
+    json_text = json.dumps(
+        {
+            "baseline": base_env,
+            "tested": test_env,
+            "panel": rows,
+            "contract": contract,
+            "wic": wic,
+            "wic_as_loaded_against_stored_draw": gaps,
+        },
+        indent=2,
+        sort_keys=True,
+        allow_nan=False,
     )
-    with (args.out / "comparison.csv").open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+    with StringIO(newline="") as buffer:
+        writer = csv.DictWriter(buffer, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
+        csv_text = buffer.getvalue()
     text = markdown(base_env, test_env, rows, contract, wic, gaps)
-    (args.out / "comparison.md").write_text(text + "\n")
+
+    outputs = {
+        "comparison.json": (json_text + "\n").encode("utf-8"),
+        "comparison.csv": csv_text.encode("utf-8"),
+        "comparison.md": (text + "\n").encode("utf-8"),
+    }
+    args.out.mkdir(parents=True, exist_ok=True)
+    for name, contents in outputs.items():
+        (args.out / name).write_bytes(contents)
     print(text)
     return 0
 

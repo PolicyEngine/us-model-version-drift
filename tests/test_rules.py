@@ -55,7 +55,7 @@ import types
 from pathlib import Path
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -253,6 +253,175 @@ def test_complete_runs_have_no_problems(tmp_path):
     write_run(tmp_path / "a", "1.0", 100.0, [])
     write_run(tmp_path / "b", "2.0", 110.0, [])
     assert compare.problems(tmp_path / "a", tmp_path / "b") == []
+
+
+COMPARISON_FILES = {"comparison.json", "comparison.csv", "comparison.md"}
+
+
+REMOVE = object()
+COMPARISON_INPUTS = [
+    pytest.param(None, None, None, id="complete"),
+    pytest.param("panel-2024.json", "unit", "", id="unknown unit"),
+    pytest.param("environment.json", "label", REMOVE, id="no label"),
+    pytest.param("environment.json", "packages", REMOVE, id="no packages"),
+    pytest.param("environment.json", "label", "\ud800", id="unencodable label"),
+    pytest.param("contract.json", "counts", REMOVE, id="no counts"),
+    pytest.param("panel-2024.json", "period", REMOVE, id="no period"),
+    pytest.param("panel-2024.json", "id", REMOVE, id="no id"),
+    pytest.param("panel-2024.json", "value", "", id="string value"),
+    pytest.param("panel-2024.json", "value", False, id="boolean value"),
+    pytest.param("wic-loaded.json", "wic_as_loaded", False, id="boolean WIC"),
+    pytest.param("panel-2024.json", None, REMOVE, id="no panel"),
+    pytest.param("environment.json", "extra", math.nan, id="NaN metadata"),
+    pytest.param("environment.json", "extra", math.inf, id="infinity metadata"),
+]
+
+
+@pytest.mark.parametrize("filename,field,replacement", COMPARISON_INPUTS)
+@settings(max_examples=20, deadline=None, derandomize=True)
+@given(finite, finite, st.booleans())
+def test_comparison_writes_all_files_or_none(filename, field, replacement, baseline, tested, change_baseline):
+    with tempfile.TemporaryDirectory() as tmp:
+        a, b, out = (Path(tmp) / name for name in ("a", "b", "out"))
+        unit = replacement if field == "unit" else "usd"
+        write_run(a, "a", baseline, [], rows=[panel_row(baseline, unit=unit)])
+        write_run(b, "b", tested, [], rows=[panel_row(tested, unit=unit)])
+        if filename is not None and field != "unit":
+            path = (a if change_baseline else b) / filename
+            if field is None:
+                path.unlink()
+            else:
+                data = json.loads(path.read_text())
+                target = data["rows"][0] if filename.startswith("panel-") else data
+                if replacement is REMOVE:
+                    del target[field]
+                else:
+                    target[field] = replacement
+                path.write_text(json.dumps(data))
+
+        done = run_compare(a, b, out)
+        files = {path.name for path in out.glob("*")}
+        if done.returncode:
+            assert files.isdisjoint(COMPARISON_FILES)
+        else:
+            assert files == COMPARISON_FILES
+        assert (done.returncode == 0) == (filename is None), done.stderr
+
+
+@pytest.mark.parametrize("overflow", ["difference", "relative_difference"])
+@settings(max_examples=30, deadline=None, derandomize=True)
+@given(st.data(), st.booleans())
+def test_comparison_json_is_strict_even_when_arithmetic_overflows(overflow, data, negative):
+    if overflow == "difference":
+        large = st.floats(min_value=1e308, max_value=sys.float_info.max)
+        baseline, tested = -data.draw(large), data.draw(large)
+    else:
+        baseline = data.draw(st.floats(min_value=math.ulp(0.0), max_value=1e-309))
+        tested = data.draw(st.floats(min_value=1, max_value=2))
+    if negative:
+        baseline, tested = -baseline, -tested
+    assert math.isinf(compare_values(baseline, tested)[overflow])
+
+    def reject_constant(token):
+        pytest.fail(f"comparison.json contains {token}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        a, b, out = (Path(tmp) / name for name in ("a", "b", "out"))
+        write_run(a, "a", 1.0, [], rows=[panel_row(baseline)])
+        write_run(b, "b", 1.0, [], rows=[panel_row(tested)])
+        for filename, key, value in (
+            ("wic-loaded.json", "wic_as_loaded", tested),
+            ("wic-stored.json", "wic_with_stored_draw", baseline),
+        ):
+            path = b / filename
+            wic = json.loads(path.read_text())
+            wic[key] = value
+            path.write_text(json.dumps(wic))
+        done = run_compare(a, b, out)
+        assert done.returncode == 0, done.stderr
+        result = json.loads((out / "comparison.json").read_text(), parse_constant=reject_constant)
+        for row in (result["panel"][0], result["wic_as_loaded_against_stored_draw"]["tested"]):
+            assert (row["baseline"], row["tested"]) == (baseline, tested)
+            assert row[overflow] is None
+
+
+@settings(max_examples=200, derandomize=True)
+@given(st.none() | st.floats(), st.none() | st.floats())
+@example(math.inf, math.inf)
+@example(-sys.float_info.max, sys.float_info.max)
+@example(math.ulp(0.0), 1.0)
+def test_compare_values_over_all_floats(baseline, tested):
+    row = compare_values(baseline, tested)
+    if baseline is None or tested is None:
+        assert row["difference"] is None
+    else:
+        difference = tested - baseline
+        if math.isnan(difference):
+            assert math.isnan(row["difference"])
+        else:
+            assert row["difference"] == difference
+    ratio = row["relative_difference"]
+    assert ratio == relative_difference(baseline, tested)
+    if baseline in (None, 0) or tested is None or not (math.isfinite(baseline) and math.isfinite(tested)):
+        assert ratio is None
+    else:
+        assert ratio is not None
+        assert (ratio > 0, ratio < 0) == (difference > 0, difference < 0)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Fixing amount changes the committed comparison.md")
+@pytest.mark.parametrize("unit", compare.UNIT_NAMES)
+@settings(max_examples=50, derandomize=True)
+@given(st.floats(min_value=-4999, max_value=0))
+def test_amount_rounding_to_zero_has_no_minus_sign(unit, value):
+    assert compare.amount(value, unit) == compare.amount(0, unit)
+
+
+@settings(max_examples=50, derandomize=True)
+@given(st.floats(min_value=-0.0000499, max_value=0))
+@example(-0.0)
+def test_percent_rounding_to_zero_has_no_minus_sign(value):
+    assert compare.percent(value) == "+0.00%"
+
+
+@pytest.mark.parametrize("check", ("markdown rows", "determinism"))
+@settings(max_examples=50, deadline=None, derandomize=True)
+@given(
+    st.lists(st.tuples(finite, finite, st.sampled_from(tuple(compare.UNIT_NAMES))), min_size=1, max_size=5),
+    st.sampled_from(("id", "variable")),
+    st.sampled_from(("", "\n", "|", "\r\n")),
+)
+def test_comparison_markdown_rows_and_determinism(check, pairs, field, suffix):
+    with tempfile.TemporaryDirectory() as tmp:
+        a, b, out = (Path(tmp) / name for name in ("a", "b", "out"))
+        for side, label, index in ((a, "a", 0), (b, "b", 1)):
+            rows = [
+                panel_row(pair[index], unit=pair[2], period=2024 + i % 2, id=f"row_{i}")
+                for i, pair in enumerate(pairs)
+            ]
+            rows[0][field] += suffix
+            write_run(side, label, 1.0, [], rows=rows[::2])
+            if rows[1::2]:
+                (side / "panel-2025.json").write_text(json.dumps({"rows": rows[1::2]}))
+
+        done = run_compare(a, b, out)
+        assert done.returncode == 0, done.stderr
+        if check == "determinism":
+            again = Path(tmp) / "again"
+            done = run_compare(a, b, again)
+            assert done.returncode == 0, done.stderr
+            for name in COMPARISON_FILES:
+                assert (out / name).read_bytes() == (again / name).read_bytes(), name
+            return
+
+        sections = (out / "comparison.md").read_text().split("\n## Panel, ")[1:]
+        assert len(sections) == min(len(pairs), 2)
+        for index, section in enumerate(sections):
+            lines = section.strip().splitlines()[4:]
+            assert len(lines) == len(pairs[index::2])
+            for line in lines:
+                assert line.startswith("| ") and line.endswith(" |")
+                assert line.replace(r"\|", "").count("|") == 8
 
 
 # No deadline: the first call imports numpy.
