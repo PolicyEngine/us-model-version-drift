@@ -254,6 +254,15 @@ def test_replay_explains_its_output():
         "expects, and counts a stored category it does not expect as other."
     ) in readme
     assert (
+        "It names an exception's type, an exit status, or a name the model returns, such as the input it set, "
+        "only when the replay expects it too, and records a fixed label otherwise. "
+        "Each part runs in a worker process: the replay counts the lines and bytes the worker prints, never prints "
+        "them, and writes the worker's files into the job folder only after they pass its guard. "
+        "The worker gets none of the files Actions reads back, such as the step summary. "
+        "The combine takes only the files each job writes, from one run of one version of the replay code, "
+        "and checks that the WIC files equal the payloads their part carries."
+    ) in readme
+    assert (
         f"Then put the run's `{artifact}` artifact in `{Path(report).parent}`, record the run, "
         "and check that the table rebuilds from the part files and the timing logs in `logs/`:"
     ) in readme

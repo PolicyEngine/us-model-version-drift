@@ -17,8 +17,14 @@ catches two defects that shipped, and where it does not, what does:
    ``is_spm_independent_minor_role`` (b).
 
 Each part runs in its own process inside one locked environment
-(``envs/replay``) and writes one JSON file into ``--out``. One workflow job
-per file builds every environment and runs the parts ``JOBS`` lists:
+(``envs/replay``) and writes one JSON file into ``--out``. That process
+imports no package that reads the data: it runs the part in a worker
+process, counts the lines and bytes the worker prints through its exit
+without keeping them, and writes the worker's staged result into ``--out``
+only after the guard passes. The worker gets none of the files Actions reads
+back, such as the step summary. The national model and measure.py's WIC parts
+run in workers of their own. One workflow job per file builds every
+environment and runs the parts ``JOBS`` lists:
 
 - ``register``: Microcosm's ``h5_verdict`` under the installed engine, the
   reverse check that the file stores every name in the engine's
@@ -35,12 +41,16 @@ per file builds every environment and runs the parts ``JOBS`` lists:
   the regional file built on the runner (and deleted there), or on the whole
   national file in a child process when the runner's memory allows.
 - ``wic_pair``: ``scripts/measure.py --part wic_loaded`` and ``wic_stored``
-  under 2.2.1 on the national file.
+  under 2.2.1 on the national file this part checked (``--h5`` or the Hub's),
+  with measure.py's own check of the release's certified default.
 
 ``--part combine`` joins every part into ``replay.json`` and ``replay.md``;
 ``--render`` rebuilds both from the part files and the timing logs in ``logs/``. Nothing here writes a row,
-an id or a per-unit value: parts record names, counts, verdicts, sizes, and
-exception types with a short allowlist of exact messages.
+an id or a per-unit value: parts record names, counts, verdicts and sizes.
+An exception's type, code or message, an exit status, and what the model and
+policyengine return while the data is loaded (the mapping applied, the
+inputs set, the SPM configuration) are recorded only when they equal one the
+replay expects, and as a fixed label or a withheld flag otherwise.
 
 Only the standard library is imported at module level, so
 ``provenance.py check replay`` runs under a bare ``python3``.
@@ -49,14 +59,14 @@ Only the standard library is imported at module level, so
 from __future__ import annotations
 
 import argparse
-import ctypes
+import ast
+import dis
 import hashlib
 import importlib
 import importlib.metadata as metadata
 import importlib.util
 import inspect
 import json
-import logging
 import os
 import pickle
 import platform
@@ -69,10 +79,156 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import warnings
+import weakref
 from collections import Counter
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
+
+
+class ReplayRefusal(SystemExit):
+    """A replay-authored refusal with an aggregate-only diagnostic."""
+
+
+# ---------------------------------------------------------------------------
+# Running measure.py
+#
+# A ``--run-measure`` worker runs measure.py's main() before this file
+# imports ``measure`` below, so measure.py's own code runs once, as under
+# ``python measure.py``. This part uses the standard library only.
+
+MEASURE_OUTCOMES = ("ran", "refused", "crashed")
+# The code objects compiled from each loaded measure.py, by module.
+MEASURE_CODE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def is_main_guard(statement) -> bool:
+    """Whether a top-level statement is ``if __name__ == "__main__":``."""
+    test = getattr(statement, "test", None)
+    return (
+        isinstance(statement, ast.If)
+        and isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name) and test.left.id == "__name__"
+        and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+        and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value == "__main__"
+    )
+
+
+def code_objects(code) -> list:
+    """A code object and every code object nested in it."""
+    found = [code]
+    for constant in code.co_consts:
+        if isinstance(constant, types.CodeType):
+            found += code_objects(constant)
+    return found
+
+
+def load_measure(script: Path, as_main: bool = False):
+    """``scripts/measure.py`` compiled from its source bytes into a fresh ``__main__`` module.
+
+    Its code runs as under ``python measure.py``: under the name
+    ``__main__``, so the warning filters Python applies to a script's own
+    code (``default::DeprecationWarning:__main__``) apply while it loads and
+    after, from the source bytes ``code_sha256`` hashes, with no cached
+    bytecode standing in for them. Only its top-level
+    ``if __name__ == "__main__":`` statements are left out, since the caller
+    runs ``main()``. With ``as_main`` the module also takes
+    ``sys.modules["__main__"]``, as a script's module does.
+    """
+    tree = ast.parse(script.read_bytes(), filename=str(script))
+    tree.body = [statement for statement in tree.body if not is_main_guard(statement)]
+    code = compile(tree, str(script), "exec")
+    module = types.ModuleType("__main__")
+    module.__file__ = str(script)
+    MEASURE_CODE[module] = tuple(code_objects(code))
+    if as_main:
+        sys.modules["__main__"] = module
+    exec(code, module.__dict__)
+    return module
+
+
+def measure_refusal(module, exc: SystemExit) -> bool:
+    """Whether measure.py's own code refused: a ``raise SystemExit("...")`` it executed.
+
+    The innermost traceback entry must be a frame of the loaded module,
+    running code compiled from measure.py's source, and its last
+    instruction a ``raise`` statement with an argument. An exit that comes
+    without a Python frame of its own, such as
+    ``functools.partial(sys.exit, "...")`` from a dependency or a C
+    extension, leaves the calling frame at another instruction (a call, a
+    comparison, a format), so it counts as a crash, as does any exit raised
+    in another module's frame or in code compiled elsewhere, even when that
+    code runs in the module's namespace.
+    """
+    if not isinstance(exc.code, str) or exc.__traceback__ is None:
+        return False
+    entry = exc.__traceback__
+    while entry.tb_next is not None:
+        entry = entry.tb_next
+    frame = entry.tb_frame
+    if frame.f_globals is not module.__dict__:
+        return False
+    if not any(frame.f_code is code for code in MEASURE_CODE.get(module, ())):
+        return False
+    return any(
+        instruction.offset == entry.tb_lasti and instruction.opname == "RAISE_VARARGS" and instruction.arg >= 1
+        for instruction in dis.get_instructions(frame.f_code)
+    )
+
+
+def verified_dataset(path: Path, sha256: str):
+    """A stand-in for measure.fetch_dataset: the file this part checked, hashed again."""
+
+    def fetch_dataset() -> Path:
+        digest = file_sha256(path)
+        if digest != sha256:
+            raise ReplayRefusal(f"{path.name} changed after this part checked it: sha256 {digest}, expected {sha256}")
+        return path
+
+    return fetch_dataset
+
+
+def run_measure(script: Path, result: Path, data: Path, arguments: list[str]) -> int:
+    """Run measure.py's main() on the checked file and record how it ended.
+
+    Only measure.py's Hub download changes: its ``fetch_dataset`` returns the
+    file this part checked (``--h5`` or the Hub's copy), hashed again.
+    ``require_measured_default`` still refuses a release whose certified
+    default is another file, and ``Microsimulation()`` still loads that
+    default itself, as measure.py does on its own.
+    """
+    sys.argv = [str(script), *arguments]
+    sys.path.insert(0, str(script.parent))
+    main_module = sys.modules.get("__main__")
+    module = None
+    try:
+        module = load_measure(script, as_main=True)
+        module.fetch_dataset = verified_dataset(data, module.DATASET_SHA256)
+        returncode = module.main()
+        returncode = returncode if isinstance(returncode, int) else 1
+        outcome = "ran" if returncode == 0 else "crashed"
+    except SystemExit as exc:
+        returncode = exc.code if isinstance(exc.code, int) else 1
+        outcome = "refused" if module is not None and measure_refusal(module, exc) else "crashed"
+    finally:
+        if main_module is not None:
+            sys.modules["__main__"] = main_module
+    result.write_text(json.dumps(outcome))
+    return returncode
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--run-measure"]:
+    _script, _result, _data, *_arguments = sys.argv[2:]
+    raise SystemExit(run_measure(Path(_script), Path(_result), Path(_data), _arguments))
+
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -222,7 +378,67 @@ SPM_COMPOSITION_MESSAGE = (
 )
 EXPECTED_EXCEPTION_MESSAGES = frozenset({CLAIMS["wic_message_6_2_3"], SPM_COMPOSITION_MESSAGE})
 EXPECTED_EXCEPTION_CODES = frozenset({CLAIMS["spm_code"]})
-STDERR_STATUSES = frozenset({"empty", "traceback", "withheld"})
+# The exception types a part may name: 6.2.3's mapping refusal, 2.2.1's
+# threshold refusal, pandas' disagreement in the reader check, and the
+# reader's own refusal. Any other type is withheld, since a class name is a
+# string model code chooses.
+EXPECTED_EXCEPTION_TYPES = frozenset({"ValueError", "SPMInputError", "AssertionError", "StoredLayoutError"})
+STDERR_STATUSES = frozenset({"empty", "withheld"})
+# The exit statuses a part may name: 0, 1 and 2, the statuses measure.py
+# gives, and the signals of an interrupt, an abort, a kill for memory, a
+# segmentation fault and a cancelled job (SIGINT, SIGABRT, SIGKILL, SIGSEGV,
+# SIGTERM). Any other status is withheld, since a dependency can choose it.
+EXPECTED_RETURNCODES = frozenset({0, 1, 2, -2, -6, -9, -11, -15})
+
+# What a part publishes of what the model and policyengine return while the
+# data is loaded: the mapping apply_legacy_input_renames applied, the inputs
+# it set, and the SPM configuration. Each is published only when it equals
+# one of these, character for character, and as a fixed label or a withheld
+# flag otherwise, since such code can choose its strings.
+LEGACY_RENAMES = {"would_claim_wic": "takes_up_wic_if_eligible"}
+SET_INPUT_VARIABLES = frozenset(LEGACY_RENAMES.values())
+WIC_YEAR = 2024
+INPUT_PERIODS = frozenset({str(WIC_YEAR), *(f"{WIC_YEAR}-{month:02d}" for month in range(1, 13))})
+DTYPE_NAMES = frozenset({
+    "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
+    "float16", "float32", "float64", "object",
+})
+# The Python types value_types names, matched by identity (see value_types).
+VALUE_TYPE_NAMES = frozenset({"bool", "int", "float", "str", "bytes", "NoneType", "int64", "float64", "NAType"})
+WITHHELD_LABEL = "<withheld>"
+
+# The fields measure.py's two WIC parts write (measure_wic_as_loaded and
+# measure_wic_with_stored_draw) and the kind of value each holds. A payload
+# holds some of them and nothing else, so the guard admits no list and no
+# string the replay does not expect in either WIC file.
+INTEGER, NUMBER, FLAG = "integer", "number", "flag"
+WIC_JOIN_FIELDS = {
+    "stored_ids_unique": FLAG,
+    "simulation_ids_unique": FLAG,
+    "same_id_sets": FLAG,
+    "same_row_order": FLAG,
+    "check_column_rows_that_differ": {column: INTEGER for column in measure.CHECK_COLUMNS},
+    "simulation_ids": frozenset({"population"}),
+    "stored_person_id_dtype": DTYPE_NAMES,
+    "simulation_ids_dtype": DTYPE_NAMES,
+    "modeled_person_id_rows_that_differ": INTEGER,
+}
+WIC_PAYLOAD_FIELDS = {
+    "period": INTEGER,
+    "would_claim_wic_is_a_variable": FLAG,
+    "takes_up_wic_if_eligible_is_a_variable": FLAG,
+    "wic_as_loaded": NUMBER,
+    "take_up_share_as_loaded": NUMBER,
+    "stored_draw_rows": INTEGER,
+    "stored_draw_share_true_unweighted": NUMBER,
+    "person_ids_in_simulation": INTEGER,
+    "person_ids_stored": INTEGER,
+    "join": WIC_JOIN_FIELDS,
+    "stored_draw_missing": INTEGER,
+    "stored_draw_true_rows_applied": INTEGER,
+    "take_up_share_with_stored_draw": NUMBER,
+    "wic_with_stored_draw": NUMBER,
+}
 
 ENTITY_TABLES = measure.ENTITY_TABLES
 GROUPS = ("household", "tax_unit", "spm_unit", "family", "marital_unit")
@@ -366,51 +582,155 @@ ROW_POSITION_KEYS = frozenset({"start", "stop", "row_position", "first_missing_r
 MAX_NUMBERS_IN_A_LIST = 16
 
 
-class ReplayRefusal(SystemExit):
-    """A replay-authored refusal with an aggregate-only diagnostic."""
-
-
 def expected_exception_code(code) -> bool:
-    return isinstance(code, str) and code in EXPECTED_EXCEPTION_CODES
+    return one_of(code, EXPECTED_EXCEPTION_CODES)
 
 
 def exception_record(exc: BaseException) -> dict:
-    """Keep the type and allowlisted codes and messages verbatim."""
-    record = {"exception_type": type(exc).__name__}
-    code = getattr(exc, "code", None)
+    """Keep the type and allowlisted codes and messages verbatim.
+
+    Each is kept only when it is a plain ``str`` equal to an allowlisted one:
+    a ``str`` subclass can compare equal to one while holding other
+    characters, so it is withheld. Reading the code or the message can run
+    model code, so either one that raises is withheld too.
+    """
+    name = type(exc).__name__
+    record = {"exception_type": name} if one_of(name, EXPECTED_EXCEPTION_TYPES) else {"exception_type_withheld": True}
+    try:
+        code = getattr(exc, "code", None)
+    except Exception:  # a property that raises
+        code = WITHHELD_LABEL
     if expected_exception_code(code):
         record["code"] = code
     elif code is not None:
         record["code_withheld"] = True
-    message = str(exc)
-    if message in EXPECTED_EXCEPTION_MESSAGES:
+    try:
+        message = str(exc)
+    except Exception:  # a __str__ that raises
+        message = None
+    if one_of(message, EXPECTED_EXCEPTION_MESSAGES):
         record["message"] = message
     return record
+
+
+def exit_record(returncode) -> dict:
+    """A process's exit status if the replay expects it, else a withheld flag."""
+    if type(returncode) is int and returncode in EXPECTED_RETURNCODES:
+        return {"returncode": returncode}
+    return {"returncode_withheld": True}
+
+
+def exit_text(record: dict) -> str:
+    """How a process ended, for a report or a failure message."""
+    returncode = record.get("returncode")
+    return "exit status withheld" if returncode is None else f"exit {returncode}"
+
+
+def one_of(value, allowed) -> bool:
+    """Whether ``value`` is a plain string or int in ``allowed``."""
+    return type(value) in (str, int) and value in allowed
+
+
+def allowlisted(value, allowed) -> str:
+    """``value`` when it is one of ``allowed``, character for character, else a fixed label."""
+    return value if type(value) is str and value in allowed else WITHHELD_LABEL
+
+
+def encodes_as(value, expected) -> bool:
+    """Whether ``value`` encodes as the same JSON as ``expected``.
+
+    A part then publishes the replay's own ``expected``, never ``value``.
+    """
+    try:
+        return json.loads(json.dumps(value)) == expected
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
+def published(key: str, value, expected: dict) -> dict:
+    """``{key: expected}`` when ``value`` equals it, else ``{key_withheld: True}``."""
+    return {key: json.loads(json.dumps(expected))} if encodes_as(value, expected) else {f"{key}_withheld": True}
+
+
+SET_INPUT_KEYS = frozenset({"variable", "period", "values", "true", "false", "dtype"})
+
+
+def valid_set_input_calls(calls) -> bool:
+    """Each recorded set_input call holds counts and allowlisted names only."""
+    return isinstance(calls, list) and all(
+        isinstance(call, dict)
+        and call.keys() <= SET_INPUT_KEYS
+        and one_of(call.get("variable"), SET_INPUT_VARIABLES | {WITHHELD_LABEL})
+        and one_of(call.get("period"), INPUT_PERIODS | {WITHHELD_LABEL})
+        and one_of(call.get("dtype", WITHHELD_LABEL), DTYPE_NAMES | {WITHHELD_LABEL})
+        and all(type(call.get(key, 0)) is int for key in ("values", "true", "false"))
+        for call in calls
+    )
+
+
+def valid_value_types(value) -> bool:
+    """value_types' counts, under allowlisted type and dtype names only."""
+    names = VALUE_TYPE_NAMES | DTYPE_NAMES | {WITHHELD_LABEL}
+    return isinstance(value, dict) and value.keys() <= {"present", "missing", "dtype"} and all(
+        isinstance(counts, dict) and all(one_of(name, names) and type(n) is int for name, n in counts.items())
+        for counts in value.values()
+    )
+
+
+def holds_fields(value, fields) -> bool:
+    """Whether ``value`` holds only ``fields``, each with a value of its kind."""
+    if isinstance(fields, dict):
+        return isinstance(value, dict) and value.keys() <= fields.keys() and all(
+            holds_fields(value[key], fields[key]) for key in value
+        )
+    if isinstance(fields, frozenset):
+        return one_of(value, fields)
+    if fields == FLAG:
+        return type(value) is bool
+    if fields == INTEGER:
+        return type(value) is int
+    return type(value) in (int, float)
+
+
+def valid_wic_payload(value) -> bool:
+    """A WIC part's payload: none, or only the fields measure.py writes."""
+    return value is None or holds_fields(value, WIC_PAYLOAD_FIELDS)
 
 
 def record_level_paths(payload, path: str = "$") -> list[str]:
     """Places in a payload that could carry record-level values.
 
     Refuse row positions and long lists of numbers, which can carry rows or
-    ids. Apply the exception allowlist and accept only categorical stderr
-    diagnostics, even when a part bypasses the exception helper.
+    ids. Apply the exception, exit status and model-string allowlists,
+    accept only counted diagnostics and WIC payloads that hold only the
+    fields measure.py writes, even when a part bypasses the helpers.
     """
     found = []
     if isinstance(payload, dict):
         for key, value in payload.items():
             here = f"{path}.{key}"
-            if key == "diagnostics":
-                if not valid_diagnostics(value):
+            checked = {
+                "diagnostics": valid_diagnostics,
+                "set_input_calls": valid_set_input_calls,
+                "value_types": valid_value_types,
+                "payload": valid_wic_payload,
+            }
+            if key in checked:
+                if not checked[key](value):
                     found.append(here)
                 continue
             if (
                 key in ROW_POSITION_KEYS
-                or (key in {"message", "exception_message"} and (
-                    not isinstance(value, str) or value not in EXPECTED_EXCEPTION_MESSAGES
-                ))
+                or (key in {"message", "exception_message"} and not one_of(value, EXPECTED_EXCEPTION_MESSAGES))
                 or (key == "code" and not expected_exception_code(value))
-                or (key == "code_withheld" and value is not True)
-                or (key == "stderr_status" and (not isinstance(value, str) or value not in STDERR_STATUSES))
+                or (key == "exception_type" and not one_of(value, EXPECTED_EXCEPTION_TYPES))
+                or (key.endswith("_withheld") and value is not True)
+                or (key == "returncode" and not (type(value) is int and value in EXPECTED_RETURNCODES))
+                or (key == "killed_by_signal" and not (value is None or (type(value) is int and value > 0 and -value in EXPECTED_RETURNCODES)))
+                or (key == "applied" and value != LEGACY_RENAMES)
+                or (key in {"spm_config", "spm_selection"} and value != SPM_CONFIG)
+                or (key in {"simulation_ids_dtype", "stored_person_id_dtype"} and not one_of(value, DTYPE_NAMES))
+                or (key == "stderr_status" and not one_of(value, STDERR_STATUSES))
                 or (key != "stderr_status" and key.startswith("stderr") and value is not None)
                 or (key == "reason" and value is not None)
                 or (key == "difference" and isinstance(value, str))
@@ -434,147 +754,102 @@ def write(path: Path, payload: dict) -> None:
     measure.write(path, payload)
 
 
-def diagnostic_counts() -> dict:
-    return {"stdout lines": 0, "stderr lines": 0, "warnings": {}, "logging": {}}
+STREAMS = ("stdout", "stderr")
+
+
+def stream_counts() -> dict:
+    """Lines and bytes a worker wrote to each stream. Nothing else is kept."""
+    return {f"{stream} {unit}": 0 for stream in STREAMS for unit in ("lines", "bytes")}
 
 
 def valid_diagnostics(value) -> bool:
-    def is_count(count):
-        return type(count) is int and count >= 0
-
-    def counts_by_name(entries):
-        return isinstance(entries, dict) and all(
-            isinstance(name, str) and is_count(count) for name, count in entries.items()
-        )
-
     return (
         isinstance(value, dict)
-        and value.keys() == diagnostic_counts().keys()
-        and is_count(value["stdout lines"])
-        and is_count(value["stderr lines"])
-        and counts_by_name(value["warnings"])
-        and isinstance(value["logging"], dict)
-        and all(isinstance(name, str) and counts_by_name(levels) for name, levels in value["logging"].items())
+        and value.keys() == stream_counts().keys()
+        and all(type(count) is int and count >= 0 for count in value.values())
     )
 
 
-def count_category(counts: dict, category: str, name: str, level: str | None) -> None:
-    names = counts[category] if level is None else counts[category].setdefault(name, {})
-    key = name if level is None else level
-    names[key] = names.get(key, 0) + 1
+# How long a worker's streams may stay open after it exits, held by a
+# process it started. One deadline covers both streams.
+STREAM_DRAIN_SECONDS = 300
+# The files GitHub Actions reads back after a step: the job's environment,
+# outputs, path, state and summary. A worker gets none of them, so nothing
+# it writes reaches the job through them.
+ACTIONS_FILE_COMMANDS = ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
 
 
-@contextmanager
-def count_python_diagnostics(record):
-    """Count warnings and log records before their text reaches a handler."""
-    original_handle = logging.Logger.handle
-    original_showwarnmsg = warnings._showwarnmsg
-
-    def handle(logger, entry):
-        if not logger.disabled and logger.filter(entry):
-            record("logging", entry.name, entry.levelname)
-
-    with warnings.catch_warnings():
-        warnings.showwarning = lambda message, category, *args, **kwargs: record("warnings", category.__name__, None)
-        # A dependency can use catch_warnings(record=True), which replaces showwarning.
-        warnings._showwarnmsg = lambda entry: record("warnings", entry.category.__name__, None)
-        logging.Logger.handle = handle
-        try:
-            yield
-        finally:
-            logging.Logger.handle = original_handle
-            warnings._showwarnmsg = original_showwarnmsg
-
-
-@contextmanager
-def drain_pipe(consume):
-    """Drain a pipe as a dependency writes, without keeping its output."""
+def counting_pipe(counts: dict, stream: str):
+    """A pipe, and a thread that counts the lines and bytes written to it and keeps none of them."""
     reader, writer = os.pipe()
-    with os.fdopen(reader, "rb") as stream:
-        thread = threading.Thread(target=consume, args=(stream,))
-        thread.start()
-        try:
-            yield writer
-        finally:
-            os.close(writer)
-            thread.join()
+    pipe = os.fdopen(reader, "rb")
 
-
-def line_pipe(counts: dict, key: str):
-    def consume(stream):
+    def consume():
         trailing = False
-        while chunk := stream.read1(65536):
-            counts[key] += chunk.count(b"\n")
+        while chunk := pipe.read1(65536):
+            counts[f"{stream} lines"] += chunk.count(b"\n")
+            counts[f"{stream} bytes"] += len(chunk)
             trailing = not chunk.endswith(b"\n")
-        counts[key] += int(trailing)
+        counts[f"{stream} lines"] += int(trailing)
 
-    return drain_pipe(consume)
-
-
-@contextmanager
-def capture_diagnostics(counts: dict):
-    """Count Python and native output while a part calls its dependencies."""
-    flush_c_streams = ctypes.CDLL(None).fflush
-    lock = threading.Lock()
-
-    def record(*event):
-        with lock:
-            count_category(counts, *event)
-
-    with ExitStack() as stack:
-        for fd, name, redirect in ((1, "stdout", redirect_stdout), (2, "stderr", redirect_stderr)):
-            writer = stack.enter_context(line_pipe(counts, f"{name} lines"))
-            getattr(sys, name).flush()
-            flush_c_streams(None)
-            saved = os.dup(fd)
-            stack.callback(os.close, saved)
-            stack.callback(os.dup2, saved, fd)
-            os.dup2(writer, fd)
-            stream = stack.enter_context(os.fdopen(os.dup(writer), "w", buffering=1, errors="backslashreplace"))
-            stack.enter_context(redirect(stream))
-        stack.enter_context(count_python_diagnostics(record))
-        try:
-            yield
-        finally:
-            flush_c_streams(None)
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    return writer, thread, pipe
 
 
-def run_diagnostic_child(arguments: list[str]) -> tuple[int, dict]:
-    """Count child streams and receive only warning classes and logger metadata."""
-    counts = diagnostic_counts()
+def worker_command() -> list[str]:
+    """How a worker starts: this file under this interpreter."""
+    return [sys.executable, "-u", str(Path(__file__).resolve())]
 
-    def consume_categories(stream):
-        for line in stream:
-            count_category(counts, *json.loads(line))
 
-    with ExitStack() as stack:
-        stdout = stack.enter_context(line_pipe(counts, "stdout lines"))
-        stderr = stack.enter_context(line_pipe(counts, "stderr lines"))
-        categories = stack.enter_context(drain_pipe(consume_categories))
+def worker_environment() -> dict[str, str]:
+    """This process's environment without the files Actions reads back after a step."""
+    return {name: value for name, value in os.environ.items() if name not in ACTIONS_FILE_COMMANDS}
+
+
+def run_worker(arguments: list[str]) -> tuple[int, dict]:
+    """Run a worker with its stdout and stderr counted, never kept or forwarded.
+
+    The worker's own streams are the pipes, so the counts take in everything
+    it writes through exit: atexit callbacks, the interpreter's traceback for
+    an uncaught exception (a KeyboardInterrupt's included) and native writes.
+    """
+    counts = stream_counts()
+    pipes = [counting_pipe(counts, stream) for stream in STREAMS]
+    try:
         done = subprocess.run(
-            [sys.executable, "-u", str(Path(__file__).resolve()), "--diagnostic-fd", str(categories), *arguments],
-            stdout=stdout, stderr=stderr, pass_fds=(categories,),
+            [*worker_command(), *arguments],
+            stdin=subprocess.DEVNULL, stdout=pipes[0][0], stderr=pipes[1][0], env=worker_environment(),
         )
+    finally:
+        for writer, _, _ in pipes:
+            os.close(writer)
+    # A reader sees EOF once every process holding its pipe has exited.
+    deadline = time.monotonic() + STREAM_DRAIN_SECONDS
+    for _, thread, _ in pipes:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    if any(thread.is_alive() for _, thread, _ in pipes):
+        raise ReplayRefusal("a worker's output stayed open after it exited; nothing was written")
+    for _, _, pipe in pipes:
+        pipe.close()
     return done.returncode, counts
 
 
-def diagnostic_child(fd: int, arguments: list[str]) -> int:
-    """Forward diagnostic categories over a separate pipe from the child's streams."""
-    lock = threading.Lock()
-    with os.fdopen(fd, "w", buffering=1) as stream:
-        os.set_inheritable(fd, False)
+WORKER_COMMANDS = ("--worker", "--run-model", "--run-measure")
 
-        def send(*event):
-            with lock:
-                stream.write(json.dumps(event) + "\n")
 
-        with count_python_diagnostics(send):
-            command, path, result, *args = arguments
-            if command == "--run-measure":
-                return run_measure(Path(path), Path(result), args)
-            years, = args
-            write(Path(result), run_model(Path(path), tuple(json.loads(years))))
-    return 0
+def worker_main(argv: list[str]) -> int:
+    """A worker: run one data-reading step and write its result into a stage."""
+    command, *rest = argv
+    if command == "--worker":
+        stage, *part_argv = rest
+        return part_worker(Path(stage), part_argv)
+    if command == "--run-model":
+        path, result, years = rest
+        write(Path(result), run_model(Path(path), tuple(json.loads(years))))
+        return 0
+    script, result, data, *arguments = rest
+    return run_measure(Path(script), Path(result), Path(data), arguments)
 
 
 # ---------------------------------------------------------------------------
@@ -1150,13 +1425,28 @@ def nulls_by_label(isna, labels) -> dict[str, dict[str, int]]:
 
 
 def value_types(series) -> dict[str, dict[str, int]]:
-    """How many stored values of each Python type, split by missing or not."""
+    """How many stored values of each Python type, split by missing or not.
+
+    A type is named only when it is one of a fixed list, matched by identity,
+    and under the name the replay gives it; any other type counts under
+    ``WITHHELD_LABEL``, since unpickling a stored object lets the file choose
+    its class and the class's name.
+    """
+    import numpy as np
     import pandas as pd
 
     if series.dtype != object:
-        return {"dtype": {str(series.dtype): int(len(series))}}
+        return {"dtype": {allowlisted(str(series.dtype), DTYPE_NAMES): int(len(series))}}
+    names = {
+        id(kind): name
+        for kind, name in (
+            (bool, "bool"), (int, "int"), (float, "float"), (str, "str"), (bytes, "bytes"),
+            (type(None), "NoneType"), (np.bool_, "bool"), (np.int64, "int64"), (np.float64, "float64"),
+            (type(pd.NA), "NAType"),
+        )
+    }
     isna = series.isna().to_numpy()
-    kinds = series.map(lambda value: type(value).__name__).to_numpy()
+    kinds = series.map(lambda value: names.get(id(type(value)), WITHHELD_LABEL)).to_numpy()
     return {
         "present": dict(sorted(Counter(kinds[~isna].tolist()).items())),
         "missing": dict(sorted(Counter(kinds[isna].tolist()).items())),
@@ -1295,14 +1585,49 @@ def part_register(path: Path, file_key: str, microcosm: Path) -> dict:
     }
 
 
+def _same_bytes(mine, theirs) -> bool:
+    """Whether two NumPy arrays hold the same bytes, compared in place."""
+    import numpy as np
+
+    mine, theirs = np.ascontiguousarray(mine), np.ascontiguousarray(theirs)
+    return mine.dtype == theirs.dtype and memoryview(mine).cast("B") == memoryview(theirs).cast("B")
+
+
 def _compare_series(mine, theirs) -> dict:
+    """Whether two reads of one stored column are the same values.
+
+    No tolerance: pandas compares exactly and checks the dtype. pandas 3.0.2's
+    ``assert_series_equal`` drops ``check_exact`` for an extension array, so
+    one is compared again with ``assert_extension_array_equal``. NumPy
+    numeric and Boolean columns must match byte for byte, since both reads
+    copy the stored bytes (so ``-0.0`` differs from ``0.0``). Object columns
+    must hold the same Python type at every row, since both unpickle the same
+    objects (so ``None`` differs from ``NaN``, and ``True`` from ``1``), and
+    the same bytes in every float they hold.
+    """
+    import numpy as np
     import pandas as pd
 
+    mine, theirs = mine.reset_index(drop=True), theirs.reset_index(drop=True)
     try:
-        pd.testing.assert_series_equal(mine.reset_index(drop=True), theirs.reset_index(drop=True), check_names=False)
-        return {"equal": True}
+        pd.testing.assert_series_equal(mine, theirs, check_names=False, check_exact=True)
+        if not isinstance(mine.dtype, np.dtype):
+            pd.testing.assert_extension_array_equal(mine.array, theirs.array, check_exact=True)
     except AssertionError as exc:
         return {"equal": False, **exception_record(exc)}
+    if isinstance(mine.dtype, np.dtype) and mine.dtype.kind in "biufc":
+        same = _same_bytes(mine.to_numpy(), theirs.to_numpy())
+        return {"equal": same} if same else {"equal": False, "differs": "bytes"}
+    if mine.dtype == object:
+        kinds = mine.map(type)
+        if not kinds.equals(theirs.map(type)):
+            return {"equal": False, "differs": "value types"}
+        floats = kinds.isin([float, np.float64]).to_numpy()
+        same = _same_bytes(
+            np.array(mine[floats].tolist(), dtype=np.float64), np.array(theirs[floats].tolist(), dtype=np.float64)
+        )
+        return {"equal": same} if same else {"equal": False, "differs": "bytes"}
+    return {"equal": True}
 
 
 def _pandas_block_frame(storer, block: int, start, stop):
@@ -1374,7 +1699,8 @@ def reader_check(path: Path, key: str, layout: dict, columns, frame, slab_bytes:
                     for start, stop in spans:
                         theirs = _pandas_block_frame(storer, b, start, stop)
                         for column in wanted:
-                            pieces[column].append(theirs[column])
+                            # A copy, so no piece keeps the slab's other columns alive.
+                            pieces[column].append(theirs[column].copy())
                         del theirs
                     for column in wanted:
                         series = pieces[column][0] if len(pieces[column]) == 1 else pd.concat(pieces[column], ignore_index=True)
@@ -1433,14 +1759,17 @@ class StoredOrderSimulation:
         self.calls: list[dict] = []
 
     def set_input(self, variable, period, values):
+        """Record the call's counts, and its names only when the replay expects them."""
         import numpy as np
 
         values = np.asarray(values)
         self.calls.append(
             {
-                "variable": variable, "period": str(period), "values": int(len(values)),
+                "variable": allowlisted(variable, SET_INPUT_VARIABLES),
+                "period": allowlisted(str(period), INPUT_PERIODS),
+                "values": int(len(values)),
                 "true": int((values == 1).sum()), "false": int((values == 0).sum()),
-                "dtype": str(values.dtype),
+                "dtype": allowlisted(str(values.dtype), DTYPE_NAMES),
             }
         )
 
@@ -1480,7 +1809,7 @@ def part_wic_mapping(path: Path, file_key: str) -> dict:
         legacy_inputs._temporary_acs_wic_values = observed
     try:
         applied = legacy_inputs.apply_legacy_input_renames(simulation, {year: {"person": frame}})
-        outcome = {"raised": False, "applied": applied}
+        outcome = {"raised": False, **published("applied", applied, LEGACY_RENAMES)}
     except Exception as exc:  # the exception is the measurement
         outcome = {"raised": True, **exception_record(exc)}
     finally:
@@ -1517,8 +1846,8 @@ def part_wic_mapping(path: Path, file_key: str) -> dict:
         "stored_dtype": str(stored.dtype),
         "outcome": outcome,
         "source": cites,
-        "spm_selection": selection,
-        "spm_selection_equals_replay_config": selection == SPM_CONFIG,
+        **published("spm_selection", selection, SPM_CONFIG),
+        "spm_selection_equals_replay_config": encodes_as(selection, SPM_CONFIG),
     }
 
 
@@ -1679,7 +2008,7 @@ def run_model(path: Path, years=(SPM_PERIOD, 2024)) -> dict:
     started = time.time()
     simulation = Microsimulation(dataset=str(path), spm=dict(SPM_CONFIG))
     out = {
-        "spm_config": dict(simulation.spm_config),
+        **published("spm_config", dict(simulation.spm_config), SPM_CONFIG),
         "persons": int(len(simulation.calculate("person_id", SPM_PERIOD))),
         "spm_units": int(len(simulation.calculate("spm_unit_id", SPM_PERIOD))),
         "model_units_without_adult": {},
@@ -1716,15 +2045,16 @@ def run_model_in_child(path: Path, work: Path, years=(SPM_PERIOD,)) -> dict:
     started = time.time()
     with tempfile.TemporaryDirectory(prefix="model-", dir=work) as folder:
         result = Path(folder) / "model.json"
-        returncode, diagnostics = run_diagnostic_child(
+        returncode, diagnostics = run_worker(
             ["--run-model", str(path), str(result), json.dumps(list(years))],
         )
         if returncode == 0 and result.exists():
             return {"ran": True, **json.loads(result.read_text()), "diagnostics": diagnostics}
+        status = exit_record(returncode)
         return {
             "ran": False,
-            "returncode": returncode,
-            "killed_by_signal": -returncode if returncode < 0 else None,
+            **status,
+            "killed_by_signal": -returncode if status.get("returncode", 0) < 0 else None,
             "stderr_status": "withheld" if diagnostics["stderr lines"] else "empty",
             "diagnostics": diagnostics,
             "seconds": round(time.time() - started, 1),
@@ -1838,51 +2168,38 @@ def regional_subsets(path: Path, work: Path) -> dict:
     }
 
 
-def run_measure(path: Path, result: Path, arguments: list[str]) -> int:
-    """Run a WIC part and classify SystemExit by its innermost frame."""
-    import runpy
-
-    sys.argv = [str(path), *arguments]
-    sys.path.insert(0, str(path.parent))
-    outcome = "ran"
-    returncode = 0
-    try:
-        runpy.run_path(str(path), run_name="__main__")
-    except SystemExit as exc:
-        returncode = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
-        origin = exc.__traceback__
-        while origin.tb_next is not None:
-            origin = origin.tb_next
-        if Path(origin.tb_frame.f_code.co_filename).resolve() != path.resolve():
-            outcome = "crashed"
-        elif isinstance(exc.code, str):
-            outcome = "refused"
-        elif returncode:
-            outcome = "crashed"
-    result.write_text(json.dumps(outcome))
-    return returncode
+WIC_FOLDER = "wic-pair"
+WIC_PARTS = (("wic_loaded", "wic-loaded.json"), ("wic_stored", "wic-stored.json"))
 
 
-def part_wic_pair(path: Path, file_key: str, out: Path) -> dict:
-    """Run measure.py's two WIC parts under this environment."""
-    folder = out.parent / "wic-pair"
-    folder.mkdir(parents=True, exist_ok=True)
-    result = {"label": "shipped-2.2.1", "folder": "wic-pair", "parts": {}}
-    for part, name in (("wic_loaded", "wic-loaded.json"), ("wic_stored", "wic-stored.json")):
+def part_wic_pair(path: Path, file_key: str, stage: Path) -> dict:
+    """Run measure.py's two WIC parts under this environment, writing only into ``stage``.
+
+    The part's supervisor writes the two files into the job folder once the
+    record passes the guard (:func:`write_wic_files`).
+    """
+    result = {"label": "shipped-2.2.1", "folder": WIC_FOLDER, "parts": {}}
+    for part, name in WIC_PARTS:
         started = time.time()
-        with tempfile.TemporaryDirectory(prefix="replay-measure-") as scratch:
-            status = Path(scratch) / "outcome.json"
-            returncode, diagnostics = run_diagnostic_child([
-                "--run-measure", str(ROOT / "scripts" / "measure.py"), str(status),
-                "--label", "shipped-2.2.1", "--out", str(folder), "--part", part,
-            ])
-            outcome = json.loads(status.read_text()) if status.exists() else "crashed"
-        target = folder / name
+        folder = stage / part
+        folder.mkdir(parents=True)
+        status = folder / "outcome.json"
+        returncode, diagnostics = run_worker([
+            "--run-measure", str(ROOT / "scripts" / "measure.py"), str(status), str(Path(path).resolve()),
+            "--label", "shipped-2.2.1", "--out", str(folder / "out"), "--part", part,
+        ])
+        try:
+            outcome = json.loads(status.read_text())
+        except (OSError, ValueError):
+            outcome = "crashed"
+        if outcome not in MEASURE_OUTCOMES:
+            outcome = "crashed"
+        target = folder / "out" / name
         if (outcome == "ran" and (returncode != 0 or not target.exists())
                 or outcome == "refused" and returncode != 1):
             outcome = "crashed"
         result["parts"][part] = {
-            "returncode": returncode,
+            **exit_record(returncode),
             "outcome": outcome,
             "seconds": round(time.time() - started, 1),
             "payload": json.loads(target.read_text()) if outcome == "ran" else None,
@@ -1896,6 +2213,16 @@ def part_wic_pair(path: Path, file_key: str, out: Path) -> dict:
         result["difference"] = loaded - stored
         result["relative_to_stored"] = (loaded - stored) / stored if stored else None
     return result
+
+
+def write_wic_files(job: Path, record: dict) -> None:
+    """Write measure.py's WIC files into the job folder from the guarded record's payloads."""
+    folder = job / WIC_FOLDER
+    folder.mkdir(exist_ok=True)
+    for part, name in WIC_PARTS:
+        payload = record["parts"][part]["payload"]
+        if payload is not None:
+            write(folder / name, payload)
 
 
 # ---------------------------------------------------------------------------
@@ -1926,6 +2253,10 @@ def _count(value) -> str:
     return "n/a" if value is None else f"{value:,}"
 
 
+def _units(value) -> str:
+    return f"{value:,} unit" + ("" if value == 1 else "s")
+
+
 def _names(names) -> str:
     return ", ".join(f"`{name}`" for name in names) if names else "none"
 
@@ -1938,8 +2269,10 @@ def time_log_name(part: str, env: str) -> str:
 def time_logs(folder: Path) -> list[dict]:
     """Peak RSS and wall time of each part, from ``/usr/bin/time -v`` logs."""
     rows = []
-    names = {time_log_name(part, env): (env, part) for pairs in JOBS.values() for env, part in pairs}
+    jobs = {job_name(file_key): file_key for file_key in JOBS}
     for log in sorted(folder.glob("*/logs/time-*.txt")):
+        # A job's table rows come only from the timing logs of its own parts.
+        names = {time_log_name(part, env): (env, part) for env, part in JOBS.get(jobs.get(log.parts[-3]), ())}
         if log.name not in names:
             continue
         env, part = names[log.name]
@@ -1961,7 +2294,11 @@ def time_logs(folder: Path) -> list[dict]:
 
 
 def mapping_values_agree(attempt: dict, fills: list[dict], nulls: int) -> bool:
-    """Match every monthly input to the stored decisions and the recorded fills."""
+    """Match every monthly input's true and false counts to the stored decisions' and the recorded fills'.
+
+    It compares counts, not which person holds which draw. A part without
+    its stored counts fails.
+    """
     rows = attempt["rows"]
     calls = attempt["outcome"]["set_input_calls"]
     if not all(0 <= fill.get("cells_filled_true", -1) <= fill["cells_filled"] for fill in fills):
@@ -1969,18 +2306,13 @@ def mapping_values_agree(attempt: dict, fills: list[dict], nulls: int) -> bool:
     filled_true = sum(fill["cells_filled_true"] for fill in fills)
     filled_false = nulls - filled_true
     stored = attempt.get("stored_values")
-    legacy = "diagnostics" not in attempt and stored is None
-    if legacy:
-        # Older parts constrain the implied stored counts with the fill evidence.
-        stored_true = calls[0].get("true", -1) - filled_true
-        stored = {"true": stored_true, "false": rows - nulls - stored_true}
-    if stored is None or not all(type(stored.get(key)) is int and stored[key] >= 0 for key in ("true", "false")):
+    if not isinstance(stored, dict) or not all(type(stored.get(key)) is int and stored[key] >= 0 for key in ("true", "false")):
         return False
     return (
         stored["true"] + stored["false"] + nulls == rows
         and all(
             call.get("true") == stored["true"] + filled_true
-            and call.get("false", rows - call["true"] if legacy else None) == stored["false"] + filled_false
+            and call.get("false") == stored["false"] + filled_false
             for call in calls
         )
     )
@@ -2059,23 +2391,34 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
 
     old_mapping = outcome("regional", "py-6.2.3")
     old_message = old_mapping.get("message")
+    old_type = old_mapping.get("exception_type")
     regional_mapped = mapped("regional", "py-6.2.5")
-    regional_fills = outcome("regional", "py-6.2.5").get("temporary_acs_wic_values") or []
     regional_nulls = nulls["regional"]["nulls"]
     regional_filled = filled("regional", "py-6.2.5")
-    national_mapped = {env: mapped("national", env) for env in ("py-6.2.3", "py-6.2.5")}
+
+    def stored_agree(f):
+        """Both environments counted the same stored decisions in the one file."""
+        first, second = (mapping[(f, env)].get("stored_values") for env in ("py-6.2.3", "py-6.2.5"))
+        return isinstance(first, dict) and first == second
+
+    def values_agree(f, env):
+        """Every monthly input's counts match the stored decisions' and the counted fills'."""
+        fills = outcome(f, env).get("temporary_acs_wic_values") or []
+        return (
+            filled(f, env) == nulls[f]["nulls"]
+            and all(item["missing_after"] == 0 and item["missing_before"] == item["cells_filled"] for item in fills)
+            and mapping_values_agree(mapping[(f, env)], fills, nulls[f]["nulls"])
+            and stored_agree(f)
+        )
+
+    national_mapped = {env: mapped("national", env) and values_agree("national", env) for env in ("py-6.2.3", "py-6.2.5")}
     old_mapping_holds = (
         old_mapping["raised"] is True
         and mapping[("regional", "py-6.2.3")].get("packages", {}).get("policyengine") == "6.2.3"
         and old_mapping.get("exception_type") == "ValueError"
         and old_message == CLAIMS["wic_message_6_2_3"]
     )
-    regional_mapping_holds = (
-        regional_mapped
-        and regional_filled == regional_nulls > 0
-        and all(item["missing_after"] == 0 and item["missing_before"] == item["cells_filled"] for item in regional_fills)
-        and mapping_values_agree(mapping[("regional", "py-6.2.5")], regional_fills, regional_nulls)
-    )
+    regional_mapping_holds = regional_mapped and regional_nulls > 0 and values_agree("regional", "py-6.2.5")
     mapping_holds = {
         ("regional", "py-6.2.3"): old_mapping_holds,
         ("regional", "py-6.2.5"): regional_mapping_holds,
@@ -2098,22 +2441,32 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         return verdict if name_holds[f] else verdict + " (differs from the name-rule claim)"
 
     def raised(record):
-        text = f"raises `{record['exception_type']}`"
+        name = record.get("exception_type")
+        text = f"raises `{name}`" if one_of(name, EXPECTED_EXCEPTION_TYPES) else "raises an exception of a type the replay withholds"
         code = record.get("code")
         if expected_exception_code(code):
             text += f" `{code}`"
         elif code is not None or record.get("code_withheld"):
             text += " (code withheld)"
         message = record.get("message")
-        if isinstance(message, str) and message in EXPECTED_EXCEPTION_MESSAGES:
+        if one_of(message, EXPECTED_EXCEPTION_MESSAGES):
             text += f": \"{message}\""
         return text
 
     def diagnostic(record):
-        return {"empty": "no stderr", "traceback": "traceback withheld"}.get(record.get("stderr_status"), "stderr withheld")
+        return "no stderr" if record.get("stderr_status") == "empty" else "stderr withheld"
 
-    def threshold_text(record):
-        return raised(record) if record["raised"] else f"computes {record['units']:,} units"
+    def threshold_text(record, against_file=False, file_units=None):
+        """What a threshold record computed; ``against_file``, beside the SPM units the file holds."""
+        if record["raised"]:
+            return raised(record)
+        units = record["units"]
+        text = f"computes {_units(units)}"
+        if against_file and file_units != units:
+            text += f" of the file's {_count(file_units)}"
+        if record.get("finite") != units:
+            text += f", {_count(record.get('finite'))} of them finite"
+        return text
 
     def subset_text(name):
         subset = regional_subsets[name]
@@ -2128,7 +2481,7 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         elif name == "control" and not control_holds:
             text = "did not establish one finite threshold per unit"
             text += f" ({raised(record)})" if record["raised"] else (
-                f" ({record.get('finite', 0):,} finite of {subset['units']:,} units)"
+                f" ({record.get('finite', 0):,} finite of {_units(subset['units'])})"
             )
         else:
             text = threshold_text(record)
@@ -2138,10 +2491,10 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
         if not national_whole["ran"]:
             if national_whole.get("skipped"):
                 return f"skipped: {national_whole['skipped']}"
-            signal = national_whole["killed_by_signal"]
-            how = f"killed by signal {signal}" if signal else f"exit {national_whole['returncode']}"
+            signal = national_whole.get("killed_by_signal")
+            how = f"killed by signal {signal}" if signal else exit_text(national_whole)
             return f"did not finish ({how}): {diagnostic(national_whole)}"
-        return threshold_text(national_whole["threshold"][str(SPM_PERIOD)])
+        return threshold_text(national_whole["threshold"][str(SPM_PERIOD)], True, national_whole.get("spm_units"))
 
     def mapping_text(f, env):
         result = outcome(f, env)
@@ -2160,7 +2513,7 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
             if record["outcome"] == "refused":
                 texts.append(f"measure.py refused 2.2.1 in {name}")
             elif record["outcome"] == "crashed":
-                texts.append(f"measure.py crashed in {name} (exit {record['returncode']}): {diagnostic(record)}")
+                texts.append(f"measure.py crashed in {name} ({exit_text(record)}): {diagnostic(record)}")
         return "; ".join(texts)
 
     # Defect 1: the WIC pair.
@@ -2311,8 +2664,8 @@ def summarize(parts: dict, runner: list[dict] | None = None) -> dict:
             "claim": "policyengine 6.2.3 raises the quoted ValueError on the regional file",
             "expected": {"type": "ValueError", "message": CLAIMS["wic_message_6_2_3"]},
             "measured": {
-                "type": old_mapping.get("exception_type"),
-                **({"message": old_message} if isinstance(old_message, str) and old_message in EXPECTED_EXCEPTION_MESSAGES else {}),
+                **({"type": old_type} if old_type is None or one_of(old_type, EXPECTED_EXCEPTION_TYPES) else {"type_withheld": True}),
+                **({"message": old_message} if one_of(old_message, EXPECTED_EXCEPTION_MESSAGES) else {}),
             },
             "holds": old_mapping_holds,
         },
@@ -2403,24 +2756,118 @@ def render(folder: Path) -> tuple[dict, str]:
     return summary, render_markdown(summary)
 
 
-def part_combine(inputs: Path, out: Path) -> None:
-    """Gather each job's artifact into ``out`` and write the summary."""
-    out.mkdir(parents=True, exist_ok=True)
+RUN_ATTEMPT = "github_run_attempt"
+
+
+def same_run(stamp: dict) -> str:
+    """A run stamp without its attempt: re-running failed jobs keeps the run."""
+    return json.dumps({key: value for key, value in stamp.items() if key != RUN_ATTEMPT}, sort_keys=True)
+
+
+# The workflow's own logs in a job's artifact: free and df output, the swap
+# table and each part's /usr/bin/time -v log.
+# The runner logs replay.yml writes into a job's logs folder. Not every job
+# writes every one: only the regional job frees disk and moves its data.
+RUNNER_LOGS = ("runner-before", "runner-after-cleanup", "runner-after-download", "swap", "runner-after")
+
+
+def log_files(file_key: str) -> set[str]:
+    """The logs one job's artifact may hold: the runner logs and one timing log per part."""
+    logs = {f"logs/{name}.txt" for name in RUNNER_LOGS}
+    return logs | {f"logs/{time_log_name(part, env)}" for env, part in JOBS[file_key]}
+
+
+def artifact_files(file_key: str) -> set[str]:
+    """The files one job's artifact holds besides its logs: parts, WIC files and freezes."""
+    pairs = JOBS[file_key]
+    files = {f"parts/{part_file(part, file_key, env)}" for env, part in pairs}
+    files |= {f"freeze-{env}.txt" for env in job_envs(file_key)}
+    if any(part == "wic_pair" for _, part in pairs):
+        files |= {f"{WIC_FOLDER}/{name}" for _, name in WIC_PARTS}
+    return files
+
+
+def unexpected_files(folder: Path, file_key: str) -> int:
+    """How many files in a job's artifact the job does not write, links included."""
+    expected = artifact_files(file_key)
+    count = 0
+    for path in folder.rglob("*"):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            count += 1
+        elif path.is_file():
+            name = path.relative_to(folder).as_posix()
+            count += name not in expected and name not in log_files(file_key)
+    return count
+
+
+def wic_files_agree(job: Path, record: dict) -> bool:
+    """Whether a job's WIC files are exactly the payloads its wic_pair part carries."""
+    for part, name in WIC_PARTS:
+        payload = ((record.get("parts") or {}).get(part) or {}).get("payload")
+        path = job / WIC_FOLDER / name
+        if path.exists() != (payload is not None):
+            return False
+        if path.exists():
+            try:
+                written = json.loads(path.read_text())
+            except ValueError:
+                return False
+            if json.dumps(written, sort_keys=True) != json.dumps(payload, sort_keys=True):
+                return False
+    return True
+
+
+def part_combine(inputs: Path, out: Path, environ=None) -> None:
+    """Gather each job's artifact into ``out`` and write the summary.
+
+    It takes only the files each job writes, and only parts from one run
+    and from this combine's own code, so ``replay.json`` names the code that
+    made its parts. In Actions the parts must also come from the combine's
+    own run.
+    """
+    environ = os.environ if environ is None else environ
     for file_key in JOBS:
         source = inputs / f"replay-{job_name(file_key)}"
         if not source.is_dir():
             raise SystemExit(f"missing artifact replay-{job_name(file_key)}")
-        shutil.copytree(source, out / job_name(file_key))
+        extra = unexpected_files(source, file_key)
+        if extra:
+            raise SystemExit(f"the artifact replay-{job_name(file_key)} holds files its job does not write ({extra})")
+    out.mkdir(parents=True, exist_ok=True)
+    for file_key in JOBS:
+        shutil.copytree(inputs / f"replay-{job_name(file_key)}", out / job_name(file_key))
     parts = load_parts(out)
+    if not all(isinstance(payload.get("run"), dict) and isinstance(payload.get("code_sha256"), dict) for payload in parts.values()):
+        raise SystemExit("a part carries no run or code stamp")
     stamps = [
         {"run": payload["run"], "code_sha256": payload["code_sha256"]} for payload in parts.values()
     ]
     if len({json.dumps(s["code_sha256"], sort_keys=True) for s in stamps}) != 1:
         raise SystemExit("the parts were made by different code")
+    if len({same_run(s["run"]) for s in stamps}) != 1:
+        raise SystemExit("the parts come from different runs")
+    own = replay_run_identity(environ)
+    code = file_hashes(ROOT, REPLAY_CODE)
+    # In Actions every job of a run checks out one commit, so the parts must
+    # come from this combine's run.
+    if own["github_run_id"] is not None and any(
+        (s["run"].get("github_repository"), s["run"].get("github_run_id")) != (own["github_repository"], own["github_run_id"])
+        for s in stamps
+    ):
+        raise SystemExit("the parts come from another run than this combine")
+    if stamps[0]["code_sha256"] != code:
+        raise SystemExit("the parts were made by other code than this combine's")
+    unchecked = sorted(part_file(*key) for key, payload in parts.items() if record_level_paths(payload))
+    if unchecked:
+        raise SystemExit("these parts could carry record-level values: " + ", ".join(unchecked))
+    if not all(
+        wic_files_agree(out / job_name(file_key), payload) for (part, file_key, _), payload in parts.items() if part == "wic_pair"
+    ):
+        raise SystemExit("the WIC files differ from the payloads their wic_pair part carries")
     summary, markdown = render(out)
     write(
         out / "replay.json",
-        {"run": replay_run_identity(os.environ), "code_sha256": file_hashes(ROOT, REPLAY_CODE), "summary": summary},
+        {"run": own, "code_sha256": code, "summary": summary},
     )
     (out / "replay.md").write_text(markdown)
     print(markdown, end="")
@@ -2429,10 +2876,7 @@ def part_combine(inputs: Path, out: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def main(argv=None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] == "--diagnostic-fd":
-        return diagnostic_child(int(argv[1]), argv[2:])
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--part", choices=(*PARTS, "combine"))
     parser.add_argument("--file", choices=sorted(FILES))
@@ -2449,6 +2893,14 @@ def main(argv=None) -> int:
     parser.add_argument("--pins", type=Path, metavar="LOCK", help="write envs/replay/simapi-executor.pins.txt from the sim-api lock")
     parser.add_argument("--check-pins", type=Path, metavar="LOCK", help="fail unless the committed pins file is the sim-api lock's")
     parser.add_argument("--lock-url", action="store_true", help="print the sim-api lock's raw URL")
+    return parser
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in WORKER_COMMANDS:
+        return worker_main(argv)
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.lock_url:
@@ -2486,16 +2938,11 @@ def main(argv=None) -> int:
         parser.error(f"the {args.file} job does not run {args.part} under {args.env}")
     if args.part == "register" and args.microcosm is None:
         parser.error("register needs --microcosm")
-    return run_part(args)
+    return run_part(args, argv)
 
 
-def measure_part(args: argparse.Namespace) -> tuple[Path, dict]:
-    """Collect one part's measurements and stamp its record."""
-    args.out.mkdir(parents=True, exist_ok=True)
-    target = args.out / part_file(args.part, args.file, args.env)
-    if target.exists():
-        raise ReplayRefusal(f"{target} exists; a part never replaces a file")
-
+def measure_part(args: argparse.Namespace, stage: Path) -> dict:
+    """Collect one part's measurements and stamp its record (in the worker)."""
     started = time.time()
     path, identity = dataset(args.file, args.h5)
     if args.part == "register":
@@ -2509,8 +2956,8 @@ def measure_part(args: argparse.Namespace) -> tuple[Path, dict]:
     elif args.part == "spm_refusal":
         payload = part_spm_refusal(path, args.file, args.work)
     else:
-        payload = part_wic_pair(path, args.file, args.out)
-    record = {
+        payload = part_wic_pair(path, args.file, stage)
+    return {
         "part": args.part,
         "file": args.file,
         "env": args.env,
@@ -2524,37 +2971,111 @@ def measure_part(args: argparse.Namespace) -> tuple[Path, dict]:
         "peak_rss_kb": peak_rss_kb(),
         **payload,
     }
-    return target, record
 
 
-def run_part(args: argparse.Namespace) -> int:
-    """Measure one part, guard its record, and report aggregate diagnostics."""
-    diagnostics = diagnostic_counts()
-    error = None
-    with capture_diagnostics(diagnostics):
-        try:
-            target, record = measure_part(args)
-        except ReplayRefusal:
-            raise
-        except (Exception, SystemExit) as exc:
-            error = exception_record(exc)
-    if error is not None:
-        print(json.dumps({**error, "diagnostics": diagnostics}, sort_keys=True), file=sys.stderr, flush=True)
-        return 1
-    record["diagnostics"] = diagnostics
-    write(target, record)
+def raised_here(exc: BaseException) -> bool:
+    """Whether the innermost frame of an exception's traceback runs this file's code."""
+    entry = exc.__traceback__
+    if entry is None:
+        return False
+    while entry.tb_next is not None:
+        entry = entry.tb_next
+    return entry.tb_frame.f_globals is globals()
+
+
+RESULT = "result.json"
+# The keys exception_record writes. The supervisor withholds an error with any other key.
+ERROR_KEYS = frozenset({"exception_type", "exception_type_withheld", "code", "code_withheld", "message"})
+
+
+def part_worker(stage: Path, argv: list[str]) -> int:
+    """Measure one part and leave its result in ``stage``; the supervisor publishes it.
+
+    This process's stdout and stderr are the supervisor's counting pipes, so
+    nothing a dependency prints here reaches the workflow log.
+    """
+    args = build_parser().parse_args(argv)
+    try:
+        result = {"record": measure_part(args, stage)}
+    except ReplayRefusal as exc:
+        # Only a refusal this file raised carries its message; one that
+        # model or dependency code raised is an error like any other.
+        own = raised_here(exc) and type(exc.code) is str
+        result = {"replay_refusal": exc.code} if own else {"error": exception_record(exc)}
+    except (Exception, SystemExit) as exc:
+        result = {"error": exception_record(exc)}
+    measure.write(stage / RESULT, result)
+    return 0
+
+
+def read_result(path: Path) -> dict | None:
+    try:
+        result = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return result if isinstance(result, dict) and len(result) == 1 else None
+
+
+def run_part(args: argparse.Namespace, argv: list[str]) -> int:
+    """Run one part in a worker, then publish only what passes the guard.
+
+    The worker stages its result outside the job folder; this process counts
+    the worker's output and writes into the job folder (``args.out`` and its
+    parent) only after the record passes :func:`record_level_paths`.
+    """
+    args.out.mkdir(parents=True, exist_ok=True)
+    target = args.out / part_file(args.part, args.file, args.env)
+    if target.exists():
+        raise ReplayRefusal(f"{target} exists; a part never replaces a file")
+    job = args.out.resolve().parent
+    # The failure upload takes the whole job folder, so no file built from the
+    # data may sit there before the guard checks it.
+    if args.work is not None and args.work.resolve().is_relative_to(job):
+        raise ReplayRefusal("--work lies inside the job folder; put it outside")
+    stage = Path(tempfile.mkdtemp(prefix="replay-stage-"))
+    try:
+        if stage.resolve().is_relative_to(job):
+            raise ReplayRefusal("the stage lies inside the job folder; set TMPDIR outside it")
+        returncode, diagnostics = run_worker(["--worker", str(stage), *argv])
+        result = read_result(stage / RESULT) if returncode == 0 else None
+        if result is None:
+            print(json.dumps({"worker": "wrote no result", **exit_record(returncode), "diagnostics": diagnostics},
+                             sort_keys=True), file=sys.stderr, flush=True)
+            return 1
+        if "replay_refusal" in result:
+            message = result["replay_refusal"]
+            raise ReplayRefusal(message if isinstance(message, str) else "the worker refused without a message")
+        if "error" in result:
+            error = result["error"]
+            if not isinstance(error, dict) or not error.keys() <= ERROR_KEYS or record_level_paths(error):
+                error = {"exception_type_withheld": True}
+            print(json.dumps({**error, "diagnostics": diagnostics}, sort_keys=True), file=sys.stderr, flush=True)
+            return 1
+        record = result.get("record")
+        if not isinstance(record, dict) or (record.get("part"), record.get("file"), record.get("env")) != (
+            args.part, args.file, args.env,
+        ):
+            raise ReplayRefusal("the worker's record names another part; nothing was written")
+        record["diagnostics"] = diagnostics
+        if record_level_paths(record):
+            raise ReplayRefusal(f"{target.name} would carry record-level values; nothing was written")
+        if args.part == "wic_pair":
+            write_wic_files(job, record)
+        write(target, record)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     print(json.dumps(record, indent=2, sort_keys=True, default=str)[:20000], flush=True)
     failures = []
-    # Treat a refusal from the measured code as a finding. Record measure.py's
-    # outcome and diagnostic counts. Write the part before failing on a crash,
-    # reader disagreement, or a composition rule that differs from the adapter.
+    # Treat a refusal from the measured code as a finding. Write the part
+    # before failing on a crash, a reader disagreement, or a composition rule
+    # that differs from the adapter.
     if args.part == "wic_nulls" and not record["reader_check"]["equal"]:
         failures.append("the column reader disagrees with pandas")
     if args.part == "spm_composition":
         failures += source_check_failures(record["source_check"])
     if args.part == "wic_pair":
         failures += [
-            f"measure.py --part {name} crashed (exit {child['returncode']}; stderr {child['stderr_status']})"
+            f"measure.py --part {name} crashed ({exit_text(child)}; stderr {child['stderr_status']})"
             for name, child in record["parts"].items()
             if child["outcome"] == "crashed"
         ]

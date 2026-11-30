@@ -212,7 +212,7 @@ Replayed on 2026-11-29: [workflow run 46319163147](https://github.com/PolicyEngi
 
 All 10 claims the replay checks hold (`results/replay/replay.json`), among them that 2.2.1 refuses the SPM threshold for 2026 with `SPM_COMPOSITION_REQUIRED` on a failing subset and computes it on a control subset.
 
-Every part writes counts, names, verdicts and exception types, never rows. It quotes an exception's message or code only when it equals, character for character, one the replay expects, and counts a stored category it does not expect as other. The workflow starts on a pull request whenever the replay code no longer matches the committed replay, and by hand:
+Every part writes counts, names, verdicts and exception types, never rows. It quotes an exception's message or code only when it equals, character for character, one the replay expects, and counts a stored category it does not expect as other. It names an exception's type, an exit status, or a name the model returns, such as the input it set, only when the replay expects it too, and records a fixed label otherwise. Each part runs in a worker process: the replay counts the lines and bytes the worker prints, never prints them, and writes the worker's files into the job folder only after they pass its guard. The worker gets none of the files Actions reads back, such as the step summary. The combine takes only the files each job writes, from one run of one version of the replay code, and checks that the WIC files equal the payloads their part carries. The workflow starts on a pull request whenever the replay code no longer matches the committed replay, and by hand:
 
 ```bash
 gh workflow run replay.yml --ref <branch>
