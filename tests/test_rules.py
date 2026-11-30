@@ -47,6 +47,7 @@
 
 import json
 import math
+import shutil
 import string
 import subprocess
 import sys
@@ -1157,6 +1158,28 @@ def test_results_are_stale_exactly_when_the_code_differs(tmp_path):
         assert provenance.is_stale("measure", tmp_path), path
         (tmp_path / path).write_text(original)
     assert not provenance.is_stale("measure", tmp_path)
+
+
+@pytest.mark.parametrize("kind", ("measure", "score"))
+def test_provenance_check_reports_fresh_and_stale_results(kind, tmp_path):
+    for folder in (".github", "envs", "scripts", "results"):
+        shutil.copytree(ROOT / folder, tmp_path / folder)
+    command = [sys.executable, "scripts/provenance.py", "check", kind]
+    record = tmp_path / provenance.KINDS[kind]["record"]
+
+    fresh = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert fresh.returncode == 0, fresh.stderr
+    assert fresh.stdout == "stale=false\n"
+
+    record.unlink()
+    stale = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert stale.returncode == 0, stale.stderr
+    assert stale.stdout == "stale=true\n"
+
+    record.write_text("{")
+    failed = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert failed.returncode != 0
+    assert failed.stdout == ""
 
 
 file_sets = st.dictionaries(
