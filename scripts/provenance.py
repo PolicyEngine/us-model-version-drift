@@ -352,6 +352,7 @@ def record_series(run: int, root: Path = ROOT) -> str:
         # The swap: two renames inside the repository. Should the second
         # fail, the first is undone.
         target = root / spec["folder"]
+        target.parent.mkdir(parents=True, exist_ok=True)
         previous = tmp / "previous"
         if target.exists() or target.is_symlink():
             target.rename(previous)
