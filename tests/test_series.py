@@ -2081,6 +2081,7 @@ def test_the_readme_record_command_records_the_series_each_time(tmp_path):
     tree writes from those files, not the copies in the run's results-series
     artifact; and the scratch folder under out/ must be gone."""
     assert readme_block("To record a run") == RECORD_RECIPE
+    assert readme_block("After an edit to the combiner") == ["python scripts/series_combine.py results/series --out results/series"]
     # What the README says the record leaves out: the combined files, each by
     # its exact path, as the series kind names them.
     kind = provenance.KINDS["series"]

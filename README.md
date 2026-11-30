@@ -234,7 +234,13 @@ To record a run, run one command. It downloads the run's point artifacts into a 
 python scripts/provenance.py record series --run <run id>
 ```
 
-A test rebuilds `series.json`, `series.csv` and `series.md` byte for byte from the recorded points' files, with the combiner in the tree. After an edit to the combiner, run `python scripts/series_combine.py results/series --out results/series` and commit the files it writes. Another test requires the 2.154.0 point's panel rows to equal the head environment's exactly.
+A test rebuilds `series.json`, `series.csv` and `series.md` byte for byte from the recorded points' files, with the combiner in the tree. Another test requires the 2.154.0 point's panel rows to equal the head environment's exactly.
+
+After an edit to the combiner, rebuild the combined files with it and commit the files it writes:
+
+```bash
+python scripts/series_combine.py results/series --out results/series
+```
 
 ## Run one environment yourself
 
