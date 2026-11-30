@@ -1460,7 +1460,7 @@ def test_checked_join_requires_equal_scalar_values_on_every_row(case, stored_sid
         "matrix": lambda: (np.array([[0]]), [0]),
         "no-cells-on-row": lambda: (np.empty((1, 0), dtype="int64"), [0]),
         "array-cell": lambda: (object_column_with_array_cell(), [0]),
-        "missing": lambda: ([pd.NA], [pd.NA]),
+        "missing": lambda: ([pd.NA], [0]),
         "masked": lambda: (np.ma.array([0], mask=[True]), [0]),
         "duration": lambda: (np.array([0], dtype="timedelta64[D]"), [0]),
     }
@@ -1471,6 +1471,15 @@ def test_checked_join_requires_equal_scalar_values_on_every_row(case, stored_sid
     mark_known_failure(request, "check-column comparison can coerce, broadcast, or raise outside Refusal", failure)
     with pytest.raises(measure.Refusal):
         measure.checked_join(ids, ids, {"age": stored}, {"age": simulated})
+
+
+def test_checked_join_refuses_pd_na_on_both_sides(request):
+    import pandas as pd
+
+    column = {"age": [pd.NA]}
+    mark_known_failure(request, "comparing pd.NA check values raises outside Refusal", TypeError)
+    with pytest.raises(measure.Refusal):
+        measure.checked_join([0], [0], column, column)
 
 
 @pytest.mark.parametrize("case", ("scalar", "matrix", "array-cell", "ambiguous-cell", "signaling-nan"))
