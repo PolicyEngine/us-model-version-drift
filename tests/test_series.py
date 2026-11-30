@@ -2369,7 +2369,7 @@ def test_record_series_keeps_an_old_series_whose_folder_is_read_only(tmp_path, m
         provenance.record_series(2, root)
         [kept] = kept_series(root)
         assert snapshot(kept) == before
-        assert f"kept at {kept}" in capsys.readouterr().err
+        assert f"the series this record replaced is at {kept}" in capsys.readouterr().err
     finally:
         for folder in kept_series(root):
             (folder / VERSIONS[0]).chmod(0o755)
@@ -2875,7 +2875,7 @@ def test_record_series_works_from_a_canonical_root(tmp_path, monkeypatch, capsys
     assert snapshot(kept) == before
     err = capsys.readouterr().err
     assert f"moving the committed series to {kept} while the new one goes in" in err
-    assert f"the series this record replaced is kept at {kept}" in err
+    assert f"the series this record replaced is at {kept}" in err
     assert str(via) not in err
     assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
 
