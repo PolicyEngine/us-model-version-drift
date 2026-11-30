@@ -1,9 +1,10 @@
 """The weekly series' points: which releases it measures, their locks, and each point's stamp.
 
 The series measures the panel ``measure.py`` defines, on the same dataset
-bytes, under each release in ``envs/series/points.json``: the release the
-default dataset shipped with, the highest release uploaded before each Monday
-from 2026-09-21 to 2026-11-23, and the head release on the measurement day.
+bytes, under each release in ``envs/series/points.json``: the first 2.x
+release that certifies the measured file's sha256, the highest release
+uploaded before each Monday from 2026-09-21 to 2026-11-23, and the newest
+release on PyPI at 10:22 UTC on 2026-11-26, when ``envs/head.txt`` chose it.
 ``series_combine.py`` joins the points' files into the series.
 
 This file holds everything a point's job runs, so it is on the series code
@@ -44,12 +45,16 @@ POINTS = f"{SERIES}/points.json"
 PINNED_LOCK = "envs/pinned.lock.txt"
 ENGINE = ("policyengine-us", "policyengine-core", "spm-calculator")
 
-# Point 1, named rather than derived: the release the national default
-# dataset shipped with, and the merge base of the release/2.2.x backport
-# branch (whose 2.2.2 is the pinned side of the comparison).
+# Point 1, named rather than derived: the first 2.x release that certifies
+# the measured file's sha256 (DEFAULT_DATASET_SHA256 in its system.py). The
+# 2.x releases before it name the same default dataset but no hash, so the
+# stamp refuses them (envs/series-first-point.json). It is also the merge base
+# of release/2.2.x, the backport branch whose 2.2.2 is the pinned side of the
+# comparison.
 FIRST_POINT = "2.2.1"
-# Point 12, named rather than derived: the head release on the measurement
-# day, 2026-11-26. It equals envs/head.txt, and a test checks that.
+# Point 12, named rather than derived: the head release, the newest release
+# on PyPI at 10:22 UTC on 2026-11-26, when envs/head.txt chose it. It equals
+# envs/head.txt, and a test checks that.
 LAST_POINT = "2.154.0"
 # Points 2 to 11: the highest release uploaded before 00:00 UTC on each Monday.
 FIRST_MONDAY = "2026-09-21"

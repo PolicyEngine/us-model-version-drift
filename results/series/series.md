@@ -13,7 +13,7 @@ This file gives the aggregate panel on one dataset under 12 policyengine-us rele
 
 | # | policyengine-us | Uploaded (UTC) | Chosen as | policyengine-core | spm-calculator | Forced |
 |---|---|---|---|---|---|---|
-| 1 | 2.2.1 | 2026-09-15 04:45 | the release the national default dataset shipped with; merge base of release/2.2.x | 3.32.12 (rule: 3.32.5) | 1.0.0.post1 | none |
+| 1 | 2.2.1 | 2026-09-15 04:45 | the first 2.x release that certifies the measured file's sha256; merge base of release/2.2.x | 3.32.12 (rule: 3.32.5) | 1.0.0.post1 | none |
 | 2 | 2.6.17 | 2026-09-20 00:03 | the highest release uploaded before Monday 2026-09-21 | 3.32.12 (rule: 3.32.6) | 1.0.0.post1 | none |
 | 3 | 2.15.11 | 2026-09-27 20:23 | the highest release uploaded before Monday 2026-09-28 | 3.32.12 (rule: 3.32.8) | 1.0.0.post1 | none |
 | 4 | 2.24.4 | 2026-10-04 21:00 | the highest release uploaded before Monday 2026-10-05 | 3.32.16 | 1.0.0.post1 | none |
@@ -24,7 +24,7 @@ This file gives the aggregate panel on one dataset under 12 policyengine-us rele
 | 9 | 2.107.4 | 2026-11-08 22:41 | the highest release uploaded before Monday 2026-11-09 | 3.34.10 | 1.1.0 | none |
 | 10 | 2.137.1 | 2026-11-15 22:57 | the highest release uploaded before Monday 2026-11-16 | 3.36.1 | 1.1.0 | none |
 | 11 | 2.152.16 | 2026-11-22 19:07 | the highest release uploaded before Monday 2026-11-23 | 3.37.1 | 1.1.0 | none |
-| 12 | 2.154.0 | 2026-11-25 22:59 | the head release on 2026-11-26 (envs/head.txt) | 3.37.2 | 1.1.0 | none |
+| 12 | 2.154.0 | 2026-11-25 22:59 | the newest release on PyPI at 10:22 UTC on 2026-11-26 (envs/head.txt) | 3.37.2 | 1.1.0 | none |
 
 ## Steps
 

@@ -54,12 +54,30 @@ def read_point(folder: Path) -> dict:
     }
 
 
-def problems(series_points: list[dict], measured: Mapping[str, Mapping], pinned: Mapping[str, str]) -> list[str]:
+def panel_shapes() -> dict[tuple[int, str], tuple[str, str, str]]:
+    """Every row a point measures, by period and id, with its variable, kind
+    and unit: each of ``measure.PERIODS`` by each row of ``measure.PANEL``."""
+    return {
+        (period, metric_id): (variable, kind, unit)
+        for period in measure.PERIODS
+        for metric_id, variable, kind, unit in measure.PANEL
+    }
+
+
+def problems(
+    series_points: list[dict],
+    measured: Mapping[str, Mapping],
+    pinned: Mapping[str, str],
+    panel: Mapping[tuple[int, str], tuple[str, str, str]] | None = None,
+) -> list[str]:
     """Everything that makes the points' files incomplete or not comparable.
 
     Besides the panel rows, each point must have installed its engine, and
     every other package at its ``pinned`` version or at the point's forced
-    version, with no package added or missing.
+    version, with no package added or missing. With ``panel``
+    (:func:`panel_shapes`), each point must also hold exactly its rows, each
+    with its variable, kind and unit, so a row or a period that every point
+    lacks is refused too.
     """
     found = []
     versions = [point["version"] for point in series_points]
@@ -113,6 +131,15 @@ def problems(series_points: list[dict], measured: Mapping[str, Mapping], pinned:
             shape = (row.get("variable"), row.get("kind"), row.get("unit"))
             if shapes.setdefault((row["period"], row["id"]), shape) != shape:
                 found.append(f"{version}: panel row {row['period']} {row['id']} differs in its variable, kind or unit")
+        if panel is not None:
+            shaped = {(row["period"], row["id"]): (row.get("variable"), row.get("kind"), row.get("unit")) for row in rows}
+            for period, metric in sorted(set(panel) - set(shaped)):
+                found.append(f"{version}: the panel lacks {period} {metric}")
+            for period, metric in sorted(set(shaped) - set(panel)):
+                found.append(f"{version}: {period} {metric} is not a panel row")
+            for key in sorted(set(shaped) & set(panel)):
+                if shaped[key] != panel[key]:
+                    found.append(f"{version}: {key[0]} {key[1]} has another variable, kind or unit than the panel's")
         if keys is None:
             keys = set(here)
         for key in sorted(set(here) ^ keys):
@@ -131,16 +158,22 @@ def step_changes(before: Mapping[str, str], after: Mapping[str, str]) -> list[di
     ]
 
 
-def combine(series_points: list[dict], measured: Mapping[str, Mapping], pinned: Mapping[str, str]) -> dict:
+def combine(
+    series_points: list[dict],
+    measured: Mapping[str, Mapping],
+    pinned: Mapping[str, str],
+    panel: Mapping[tuple[int, str], tuple[str, str, str]] | None = None,
+) -> dict:
     """The series as data: a pure function of the points' files.
 
     ``series_points`` is points.json's list, in order. ``measured`` maps each
     version to its files (:func:`read_point`). ``pinned`` is the pinned
     lock's versions: every point holds them outside its engine and forced
     packages, and the series' first point does not reconcile with the pinned
-    engine. Raises ``ValueError`` when :func:`problems` finds anything.
+    engine. Raises ``ValueError`` when :func:`problems` finds anything;
+    ``panel`` goes to it.
     """
-    found = problems(series_points, measured, pinned)
+    found = problems(series_points, measured, pinned, panel)
     if found:
         raise ValueError("the points' files are not complete and alike:\n  " + "\n  ".join(found))
     versions = [point["version"] for point in series_points]
@@ -464,7 +497,7 @@ def main() -> int:
     try:
         series_points, measured = read_points(args.folder)
         pinned = freeze_versions((ROOT / PINNED_LOCK).read_text())
-        series = combine(series_points, measured, pinned)
+        series = combine(series_points, measured, pinned, panel_shapes())
     except ValueError as exc:
         raise SystemExit(str(exc))
     print(write_series(series, args.out))

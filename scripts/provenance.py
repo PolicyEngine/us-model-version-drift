@@ -57,8 +57,9 @@ REPOSITORY = "PolicyEngine/us-model-version-drift"
 # its record lives, the artifacts it comes from, and the result files that
 # carry the run's stamp. Each artifact maps to the folder that holds its
 # committed copy and the pattern its files match there, at any depth. A kind's
-# "outside" folders and files sit beside the results but outside the record,
-# with tests of their own. A kind whose artifacts' folders sit side by side in
+# "outside" folders, left out at any depth, and its "outside_files", each left
+# out by its exact path, sit beside the results but outside the record, with
+# tests of their own. A kind whose artifacts' folders sit side by side in
 # one result folder names it as its "folder": every other file there, at any
 # depth, belongs to no artifact, so the checks refuse it. The comparison sits
 # outside the measure record without being named: it is a pure function of
@@ -97,7 +98,7 @@ KINDS = {
         "artifacts": {
             f"series-{version}": (f"results/series/{version}", "**/*") for version in series_points.point_versions()
         },
-        "outside": tuple(f"results/series/{name}" for name in series_combine.FILES),
+        "outside_files": tuple(f"results/series/{name}" for name in series_combine.FILES),
         "stamped": tuple(f"results/series/{version}/environment.json" for version in series_points.point_versions()),
     },
 }
@@ -161,13 +162,16 @@ def sha256_of(path: Path) -> str:
 
 def committed(kind: str = "measure", root: Path = ROOT) -> dict[str, str | None]:
     """The committed result files, each with the artifact it copies: every
-    file under the artifact's folder, at any depth, except the record and the
-    kind's "outside" folders and files. For a kind with a "folder", every
-    other file there, at any depth, is listed too, with no artifact (None),
-    so the checks refuse it as extra. A symbolic link counts as an entry,
-    even a dangling one, so the checks can refuse it."""
+    file under the artifact's folder, at any depth, except the record, the
+    files in the kind's "outside" folders at any depth, and its
+    "outside_files" by exact path, so a file under one of those names still
+    counts. For a kind with a "folder", every other file there, at any depth,
+    is listed too, with no artifact (None), so the checks refuse it as extra.
+    A symbolic link counts as an entry, even a dangling one, so the checks
+    can refuse it."""
     spec = KINDS[kind]
     outside = [root / path for path in spec.get("outside", ())]
+    outside_files = set(spec.get("outside_files", ()))
     searched = [(artifact, folder, pattern) for artifact, (folder, pattern) in spec["artifacts"].items()]
     if "folder" in spec:
         searched.append((None, spec["folder"], "**/*"))
@@ -177,7 +181,7 @@ def committed(kind: str = "measure", root: Path = ROOT) -> dict[str, str | None]
             name = path.relative_to(root).as_posix()
             if name in out or name == spec["record"] or (path.is_dir() and not path.is_symlink()):
                 continue
-            if any(path.is_relative_to(other) for other in outside):
+            if name in outside_files or any(path.is_relative_to(other) for other in outside):
                 continue
             out[name] = artifact
     return out
@@ -206,8 +210,9 @@ def match_artifacts(kind: str, downloaded: dict[str, Path], root: Path = ROOT) -
     """Each result file's hash, taken from the artifacts' bytes.
 
     Raises ``ValueError`` unless the committed files (``committed``: at any
-    depth, outside the kind's "outside" folders) are exactly the artifacts'
-    files: none missing, none extra, every byte the same.
+    depth, apart from the kind's "outside" folders and "outside_files") are
+    exactly the artifacts' files: none missing, none extra, every byte the
+    same.
     """
     expected = {}
     for artifact, (folder, _) in KINDS[kind]["artifacts"].items():

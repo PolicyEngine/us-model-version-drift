@@ -8,9 +8,18 @@ them it takes the release's ``DEFAULT_DATASET`` and ``DEFAULT_DATASET_SHA256``
 and the panel variables that no such member defines with
 ``class <variable>(``.
 
+It also reads ``system.py`` from the wheel of each release in
+``envs/series-first-point.json``, the 2.x releases uploaded before point 1,
+and takes the same two constants; there a release that assigns no
+``DEFAULT_DATASET_SHA256`` has ``null``. For each of those releases and for
+point 1, it reads from GitHub the commit the record names: the first line of
+its message, its committer date, the version its ``pyproject.toml`` carries,
+whether main holds it, and the same two constants in its ``system.py``.
+
 ``python scripts/series_wheels.py`` compares what it reads with points.json
-and exits 1 on any difference. ``--write`` writes what it reads into
-points.json instead.
+and series-first-point.json and exits 1 on any difference. ``--write``
+writes what it reads from the wheels into both files instead; a commit that
+differs from its record still exits 1, since the record names the commit.
 
 A member that defines the class does not show that the release registers the
 variable. Each point's job checks both facts again at run time:
@@ -29,8 +38,10 @@ import argparse
 import ast
 import io
 import json
+import os
 import re
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
@@ -45,6 +56,13 @@ SYSTEM = "policyengine_us/system.py"
 VARIABLES = "policyengine_us/variables/"
 # The points.json fields this script reads from each wheel.
 FIELDS = ("default_dataset", "default_dataset_sha256", "panel_variables_missing")
+# The releases before point 1, and the fields this script reads for each.
+EARLIER_RECORD = "envs/series-first-point.json"
+EARLIER_FIELDS = ("default_dataset", "default_dataset_sha256")
+# Where this script reads each recorded commit, and the first line of the
+# message that policyengine-us's release commits carry.
+GITHUB = "https://api.github.com/repos/PolicyEngine/policyengine-us"
+RELEASE_COMMIT = "Update PolicyEngine US"
 
 
 def panel_variables() -> list[str]:
@@ -116,6 +134,31 @@ def assigned_string(source: str, name: str) -> str:
     return value
 
 
+def optional_string(source: str, name: str) -> str | None:
+    """:func:`assigned_string`, or None when the module never assigns
+    ``name`` at top level."""
+    assigned = [
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == [name]
+    ]
+    return assigned_string(source, name) if assigned else None
+
+
+def system_facts(source: str) -> dict:
+    """What series-first-point.json records of a ``system.py``: the default
+    dataset, and the hash it certifies for it, or None."""
+    return {
+        "default_dataset": assigned_string(source, "DEFAULT_DATASET"),
+        "default_dataset_sha256": optional_string(source, "DEFAULT_DATASET_SHA256"),
+    }
+
+
+def default_facts(archive: zipfile.ZipFile) -> dict:
+    """:func:`system_facts` of one wheel's ``system.py``."""
+    return system_facts(archive.read(SYSTEM).decode())
+
+
 def wheel_facts(archive: zipfile.ZipFile, variables: Iterable[str]) -> dict:
     """What points.json records about one wheel: the release's default
     dataset and its certified hash, and which variables no member file
@@ -135,11 +178,59 @@ def wheel_facts(archive: zipfile.ZipFile, variables: Iterable[str]) -> dict:
     }
 
 
-def differences(point: Mapping, facts: Mapping) -> list[str]:
+def differences(point: Mapping, facts: Mapping, fields: Iterable[str] = FIELDS) -> list[str]:
     return [
-        f"{point['version']}: points.json has {field} {point.get(field)!r}, the wheel {facts[field]!r}"
-        for field in FIELDS
+        f"{point['version']}: the record has {field} {point.get(field)!r}, the wheel {facts[field]!r}"
+        for field in fields
         if point.get(field) != facts[field]
+    ]
+
+
+def fetch(url: str, raw: bool = False) -> bytes:
+    """GET a URL. With ``raw``, a GitHub contents URL answers the file
+    itself. GITHUB_TOKEN, when set, goes to api.github.com only."""
+    headers = {"User-Agent": "us-model-version-drift evidence check"}
+    if raw:
+        headers["Accept"] = "application/vnd.github.raw"
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith("https://api.github.com/"):
+        headers["Authorization"] = f"Bearer {token}"
+    with urlopen(Request(url, headers=headers), timeout=60) as response:
+        return response.read()
+
+
+def commit_facts(commit: str, get: Callable[..., bytes] | None = None) -> dict:
+    """What GitHub holds for a recorded commit: the first line of its
+    message, its committer date, the version its ``pyproject.toml`` carries,
+    whether main holds it, and :func:`system_facts` of its ``system.py``."""
+    get = get or fetch
+    data = json.loads(get(f"{GITHUB}/commits/{commit}"))
+    pyproject = tomllib.loads(get(f"{GITHUB}/contents/pyproject.toml?ref={commit}", True).decode())
+    compare = json.loads(get(f"{GITHUB}/compare/{commit}...main"))
+    return {
+        "message": data["commit"]["message"].splitlines()[0],
+        "committed": data["commit"]["committer"]["date"],
+        "version": pyproject["project"]["version"],
+        "on_main": compare["behind_by"] == 0,
+        **system_facts(get(f"{GITHUB}/contents/{SYSTEM}?ref={commit}", True).decode()),
+    }
+
+
+def commit_differences(release: Mapping, facts: Mapping) -> list[str]:
+    """How a recorded commit differs from its record: the record expects a
+    release commit on main, committed when it says, carrying the release's
+    version and the default dataset and hash it records."""
+    expected = {
+        "message": RELEASE_COMMIT,
+        "committed": release["committed"],
+        "version": release["version"],
+        "on_main": True,
+        **{field: release[field] for field in EARLIER_FIELDS},
+    }
+    return [
+        f"{release['version']}: commit {release['commit']} has {field} {facts[field]!r}, the record {value!r}"
+        for field, value in expected.items()
+        if facts[field] != value
     ]
 
 
@@ -153,20 +244,22 @@ def pypi_wheel(version: str) -> dict:
     return {"filename": item["filename"], "sha256": item["digests"]["sha256"], "url": item["url"], "size": item["size"]}
 
 
-def read_point(point: Mapping, variables: list[str]) -> tuple[dict, RangeReader]:
+def read_point(point: Mapping, variables: list[str] | None) -> tuple[dict, RangeReader]:
+    """The facts one recorded release's wheel holds: :func:`wheel_facts`, or
+    with no ``variables``, :func:`default_facts`."""
     wheel = pypi_wheel(point["version"])
     recorded = point["wheel"]
     if (wheel["filename"], wheel["sha256"]) != (recorded["filename"], recorded["sha256"]):
-        raise ValueError(f"{point['version']}: PyPI publishes {wheel['filename']} {wheel['sha256']}, not points.json's wheel")
+        raise ValueError(f"{point['version']}: PyPI publishes {wheel['filename']} {wheel['sha256']}, not the recorded wheel")
     archive, reader = open_wheel(http_range(wheel["url"]), wheel["size"])
     with archive:
-        return wheel_facts(archive, variables), reader
+        return (default_facts(archive) if variables is None else wheel_facts(archive, variables)), reader
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--write", action="store_true", help="write what the wheels hold into points.json")
-    args = parser.parse_args()
+    parser.add_argument("--write", action="store_true", help="write what the wheels hold into points.json and series-first-point.json")
+    args = parser.parse_args(argv)
     path = series_points.ROOT / series_points.POINTS
     document = json.loads(path.read_text())
     variables = panel_variables()
@@ -184,11 +277,30 @@ def main() -> int:
         )
         found += differences(point, facts)
         point.update(facts)
+    earlier_path = series_points.ROOT / EARLIER_RECORD
+    earlier = json.loads(earlier_path.read_text())
+    # Each commit against its record as it stands, before the wheels below
+    # update it.
+    commits = []
+    for release in [*earlier["releases"], earlier["first_point"]]:
+        facts = commit_facts(release["commit"])
+        print(f"{release['version']}: commit {release['commit'][:12]}, {facts['message']!r}, {facts['committed']}", flush=True)
+        commits += commit_differences(release, facts)
+    for release in earlier["releases"]:
+        facts, reader = read_point(release, None)
+        print(
+            f"{release['version']}: {facts['default_dataset']}, certifies {facts['default_dataset_sha256'] or 'no hash'}; "
+            f"read {reader.fetched:,} of {reader.size:,} bytes in {reader.requests} range requests",
+            flush=True,
+        )
+        found += differences(release, facts, EARLIER_FIELDS)
+        release.update(facts)
     if args.write:
         path.write_text(json.dumps(document, indent=2) + "\n")
-        return 0
-    if found:
-        print("\n".join(found), file=sys.stderr)
+        earlier_path.write_text(json.dumps(earlier, indent=2) + "\n")
+        found = []
+    if found or commits:
+        print("\n".join(found + commits), file=sys.stderr)
         return 1
     return 0
 
