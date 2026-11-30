@@ -34,6 +34,7 @@ import inspect
 import io
 import json
 import math
+import os
 import re
 import shutil
 import signal
@@ -1933,7 +1934,12 @@ def test_recording_the_series_takes_exactly_its_points_files(change):
             assert provenance.files_differ_from_record("series", root) == []
 
 
-RECORD_RECIPE = [
+RECORD_RECIPE = ["python scripts/provenance.py record series --run <run id>"]
+
+# The README's recipe before round 2 of #6. Run as pasted, it went on after a
+# failed download and removed results/series before anything had checked the
+# run. The tests below keep it as a control: their harness must catch it.
+EARLIER_RECORD_RECIPE = [
     "rm -rf out/series-run",
     "gh run download <run id> -R PolicyEngine/us-model-version-drift -D out/series-run",
     "rm -rf results/series && mkdir -p results/series",
@@ -1941,6 +1947,50 @@ RECORD_RECIPE = [
     "python scripts/provenance.py record series --run <run id>",
     "python scripts/series_combine.py results/series --out results/series",
 ]
+
+# A stand-in for gh: ``run download`` copies the artifacts prepared under
+# $FAKE_GH_ARTIFACTS (one folder each, laid out as gh lays them out), with
+# ``-n`` for one artifact or without it for all; ``api`` answers the two
+# requests run_facts makes. $FAKE_GH_FAIL=download makes every download exit
+# 23; $FAKE_GH_CONCLUSION sets the run's conclusion.
+FAKE_GH = r"""
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+prepared = Path(os.environ["FAKE_GH_ARTIFACTS"])
+if args[:2] == ["run", "download"]:
+    if os.environ.get("FAKE_GH_FAIL") == "download":
+        print("fake gh: the download failed", file=sys.stderr)
+        sys.exit(23)
+    options = dict(zip(args[3::2], args[4::2]))
+    dest = Path(options["-D"])
+    names = [options["-n"]] if "-n" in options else sorted(p.name for p in prepared.iterdir())
+    for name in names:
+        if not (prepared / name).is_dir():
+            print(f"fake gh: no artifact {name}", file=sys.stderr)
+            sys.exit(1)
+        shutil.copytree(prepared / name, dest if "-n" in options else dest / name, dirs_exist_ok=True)
+    sys.exit(0)
+if args[:1] == ["api"]:
+    if args[1].endswith("/jobs?per_page=100"):
+        print(json.dumps({"jobs": [{"completed_at": "2026-11-30T00:10:00Z"}]}))
+    else:
+        print(json.dumps({
+            "conclusion": os.environ.get("FAKE_GH_CONCLUSION", "success"),
+            "name": "Series",
+            "html_url": "https://github.com/PolicyEngine/us-model-version-drift/actions/runs/0",
+            "event": "workflow_dispatch",
+            "head_sha": "0" * 40,
+            "run_started_at": "2026-11-30T00:00:00Z",
+        }))
+    sys.exit(0)
+print(f"fake gh: unexpected arguments {args}", file=sys.stderr)
+sys.exit(2)
+"""
 
 
 def readme_block(after: str) -> list[str]:
@@ -1966,54 +2016,197 @@ def download_made_up_run(folder: Path, run: int) -> dict[str, Path]:
     return downloaded
 
 
-def test_the_readme_record_recipe_replaces_the_series_each_time(tmp_path):
-    """The README's recording commands, run in a scratch folder twice: once
-    with no results/series and once over a recorded one. The download and
-    the record steps are stood in for, the combiner in this tree runs as the
-    last line says, and the shell runs the rest as written. Each time,
-    results/series must hold exactly the run's points' files, with no
-    artifact folder nested inside a point's folder, and beside them the
-    combined files the combiner writes from those files, not the copies in
-    the run's results-series artifact."""
+def scratch_repo(tmp_path: Path) -> Path:
+    """A copy of this tree's scripts and envs. The scripts find the repository
+    from their own path, so run from the copy they read and write the copy."""
+    root = tmp_path / "repo"
+    for name in ("scripts", "envs"):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    return root
+
+
+def fake_tools(tmp_path: Path) -> dict[str, str]:
+    """An environment whose PATH finds the gh stand-in and this test's Python
+    as ``python``."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "fake_gh.py").write_text(FAKE_GH)
+    for name, target in (("gh", f'"{sys.executable}" "{tools / "fake_gh.py"}"'), ("python", f'"{sys.executable}"')):
+        (tools / name).write_text(f"#!/bin/sh\nexec {target} \"$@\"\n")
+        (tools / name).chmod(0o755)
+    return {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+
+
+def made_up_artifacts(folder: Path, run: int, *, stamped_run: int | None = None) -> dict[str, Path]:
+    """A made-up run's artifacts, each point stamped with the commit its job
+    checked out, as a job's stamp is, and with ``stamped_run`` as its run id
+    if given."""
+    downloaded = download_made_up_run(folder, run)
+    for path in downloaded.values():
+        environment = json.loads((path / "environment.json").read_text())
+        environment["run"]["github_sha"] = "0" * 40
+        if stamped_run is not None:
+            environment["run"]["github_run_id"] = str(stamped_run)
+        (path / "environment.json").write_text(json.dumps(environment))
+    return downloaded
+
+
+def run_recipe(lines: list[str], root: Path, env: dict[str, str], run: int) -> subprocess.CompletedProcess:
+    """The lines as one pasted block: one shell, without ``-e``, so a failed
+    line does not stop the next."""
+    script = "\n".join(lines).replace("<run id>", str(run))
+    return subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True)
+
+
+def snapshot(folder: Path) -> dict[str, bytes | str | None]:
+    """Every entry under ``folder`` with its bytes, a link's target, or None
+    for a folder."""
+    found = {}
+    for path in sorted(folder.rglob("*")):
+        name = path.relative_to(folder).as_posix()
+        if path.is_symlink():
+            found[name] = f"link to {os.readlink(path)}"
+        elif path.is_file():
+            found[name] = path.read_bytes()
+        else:
+            found[name] = None
+    return found
+
+
+def test_the_readme_record_command_records_the_series_each_time(tmp_path):
+    """The README's record command, run as pasted in a copy of this tree with
+    a stand-in for gh, twice: once with no results/series and once over a
+    recorded one. Each time results/series must hold exactly the run's
+    points' files, the record and the combined files the combiner in the
+    tree writes from those files, not the copies in the run's results-series
+    artifact; and the scratch folder under out/ must be gone."""
     assert readme_block("To record a run") == RECORD_RECIPE
-    # What the README says recording leaves out: the combined files, each by
+    # What the README says the record leaves out: the combined files, each by
     # its exact path, as the series kind names them.
     kind = provenance.KINDS["series"]
     left_out = [Path(path).relative_to(kind["folder"]).as_posix() for path in kind["outside_files"]]
     assert (
-        f"Recording fails unless every file under `{kind['folder']}`, at any depth, is the run's, apart from "
+        f"The record covers every file under `{kind['folder']}`, at any depth, apart from "
         + ", ".join(f"`{name}`" for name in left_out[:-1])
         + f" and `{left_out[-1]}`."
     ) in " ".join((ROOT / "README.md").read_text().split())
     assert "out/" in (ROOT / ".gitignore").read_text().splitlines(), "the downloads stay out of git"
-    root = tmp_path / "repo"
-    root.mkdir()
-    series_folder = root / "results" / "series"
+    root = scratch_repo(tmp_path)
+    env = fake_tools(tmp_path)
+    series_folder = root / kind["folder"]
     for run in (1, 2):
-        downloaded = recorded = None
-        for line in RECORD_RECIPE:
-            if line.startswith("gh run download "):
-                downloaded = download_made_up_run(root / "out" / "series-run", run)
-            elif line.startswith("python scripts/provenance.py record series "):
-                recorded = provenance.match_artifacts("series", downloaded, root)
-            elif line == "python scripts/series_combine.py results/series --out results/series":
-                done = run_combiner(series_folder, series_folder)
-                assert done.returncode == 0, done.stderr
-            else:
-                subprocess.run(["bash", "-c", line], cwd=root, check=True)
+        artifacts = tmp_path / f"artifacts-{run}"
+        downloaded = made_up_artifacts(artifacts, run)
+        done = run_recipe(RECORD_RECIPE, root, {**env, "FAKE_GH_ARTIFACTS": str(artifacts)}, run)
+        assert done.returncode == 0, done.stderr
+        record = json.loads((root / kind["record"]).read_text())
+        assert record["workflow_run"] == run
+        recorded = record["files"]
         assert len(recorded) == 4 * len(VERSIONS), run
         assert provenance.match_artifacts("series", downloaded, root) == recorded, "the combined files sit outside the record"
+        assert provenance.files_differ_from_record("series", root) == [], run
         folders = {p.relative_to(root).as_posix() for p in series_folder.rglob("*") if p.is_dir()}
         assert folders == {f"results/series/{v}" for v in VERSIONS}, run
         on_disk = {p.relative_to(root).as_posix() for p in series_folder.rglob("*") if p.is_file()}
-        assert on_disk == set(recorded) | set(provenance.KINDS["series"]["outside_files"]), run
+        assert on_disk == set(recorded) | set(kind["outside_files"]) | {kind["record"]}, run
         assert combined_files_differ(root, recorded, tmp_path / f"rebuilt-{run}") == [], run
         for name in series_combine.FILES:
             assert not (series_folder / name).read_text().startswith("run "), "not the run's results-series copy"
         first = json.loads((series_folder / "series.json").read_text())["rows"][0]["values"][0]["value"]
         assert first == made_up_value(1, measure.PERIODS[0], 0) + run, "this run's values"
-        # A file left in a point's folder by hand goes with the next replacement.
+        assert not list((root / "out").glob("series-record-*")), "the scratch folder goes"
+        # A file left in a point's folder by hand goes with the next record.
         (series_folder / VERSIONS[0] / "notes.txt").write_text("")
+
+
+FAILURES = (
+    "the download fails",
+    "a point's panel is missing",
+    "a point has no environment file",
+    "the stamps name another run",
+    "GitHub reports the run failed",
+)
+
+
+def record_then_fail(tmp_path: Path, failure: str, recipe: list[str]) -> tuple[Path, dict, subprocess.CompletedProcess]:
+    """Record made-up run 1 with the README's command, then run ``recipe``
+    for run 2 with ``failure``. Returns the series folder, its entries after
+    run 1, and run 2's result."""
+    root = scratch_repo(tmp_path)
+    env = fake_tools(tmp_path)
+    first = tmp_path / "artifacts-1"
+    made_up_artifacts(first, 1)
+    done = run_recipe(RECORD_RECIPE, root, {**env, "FAKE_GH_ARTIFACTS": str(first)}, 1)
+    assert done.returncode == 0, done.stderr
+    series_folder = root / provenance.KINDS["series"]["folder"]
+    before = snapshot(series_folder)
+    second = tmp_path / "artifacts-2"
+    downloaded = made_up_artifacts(second, 2, stamped_run=3 if failure == "the stamps name another run" else None)
+    failing = {**env, "FAKE_GH_ARTIFACTS": str(second)}
+    if failure == "the download fails":
+        failing["FAKE_GH_FAIL"] = "download"
+    elif failure == "a point's panel is missing":
+        (downloaded[f"series-{VERSIONS[-1]}"] / f"panel-{measure.PERIODS[-1]}.json").unlink()
+    elif failure == "a point has no environment file":
+        (downloaded[f"series-{VERSIONS[0]}"] / "environment.json").unlink()
+    elif failure == "GitHub reports the run failed":
+        failing["FAKE_GH_CONCLUSION"] = "failure"
+    return series_folder, before, run_recipe(recipe, root, failing, 2)
+
+
+@pytest.mark.parametrize("failure", FAILURES)
+def test_a_record_that_fails_leaves_the_series_as_it_was(tmp_path, failure):
+    """Each way the README's command can refuse a run, over a recorded series:
+    the command fails, and every entry under results/series, the record
+    included, is as it was, byte for byte."""
+    series_folder, before, done = record_then_fail(tmp_path, failure, RECORD_RECIPE)
+    assert done.returncode != 0, failure
+    assert snapshot(series_folder) == before, failure
+    assert not list((series_folder.parents[1] / "out").glob("series-record-*")), "the scratch folder goes"
+
+
+def test_the_earlier_recipe_lost_the_series_when_its_download_failed(tmp_path):
+    """The control: the README's recipe before round 2 of #6, run the same way
+    after the same failed download, removes the recorded series. The harness
+    above would catch that recipe."""
+    series_folder, before, _ = record_then_fail(tmp_path, "the download fails", EARLIER_RECORD_RECIPE)
+    assert snapshot(series_folder) != before
+    assert not (series_folder / "provenance.json").exists()
+
+
+def test_record_series_puts_the_series_back_when_the_swap_fails(tmp_path, monkeypatch):
+    """The swap is two renames: the committed series out of the way, then the
+    new copy in. If the second fails, the first is undone."""
+    root = tmp_path / "repo"
+    artifacts = tmp_path / "artifacts"
+    made_up_artifacts(artifacts, 2)
+    old = root / provenance.KINDS["series"]["folder"]
+    (old / VERSIONS[0]).mkdir(parents=True)
+    (old / VERSIONS[0] / "environment.json").write_text("{}")
+    (old / "provenance.json").write_text("{}")
+    before = snapshot(old)
+
+    def download(run, names, dest):
+        for name in names:
+            shutil.copytree(artifacts / name, dest / name)
+        return {name: dest / name for name in names}
+
+    monkeypatch.setattr(provenance, "download", download)
+    monkeypatch.setattr(provenance, "run_facts", lambda run: {"workflow_run": run})
+    renames = []
+    rename = Path.rename
+
+    def failing_rename(self, target):
+        renames.append(self)
+        if len(renames) == 2:
+            raise OSError("the second rename fails")
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", failing_rename)
+    with pytest.raises(OSError, match="the second rename fails"):
+        provenance.record_series(2, root)
+    assert len(renames) == 3, "the first rename, the one that fails, and the one that undoes the first"
+    assert snapshot(old) == before
 
 
 def test_no_artifact_folder_sits_inside_another():

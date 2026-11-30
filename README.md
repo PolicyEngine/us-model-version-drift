@@ -228,18 +228,13 @@ gh workflow run series.yml --ref <branch>
 
 Every point's job runs again after any change to the code the points run or read: `scripts/series_points.py`, `scripts/measure.py`, `scripts/rules.py`, `envs/pinned.lock.txt`, `.github/workflows/series.yml`, `envs/series/points.json` or a point's requirements or lock in `envs/series`. That includes a new week's point. A run that measures takes 14 jobs: the check of the series code, 12 measurement jobs, one per point, and the combining job. Each measurement job downloads the 830 MB dataset and measures both panel years. In the recorded Measure run, the head environment's two panel years took 534 and 586 seconds (`results/head`). An edit to the combiner, `scripts/series_combine.py`, reruns no point: the record holds the points' files only.
 
-To record a run, download its artifacts into `out/series-run` (git ignores `out/`) and replace `results/series` with the points' artifacts: each `series-<version>` artifact becomes `results/series/<version>`. Then record the run and rebuild the combined files with the combiner in the tree. Recording fails unless every file under `results/series`, at any depth, is the run's, apart from `series.json`, `series.csv` and `series.md`. The run's `results-series` artifact holds the combined files as the run's combiner wrote them, for a look; recording leaves it alone:
+To record a run, run one command. It downloads the run's point artifacts into a scratch folder under `out/` (git ignores `out/`) and builds the new `results/series` there: each `series-<version>` artifact becomes the folder `<version>`. It records that copy, writes the combined files into it with the combiner in the tree, and only then replaces `results/series`. If the download fails or is incomplete, the stamps name another run or disagree on the code, GitHub does not report the run a success, or the combiner refuses the points, `results/series` and its record stay as they were. The record covers every file under `results/series`, at any depth, apart from `series.json`, `series.csv` and `series.md`. The run's `results-series` artifact holds the combined files as the run's combiner wrote them, for a look; recording leaves it alone:
 
 ```bash
-rm -rf out/series-run
-gh run download <run id> -R PolicyEngine/us-model-version-drift -D out/series-run
-rm -rf results/series && mkdir -p results/series
-for dir in out/series-run/series-*; do cp -R "$dir" "results/series/${dir#out/series-run/series-}"; done
 python scripts/provenance.py record series --run <run id>
-python scripts/series_combine.py results/series --out results/series
 ```
 
-A test rebuilds `series.json`, `series.csv` and `series.md` byte for byte from the recorded points' files, with the combiner in the tree. After an edit to the combiner, run the recipe's last line again and commit the files it writes. Another test requires the 2.154.0 point's panel rows to equal the head environment's exactly.
+A test rebuilds `series.json`, `series.csv` and `series.md` byte for byte from the recorded points' files, with the combiner in the tree. After an edit to the combiner, run `python scripts/series_combine.py results/series --out results/series` and commit the files it writes. Another test requires the 2.154.0 point's panel rows to equal the head environment's exactly.
 
 ## Run one environment yourself
 

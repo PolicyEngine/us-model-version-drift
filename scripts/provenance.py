@@ -6,7 +6,14 @@ record the run::
 
     python scripts/provenance.py record measure --run 44904663719
     python scripts/provenance.py record score --run 44345993218
+
+The weekly series is recorded in one step, with no copying beforehand::
+
     python scripts/provenance.py record series --run <run id>
+
+It builds the new ``results/series`` in a scratch folder under ``out/``,
+records and combines it there, and replaces ``results/series`` only when
+every step has passed (:func:`record_series`).
 
 ``record`` downloads the run's artifacts from GitHub (through ``gh``) and
 refuses the committed results unless they are exactly those artifacts' files,
@@ -36,6 +43,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -287,6 +295,75 @@ def run_facts(run: int) -> dict:
     }
 
 
+def record_of(kind: str, run: int, root: Path, downloaded: dict[str, Path]) -> str:
+    """The record of ``run`` for the results under ``root``, as JSON text.
+
+    Raises ``ValueError`` unless the stamps name this repository and this run
+    and agree on the code, and the results are exactly the downloaded
+    artifacts' files (:func:`match_artifacts`). Exits unless GitHub reports
+    the run a success (:func:`run_facts`).
+    """
+    found = stamps(kind, root)
+    hashes = stamped_by_one_run(found, REPOSITORY, run)
+    files = match_artifacts(kind, downloaded, root)
+    record = {
+        **run_facts(run),
+        # On a pull request the job checks out a merge commit, not head_sha.
+        "checked_out": sorted({item["run"]["github_sha"] for item in found}),
+        "artifacts": list(KINDS[kind]["artifacts"]),
+        "files": files,
+        "code_sha256": hashes,
+    }
+    return json.dumps(record, indent=2, sort_keys=True) + "\n"
+
+
+def record_series(run: int, root: Path = ROOT) -> str:
+    """Put a Series run's points in ``results/series`` and record them, or
+    change nothing.
+
+    The run's point artifacts download into a scratch folder under ``out/``,
+    which git ignores. There each ``series-<version>`` artifact becomes the
+    folder ``<version>`` of a new copy of ``results/series``, which is
+    recorded (:func:`record_of`) and then combined by the
+    ``series_combine.py`` beside this file. Only when all of that has passed
+    does the copy replace ``results/series``. A failed or incomplete
+    download, a refused record, a run GitHub does not report a success, or a
+    refused combine therefore leaves the committed series, record included,
+    as it was. Returns the record's text.
+    """
+    spec = KINDS["series"]
+    scratch = root / "out"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="series-record-", dir=scratch) as tmp:
+        tmp = Path(tmp)
+        downloaded = download(run, list(spec["artifacts"]), tmp / "run")
+        stage = tmp / "stage"
+        for artifact, (folder, _) in spec["artifacts"].items():
+            shutil.copytree(downloaded[artifact], stage / folder, symlinks=True)
+        text = record_of("series", run, stage, downloaded)
+        (stage / spec["record"]).write_text(text)
+        new = stage / spec["folder"]
+        combiner = Path(__file__).resolve().parent / "series_combine.py"
+        done = subprocess.run(
+            [sys.executable, str(combiner), str(new), "--out", str(new)], capture_output=True, text=True
+        )
+        if done.returncode != 0:
+            raise ValueError(f"the combiner refuses the run's points: {done.stderr.strip()}")
+        # The swap: two renames inside the repository. Should the second
+        # fail, the first is undone.
+        target = root / spec["folder"]
+        previous = tmp / "previous"
+        if target.exists() or target.is_symlink():
+            target.rename(previous)
+        try:
+            new.rename(target)
+        except OSError:
+            if previous.exists() or previous.is_symlink():
+                previous.rename(target)
+            raise
+    return text
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("record", "check"))
@@ -298,24 +375,16 @@ def main() -> int:
         return 0
     if args.run is None:
         parser.error("record needs --run")
-    found = stamps(args.kind)
-    artifacts = list(KINDS[args.kind]["artifacts"])
     try:
-        hashes = stamped_by_one_run(found, REPOSITORY, args.run)
-        with tempfile.TemporaryDirectory() as tmp:
-            files = match_artifacts(args.kind, download(args.run, artifacts, Path(tmp)))
-    except ValueError as exc:
+        if args.kind == "series":
+            text = record_series(args.run)
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                downloaded = download(args.run, list(KINDS[args.kind]["artifacts"]), Path(tmp))
+                text = record_of(args.kind, args.run, ROOT, downloaded)
+            (ROOT / KINDS[args.kind]["record"]).write_text(text)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"cannot record run {args.run}: {exc}")
-    record = {
-        **run_facts(args.run),
-        # On a pull request the job checks out a merge commit, not head_sha.
-        "checked_out": sorted({item["run"]["github_sha"] for item in found}),
-        "artifacts": artifacts,
-        "files": files,
-        "code_sha256": hashes,
-    }
-    text = json.dumps(record, indent=2, sort_keys=True) + "\n"
-    (ROOT / KINDS[args.kind]["record"]).write_text(text)
     print(text, end="")
     return 0
 
