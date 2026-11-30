@@ -1308,7 +1308,10 @@ def test_the_measurement_stamps_its_own_code():
     assert all((ROOT / path).is_file() for path in measure.MEASUREMENT_CODE)
 
 
-@pytest.mark.xfail(strict=True, reason="integer_ids accepts invalid ID dtypes or shapes, or leaks a conversion error")
+def mark_known_failure(request, reason, failure=pytest.fail.Exception):
+    request.applymarker(pytest.mark.xfail(strict=True, reason=reason, raises=failure))
+
+
 @pytest.mark.parametrize(
     "case",
     (
@@ -1317,47 +1320,52 @@ def test_the_measurement_stamps_its_own_code():
         "scalar-int", "scalar-float", "matrix-int", "empty-matrix-float", "masked-int",
     ),
 )
-def test_integer_ids_refuses_invalid_row_vectors(case):
+def test_integer_ids_refuses_invalid_row_vectors(case, request):
     import numpy as np
     import pandas as pd
 
     inputs = {
-        "datetime-ns": np.array([0], dtype="datetime64[ns]"),
-        "datetime-outside-python": np.array(["0000-12-31"], dtype="datetime64[D]"),
-        "duration": np.array([0], dtype="timedelta64[D]"),
-        "duration-nat": np.array(["NaT"], dtype="timedelta64[D]"),
-        "duration-object": np.array([np.timedelta64(0, "D")], dtype=object),
-        "duration-ns-object": [np.timedelta64(0, "ns")],
-        "nullable-float32": pd.array([2**24], dtype="Float32"),
-        "series-float32": pd.Series([2**24], dtype="Float32"),
-        "scalar-int": np.array(0),
-        "scalar-float": np.array(0.0),
-        "matrix-int": np.array([[0]]),
-        "empty-matrix-float": np.empty((0, 1)),
-        "masked-int": np.ma.array([0], mask=[True]),
+        "datetime-ns": lambda: np.array([0], dtype="datetime64[ns]"),
+        "datetime-outside-python": lambda: np.array(["0000-12-31"], dtype="datetime64[D]"),
+        "duration": lambda: np.array([0], dtype="timedelta64[D]"),
+        "duration-nat": lambda: np.array(["NaT"], dtype="timedelta64[D]"),
+        "duration-object": lambda: np.array([np.timedelta64(0, "D")], dtype=object),
+        "duration-ns-object": lambda: [np.timedelta64(0, "ns")],
+        "nullable-float32": lambda: pd.array([2**24], dtype="Float32"),
+        "series-float32": lambda: pd.Series([2**24], dtype="Float32"),
+        "scalar-int": lambda: np.array(0),
+        "scalar-float": lambda: np.array(0.0),
+        "matrix-int": lambda: np.array([[0]]),
+        "empty-matrix-float": lambda: np.empty((0, 1)),
+        "masked-int": lambda: np.ma.array([0], mask=[True]),
     }
+    ids = inputs[case]()
+    failure = TypeError if case in ("duration-object", "scalar-float") else pytest.fail.Exception
+    mark_known_failure(request, "integer_ids accepts invalid IDs or leaks a conversion error", failure)
     with pytest.raises(measure.Refusal):
-        measure.integer_ids(inputs[case], "stored")
+        measure.integer_ids(ids, "stored")
 
 
 @pytest.mark.parametrize("case", ("fraction", "underflow", "int64-overflow", "int64-underflow"))
 def test_longdouble_ids_are_validated_at_their_original_precision(case, request):
     import numpy as np
 
-    if np.finfo(np.longdouble).nmant > 53:
-        request.applymarker(pytest.mark.xfail(strict=True, reason="ID validation rounds longdouble through float"))
     zero, one = np.longdouble(0), np.longdouble(1)
     values = {
-        "fraction": np.nextafter(one, zero),
-        "underflow": np.nextafter(zero, one),
-        "int64-overflow": np.longdouble(2**63),
-        "int64-underflow": np.longdouble(str(-(2**63) - 1)),
+        "fraction": lambda: np.nextafter(one, zero),
+        "underflow": lambda: np.nextafter(zero, one),
+        "int64-overflow": lambda: np.longdouble(2**63),
+        "int64-underflow": lambda: np.longdouble(str(-(2**63) - 1)),
     }
+    ids = np.array([values[case]()])
+    if np.finfo(np.longdouble).nmant > 53:
+        failure = OverflowError if case.startswith("int64-") else pytest.fail.Exception
+        mark_known_failure(request, "ID validation rounds longdouble through float", failure)
     with pytest.raises(measure.Refusal):
-        measure.integer_ids(np.array([values[case]]), "stored")
+        measure.integer_ids(ids, "stored")
 
 
-@pytest.mark.xfail(strict=True, reason="join_checks suppresses set and order flags when IDs repeat")
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="join_checks suppresses set and order flags when IDs repeat")
 @pytest.mark.parametrize("simulation, same_order", [([0], False), ([0, 0], True)])
 def test_join_flags_report_set_and_order_independently(simulation, same_order):
     assert measure.join_checks(simulation, [0, 0]) == {
@@ -1368,101 +1376,134 @@ def test_join_flags_report_set_and_order_independently(simulation, same_order):
     }
 
 
-@pytest.mark.xfail(strict=True, reason="the join helpers receive arrays with no one-dimensional ID vector")
 @pytest.mark.parametrize("helper", ("join_checks", "align_by_id", "checked_join", "modeled_ids_rows_that_differ"))
 @pytest.mark.parametrize("case", ("scalar", "matrix"))
-def test_join_helpers_refuse_invalid_id_shapes(helper, case):
+@pytest.mark.parametrize("side", ("both", "first", "second"))
+def test_join_helpers_refuse_invalid_id_shapes(helper, case, side, request):
     import numpy as np
 
-    ids = np.array(0) if case == "scalar" else np.empty((0, 1), dtype="int64")
-    extras = {"align_by_id": ([],), "checked_join": ({"age": []}, {"age": []})}
-    with pytest.raises(measure.Refusal):
-        getattr(measure, helper)(ids, ids, *extras.get(helper, ()))
+    if case == "scalar":
+        valid, invalid = [0], np.array(0)
+        failure = TypeError
+    else:
+        valid, invalid = [], np.empty((0, 1), dtype="int64")
+        failure = pytest.fail.Exception
+        if helper in ("align_by_id", "checked_join"):
+            failure = ValueError if side == "both" else AssertionError
+
+    first = valid if side == "second" else invalid
+    second = valid if side == "first" else invalid
+    values = [0] * len(valid)
+    extras = {"align_by_id": (values,), "checked_join": ({"age": values}, {"age": values})}
+    join = getattr(measure, helper)
+    mark_known_failure(request, "the join helpers do not validate the shape of both ID vectors", failure)
+    with pytest.raises(measure.Refusal, match="one-dimensional"):
+        join(first, second, *extras.get(helper, ()))
 
 
-@pytest.mark.xfail(strict=True, reason="empty inner dimensions can compare as if every modeled ID matched")
-def test_modeled_id_comparison_requires_one_id_on_each_row():
+def test_modeled_id_comparison_requires_one_id_on_each_row(request):
     import numpy as np
 
+    modeled = np.empty((1, 0), dtype="int64")
+    mark_known_failure(request, "empty inner dimensions can compare as if every modeled ID matched")
     with pytest.raises(measure.Refusal):
-        measure.modeled_ids_rows_that_differ([0], np.empty((1, 0), dtype="int64"))
+        measure.modeled_ids_rows_that_differ([0], modeled)
 
 
-@pytest.mark.xfail(strict=True, reason="alignment coerces the source column before selecting rows")
 @pytest.mark.parametrize(
-    "stored_values, expected",
-    [([0, ""], ["", 0]), ([2**53 + 1, 0.0], [0.0, 2**53 + 1]), ([[], [0]], [[0], []])],
+    "stored_values, expected, failure",
+    [
+        ([0, ""], ["", 0], AssertionError),
+        ([2**53 + 1, 0.0], [0.0, 2**53 + 1], AssertionError),
+        ([[], [0]], [[0], []], ValueError),
+    ],
 )
-def test_alignment_preserves_each_stored_value(stored_values, expected):
+def test_alignment_preserves_each_stored_value(stored_values, expected, failure, request):
+    mark_known_failure(request, "alignment coerces the source column before selecting rows", failure)
     assert measure.align_by_id([1, 0], [0, 1], stored_values).tolist() == expected
 
 
-@pytest.mark.xfail(strict=True, reason="alignment drops the mask from stored values")
-def test_alignment_preserves_a_masked_stored_value():
+def test_alignment_preserves_a_masked_stored_value(request):
     import numpy as np
 
     value = np.ma.array([0], mask=[True])
+    mark_known_failure(request, "alignment drops the mask from stored values", AssertionError)
     assert measure.align_by_id([0], [0], value)[0] is np.ma.masked
 
 
-@pytest.mark.xfail(strict=True, reason="alignment measures the length of a scalar array")
-def test_alignment_refuses_a_scalar_value_column():
+def test_alignment_refuses_a_scalar_value_column(request):
     import numpy as np
 
+    value = np.array(0)
+    mark_known_failure(request, "alignment measures the length of a scalar array", TypeError)
     with pytest.raises(measure.Refusal):
-        measure.align_by_id([0], [0], np.array(0))
+        measure.align_by_id([0], [0], value)
 
 
-@pytest.mark.xfail(strict=True, reason="check-column comparison can coerce, broadcast, or raise outside Refusal")
 @pytest.mark.parametrize(
-    "case", ("int-float", "mixed-list", "scalar", "matrix", "no-cells-on-row", "missing", "masked", "duration")
+    "case", ("int-float", "mixed-list", "scalar", "matrix", "no-cells-on-row", "array-cell", "missing", "masked", "duration")
 )
-def test_checked_join_requires_equal_scalar_values_on_every_row(case):
+@pytest.mark.parametrize("stored_side", (False, True))
+def test_checked_join_requires_equal_scalar_values_on_every_row(case, stored_side, request):
     import numpy as np
     import pandas as pd
 
+    def object_column_with_array_cell():
+        column = np.empty(1, dtype=object)
+        column[0] = np.array([0])
+        return column
+
     cases = {
-        "int-float": (np.array([2**53 + 1]), np.array([float(2**53)])),
-        "mixed-list": ([0, ""], ["0", ""]),
-        "scalar": (np.array(0), [0]),
-        "matrix": ([0], np.array([[0]])),
-        "no-cells-on-row": ([0], np.empty((1, 0), dtype="int64")),
-        "missing": ([pd.NA], [pd.NA]),
-        "masked": (np.ma.array([0], mask=[True]), [0]),
-        "duration": (np.array([0], dtype="timedelta64[D]"), [0]),
+        "int-float": lambda: (np.array([2**53 + 1], dtype="int64"), np.array([float(2**53)])),
+        "mixed-list": lambda: ([0, ""], ["0", ""]),
+        "scalar": lambda: (np.array(0), [0]),
+        "matrix": lambda: (np.array([[0]]), [0]),
+        "no-cells-on-row": lambda: (np.empty((1, 0), dtype="int64"), [0]),
+        "array-cell": lambda: (object_column_with_array_cell(), [0]),
+        "missing": lambda: ([pd.NA], [pd.NA]),
+        "masked": lambda: (np.ma.array([0], mask=[True]), [0]),
+        "duration": lambda: (np.array([0], dtype="timedelta64[D]"), [0]),
     }
-    stored, simulated = cases[case]
+    columns = cases[case]()
+    stored, simulated = columns if stored_side else columns[::-1]
     ids = [0, 1] if case == "mixed-list" else [0]
+    failure = TypeError if case in ("scalar", "missing") else pytest.fail.Exception
+    mark_known_failure(request, "check-column comparison can coerce, broadcast, or raise outside Refusal", failure)
     with pytest.raises(measure.Refusal):
         measure.checked_join(ids, ids, {"age": stored}, {"age": simulated})
 
 
-@pytest.mark.xfail(strict=True, reason="draw validation accepts nonscalar cells or raises outside Refusal")
 @pytest.mark.parametrize("case", ("scalar", "matrix", "array-cell", "ambiguous-cell", "signaling-nan"))
-def test_draw_rejects_invalid_values_and_shapes(case):
-    from decimal import Decimal
+def test_draw_rejects_invalid_values_and_shapes(case, request):
+    from decimal import Decimal, InvalidOperation
 
     import numpy as np
 
     draws = {
-        "scalar": np.array(0),
-        "matrix": np.array([[0]]),
-        "array-cell": [np.array([0])],
-        "ambiguous-cell": [np.array([0, 0])],
-        "signaling-nan": [Decimal("sNaN")],
+        "scalar": lambda: np.array(0),
+        "matrix": lambda: np.array([[0]]),
+        "array-cell": lambda: [np.array([0])],
+        "ambiguous-cell": lambda: [np.array([0, 0])],
+        "signaling-nan": lambda: [Decimal("sNaN")],
     }
+    draw = draws[case]()
+    errors = {"matrix": ValueError, "ambiguous-cell": ValueError, "signaling-nan": InvalidOperation}
+    mark_known_failure(
+        request, "draw validation accepts nonscalar cells or raises outside Refusal",
+        errors.get(case, pytest.fail.Exception),
+    )
     with pytest.raises(measure.Refusal):
-        measure.boolean_draw(draws[case])
+        measure.boolean_draw(draw)
 
 
 @pytest.mark.parametrize("near_one", (False, True))
 def test_draw_does_not_round_extended_precision_values(near_one, request):
     import numpy as np
 
-    if np.finfo(np.longdouble).nmant > 53:
-        request.applymarker(pytest.mark.xfail(strict=True, reason="pandas infers float64 from a longdouble list"))
     zero, one = np.longdouble(0), np.longdouble(1)
     value = np.nextafter(one, zero) if near_one else np.nextafter(zero, one)
+    if np.finfo(np.longdouble).nmant > 53:
+        mark_known_failure(request, "pandas infers float64 from a longdouble list")
     with pytest.raises(measure.Refusal):
         measure.boolean_draw([value])
 
