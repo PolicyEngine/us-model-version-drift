@@ -42,8 +42,8 @@ This replay runs Microcosm's stored-input register (`packages/microcosm-data/src
 | Regional file: SPM units with no classified adult | 5274 | 5274 | yes |
 | Regional units with no classified adult whose oldest member is under 15 | 1946 | 1946 | yes |
 | policyengine 6.2.3 raises the quoted ValueError on the regional file | {"type": "ValueError", "message": "Cannot map stored 'would_claim_wic' onto 'takes_up_wic_if_eligible' for 2024: the stored column has missing values."} | {"type": "ValueError", "message": "Cannot map stored 'would_claim_wic' onto 'takes_up_wic_if_eligible' for 2024: the stored column has missing values."} | yes |
-| policyengine 6.2.5 maps the regional file's WIC column | "applies the mapping and fills every counted missing cell" | {"mapped": true, "filled": 3422888, "missing": 3422888} | yes |
-| The national file maps under 6.2.3 and 6.2.5 | "applies the mapping in both environments" | {"py-6.2.3": true, "py-6.2.5": true} | yes |
+| policyengine 6.2.5 maps the regional file's WIC column | "applies the mapping, fills every counted missing cell and keeps each stored draw on its own person" | {"mapped": true, "filled": 3422888, "missing": 3422888, "inputs_agree": true} | yes |
+| The national file maps under 6.2.3 and 6.2.5 | "applies the mapping in both environments and keeps each stored draw on its own person" | {"py-6.2.3": true, "py-6.2.5": true} | yes |
 | 2.2.1 refuses spm_unit_spm_threshold for 2026 with SPM_COMPOSITION_REQUIRED on the failing subset | "SPM_COMPOSITION_REQUIRED" | "SPM_COMPOSITION_REQUIRED" | yes |
 | The control subset computes the threshold | "one finite threshold for every control unit" | {"control_units": 200, "finite": 200} | yes |
 
@@ -58,16 +58,16 @@ This replay runs Microcosm's stored-input register (`packages/microcosm-data/src
 
 | Job | Environment | Part | Peak RSS (MiB) | Wall time | Exit |
 |---|---|---|---|---|---|
-| national | engine-shipped | register | 765 | 0:22.97 | 0 |
-| national | engine-shipped | spm_composition | 150 | 0:01.49 | 0 |
-| national | engine-shipped | spm_refusal | 3,356 | 1:41.67 | 0 |
-| national | py-6.2.3 | wic_mapping | 988 | 0:20.09 | 0 |
-| national | py-6.2.5 | wic_mapping | 988 | 0:20.37 | 0 |
-| national | engine-shipped | wic_nulls | 218 | 0:04.98 | 0 |
-| national | engine-shipped | wic_pair | 15,199 | 11:43.08 | 0 |
-| regional | engine-shipped | register | 744 | 0:26.18 | 0 |
-| regional | engine-shipped | spm_composition | 768 | 0:13.36 | 0 |
-| regional | engine-shipped | spm_refusal | 1,600 | 0:38.88 | 0 |
-| regional | py-6.2.3 | wic_mapping | 1,739 | 0:30.44 | 0 |
-| regional | py-6.2.5 | wic_mapping | 1,739 | 0:32.79 | 0 |
-| regional | engine-shipped | wic_nulls | 1,238 | 0:10.92 | 0 |
+| national | engine-shipped | register | 765 | 0:29.04 | 0 |
+| national | engine-shipped | spm_composition | 149 | 0:02.30 | 0 |
+| national | engine-shipped | spm_refusal | 3,357 | 2:57.24 | 0 |
+| national | py-6.2.3 | wic_mapping | 987 | 0:29.10 | 0 |
+| national | py-6.2.5 | wic_mapping | 988 | 0:28.65 | 0 |
+| national | engine-shipped | wic_nulls | 217 | 0:11.04 | 0 |
+| national | engine-shipped | wic_pair | 15,224 | 14:49.15 | 0 |
+| regional | engine-shipped | register | 744 | 0:25.71 | 0 |
+| regional | engine-shipped | spm_composition | 767 | 0:13.73 | 0 |
+| regional | engine-shipped | spm_refusal | 1,600 | 0:39.31 | 0 |
+| regional | py-6.2.3 | wic_mapping | 1,739 | 0:29.81 | 0 |
+| regional | py-6.2.5 | wic_mapping | 1,739 | 0:31.49 | 0 |
+| regional | engine-shipped | wic_nulls | 1,266 | 0:11.54 | 0 |
