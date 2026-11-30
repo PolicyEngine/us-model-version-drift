@@ -132,8 +132,17 @@ def test_environments():
 
 def test_release_labels():
     """Every policyengine-us release the README names is one the results
-    name, so a label cannot go stale after the next measurement."""
-    assert set(re.findall(r"\b2\.\d+\.\d+\b", README)) == {PINNED, HEAD, EARLIER_HEAD}
+    name or the one the defect replay installs, so a label cannot go stale
+    after the next measurement."""
+    replayed = {
+        line.split("==")[1].strip()
+        for line in (ROOT / "envs" / "replay" / "engine-shipped.txt").read_text().splitlines()
+        if line.startswith("policyengine-us==")
+    }
+    assert len(replayed) == 1
+    named = set(re.findall(r"\b2\.\d+\.\d+\b", README))
+    assert {PINNED, HEAD, EARLIER_HEAD} <= named
+    assert named <= {PINNED, HEAD, EARLIER_HEAD} | replayed
 
 
 # The README's level-two sections that this measurement writes. A section that
@@ -154,6 +163,110 @@ def sections(text: str) -> dict[str, str]:
     first heading under ``""``."""
     parts = re.split(r"^## (.+)$", text, flags=re.MULTILINE)
     return {"": parts[0], **dict(zip(parts[1::2], parts[2::2]))}
+
+
+def test_replay_quotes_its_runtime_and_mapping_environments():
+    """The README names the installed pins, their executor lock and the PyPI control."""
+    from replay import read_pins
+
+    readme = sections(README)["Defect replay"]
+    env = ROOT / "envs" / "replay"
+    engine = read_pins(env / "engine-shipped.txt")
+    executor_path = env / "simapi-executor.pins.txt"
+    executor = read_pins(executor_path)
+    commit = re.search(r"\bat ([0-9a-f]{40}),", comment(executor_path))
+    assert commit, "the executor pins must name their source commit"
+    shipped = read_pins(env / "py-6.2.3.txt")["policyengine[us]"]
+    control = read_pins(env / "py-6.2.5.txt")["policyengine[us]"]
+    assert executor["policyengine"] == shipped
+    releases = json.loads((ROOT / "envs" / "policyengine-pins.json").read_text())["releases"]
+    requirements = releases[shipped]["requires_dist"]
+    assert requirements and requirements == releases[control]["requires_dist"]
+
+    assert (
+        f"under policyengine-us {engine['policyengine-us']}, policyengine-core {engine['policyengine-core']} "
+        f"and spm-calculator {engine['spm-calculator']}, the runtime policyengine"
+    ) in readme
+    assert (
+        f"Every version in `{env.relative_to(ROOT)}` comes from the sim-api executor lock at `{commit[1][:8]}`, "
+        f"which shipped policyengine {shipped}, except the control's policyengine {control}, "
+        f"whose requirements on PyPI equal {shipped}'s."
+    ) in readme
+    assert f"runs policyengine's own WIC mapping on them under {shipped} and {control}." in readme
+
+
+def test_replay_quotes_the_regional_dataset_route():
+    """Both region kinds use the recorded replay file across the full release range."""
+    readme = sections(README)["Defect replay"]
+    evidence = json.loads((ROOT / "envs" / "policyengine-pins.json").read_text())
+    routing = evidence["us_region_datasets"]["releases"]
+    releases = sorted(routing, key=lambda version: tuple(map(int, version.split("."))))
+    regional = load("replay", "regional", "parts", "wic-nulls.regional.engine-shipped.json")
+    dataset = regional["dataset"]["file"]
+    matches = [
+        version for version in releases
+        if all(routing[version][region]["dataset"] == dataset for region in ("state", "congressional_district"))
+    ]
+    assert matches and matches == releases[1:-1]
+    assert set(matches) == evidence["releases"].keys()
+    for version in (releases[0], releases[-1]):
+        assert all(routing[version][region]["dataset"] != dataset for region in ("state", "congressional_district"))
+    assert f"policyengine {matches[0]} to {matches[-1]} sent state and district regions to `{dataset}`." in readme
+
+
+def test_replay_quotes_the_recorded_wic_parts_and_source_input_check():
+    """The introduction uses the engines and WIC column from the recorded parts."""
+    readme = sections(README)["Defect replay"]
+    pair = load("replay", "national", "parts", "wic-pair.national.engine-shipped.json")
+    nulls = load("replay", "regional", "parts", "wic-nulls.regional.engine-shipped.json")
+    register = load("replay", "regional", "parts", "register.regional.engine-shipped.json")
+    parts = pair["parts"]
+    measure_script = "scripts/measure.py"
+    assert measure_script in pair["code_sha256"]
+    column = "would_claim_wic"
+    assert parts["wic_loaded"]["payload"][f"{column}_is_a_variable"] is False
+    assert column in nulls["where"]
+    assert register["reverse_source_input_check"]["declared"]
+    engine = pair["packages"]["policyengine-us"]
+    source_engine = register["packages"]["policyengine-us"]
+    assert f"The national default stores the WIC take-up draw as `{column}`, a name {engine} does not define." in readme
+    assert f"runs `{measure_script}`'s {spelled(len(parts))} WIC parts under {engine}." in readme
+    assert f"The replay counts the file's missing `{column}` values" in readme
+    declared_by = register["reverse_source_input_check"]["declared_by"]
+    assert f"checks that the file's person table stores every SPM source input {source_engine} declares (`{declared_by}`)" in readme
+
+
+def test_replay_explains_its_output():
+    """Name the recorded workflow and artifact and keep the agreed output description."""
+    readme = sections(README)["Defect replay"]
+    record = load("replay", "provenance.json")
+    (report,) = (name for name in record["files"] if Path(name).name == "replay.md")
+    (artifact,) = record["artifacts"]
+    replay_script = "scripts/replay.py"
+    assert replay_script in record["code_sha256"]
+    assert f"The `{record['workflow']}` workflow asks whether" in readme
+    assert (
+        f"[`{report}`]({report}) lists every check. Its measured results come from the part files beside it, "
+        f"its expected values from `{replay_script}`, and its runner table from the timing logs."
+    ) in readme
+    assert (
+        "Every part writes counts, names, verdicts and exception types, never rows. "
+        "It quotes an exception's message or code only when it equals, character for character, one the replay "
+        "expects, and counts a stored category it does not expect as other."
+    ) in readme
+    assert (
+        "It names an exception's type, an exit status, or a name the model returns, such as the input it set, "
+        "only when the replay expects it too, and records a fixed label otherwise. "
+        "Each part runs in a worker process: the replay counts the lines and bytes the worker prints, never prints "
+        "them, and writes the worker's files into the job folder only after they pass its guard. "
+        "The worker gets none of the files Actions reads back, such as the step summary. "
+        "The combine takes only the files each job writes, from one run of one version of the replay code, "
+        "and checks that the WIC files equal the payloads their part carries."
+    ) in readme
+    assert (
+        f"Then put the run's `{artifact}` artifact in `{Path(report).parent}`, record the run, "
+        "and check that the table rebuilds from the part files and the timing logs in `logs/`:"
+    ) in readme
 
 
 def test_versions():

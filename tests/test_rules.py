@@ -850,10 +850,10 @@ with measure.log_safe("cannot apply the stored draw"):
 def test_log_safe_keeps_a_refusal_apart_from_a_failure():
     """A refusal exits 1 with its message, as the module's own
     ``SystemExit("...")`` does. Any other error exits 2 with its type name
-    only: no stored value, no traceback. scripts/replay.py (branch
-    replay-register) reads exit 1 with a message and no traceback as a
-    refusal and any other exit as a crash, so the statuses keep the two
-    apart."""
+    only: no stored value, no traceback. A dependency's own
+    ``SystemExit`` also exits 1, so the exit status alone cannot tell it
+    from a refusal; scripts/replay.py (branch replay-register) counts as a
+    refusal only a ``raise SystemExit("...")`` the module's own code ran."""
     for error, status, stderr in (
         ("refusal", 1, "cannot apply the stored draw: stored ids repeat\n"),
         ("value_error", 2, f"cannot apply the stored draw: ValueError, {WITHHELD}\n"),
@@ -963,11 +963,10 @@ def run_part(monkeypatch, tmp_path, part, build):
 
 def test_a_panel_row_whose_calculation_raised_exits_2(monkeypatch, tmp_path, capsys):
     """A panel row whose calculation raised is a failure, not a refusal: the
-    part writes every row, names the error's type only, and exits 2, so a
-    caller that reads exit 1 with a message and no traceback as a refusal
-    (``exit_outcome`` in scripts/replay.py, branch replay-register) reads it
-    as a crash. Rows the module refused, for a variable the release lacks or
-    a value that is not finite, exit 1."""
+    part writes every row, names the error's type only, and exits 2, as
+    measure.py does for every ``Exception`` in a part's own work. Rows the
+    module refused, for a variable the release lacks or a value that is not
+    finite, exit 1."""
 
     def weighted(sim, variable, period, kind):
         if variable == "snap":
