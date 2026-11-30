@@ -2299,14 +2299,17 @@ def test_record_series_cleans_up_when_an_interrupt_follows_the_undo(tmp_path, mo
     assert list((root / "out").iterdir()) == []
 
 
-def test_record_series_leaves_nothing_under_out_after_a_record(tmp_path, monkeypatch):
-    """A record that succeeds removes the old series it held aside."""
+def old_series_and_fake_run(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    """A repository root with a committed series of two files, and a stand-in
+    for the download and GitHub's run facts that serves made-up run 2.
+    Returns the root and the committed series folder."""
     root = tmp_path / "repo"
     artifacts = tmp_path / "artifacts"
     made_up_artifacts(artifacts, 2)
     old = root / provenance.KINDS["series"]["folder"]
     (old / VERSIONS[0]).mkdir(parents=True)
     (old / VERSIONS[0] / "environment.json").write_text("{}")
+    (old / "provenance.json").write_text("{}")
 
     def download(run, names, dest):
         for name in names:
@@ -2315,9 +2318,156 @@ def test_record_series_leaves_nothing_under_out_after_a_record(tmp_path, monkeyp
 
     monkeypatch.setattr(provenance, "download", download)
     monkeypatch.setattr(provenance, "run_facts", lambda run: {"workflow_run": run})
+    return root, old
+
+
+def kept_series(root: Path) -> list[Path]:
+    """Every replaced series held under out/."""
+    return sorted((root / "out").glob("series-previous-*/series"))
+
+
+def test_record_series_keeps_the_replaced_series_under_out(tmp_path, monkeypatch, capsys):
+    """A record that succeeds moves the old series into a folder of its own
+    under out/ and leaves it there, whole, and stderr names the folder. The
+    scratch folder goes."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
     provenance.record_series(2, root)
-    assert list((root / "out").iterdir()) == []
+    [kept] = kept_series(root)
+    assert snapshot(kept) == before
+    assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
+    assert f"the series this record replaced is kept at {kept}; nothing deletes it" in capsys.readouterr().err
+    assert [p.name for p in (root / "out").iterdir()] == [kept.parent.name]
+
+
+def test_record_series_leaves_no_holding_folder_on_a_first_record(tmp_path, monkeypatch, capsys):
+    """With no committed series there is nothing to hold aside: nothing is
+    left under out/ and stderr names no folder."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    shutil.rmtree(old)
+    provenance.record_series(2, root)
     assert (old / "provenance.json").exists()
+    assert list((root / "out").iterdir()) == []
+    assert "kept at" not in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
+def test_record_series_keeps_an_old_series_whose_folder_is_read_only(tmp_path, monkeypatch, capsys):
+    """Round 4 of #6: a read-only folder inside the old series. Before the
+    rework the record exited 0 but left part of the old series under out/
+    after a cleanup that ignored errors. Now nothing deletes the old series:
+    the record succeeds and all of it stays, byte for byte, where stderr
+    says."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    (old / VERSIONS[0] / "panel-2024.json").write_text("[]")
+    before = snapshot(old)
+    locked = old / VERSIONS[0]
+    locked.chmod(0o555)
+    try:
+        provenance.record_series(2, root)
+        [kept] = kept_series(root)
+        assert snapshot(kept) == before
+        assert f"kept at {kept}" in capsys.readouterr().err
+    finally:
+        for folder in kept_series(root):
+            (folder / VERSIONS[0]).chmod(0o755)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
+def test_record_series_never_splits_a_read_only_series(tmp_path, monkeypatch):
+    """The committed series folder itself read-only. Whether the platform lets
+    it move or refuses the first rename, the series stays whole in one place:
+    in results/series if the record fails, with nothing held under out/; or in
+    the one folder under out/ if it succeeds."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    old.chmod(0o555)
+    try:
+        try:
+            provenance.record_series(2, root)
+        except OSError:
+            assert snapshot(old) == before
+            assert kept_series(root) == []
+            assert list((root / "out").iterdir()) == []
+        else:
+            [kept] = kept_series(root)
+            assert snapshot(kept) == before
+            assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
+    finally:
+        for folder in [old, *kept_series(root)]:
+            if folder.exists() and folder.stat().st_mode & 0o777 == 0o555:
+                folder.chmod(0o755)
+
+
+def test_record_series_names_the_held_series_when_a_probe_fails(tmp_path, monkeypatch):
+    """Round 4 of #6: the second rename fails, and checking where things are
+    then raises a permission error. The error still names the folder under
+    out/ that holds the committed series, and the series is whole there."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    rename, present = Path.rename, provenance.present
+    renames = []
+
+    def failing_rename(self, target):
+        renames.append(self)
+        if len(renames) == 2:
+            raise OSError("the second rename fails")
+        return rename(self, target)
+
+    def probe(path):
+        if len(renames) >= 2 and path == old:
+            raise PermissionError("no search permission on results/")
+        return present(path)
+
+    monkeypatch.setattr(Path, "rename", failing_rename)
+    monkeypatch.setattr(provenance, "present", probe)
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.setattr(Path, "rename", rename)
+    assert isinstance(caught.value, OSError), repr(caught.value)
+    message = str(caught.value)
+    assert "the swap stopped (OSError: the second rename fails)" in message
+    assert "could not be checked (PermissionError: no search permission on results/)" in message
+    [kept] = kept_series(root)
+    assert message.endswith(f"it is at {old} or kept at {kept}")
+    assert snapshot(kept) == before
+
+
+def test_record_series_keeps_both_copies_when_an_interrupt_follows_the_install(tmp_path, monkeypatch, capsys):
+    """An interrupt just after the new copy moves in: the new series stays,
+    recorded, the old one stays whole under out/, stderr names where, and the
+    interrupt goes on."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    rename = Path.rename
+    renames = []
+
+    def rename_then_stop(self, target):
+        renames.append(self)
+        moved = rename(self, target)
+        if len(renames) == 2:
+            raise KeyboardInterrupt("after the install")
+        return moved
+
+    monkeypatch.setattr(Path, "rename", rename_then_stop)
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.setattr(Path, "rename", rename)
+    assert isinstance(caught.value, KeyboardInterrupt), repr(caught.value)
+    assert len(renames) == 2, "no undo once the new copy is in place"
+    assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
+    [kept] = kept_series(root)
+    assert snapshot(kept) == before
+    assert f"after the new series was in place; the series it replaced is kept at {kept}" in capsys.readouterr().err
+
+
+def test_record_series_deletes_nothing_it_holds_aside():
+    """The swap and its helpers remove at most an empty folder: no recursive
+    or file deletion, so the old series can only move."""
+    for function in (provenance.record_series, provenance.swap_in, provenance.remove_if_empty):
+        source = inspect.getsource(function)
+        for call in ("rmtree", "unlink", "os.remove", "removedirs"):
+            assert call not in source, (function.__name__, call)
 
 
 @pytest.mark.parametrize("kind", ["measure", "score"])
@@ -2952,6 +3102,12 @@ def test_every_name_the_series_section_quotes_exists():
             assert "name: series-${{ matrix.version }}" in workflow
         elif name == "out/":
             assert "out/" in ignored
+        elif name == "out/series-previous-*/series":
+            # Where a record holds the series it replaced (swap_in).
+            assert "out/" in ignored
+            assert 'prefix="series-previous-"' in inspect.getsource(provenance.record_series)
+            assert "previous = holding / target.name" in inspect.getsource(provenance.swap_in)
+            assert provenance.KINDS["series"]["folder"].endswith("/series")
         elif name.startswith("out/"):
             assert "out/" in ignored and name in code, name
         elif "<version>" in name:

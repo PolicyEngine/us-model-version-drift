@@ -13,7 +13,8 @@ The weekly series is recorded in one step, with no copying beforehand::
 
 It builds the new ``results/series`` in a scratch folder under ``out/``,
 records and combines it there, and replaces ``results/series`` only when
-every step has passed (:func:`record_series`).
+every step has passed (:func:`record_series`). The series it replaces stays,
+whole, in a folder under ``out/`` that the command names; nothing deletes it.
 
 ``record`` downloads the run's artifacts from GitHub (through ``gh``) and
 refuses the committed results unless they are exactly those artifacts' files,
@@ -317,6 +318,11 @@ def record_of(kind: str, run: int, root: Path, downloaded: dict[str, Path]) -> s
     return json.dumps(record, indent=2, sort_keys=True) + "\n"
 
 
+def present(path: Path) -> bool:
+    """Whether anything, a dangling link included, sits at ``path``."""
+    return path.exists() or path.is_symlink()
+
+
 def record_series(run: int, root: Path = ROOT) -> str:
     """Put a Series run's points in ``results/series`` and record them, or
     change nothing.
@@ -326,19 +332,25 @@ def record_series(run: int, root: Path = ROOT) -> str:
     folder ``<version>`` of a new copy of ``results/series``, which is
     recorded (:func:`record_of`) and then combined by the
     ``series_combine.py`` beside this file. Only when all of that has passed
-    does the copy replace ``results/series``. A failed or incomplete
-    download, a refused record, a run GitHub does not report a success, or a
-    refused combine therefore leaves the committed series, record included,
-    as it was. So does a swap that stops part way, unless the series cannot
-    be put back; then it stays under ``out/`` and the error names the
-    folder, unless a second interrupt or a kill signal ends the command
-    first. An interrupt after the new copy is in place leaves it there,
-    recorded, with all or part of the old copy under ``out/``. Returns the
-    record's text.
+    does the copy replace ``results/series``. The series it replaces moves
+    into a folder of its own under ``out/`` (``series-previous-*/series``),
+    and nothing here ever deletes it: after a record it stays there, and the
+    command names the folder on stderr.
+
+    A failed or incomplete download, a refused record, a run GitHub does not
+    report a success, or a refused combine therefore leaves the committed
+    series, record included, as it was. So does a swap that stops part way,
+    unless the series cannot be put back; then it stays in its folder under
+    ``out/`` and the error names the folder, unless a second interrupt or a
+    kill signal ends the command first. An interrupt after the new copy is in
+    place leaves it there, recorded, with the old copy whole under ``out/``.
+    Returns the record's text.
     """
     spec = KINDS["series"]
     scratch = root / "out"
     scratch.mkdir(exist_ok=True)
+    # The scratch folder holds only copies made here: the downloads and the
+    # new copy. The committed series never enters it.
     with tempfile.TemporaryDirectory(prefix="series-record-", dir=scratch, ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
         downloaded = download(run, list(spec["artifacts"]), tmp / "run")
@@ -354,42 +366,73 @@ def record_series(run: int, root: Path = ROOT) -> str:
         )
         if done.returncode != 0:
             raise ValueError(f"the combiner refuses the run's points: {done.stderr.strip()}")
-        # The swap: two renames inside the repository. Meanwhile the
-        # committed series waits in a folder of its own under out/, outside
-        # the scratch folder's cleanup, which is removed once it is empty.
-        # Should anything stop the swap, an interrupt included, the series
-        # goes back; if it cannot, it stays in that folder and the error
-        # names it, unless a second interrupt or a kill signal ends the
-        # command first.
         target = root / spec["folder"]
         target.parent.mkdir(parents=True, exist_ok=True)
-        holding = Path(tempfile.mkdtemp(prefix="series-previous-", dir=scratch))
-        previous = holding / "series"
-
-        def present(path: Path) -> bool:
-            return path.exists() or path.is_symlink()
-
-        try:
-            if present(target):
-                target.rename(previous)
-            new.rename(target)
-        except BaseException as stopped:
-            if present(previous) and not present(target):
-                try:
-                    previous.rename(target)
-                except BaseException:
-                    if present(previous):
-                        raise OSError(
-                            f"the swap stopped ({type(stopped).__name__}: {stopped}) and the committed series "
-                            f"could not go back; it is kept at {previous}"
-                        ) from stopped
-                    raise
-            raise
-        finally:
-            if not present(previous):
-                shutil.rmtree(holding, ignore_errors=True)
-        shutil.rmtree(holding, ignore_errors=True)
+        previous = swap_in(new, target, Path(tempfile.mkdtemp(prefix="series-previous-", dir=scratch)))
+        # Named at once, before the scratch folder's cleanup can be interrupted.
+        if previous is not None:
+            print(f"the series this record replaced is kept at {previous}; nothing deletes it", file=sys.stderr)
+    if tmp.exists():
+        print(f"copies of the run's downloads are left at {tmp}", file=sys.stderr)
     return text
+
+
+def swap_in(new: Path, target: Path, holding: Path) -> Path | None:
+    """Replace ``target`` with ``new`` by two renames: ``target`` into
+    ``holding``, then ``new`` into place. Returns where the replaced copy is
+    kept, or None if there was none, in which case ``holding`` is removed.
+
+    Nothing here deletes the replaced copy. Should anything stop the swap, an
+    interrupt included, the copy goes back to ``target`` and ``holding`` is
+    removed once empty. If the copy cannot go back, or where it is cannot be
+    checked, the error names ``holding``. If the stop came after ``new`` was
+    in place, ``new`` stays, the replaced copy stays in ``holding``, stderr
+    says so, and the stop is raised again.
+    """
+    previous = holding / target.name
+    try:
+        if present(target):
+            target.rename(previous)
+        new.rename(target)
+    except BaseException as stopped:
+        stop = f"the swap stopped ({type(stopped).__name__}: {stopped})"
+        try:
+            left = present(previous)
+            arrived = left and present(target)
+        except BaseException as probe:
+            raise OSError(
+                f"{stop} and where the committed series is could not be checked "
+                f"({type(probe).__name__}: {probe}); it is at {target} or kept at {previous}"
+            ) from stopped
+        if arrived:
+            print(f"{stop} after the new series was in place; the series it replaced is kept at {previous}", file=sys.stderr)
+            raise
+        if left:
+            try:
+                previous.rename(target)
+            except BaseException:
+                try:
+                    still = present(previous)
+                except BaseException:
+                    still = True
+                if still:
+                    raise OSError(f"{stop} and the committed series could not go back; it is kept at {previous}") from stopped
+                remove_if_empty(holding)
+                raise
+        remove_if_empty(holding)
+        raise
+    if present(previous):
+        return previous
+    remove_if_empty(holding)
+    return None
+
+
+def remove_if_empty(folder: Path) -> None:
+    """Remove ``folder`` if it is empty; never anything in it."""
+    try:
+        folder.rmdir()
+    except OSError:
+        pass
 
 
 def main() -> int:
