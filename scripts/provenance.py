@@ -329,7 +329,9 @@ def record_series(run: int, root: Path = ROOT) -> str:
     does the copy replace ``results/series``. A failed or incomplete
     download, a refused record, a run GitHub does not report a success, or a
     refused combine therefore leaves the committed series, record included,
-    as it was. Returns the record's text.
+    as it was. So does a swap that stops part way, unless the series cannot
+    be put back; then it stays under ``out/`` and the error names the
+    folder. Returns the record's text.
     """
     spec = KINDS["series"]
     scratch = root / "out"
@@ -349,12 +351,15 @@ def record_series(run: int, root: Path = ROOT) -> str:
         )
         if done.returncode != 0:
             raise ValueError(f"the combiner refuses the run's points: {done.stderr.strip()}")
-        # The swap: two renames inside the repository. Should anything stop
-        # it between them, an interrupt included, the committed series goes
-        # back before the scratch folder, which holds it meanwhile, is removed.
+        # The swap: two renames inside the repository. Meanwhile the
+        # committed series waits in a folder of its own under out/, outside
+        # the scratch folder's cleanup. Should anything stop the swap, an
+        # interrupt included, the series goes back; if it cannot, it stays
+        # in that folder and the error names it.
         target = root / spec["folder"]
         target.parent.mkdir(parents=True, exist_ok=True)
-        previous = tmp / "previous"
+        holding = Path(tempfile.mkdtemp(prefix="series-previous-", dir=scratch))
+        previous = holding / "series"
 
         def present(path: Path) -> bool:
             return path.exists() or path.is_symlink()
@@ -363,10 +368,20 @@ def record_series(run: int, root: Path = ROOT) -> str:
             if present(target):
                 target.rename(previous)
             new.rename(target)
-        except BaseException:
+        except BaseException as stopped:
             if present(previous) and not present(target):
-                previous.rename(target)
+                try:
+                    previous.rename(target)
+                except BaseException:
+                    if present(previous):
+                        raise OSError(
+                            f"the swap stopped and the committed series could not go back; it is kept at {previous}"
+                        ) from stopped
+                    raise
+            if not present(previous):
+                shutil.rmtree(holding, ignore_errors=True)
             raise
+        shutil.rmtree(holding, ignore_errors=True)
     return text
 
 
@@ -385,6 +400,8 @@ def main() -> int:
         if args.kind == "series":
             text = record_series(args.run)
         else:
+            # The stamps are committed files: check them before anything downloads.
+            stamped_by_one_run(stamps(args.kind, ROOT), REPOSITORY, args.run)
             with tempfile.TemporaryDirectory() as tmp:
                 downloaded = download(args.run, list(KINDS[args.kind]["artifacts"]), Path(tmp))
                 text = record_of(args.kind, args.run, ROOT, downloaded)

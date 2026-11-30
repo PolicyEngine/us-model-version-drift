@@ -2210,6 +2210,87 @@ def test_record_series_puts_the_series_back_when_the_swap_fails(tmp_path, monkey
         provenance.record_series(2, root)
     assert len(renames) == 3, "the first rename, the one that fails, and the one that undoes the first"
     assert snapshot(old) == before
+    assert list((root / "out").iterdir()) == [], "nothing is left under out/ once the series is back"
+
+
+@pytest.mark.parametrize("stop", [OSError, KeyboardInterrupt])
+def test_record_series_keeps_the_series_when_it_cannot_go_back(tmp_path, monkeypatch, stop):
+    """If the undo fails too, a permission error or a second interrupt, the
+    committed series stays under out/, outside the scratch folder's cleanup,
+    and the error names where."""
+    root = tmp_path / "repo"
+    artifacts = tmp_path / "artifacts"
+    made_up_artifacts(artifacts, 2)
+    old = root / provenance.KINDS["series"]["folder"]
+    (old / VERSIONS[0]).mkdir(parents=True)
+    (old / VERSIONS[0] / "environment.json").write_text("{}")
+    (old / "provenance.json").write_text("{}")
+    before = snapshot(old)
+
+    def download(run, names, dest):
+        for name in names:
+            shutil.copytree(artifacts / name, dest / name)
+        return {name: dest / name for name in names}
+
+    monkeypatch.setattr(provenance, "download", download)
+    monkeypatch.setattr(provenance, "run_facts", lambda run: {"workflow_run": run})
+    renames = []
+    rename = Path.rename
+
+    def failing_rename(self, target):
+        renames.append(self)
+        if len(renames) >= 2:
+            raise stop(f"rename {len(renames)} fails")
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", failing_rename)
+    with pytest.raises(OSError, match="could not go back; it is kept at") as caught:
+        provenance.record_series(2, root)
+    monkeypatch.setattr(Path, "rename", rename)
+    assert len(renames) == 3
+    assert isinstance(caught.value.__cause__, stop)
+    kept = Path(str(caught.value).rsplit("it is kept at ", 1)[1])
+    assert kept.parent.parent == root / "out" and kept.parent.name.startswith("series-previous-")
+    assert not old.exists()
+    assert snapshot(kept) == before
+
+
+def test_record_series_leaves_nothing_under_out_after_a_record(tmp_path, monkeypatch):
+    """A record that succeeds removes the old series it held aside."""
+    root = tmp_path / "repo"
+    artifacts = tmp_path / "artifacts"
+    made_up_artifacts(artifacts, 2)
+    old = root / provenance.KINDS["series"]["folder"]
+    (old / VERSIONS[0]).mkdir(parents=True)
+    (old / VERSIONS[0] / "environment.json").write_text("{}")
+
+    def download(run, names, dest):
+        for name in names:
+            shutil.copytree(artifacts / name, dest / name)
+        return {name: dest / name for name in names}
+
+    monkeypatch.setattr(provenance, "download", download)
+    monkeypatch.setattr(provenance, "run_facts", lambda run: {"workflow_run": run})
+    provenance.record_series(2, root)
+    assert list((root / "out").iterdir()) == []
+    assert (old / "provenance.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["measure", "score"])
+def test_record_checks_local_stamps_before_any_download(tmp_path, monkeypatch, kind):
+    """Measure and Score stamps are committed files: stamps naming another
+    run stop the record before gh is called at all."""
+    for path in provenance.KINDS[kind]["stamped"]:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(provenance.ROOT / path, tmp_path / path)
+    calls = []
+    monkeypatch.setattr(provenance, "ROOT", tmp_path)
+    monkeypatch.setattr(provenance, "download", lambda *args: calls.append(("download", args)))
+    monkeypatch.setattr(provenance, "gh_api", lambda *args: calls.append(("gh_api", args)))
+    monkeypatch.setattr(sys, "argv", ["provenance.py", "record", kind, "--run", "0"])
+    with pytest.raises(SystemExit, match="cannot record run 0"):
+        provenance.main()
+    assert calls == []
 
 
 def test_no_artifact_folder_sits_inside_another():
