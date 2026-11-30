@@ -232,7 +232,8 @@ def test_replay_quotes_the_recorded_wic_parts_and_source_input_check():
     assert f"The national default stores the WIC take-up draw as `{column}`, a name {engine} does not define." in readme
     assert f"runs `{measure_script}`'s {spelled(len(parts))} WIC parts under {engine}." in readme
     assert f"The replay counts the file's missing `{column}` values" in readme
-    assert f"checks that the file stores every source input {source_engine} declares" in readme
+    declared_by = register["reverse_source_input_check"]["declared_by"]
+    assert f"checks that the file's person table stores every SPM source input {source_engine} declares (`{declared_by}`)" in readme
 
 
 def test_replay_explains_its_output():
