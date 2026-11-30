@@ -2256,7 +2256,7 @@ def test_record_series_keeps_the_series_when_it_cannot_go_back(tmp_path, monkeyp
     assert f"the swap stopped ({stop.__name__}: rename 2 fails)" in str(caught.value)
     assert len(renames) == 3
     assert isinstance(caught.value.__cause__, stop)
-    kept = Path(str(caught.value).rsplit("it is kept at ", 1)[1])
+    kept = Path(str(caught.value).rsplit("it was kept at ", 1)[1])
     assert kept.parent.parent == root / "out" and kept.parent.name.startswith("series-previous-")
     assert not old.exists()
     assert snapshot(kept) == before
@@ -2431,7 +2431,7 @@ def test_record_series_names_the_held_series_when_a_probe_fails(tmp_path, monkey
     assert "the swap stopped (OSError: the second rename fails)" in message
     assert "could not be checked (PermissionError: no search permission on out/)" in message
     [kept] = kept_series(root)
-    assert message.endswith(f"it is at {old} or kept at {kept}")
+    assert message.endswith(f"it was at {old} or kept at {kept}")
     assert snapshot(kept) == before
 
 
@@ -2587,7 +2587,7 @@ def test_record_series_names_both_places_when_a_completed_undo_cannot_be_checked
     message = str(caught.value)
     assert "putting the committed series back raised KeyboardInterrupt: after the undo" in message
     [holding] = (root / "out").glob("series-previous-*")
-    assert message.endswith(f"it is at {old} or kept at {holding / old.name}")
+    assert message.endswith(f"it was at {old} or kept at {holding / old.name}")
     assert snapshot(old) == before
 
 
@@ -2619,7 +2619,7 @@ def test_record_series_never_claims_a_series_another_record_put_in_place(tmp_pat
     assert [p.name for p in old.iterdir()] == ["other.json"]
     assert (old / "other.json").read_text() == '"the other record"'
     [kept] = kept_series(root)
-    assert str(caught.value).endswith(f"it is kept at {kept}")
+    assert str(caught.value).endswith(f"it was kept at {kept}")
     assert snapshot(kept) == before
 
 
@@ -2700,7 +2700,7 @@ def test_record_series_refuses_while_another_record_holds_the_lock(tmp_path, mon
     holder = os.open(root / "out", os.O_RDONLY)
     try:
         fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(ValueError, match=f"another process holds the lock on {re.escape(str(root / 'out'))}"):
+        with pytest.raises(ValueError, match=f"the lock on {re.escape(str(root / 'out'))} is already held"):
             provenance.record_series(2, root)
         assert downloads == []
         assert list((root / "out").iterdir()) == []
@@ -2766,37 +2766,138 @@ def test_record_series_raises_the_install_error_on_a_first_record(tmp_path, monk
     assert "committed series" not in capsys.readouterr().err
 
 
+def spy_on_downloads_and_renames(monkeypatch) -> list:
+    """Record every download and rename the record starts."""
+    started = []
+    download, rename = provenance.download, Path.rename
+
+    def counted_download(*args):
+        started.append(("download", args))
+        return download(*args)
+
+    def counted_rename(self, target):
+        started.append(("rename", self, target))
+        return rename(self, target)
+
+    monkeypatch.setattr(provenance, "download", counted_download)
+    monkeypatch.setattr(Path, "rename", counted_rename)
+    return started
+
+
 def test_record_series_refuses_a_linked_out_folder(tmp_path, monkeypatch):
     """The second pre-read: out/ a link to results/series/../stash. Moving
     the committed series cut every path through the link, so the install
     failed and the old series sat whole in results/stash, a place no message
-    named. A linked out/ is now refused before anything downloads or
-    moves."""
+    named. A linked out/ is now refused before any download or rename."""
     root, old = old_series_and_fake_run(tmp_path, monkeypatch)
     before = snapshot(old)
     stash = root / "results" / "stash"
     stash.mkdir()
     (root / "out").symlink_to(Path("results") / "series" / ".." / "stash")
-    with pytest.raises(ValueError, match="is a symbolic link"):
+    started = spy_on_downloads_and_renames(monkeypatch)
+    with pytest.raises(ValueError, match="is a symbolic link or not a folder"):
         provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert started == []
     assert snapshot(old) == before
     assert list(stash.iterdir()) == []
 
 
-def test_record_series_refuses_an_out_folder_inside_the_series(tmp_path, monkeypatch):
-    """Moving results/series must not move out/. With results a link that
-    makes results/series the checkout itself, out/ sits inside the folder a
-    record replaces, and the record refuses before anything downloads or
-    moves."""
-    root = tmp_path / "series"
-    root.mkdir()
-    (root / "results").symlink_to("..")
-    downloads = []
-    monkeypatch.setattr(provenance, "download", lambda *args: downloads.append(args))
-    with pytest.raises(ValueError, match="sits inside"):
+@pytest.mark.parametrize("layout", ["results links above the checkout", "results links to another checkout's"])
+def test_record_series_refuses_a_linked_results_folder(tmp_path, monkeypatch, layout):
+    """The third pre-read: results a link. Pointed above the checkout it can
+    put out/ inside the series a record moves; pointed at another
+    checkout's results, two records lock different out/ folders while they
+    move one series. Either way the record refuses before any download or
+    rename, and the other checkout's series is untouched."""
+    if layout == "results links above the checkout":
+        root = tmp_path / "series"
+        root.mkdir()
+        (root / "results").symlink_to("..")
+        shared = None
+    else:
+        other, old = old_series_and_fake_run(tmp_path, monkeypatch)
+        shared = snapshot(old)
+        root = tmp_path / "second-checkout"
+        root.mkdir()
+        (root / "results").symlink_to(other / "results")
+    started = spy_on_downloads_and_renames(monkeypatch)
+    with pytest.raises(ValueError, match=f"{re.escape(str(root / 'results'))} is a symbolic link or not a folder"):
         provenance.record_series(2, root)
-    assert downloads == []
-    assert not (root / "out").exists()
+    monkeypatch.undo()
+    assert started == []
+    if shared is not None:
+        assert snapshot(old) == shared
+        assert not (other / "out").exists()
+
+
+@pytest.mark.parametrize("kind", ["a link", "a file"])
+def test_record_series_refuses_a_series_that_is_not_a_real_folder(tmp_path, monkeypatch, kind):
+    """The third pre-read: results/series a link to ../saved-series. The
+    first rename moved the link, not the series, and the messages named the
+    moved link. A link, or anything else that is not a real folder, at
+    results/series is now refused before any download or rename, and it and
+    what it points to are untouched."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    saved = root / "saved-series"
+    old.rename(saved)
+    before = snapshot(saved)
+    if kind == "a link":
+        old.symlink_to(Path("..") / "saved-series")
+    else:
+        old.write_text("not a folder")
+    started = spy_on_downloads_and_renames(monkeypatch)
+    with pytest.raises(ValueError, match=f"{re.escape(str(old))} is a symbolic link or not a folder"):
+        provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert started == []
+    assert snapshot(saved) == before
+    assert old.is_symlink() if kind == "a link" else old.read_text() == "not a folder"
+    assert kept_series(root) == []
+
+
+def test_record_series_works_from_a_canonical_root(tmp_path, monkeypatch, capsys):
+    """The third pre-read: a root given through a link. The record takes
+    the root canonical, so the swap's paths and messages never run through
+    a link that moving the series could cut off: the old series is kept,
+    whole, under the checkout's real out/, which stderr names."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    via = tmp_path / "via"
+    via.symlink_to(root)
+    provenance.record_series(2, via)
+    [kept] = kept_series(root)
+    assert snapshot(kept) == before
+    err = capsys.readouterr().err
+    assert f"the committed series moves to {kept} while the new one goes in" in err
+    assert f"the series this record replaced is kept at {kept}" in err
+    assert str(via) not in err
+    assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
+
+
+def test_record_series_moves_nothing_without_a_stderr(tmp_path, monkeypatch):
+    """The third pre-read: with sys.stderr None, print() fell back to
+    stdout, or wrote nothing, before the series moved. The announcement now
+    needs a real stderr: without one nothing is renamed, the series stays
+    as it was, and nothing is left under out/."""
+    root, old = old_series_and_fake_run(tmp_path, monkeypatch)
+    before = snapshot(old)
+    renames = []
+    rename = Path.rename
+
+    def counted(self, target):
+        renames.append(self)
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", counted)
+    monkeypatch.setattr(sys, "stderr", None)
+    with pytest.raises(BaseException) as caught:
+        provenance.record_series(2, root)
+    monkeypatch.undo()
+    assert isinstance(caught.value, OSError) and "there is no stderr" in str(caught.value), repr(caught.value)
+    assert renames == []
+    assert snapshot(old) == before
+    assert list((root / "out").iterdir()) == []
 
 
 def test_record_series_puts_the_series_back_when_the_staged_copy_cannot_be_checked(tmp_path, monkeypatch):
@@ -2864,7 +2965,7 @@ def test_record_series_never_undoes_over_a_series_that_went_in(tmp_path, monkeyp
     assert len(renames) == 3, "the move aside, the install, and the undo the new series refuses"
     [kept] = kept_series(root)
     assert "could not go back" in str(caught.value)
-    assert str(caught.value).endswith(f"it is kept at {kept}")
+    assert str(caught.value).endswith(f"it was kept at {kept}")
     assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
     assert snapshot(kept) == before
 
