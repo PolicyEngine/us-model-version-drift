@@ -2503,7 +2503,7 @@ def test_record_series_names_the_kept_folder_before_the_series_moves(tmp_path, m
     monkeypatch.undo()
     assert isinstance(caught.value, KeyboardInterrupt), repr(caught.value)
     [(previous, err)] = announced
-    assert err == f"moving the committed series to {previous} while the new one goes in; this command deletes nothing there\n"
+    assert err == f"if the committed series moves, it goes to {previous}; this command deletes nothing there\n"
     assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
     assert kept_series(root) == [previous]
     assert snapshot(previous) == before
@@ -2549,7 +2549,7 @@ def test_a_scratch_folder_that_cannot_go_never_replaces_the_swap_error(tmp_path,
     assert isinstance(caught.value, OSError) and str(caught.value) == "the second rename fails", repr(caught.value)
     assert snapshot(old) == before
     [left] = (root / "out").glob("series-record-*")
-    assert f"the scratch folder {left} is left; it holds only copies this record made" in capsys.readouterr().err
+    assert f"the scratch folder {left} is left; it holds only temporary files from this record" in capsys.readouterr().err
     assert kept_series(root) == []
 
 
@@ -2699,7 +2699,7 @@ def test_record_series_refuses_while_another_record_holds_the_lock(tmp_path, mon
     holder = os.open(root / "out", os.O_RDONLY)
     try:
         fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(ValueError, match=f"the lock on {re.escape(str(root / 'out'))} is already held"):
+        with pytest.raises(ValueError, match=f"the lock on {re.escape(str(root / 'out'))} was held when this record tried to take it"):
             provenance.record_series(2, root)
         assert downloads == []
         assert list((root / "out").iterdir()) == []
@@ -2874,7 +2874,7 @@ def test_record_series_works_from_a_canonical_root(tmp_path, monkeypatch, capsys
     [kept] = kept_series(root)
     assert snapshot(kept) == before
     err = capsys.readouterr().err
-    assert f"moving the committed series to {kept} while the new one goes in" in err
+    assert f"if the committed series moves, it goes to {kept}" in err
     assert f"the series this record replaced is at {kept}" in err
     assert str(via) not in err
     assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
@@ -3075,7 +3075,7 @@ def test_a_stderr_that_fails_after_the_announcement_changes_no_outcome(tmp_path,
         assert outcome is None, repr(outcome)
     [kept] = kept_series(root)
     assert err.getvalue() == (
-        f"moving the committed series to {kept} while the new one goes in; this command deletes nothing there\n"
+        f"if the committed series moves, it goes to {kept}; this command deletes nothing there\n"
     )
     assert snapshot(kept) == before
     assert json.loads((old / "provenance.json").read_text())["workflow_run"] == 2
