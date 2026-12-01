@@ -132,8 +132,13 @@ def test_environments():
 
 def test_release_labels():
     """Every policyengine-us release the README names is one the results
-    name, so a label cannot go stale after the next measurement."""
-    assert set(re.findall(r"\b2\.\d+\.\d+\b", README)) == {PINNED, HEAD, EARLIER_HEAD}
+    name or a point of the weekly series, so a label cannot go stale after
+    the next measurement."""
+    points = json.loads((ROOT / "envs" / "series" / "points.json").read_text())["points"]
+    series = {point["version"] for point in points}
+    named = set(re.findall(r"\b2\.\d+\.\d+\b", README))
+    assert {PINNED, HEAD, EARLIER_HEAD} <= named
+    assert named <= {PINNED, HEAD, EARLIER_HEAD} | series
 
 
 # The README's level-two sections that this measurement writes. A section that
