@@ -457,7 +457,7 @@ def folder_or_absent(path: Path) -> None:
 def note(message: str) -> None:
     """Write a line to stderr as far as it can, and nothing anywhere else:
     with no stderr, nothing is written. Ordinary errors writing it are
-    swallowed, so a failed write never replaces what happened."""
+    swallowed."""
     try:
         stream = sys.stderr
         if stream is not None:
@@ -498,25 +498,11 @@ def swap_in(new: Path, target: Path, holding: Path) -> Path | None:
     with no stderr, or if stderr does not report writing the whole line,
     nothing moves. With no replaced copy, no line is written.
 
-    If an exception stops the swap, an interrupt included (a signal that
-    kills the process outright skips all of this):
-
-    - before the replaced copy starts to move, the stop is raised again;
-    - after that, where the replaced copy is gets checked. If the check
-      fails, nothing more moves and an error names the two places it could
-      have been when the swap stopped. If it is not in ``holding``, the
-      stop is raised again;
-    - if it is in ``holding`` and the new copy is seen in place, it stays
-      there, a line on stderr says so if it can, and the stop is raised
-      again;
-    - if it is in ``holding`` and the new copy is not known to be in place,
-      a rename back to ``target`` is tried. If that rename raises and the
-      replaced copy is still in ``holding``, or where it is cannot be
-      checked, an error says where it was, or the two places it could have
-      been; otherwise the stop is raised again.
-
-    A further interrupt during any of this can be raised in place of the
-    stop.
+    If an exception, an interrupt included, stops the swap after the
+    replaced copy has started to move, at most one rename back to
+    ``target`` is tried, and only when the replaced copy is seen in
+    ``holding`` and the new copy is not seen in place; an exception is
+    raised either way. A signal that kills the process outright skips this.
 
     Whether the new copy is in place is read from ``new``: once nothing is
     left there, the rename that moved it has happened. If ``new`` cannot be
