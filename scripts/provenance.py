@@ -6,6 +6,7 @@ record the run::
 
     python scripts/provenance.py record measure --run 44904663719
     python scripts/provenance.py record score --run 44345993218
+    python scripts/provenance.py record replay --run <run id>
 
 The weekly series is recorded in one step, with no copying beforehand::
 
@@ -64,6 +65,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_wheels  # noqa: E402
 import measure  # noqa: E402
 import prepare_scoring  # noqa: E402
+import replay  # noqa: E402
 import series_combine  # noqa: E402
 import series_points  # noqa: E402
 from rules import file_hashes, stamped_by_one_run  # noqa: E402
@@ -118,6 +120,17 @@ KINDS = {
         },
         "outside_files": tuple(f"results/series/{name}" for name in series_combine.FILES),
         "stamped": tuple(f"results/series/{version}/environment.json" for version in series_points.point_versions()),
+    },
+    # The replay's code list includes replay.py, which holds the Microcosm
+    # commit and the register file's sha256, so a new register makes it stale.
+    "replay": {
+        "code": replay.REPLAY_CODE,
+        "record": "results/replay/provenance.json",
+        "artifacts": {"results-replay": ("results/replay", "**/*")},
+        "stamped": (
+            *(f"results/replay/{name}" for name in replay.expected_part_files()),
+            "results/replay/replay.json",
+        ),
     },
 }
 
