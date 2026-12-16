@@ -6,8 +6,10 @@ Writes ``comparison.json``, ``comparison.csv`` and ``comparison.md`` into
 ``--out`` and prints the Markdown.
 
 It refuses two runs that are not complete and alike: a missing file, a panel
-row measured in one run and not the other, a row in error, or a row whose
-variable, kind or unit differs between the runs.
+row measured in one run and not the other, a row in error or with a value
+that is not a finite number, or a row whose variable, kind or unit differs
+between the runs. It builds all three files before it writes one, so runs it
+cannot compare leave none behind.
 """
 
 from __future__ import annotations
@@ -92,16 +94,6 @@ def load_wic(directory: Path) -> dict:
     return out
 
 
-def report_values(baseline: float | None, tested: float | None) -> dict:
-    """Report overflowed arithmetic as unavailable in every output format."""
-    row = compare_values(baseline, tested)
-    for field in ("difference", "relative_difference"):
-        value = row[field]
-        if isinstance(value, float) and not math.isfinite(value):
-            row[field] = None
-    return row
-
-
 def panel_rows(baseline: list[dict], tested: list[dict]) -> list[dict]:
     index = {(r["period"], r["id"]): r for r in tested}
     rows = []
@@ -113,7 +105,7 @@ def panel_rows(baseline: list[dict], tested: list[dict]) -> list[dict]:
             "variable": row["variable"],
             "kind": row["kind"],
             "unit": row["unit"],
-            **report_values(row.get("value"), other.get("value")),
+            **compare_values(row.get("value"), other.get("value")),
         }
         rows.append(out)
     return rows
@@ -151,26 +143,19 @@ def amount(value: float | None, unit: str) -> str:
 
 
 def percent(value: float | None) -> str:
-    if value is None:
-        return "n/a"
-    formatted = f"{value * 100:+.2f}"
-    return "+0.00%" if formatted == "-0.00" else formatted.replace("-", "−") + "%"
+    return "n/a" if value is None else f"{value * 100:+.2f}%".replace("-", "−")
 
 
 def wic_gaps(wic: dict) -> dict:
     """WIC as loaded against WIC with the stored draw applied, per side."""
     return {
-        side: report_values(values.get("wic_with_stored_draw"), values.get("wic_as_loaded"))
+        side: compare_values(values.get("wic_with_stored_draw"), values.get("wic_as_loaded"))
         for side, values in wic.items()
     }
 
 
 def names(columns: list[str]) -> str:
     return ", ".join(f"`{c}`" for c in columns) or "none"
-
-
-def panel_cell(value: str) -> str:
-    return " ".join(value.splitlines()).replace("|", r"\|")
 
 
 def markdown(base_env: dict, test_env: dict, rows: list[dict], contract: dict, wic: dict, gaps: dict) -> str:
@@ -293,8 +278,7 @@ def markdown(base_env: dict, test_env: dict, rows: list[dict], contract: dict, w
             if r["period"] != period:
                 continue
             lines.append(
-                f"| {panel_cell(str(r['id']))} | `{panel_cell(str(r['variable']))}` | {UNIT_NAMES[r['unit']]} | "
-                f"{amount(r['baseline'], r['unit'])} | "
+                f"| {r['id']} | `{r['variable']}` | {UNIT_NAMES[r['unit']]} | {amount(r['baseline'], r['unit'])} | "
                 f"{amount(r['tested'], r['unit'])} | {amount(r['difference'], r['unit'])} | "
                 f"{percent(r['relative_difference'])} |"
             )
