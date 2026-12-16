@@ -47,6 +47,7 @@
 
 import json
 import math
+import shutil
 import string
 import subprocess
 import sys
@@ -1019,10 +1020,10 @@ with measure.log_safe("cannot apply the stored draw"):
 def test_log_safe_keeps_a_refusal_apart_from_a_failure():
     """A refusal exits 1 with its message, as the module's own
     ``SystemExit("...")`` does. Any other error exits 2 with its type name
-    only: no stored value, no traceback. scripts/replay.py (branch
-    replay-register) reads exit 1 with a message and no traceback as a
-    refusal and any other exit as a crash, so the statuses keep the two
-    apart."""
+    only: no stored value, no traceback. A dependency's own
+    ``SystemExit`` also exits 1, so the exit status alone cannot tell it
+    from a refusal; scripts/replay.py (branch replay-register) counts as a
+    refusal only a ``raise SystemExit("...")`` the module's own code ran."""
     for error, status, stderr in (
         ("refusal", 1, "cannot apply the stored draw: stored ids repeat\n"),
         ("value_error", 2, f"cannot apply the stored draw: ValueError, {WITHHELD}\n"),
@@ -1132,11 +1133,10 @@ def run_part(monkeypatch, tmp_path, part, build):
 
 def test_a_panel_row_whose_calculation_raised_exits_2(monkeypatch, tmp_path, capsys):
     """A panel row whose calculation raised is a failure, not a refusal: the
-    part writes every row, names the error's type only, and exits 2, so a
-    caller that reads exit 1 with a message and no traceback as a refusal
-    (``exit_outcome`` in scripts/replay.py, branch replay-register) reads it
-    as a crash. Rows the module refused, for a variable the release lacks or
-    a value that is not finite, exit 1."""
+    part writes every row, names the error's type only, and exits 2, as
+    measure.py does for every ``Exception`` in a part's own work. Rows the
+    module refused, for a variable the release lacks or a value that is not
+    finite, exit 1."""
 
     def weighted(sim, variable, period, kind):
         if variable == "snap":
@@ -1328,6 +1328,28 @@ def test_results_are_stale_exactly_when_the_code_differs(tmp_path):
     assert not provenance.is_stale("measure", tmp_path)
 
 
+@pytest.mark.parametrize("kind", ("measure", "score"))
+def test_provenance_check_reports_fresh_and_stale_results(kind, tmp_path):
+    for folder in (".github", "envs", "scripts", "results"):
+        shutil.copytree(ROOT / folder, tmp_path / folder)
+    command = [sys.executable, "scripts/provenance.py", "check", kind]
+    record = tmp_path / provenance.KINDS[kind]["record"]
+
+    fresh = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert fresh.returncode == 0, fresh.stderr
+    assert fresh.stdout == "stale=false\n"
+
+    record.unlink()
+    stale = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert stale.returncode == 0, stale.stderr
+    assert stale.stdout == "stale=true\n"
+
+    record.write_text("{")
+    failed = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert failed.returncode != 0
+    assert failed.stdout == ""
+
+
 file_sets = st.dictionaries(
     st.tuples(st.sampled_from(("results-pinned", "results-head")), st.text(string.ascii_lowercase, min_size=1, max_size=6)),
     st.binary(max_size=8),
@@ -1475,3 +1497,231 @@ def test_the_measurement_stamps_its_own_code():
     assert "scripts/measure.py" in measure.MEASUREMENT_CODE and "scripts/rules.py" in measure.MEASUREMENT_CODE
     assert provenance.KINDS["measure"]["code"] is measure.MEASUREMENT_CODE
     assert all((ROOT / path).is_file() for path in measure.MEASUREMENT_CODE)
+
+
+def mark_known_failure(request, reason, failure=pytest.fail.Exception):
+    request.applymarker(pytest.mark.xfail(strict=True, reason=reason, raises=failure))
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "datetime-ns", "datetime-outside-python", "duration", "duration-nat",
+        "duration-object", "duration-ns-object", "nullable-float32", "series-float32",
+        "scalar-int", "scalar-float", "matrix-int", "empty-matrix-float", "masked-int",
+    ),
+)
+def test_integer_ids_refuses_invalid_row_vectors(case, request):
+    import numpy as np
+    import pandas as pd
+
+    inputs = {
+        "datetime-ns": lambda: np.array([0], dtype="datetime64[ns]"),
+        "datetime-outside-python": lambda: np.array(["0000-12-31"], dtype="datetime64[D]"),
+        "duration": lambda: np.array([0], dtype="timedelta64[D]"),
+        "duration-nat": lambda: np.array(["NaT"], dtype="timedelta64[D]"),
+        "duration-object": lambda: np.array([np.timedelta64(0, "D")], dtype=object),
+        "duration-ns-object": lambda: [np.timedelta64(0, "ns")],
+        "nullable-float32": lambda: pd.array([2**24], dtype="Float32"),
+        "series-float32": lambda: pd.Series([2**24], dtype="Float32"),
+        "scalar-int": lambda: np.array(0),
+        "scalar-float": lambda: np.array(0.0),
+        "matrix-int": lambda: np.array([[0]]),
+        "empty-matrix-float": lambda: np.empty((0, 1)),
+        "masked-int": lambda: np.ma.array([0], mask=[True]),
+    }
+    ids = inputs[case]()
+    failure = TypeError if case in ("duration-object", "scalar-float") else pytest.fail.Exception
+    mark_known_failure(request, "integer_ids accepts invalid IDs or leaks a conversion error", failure)
+    with pytest.raises(measure.Refusal):
+        measure.integer_ids(ids, "stored")
+
+
+@pytest.mark.parametrize("case", ("fraction", "underflow", "int64-overflow", "int64-underflow"))
+def test_longdouble_ids_are_validated_at_their_original_precision(case, request):
+    import numpy as np
+
+    zero, one = np.longdouble(0), np.longdouble(1)
+    values = {
+        "fraction": lambda: np.nextafter(one, zero),
+        "underflow": lambda: np.nextafter(zero, one),
+        "int64-overflow": lambda: np.longdouble(2**63),
+        "int64-underflow": lambda: np.longdouble(str(-(2**63) - 1)),
+    }
+    ids = np.array([values[case]()])
+    if np.finfo(np.longdouble).nmant > 53:
+        failure = OverflowError if case.startswith("int64-") else pytest.fail.Exception
+        mark_known_failure(request, "ID validation rounds longdouble through float", failure)
+    with pytest.raises(measure.Refusal):
+        measure.integer_ids(ids, "stored")
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="join_checks suppresses set and order flags when IDs repeat")
+@pytest.mark.parametrize("simulation, same_order", [([0], False), ([0, 0], True)])
+def test_join_flags_report_set_and_order_independently(simulation, same_order):
+    assert measure.join_checks(simulation, [0, 0]) == {
+        "stored_ids_unique": False,
+        "simulation_ids_unique": len(simulation) == 1,
+        "same_id_sets": True,
+        "same_row_order": same_order,
+    }
+
+
+@pytest.mark.parametrize("helper", ("join_checks", "align_by_id", "checked_join", "modeled_ids_rows_that_differ"))
+@pytest.mark.parametrize("case", ("scalar", "matrix"))
+@pytest.mark.parametrize("side", ("both", "first", "second"))
+def test_join_helpers_refuse_invalid_id_shapes(helper, case, side, request):
+    import numpy as np
+
+    if case == "scalar":
+        valid, invalid = [0], np.array(0)
+        failure = TypeError
+    else:
+        valid, invalid = [], np.empty((0, 1), dtype="int64")
+        failure = pytest.fail.Exception
+        if helper in ("align_by_id", "checked_join"):
+            failure = ValueError if side == "both" else AssertionError
+
+    first = valid if side == "second" else invalid
+    second = valid if side == "first" else invalid
+    values = [0] * len(valid)
+    extras = {"align_by_id": (values,), "checked_join": ({"age": values}, {"age": values})}
+    join = getattr(measure, helper)
+    mark_known_failure(request, "the join helpers do not validate the shape of both ID vectors", failure)
+    with pytest.raises(measure.Refusal, match="one-dimensional"):
+        join(first, second, *extras.get(helper, ()))
+
+
+def test_modeled_id_comparison_requires_one_id_on_each_row(request):
+    import numpy as np
+
+    modeled = np.empty((1, 0), dtype="int64")
+    mark_known_failure(request, "empty inner dimensions can compare as if every modeled ID matched")
+    with pytest.raises(measure.Refusal):
+        measure.modeled_ids_rows_that_differ([0], modeled)
+
+
+@pytest.mark.parametrize(
+    "stored_values, expected, failure",
+    [
+        ([0, ""], ["", 0], AssertionError),
+        ([2**53 + 1, 0.0], [0.0, 2**53 + 1], AssertionError),
+        ([[], [0]], [[0], []], ValueError),
+    ],
+)
+def test_alignment_preserves_each_stored_value(stored_values, expected, failure, request):
+    mark_known_failure(request, "alignment coerces the source column before selecting rows", failure)
+    assert measure.align_by_id([1, 0], [0, 1], stored_values).tolist() == expected
+
+
+def test_alignment_preserves_a_masked_stored_value(request):
+    import numpy as np
+
+    value = np.ma.array([0], mask=[True])
+    mark_known_failure(request, "alignment drops the mask from stored values", AssertionError)
+    assert measure.align_by_id([0], [0], value)[0] is np.ma.masked
+
+
+def test_alignment_refuses_a_scalar_value_column(request):
+    import numpy as np
+
+    value = np.array(0)
+    mark_known_failure(request, "alignment measures the length of a scalar array", TypeError)
+    with pytest.raises(measure.Refusal):
+        measure.align_by_id([0], [0], value)
+
+
+@pytest.mark.parametrize(
+    "case", ("int-float", "mixed-list", "scalar", "matrix", "no-cells-on-row", "array-cell", "missing", "masked", "duration")
+)
+@pytest.mark.parametrize("stored_side", (False, True))
+def test_checked_join_requires_equal_scalar_values_on_every_row(case, stored_side, request):
+    import numpy as np
+    import pandas as pd
+
+    def object_column_with_array_cell():
+        column = np.empty(1, dtype=object)
+        column[0] = np.array([0])
+        return column
+
+    cases = {
+        "int-float": lambda: (np.array([2**53 + 1], dtype="int64"), np.array([float(2**53)])),
+        "mixed-list": lambda: ([0, ""], ["0", ""]),
+        "scalar": lambda: (np.array(0), [0]),
+        "matrix": lambda: (np.array([[0]]), [0]),
+        "no-cells-on-row": lambda: (np.empty((1, 0), dtype="int64"), [0]),
+        "array-cell": lambda: (object_column_with_array_cell(), [0]),
+        "missing": lambda: ([pd.NA], [0]),
+        "masked": lambda: (np.ma.array([0], mask=[True]), [0]),
+        "duration": lambda: (np.array([0], dtype="timedelta64[D]"), [0]),
+    }
+    columns = cases[case]()
+    stored, simulated = columns if stored_side else columns[::-1]
+    ids = [0, 1] if case == "mixed-list" else [0]
+    failure = TypeError if case in ("scalar", "missing") else pytest.fail.Exception
+    mark_known_failure(request, "check-column comparison can coerce, broadcast, or raise outside Refusal", failure)
+    with pytest.raises(measure.Refusal):
+        measure.checked_join(ids, ids, {"age": stored}, {"age": simulated})
+
+
+def test_checked_join_refuses_pd_na_on_both_sides(request):
+    import pandas as pd
+
+    column = {"age": [pd.NA]}
+    mark_known_failure(request, "comparing pd.NA check values raises outside Refusal", TypeError)
+    with pytest.raises(measure.Refusal):
+        measure.checked_join([0], [0], column, column)
+
+
+@pytest.mark.parametrize("case", ("scalar", "matrix", "array-cell", "ambiguous-cell", "signaling-nan"))
+def test_draw_rejects_invalid_values_and_shapes(case, request):
+    from decimal import Decimal, InvalidOperation
+
+    import numpy as np
+
+    draws = {
+        "scalar": lambda: np.array(0),
+        "matrix": lambda: np.array([[0]]),
+        "array-cell": lambda: [np.array([0])],
+        "ambiguous-cell": lambda: [np.array([0, 0])],
+        "signaling-nan": lambda: [Decimal("sNaN")],
+    }
+    draw = draws[case]()
+    errors = {"matrix": ValueError, "ambiguous-cell": ValueError, "signaling-nan": InvalidOperation}
+    mark_known_failure(
+        request, "draw validation accepts nonscalar cells or raises outside Refusal",
+        errors.get(case, pytest.fail.Exception),
+    )
+    with pytest.raises(measure.Refusal):
+        measure.boolean_draw(draw)
+
+
+@pytest.mark.parametrize("near_one", (False, True))
+def test_draw_does_not_round_extended_precision_values(near_one, request):
+    import numpy as np
+
+    zero, one = np.longdouble(0), np.longdouble(1)
+    value = np.nextafter(one, zero) if near_one else np.nextafter(zero, one)
+    if np.finfo(np.longdouble).nmant > 53:
+        mark_known_failure(request, "pandas infers float64 from a longdouble list")
+    with pytest.raises(measure.Refusal):
+        measure.boolean_draw([value])
+
+
+def test_join_checks_equal_values_across_dtypes_and_refuses_nan_on_both_sides():
+    import numpy as np
+
+    ids = [0]
+    stored = {"age": np.array([1], dtype="int64")}
+    simulated = {"age": np.array([1.0], dtype="float64")}
+    assert measure.checked_join(ids, ids, stored, simulated)["check_column_rows_that_differ"] == {"age": 0}
+    with pytest.raises(measure.Refusal, match="for 1 people"):
+        measure.checked_join(ids, ids, {"age": np.array([np.nan], dtype="float32")}, {"age": [np.nan]})
+
+
+@pytest.mark.parametrize("bad_column", ([], [0, 0]))
+@pytest.mark.parametrize("stored_side", (False, True))
+def test_check_columns_must_have_the_same_length_as_the_ids(bad_column, stored_side):
+    columns = ({"age": [0]}, {"age": bad_column})
+    with pytest.raises(measure.Refusal, match="length"):
+        measure.checked_join([0], [0], *(columns[::-1] if stored_side else columns))
