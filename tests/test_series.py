@@ -1700,26 +1700,48 @@ def test_the_combiner_command_refuses_a_mislabelled_panel_or_mixed_point_files(t
     assert not out.exists()
 
 
+def restamp(folder: Path, versions, **stamp) -> None:
+    """Replace keys of these points' environment.json."""
+    for version in versions:
+        path = folder / version / "environment.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), **stamp}))
+
+
+@pytest.mark.parametrize("versions", (VERSIONS, VERSIONS[-1:]), ids=("every point", "one point"))
 @pytest.mark.parametrize(
-    "run",
+    ("stamp", "message"),
     (
-        pytest.param(run_identity({}), id="measured outside Actions"),
-        pytest.param({"github_repository": provenance.REPOSITORY}, id="no run id"),
-        pytest.param(None, id="no run stamp"),
+        pytest.param({"run": run_identity({})}, "points that name no workflow run: ", id="measured outside Actions"),
+        pytest.param({"run": {"github_repository": provenance.REPOSITORY}}, "points that name no workflow run: ", id="no run id"),
+        pytest.param({"run": {"github_run_id": "1"}}, "points that name no workflow run: ", id="no repository"),
+        pytest.param({"run": None}, "points that name no workflow run: ", id="no run stamp"),
+        pytest.param({"code_sha256": None}, "different or missing code hashes", id="no code hashes"),
     ),
 )
-def test_the_combiner_command_refuses_points_that_name_no_run(tmp_path, run):
-    """Points that all lack a run agree with each other, so comparing them is
-    not enough: each must name the run it came from."""
+def test_the_combiner_command_refuses_points_with_no_run_or_code_stamp(tmp_path, stamp, message, versions):
+    """Points that all lack a stamp agree with each other, so comparing them
+    is not enough: each must carry its own."""
     folder, out = tmp_path / "points", tmp_path / "out"
     lay_out_points(folder)
-    for version in VERSIONS:
-        path = folder / version / "environment.json"
-        path.write_text(json.dumps({**json.loads(path.read_text()), "run": run}))
+    restamp(folder, versions, **stamp)
     done = run_combiner(folder, out)
     assert done.returncode != 0
-    assert "the points name no workflow run" in done.stderr
+    assert message + (", ".join(versions) if message.endswith(": ") else "") in done.stderr
     assert not out.exists()
+
+
+def test_the_combiner_command_compares_the_repository_and_run_but_not_the_attempt(tmp_path):
+    """GitHub can rerun some of a run's jobs, which changes their attempt only."""
+    folder, run = tmp_path / "points", {"github_repository": provenance.REPOSITORY, "github_run_id": "1"}
+    lay_out_points(folder)
+    restamp(folder, VERSIONS, run={**run, "github_run_attempt": "1"})
+    restamp(folder, VERSIONS[-1:], run={**run, "github_run_attempt": "2"})
+    done = run_combiner(folder, tmp_path / "out")
+    assert done.returncode == 0, done.stderr
+    restamp(folder, VERSIONS[-1:], run={**run, "github_repository": "another/repository"})
+    done = run_combiner(folder, tmp_path / "refused")
+    assert done.returncode != 0 and "different workflow runs" in done.stderr
+    assert not (tmp_path / "refused").exists()
 
 
 def test_the_combiner_command_refuses_a_folder_for_no_point(tmp_path):

@@ -4,9 +4,10 @@ The series measures the panel ``measure.py`` defines under each release that
 ``envs/series/points.json`` names, one job per point (``series_points.py``).
 This combiner reports how each total changed from one point to the next and
 from the first point. It reports changes only, with no tolerance and no
-verdict. It requires a complete panel at each point, and points stamped by
-one run with one set of code hashes. It reads only the points' files and
-the committed ones in ``envs/``, and it uses no network.
+verdict. It requires a complete panel at each point, and ``environment.json``
+files stamped by one run with one set of code hashes; a panel file carries no
+stamp of its own. It reads only the points' files and the committed ones in
+``envs/``, and it uses no network.
 
 It sits outside the series code list. The recorded points' files are the
 series record; the combined files sit beside them, outside the record, and a
@@ -488,16 +489,18 @@ def read_points(folder: Path, root: Path = ROOT) -> tuple[list[dict], dict[str, 
         code = stamps[0].get("code_sha256")
         if not code or any(stamp.get("code_sha256") != code for stamp in stamps):
             raise ValueError("the points have different or missing code hashes")
-        # Compare the run ID and repository across points. GitHub can rerun
-        # individual jobs within the same run with different attempt numbers.
-        for key in ("github_repository", "github_run_id"):
-            named = {(stamp.get("run") or {}).get(key) for stamp in stamps}
-            if len(named) > 1:
-                raise ValueError("the points come from different workflow runs")
-            # Outside GitHub Actions measure.py stamps no run, so nothing
-            # would say that the points were measured together.
-            if None in named:
-                raise ValueError("the points name no workflow run")
+        # Attempt numbers may differ: GitHub can rerun some of a run's jobs.
+        runs = {
+            version: tuple((data["environment"].get("run") or {}).get(key) for key in ("github_repository", "github_run_id"))
+            for version, data in measured.items()
+        }
+        # Outside GitHub Actions, series_points.py stamps a run whose values
+        # are all null, and points that all lack a run agree with each other.
+        unnamed = [version for version, run in runs.items() if not all(run)]
+        if unnamed:
+            raise ValueError(f"points that name no workflow run: {', '.join(unnamed)}")
+        if len(set(runs.values())) > 1:
+            raise ValueError("the points come from different workflow runs")
     return series_points, measured
 
 
