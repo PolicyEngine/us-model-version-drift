@@ -59,7 +59,7 @@ import series_combine  # noqa: E402
 import series_core_changes  # noqa: E402
 import series_points  # noqa: E402
 import series_wheels  # noqa: E402
-from rules import stamped_by_one_run  # noqa: E402
+from rules import run_identity, stamped_by_one_run  # noqa: E402
 
 RESULTS = ROOT / "results" / "series"
 POINTS = series_points.points()
@@ -1697,6 +1697,28 @@ def test_the_combiner_command_refuses_a_mislabelled_panel_or_mixed_point_files(t
     done = run_combiner(folder, out)
     assert done.returncode != 0
     assert message in done.stderr
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "run",
+    (
+        pytest.param(run_identity({}), id="measured outside Actions"),
+        pytest.param({"github_repository": provenance.REPOSITORY}, id="no run id"),
+        pytest.param(None, id="no run stamp"),
+    ),
+)
+def test_the_combiner_command_refuses_points_that_name_no_run(tmp_path, run):
+    """Points that all lack a run agree with each other, so comparing them is
+    not enough: each must name the run it came from."""
+    folder, out = tmp_path / "points", tmp_path / "out"
+    lay_out_points(folder)
+    for version in VERSIONS:
+        path = folder / version / "environment.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "run": run}))
+    done = run_combiner(folder, out)
+    assert done.returncode != 0
+    assert "the points name no workflow run" in done.stderr
     assert not out.exists()
 
 

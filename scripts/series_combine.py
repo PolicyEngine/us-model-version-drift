@@ -491,8 +491,13 @@ def read_points(folder: Path, root: Path = ROOT) -> tuple[list[dict], dict[str, 
         # Compare the run ID and repository across points. GitHub can rerun
         # individual jobs within the same run with different attempt numbers.
         for key in ("github_repository", "github_run_id"):
-            if len({(stamp.get("run") or {}).get(key) for stamp in stamps}) > 1:
+            named = {(stamp.get("run") or {}).get(key) for stamp in stamps}
+            if len(named) > 1:
                 raise ValueError("the points come from different workflow runs")
+            # Outside GitHub Actions measure.py stamps no run, so nothing
+            # would say that the points were measured together.
+            if None in named:
+                raise ValueError("the points name no workflow run")
     return series_points, measured
 
 
