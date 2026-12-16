@@ -324,6 +324,8 @@ def test_alignment_refuses_ambiguous_or_unmatched_ids():
         measure.align_by_id([1, 2, 3], [1, 2, 3], [True, False])
 
 
+# No deadline: run alone, the first call imports numpy.
+@settings(deadline=None)
 @given(st.lists(st.integers(min_value=0, max_value=50), min_size=1, max_size=30, unique=True), st.randoms())
 def test_join_checks_follow_the_ids(ids, random):
     shuffled = list(ids)
