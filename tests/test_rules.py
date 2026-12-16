@@ -250,6 +250,50 @@ def test_compare_refuses_a_run_with_a_missing_file(tmp_path, missing):
     assert run_compare(tmp_path / "a", tmp_path / "b", tmp_path / "out").returncode != 0
 
 
+REMOVED = object()
+UNUSABLE = {
+    "a panel value that is false": ("panel-2024.json", "value", False),
+    "a panel value that is text": ("panel-2024.json", "value", "110"),
+    "a panel row with no period": ("panel-2024.json", "period", REMOVED),
+    "a panel row with no id": ("panel-2024.json", "id", REMOVED),
+    "a WIC value that is false": ("wic-loaded.json", "wic_as_loaded", False),
+    "no column counts": ("contract.json", "counts", REMOVED),
+    "no label": ("environment.json", "label", REMOVED),
+    "a label UTF-8 cannot hold": ("environment.json", "label", "\ud800"),
+    "no package versions": ("environment.json", "packages", REMOVED),
+    "a stamp that is not a number": ("environment.json", "extra", math.nan),
+    "a stamp that is infinite": ("environment.json", "extra", math.inf),
+}
+
+
+@pytest.mark.parametrize("side", ("a", "b"))
+@pytest.mark.parametrize("case", sorted(UNUSABLE))
+def test_compare_writes_nothing_when_it_cannot_use_a_run(tmp_path, case, side):
+    """Every file is built before the first is written, so a run that only
+    the last file trips over leaves no earlier one behind."""
+    write_run(tmp_path / "a", "1.0", 100.0, [])
+    write_run(tmp_path / "b", "2.0", 110.0, [])
+    name, field, value = UNUSABLE[case]
+    path = tmp_path / side / name
+    data = json.loads(path.read_text())
+    target = data["rows"][0] if "rows" in data else data
+    if value is REMOVED:
+        del target[field]
+    else:
+        target[field] = value
+    path.write_text(json.dumps(data))
+    assert run_compare(tmp_path / "a", tmp_path / "b", tmp_path / "out").returncode != 0
+    assert not (tmp_path / "out").exists()
+
+
+def test_compare_writes_nothing_for_a_unit_it_cannot_name(tmp_path):
+    """Both runs agree on the unit, so only the Markdown trips over it."""
+    for side, value in (("a", 100.0), ("b", 110.0)):
+        write_run(tmp_path / side, side, value, [], rows=[panel_row(value, unit="hours")])
+    assert run_compare(tmp_path / "a", tmp_path / "b", tmp_path / "out").returncode != 0
+    assert not (tmp_path / "out").exists()
+
+
 def test_complete_runs_have_no_problems(tmp_path):
     write_run(tmp_path / "a", "1.0", 100.0, [])
     write_run(tmp_path / "b", "2.0", 110.0, [])

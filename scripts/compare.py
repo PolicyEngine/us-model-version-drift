@@ -6,8 +6,10 @@ Writes ``comparison.json``, ``comparison.csv`` and ``comparison.md`` into
 ``--out`` and prints the Markdown.
 
 It refuses two runs that are not complete and alike: a missing file, a panel
-row measured in one run and not the other, a row in error, or a row whose
-variable, kind or unit differs between the runs.
+row measured in one run and not the other, a row in error or with a value
+that is not a finite number, or a row whose variable, kind or unit differs
+between the runs. It builds all three files before it writes one, so runs it
+cannot compare leave none behind.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import csv
 import json
 import math
 import sys
+from io import StringIO
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -31,6 +34,10 @@ UNIT_NAMES = {"usd": "dollars", "spm_units": "SPM units", "people": "people"}
 
 def load(directory: Path, name: str) -> dict:
     return json.loads((directory / name).read_text())
+
+
+def finite_number(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def problems(baseline: Path, tested: Path) -> list[str]:
@@ -52,13 +59,13 @@ def problems(baseline: Path, tested: Path) -> list[str]:
             found.append(f"{directory}: a panel row appears twice")
         for row in rows:
             value = row.get("value")
-            if row.get("error") is not None or value is None or not math.isfinite(value):
+            if row.get("error") is not None or not finite_number(value):
                 found.append(f"{directory}: {row['period']} {row['id']} has no value ({row.get('error')})")
         panels.append({(row["period"], row["id"]): row for row in rows})
         wic = load_wic(directory)
         for key in WIC_VALUES:
             value = wic.get(key)
-            if value is None or not math.isfinite(value):
+            if not finite_number(value):
                 found.append(f"{directory}: no {key}")
     for key in sorted(set(panels[0]) ^ set(panels[1])):
         found.append(f"panel row {key} is in one run only")
@@ -297,28 +304,34 @@ def main() -> int:
     wic = {"baseline": load_wic(args.baseline), "tested": load_wic(args.tested)}
     gaps = wic_gaps(wic)
 
-    args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "comparison.json").write_text(
-        json.dumps(
-            {
-                "baseline": base_env,
-                "tested": test_env,
-                "panel": rows,
-                "contract": contract,
-                "wic": wic,
-                "wic_as_loaded_against_stored_draw": gaps,
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n"
+    json_text = json.dumps(
+        {
+            "baseline": base_env,
+            "tested": test_env,
+            "panel": rows,
+            "contract": contract,
+            "wic": wic,
+            "wic_as_loaded_against_stored_draw": gaps,
+        },
+        indent=2,
+        sort_keys=True,
+        allow_nan=False,
     )
-    with (args.out / "comparison.csv").open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+    with StringIO(newline="") as buffer:
+        writer = csv.DictWriter(buffer, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
+        csv_text = buffer.getvalue()
     text = markdown(base_env, test_env, rows, contract, wic, gaps)
-    (args.out / "comparison.md").write_text(text + "\n")
+
+    outputs = {
+        "comparison.json": (json_text + "\n").encode("utf-8"),
+        "comparison.csv": csv_text.encode("utf-8"),
+        "comparison.md": (text + "\n").encode("utf-8"),
+    }
+    args.out.mkdir(parents=True, exist_ok=True)
+    for name, contents in outputs.items():
+        (args.out / name).write_bytes(contents)
     print(text)
     return 0
 
