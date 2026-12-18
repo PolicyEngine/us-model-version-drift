@@ -7,6 +7,7 @@ import json
 import math
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -61,9 +62,20 @@ def compare(root: Path, expected_run: dict | None = None) -> dict:
         raise ValueError("results come from different code than this checkout")
     if expected_run is not None and run != expected_run:
         raise ValueError("results come from another workflow run or attempt")
+    computed = []
     for label, part in stamps:
         mb.validate_environment(part, label)
-        env = {key: value for key, value in part.items() if key not in ("rows", "period", "reform", "seconds")}
+        when = part.get("computed_utc")
+        try:
+            datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ")
+        except (TypeError, ValueError):
+            raise ValueError(f"{label}: a results file has no UTC date") from None
+        computed.append(when)
+        env = {
+            key: value
+            for key, value in part.items()
+            if key not in ("rows", "period", "reform", "seconds", "computed_utc")
+        }
         if part["run"] != run or env != environments.setdefault(label, env):
             raise ValueError(f"{label}: results mix environments or run attempts")
 
@@ -74,7 +86,12 @@ def compare(root: Path, expected_run: dict | None = None) -> dict:
                 "period": period, "variable": variable, "kind": kind, "name": name, "unit": unit,
                 **compare_values(panels["bundle-api", period][i], panels["bundle-next", period][i]),
             })
-    return {"environments": environments, "reform": reform, "rows": rows}
+    return {
+        "environments": environments,
+        "reform": reform,
+        "rows": rows,
+        "computed_utc": {"first": min(computed), "last": max(computed)},
+    }
 
 
 def amount(value: float, unit: str, difference: bool = False) -> str:
@@ -84,8 +101,27 @@ def amount(value: float, unit: str, difference: bool = False) -> str:
     return f"{sign}{'$' if unit == 'usd' else ''}{abs(value):,.0f}"
 
 
-def markdown(result: dict) -> str:
+def stamp(result: dict) -> list[str]:
+    """Say which code, data and run produced the table, and when."""
+    run = next(iter(result["environments"].values()))["run"]
+    attempt = run.get("github_run_attempt")
     lines = [
+        f"Computed {result['computed_utc']['last'][:10]} (UTC) by workflow run "
+        f"{run.get('github_run_id')}" + (f", attempt {attempt}" if attempt else "") + ".",
+        "",
+    ]
+    for label, env in result["environments"].items():
+        packages, data = env["packages"], env["dataset"]
+        lines.append(
+            f"- {label}: policyengine {packages['policyengine']}, policyengine-us "
+            f"{packages['policyengine-us']}, policyengine-core {packages['policyengine-core']}; "
+            f"data build `{data['build']}` (`{data['file']}`, sha256 `{data['sha256']}`)."
+        )
+    return lines + [""]
+
+
+def markdown(result: dict) -> str:
+    lines = stamp(result) + [
         "| Year | Output | bundle-api | bundle-next | Difference | Change |",
         "|---|---|---:|---:|---:|---:|",
     ]

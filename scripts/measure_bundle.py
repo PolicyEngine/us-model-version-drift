@@ -13,6 +13,7 @@ import platform
 import sys
 import time
 import traceback
+from datetime import datetime, timezone
 import warnings
 from pathlib import Path
 from unittest.mock import patch
@@ -270,6 +271,8 @@ def main() -> None:
             period = int(args.part)
             payload = {**stamp, "period": period, "rows": panel(sim, period)}
         payload["seconds"] = round(time.monotonic() - started, 1)
+        # When this part finished, so every results file carries its date.
+        payload["computed_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         measure.write(path, payload)
         print(json.dumps(payload, indent=2), flush=True)
 

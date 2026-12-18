@@ -73,13 +73,19 @@ def results(tmp_path, monkeypatch):
                 {"variable": var, "kind": kind, "value": 0.1 if label == "bundle-api" else 0.15}
                 for var, kind, _, _ in mb.metrics(period)
             ]
-            mb.measure.write(folder / f"panel-{period}.json", {**env, "period": period, "rows": rows})
+            mb.measure.write(
+                folder / f"panel-{period}.json",
+                {**env, "period": period, "rows": rows, "computed_utc": f"2026-12-1{period % 10}T12:00:00Z"},
+            )
         if label == "bundle-api":
             reform = {
                 "households": 2000, "differing_households": 0,
                 "differences_by_variable": dict.fromkeys(mb.HOUSEHOLD_OUTPUTS, 0),
             }
-            mb.measure.write(folder / "reform.json", {**env, "period": 2026, "reform": reform})
+            mb.measure.write(
+                folder / "reform.json",
+                {**env, "period": 2026, "reform": reform, "computed_utc": "2026-12-18T09:30:00Z"},
+            )
     return tmp_path
 
 
@@ -88,6 +94,11 @@ def test_report(results):
     assert len(result["rows"]) == 13
     report = compare.write(results, result)
     assert "10.0000% | 15.0000% | +5.0000 pp | +50.000%" in report
+    assert result["computed_utc"] == {"first": "2026-12-14T12:00:00Z", "last": "2026-12-18T09:30:00Z"}
+    assert report.startswith("Computed 2026-12-18 (UTC) by workflow run 1.\n")
+    for label, pins in mb.BUNDLES.items():
+        assert f"- {label}: policyengine {pins['policyengine']}, policyengine-us {pins['policyengine-us']}" in report
+        assert f"data build `{pins['build']}` (`{pins['file']}`, sha256 `{pins['sha256']}`)" in report
     with pytest.raises(FileExistsError):
         compare.write(results, result)
     with pytest.raises(FileExistsError):
@@ -102,7 +113,9 @@ def test_refuse_wrong_default(results, key):
         mb.validate_environment(env, "bundle-api")
 
 
-@pytest.mark.parametrize("fault", ["missing", "duplicate", "nan", "run", "code", "version", "freeze"])
+@pytest.mark.parametrize(
+    "fault", ["missing", "duplicate", "nan", "run", "code", "version", "freeze", "undated", "bad date"]
+)
 def test_refuse_bad_comparison(results, fault):
     path = results / "bundle-next/panel-2026.json"
     panel = json.loads(path.read_text())
@@ -118,6 +131,10 @@ def test_refuse_bad_comparison(results, fault):
         panel["code_sha256"] = {}
     elif fault == "version":
         panel["packages"]["policyengine-us"] = "2.2.3"
+    elif fault == "undated":
+        del panel["computed_utc"]
+    elif fault == "bad date":
+        panel["computed_utc"] = "18 December 2026"
     else:
         (path.parent / "freeze.txt").write_text("")
     path.write_text(json.dumps(panel))
