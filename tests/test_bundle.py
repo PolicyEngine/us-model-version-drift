@@ -14,48 +14,52 @@ import compare_bundle as compare  # noqa: E402
 import measure_bundle as mb  # noqa: E402
 
 
-def test_weighted_panel(monkeypatch):
-    class Series:
-        def sum(self, *, skipna):
-            assert not skipna
-            return 2
+RUN = {
+    "github_repository": "PolicyEngine/us-model-version-drift",
+    "github_run_id": "1",
+    "github_run_attempt": "1",
+    "github_sha": "a" * 40,
+    "github_ref": "refs/pull/16/merge",
+    "github_event_name": "pull_request",
+}
+REVISION = "cca42770bd724606da0620826112be1a769b1152"
 
-        def mean(self, *, skipna):
-            assert not skipna
-            return 0.25
 
-    monkeypatch.setitem(sys.modules, "microdf", SimpleNamespace(MicroSeries=Series))
-    sim = SimpleNamespace(calculate=lambda variable, period: Series())
-    assert mb.panel(sim, 2024) == [
-        {"variable": "person_in_poverty", "kind": "sum", "value": 2},
-        {"variable": "person_in_poverty", "kind": "mean", "value": 0.25},
-    ]
-    assert len(mb.panel(sim, 2026)) == 11
-    sim.calculate = lambda variable, period: [1]
-    with pytest.raises(mb.Refusal, match="MicroSeries"):
-        mb.panel(sim, 2024)
-    sim.calculate = lambda variable, period: Series()
-    Series.sum = lambda self, skipna: float("nan")
-    with pytest.raises(mb.Refusal, match="invalid sum"):
-        mb.panel(sim, 2026)
+def git_install(monkeypatch, info):
+    def distribution(name):
+        assert name == "policyengine"
+
+        def read_text(filename):
+            assert filename == "direct_url.json"
+            return json.dumps({"vcs_info": info}) if info is not None else None
+
+        return SimpleNamespace(read_text=read_text)
+
+    monkeypatch.setattr(mb.metadata, "distribution", distribution)
 
 
 @pytest.fixture
 def results(tmp_path, monkeypatch):
+    for key, value in RUN.items():
+        monkeypatch.setenv(key.upper(), value)
+    git_install(monkeypatch, {"vcs": "git", "commit_id": REVISION})
     for label, pins in mb.BUNDLES.items():
         folder = tmp_path / label
         folder.mkdir()
         (folder / "freeze.txt").write_bytes((ROOT / f"envs/{label}.lock.txt").read_bytes())
-        packages = {
-            "policyengine-us": pins["policyengine-us"],
-            "policyengine-core": "3.43.0",
-            "spm-calculator": "1.1.0",
-        }
-        monkeypatch.setattr(mb.measure, "package_versions", lambda: packages)
-        monkeypatch.setattr(mb.metadata, "version", lambda name: pins[name])
-        monkeypatch.setattr(mb.measure, "sha256_of", lambda path: pins["sha256"])
+        versions = dict(
+            line.split("==") for line in (folder / "freeze.txt").read_text().splitlines() if "==" in line
+        )
+        versions["policyengine"] = pins["policyengine"]
+        monkeypatch.setattr(mb.metadata, "version", versions.__getitem__)
         path = tmp_path / pins["file"]
         path.touch()
+
+        def sha256_of(source):
+            assert source == path
+            return pins["sha256"]
+
+        monkeypatch.setattr(mb.measure, "sha256_of", sha256_of)
         uri = (
             "hf://policyengine/populace-us/releases/microcosm-us-2024-national/"
             f"{pins['build']}/{pins['file']}@{pins['revision']}"
@@ -67,7 +71,9 @@ def results(tmp_path, monkeypatch):
             "runtime_dataset_sha256": pins["sha256"], "spm": {}, "legacy_input_renames": {},
         }
         env = mb.environment(label, bundle)
-        env["run"] = {"github_repository": "PolicyEngine/us-model-version-drift", "github_run_id": "1"}
+        assert env["run"] == RUN
+        if label == "bundle-next":
+            assert env["policyengine_git_revision"] == REVISION
         for period in mb.PERIODS:
             rows = [
                 {"variable": var, "kind": kind, "value": 0.1 if label == "bundle-api" else 0.15}
@@ -115,51 +121,14 @@ def test_report(results):
     assert "| Household net income | 0 |" in report
     assert "| Any output | 2 |" in report
     assert result["computed_utc"] == {"first": "2026-12-14T12:00:00Z", "last": "2026-12-18T09:30:00Z"}
-    assert report.startswith("Computed 2026-12-18 (UTC) by workflow run 1.\n")
+    assert report.startswith("Computed 2026-12-18 (UTC) by workflow run 1, attempt 1.\n")
     for label, pins in mb.BUNDLES.items():
         assert f"- {label}: policyengine {pins['policyengine']}, policyengine-us {pins['policyengine-us']}" in report
         assert f"data build `{pins['build']}` (`{pins['file']}`, sha256 `{pins['sha256']}`)" in report
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match="refusing to replace"):
         compare.write(results, result)
     with pytest.raises(FileExistsError):
         mb.measure.write(results / "bundle-api/reform.json", {})
-
-
-@pytest.mark.parametrize("key", ["sha256", "file", "revision", "uri", "build", "runtime_sha256", "certified_sha256"])
-def test_refuse_wrong_default(results, key):
-    env = json.loads((results / "bundle-api/panel-2024.json").read_text())
-    env["dataset"][key] = "wrong"
-    with pytest.raises(mb.Refusal):
-        mb.validate_environment(env, "bundle-api")
-
-
-@pytest.mark.parametrize(
-    "fault", ["missing", "duplicate", "nan", "run", "code", "version", "freeze", "undated", "bad date"]
-)
-def test_refuse_bad_comparison(results, fault):
-    path = results / "bundle-next/panel-2026.json"
-    panel = json.loads(path.read_text())
-    if fault == "missing":
-        panel["rows"].pop()
-    elif fault == "duplicate":
-        panel["rows"][0] = panel["rows"][1]
-    elif fault == "nan":
-        panel["rows"][0]["value"] = float("nan")
-    elif fault == "run":
-        panel["run"]["github_run_attempt"] = "2"
-    elif fault == "code":
-        panel["code_sha256"] = {}
-    elif fault == "version":
-        panel["packages"]["policyengine-us"] = "2.2.3"
-    elif fault == "undated":
-        del panel["computed_utc"]
-    elif fault == "bad date":
-        panel["computed_utc"] = "18 December 2026"
-    else:
-        (path.parent / "freeze.txt").write_text("")
-    path.write_text(json.dumps(panel))
-    with pytest.raises(ValueError):
-        compare.compare(results)
 
 
 @pytest.mark.parametrize("key, value, message", [
@@ -241,3 +210,220 @@ def test_refuse_invalid_differences(results, total, counts, reason):
     path.write_text(json.dumps(sample))
     with pytest.raises(ValueError, match=reason):
         compare.compare(results)
+
+
+@pytest.mark.parametrize("fault", ["period", "missing", "duplicate", "reordered", "variable", "kind"])
+def test_refuse_wrong_panel_layout(results, fault):
+    path = results / "bundle-next/panel-2026.json"
+    panel = json.loads(path.read_text())
+    rows = panel["rows"]
+    if fault == "period":
+        panel["period"] = 2024
+    elif fault == "missing":
+        rows.pop()
+    elif fault == "duplicate":
+        rows[0] = rows[1]
+    elif fault == "reordered":
+        rows[0], rows[1] = rows[1], rows[0]
+    else:
+        rows[0][fault] = "other"
+    path.write_text(json.dumps(panel))
+    with pytest.raises(ValueError, match="2026: missing, repeated or unexpected panel rows"):
+        compare.compare(results)
+
+
+@pytest.mark.parametrize("value", [None, "0.5", True, float("nan"), float("inf"), "missing", "error"])
+def test_refuse_bad_panel_value(results, value):
+    path = results / "bundle-next/panel-2026.json"
+    panel = json.loads(path.read_text())
+    row = panel["rows"][0]
+    if value == "error":
+        row["error"] = "calculation failed"
+    elif value == "missing":
+        del row["value"]
+    else:
+        row["value"] = value
+    path.write_text(json.dumps(panel))
+    with pytest.raises(ValueError, match="2026: invalid sum for income_tax"):
+        compare.compare(results)
+
+
+@pytest.mark.parametrize("period", [2024, 2026])
+@pytest.mark.parametrize("rate", [-0.01, 0, 1, 1.01])
+def test_comparison_rate_bounds(results, period, rate):
+    path = results / f"bundle-api/panel-{period}.json"
+    panel = json.loads(path.read_text())
+    panel["rows"][-1]["value"] = rate
+    path.write_text(json.dumps(panel))
+    if rate in (0, 1):
+        result = compare.compare(results)
+        assert next(r["baseline"] for r in result["rows"] if r["period"] == period and r["unit"] == "rate") == rate
+    else:
+        with pytest.raises(ValueError, match=f"{period}: invalid mean for person_in_poverty"):
+            compare.compare(results)
+
+
+def test_zero_ctc_differences_require_equal_effects(results):
+    path = results / "bundle-api/reform.json"
+    sample = json.loads(path.read_text())
+    reform = sample["reform"]
+    reform["differences_by_variable"] = dict.fromkeys(mb.HOUSEHOLD_OUTPUTS, 0)
+    reform["differing_households"] = 0
+    effects = reform["ctc_effects"]
+    effects["rebuilt"]["households_increased"] = effects["derived"]["households_increased"]
+    path.write_text(json.dumps(sample))
+    with pytest.raises(ValueError, match="CTC effects contradict household differences"):
+        compare.compare(results)
+    effects["rebuilt"] = effects["derived"]
+    path.write_text(json.dumps(sample))
+    assert compare.compare(results)["reform"] == reform
+
+
+def test_increase_counts_cannot_differ_by_more_than_ctc_differences(results):
+    path = results / "bundle-api/reform.json"
+    sample = json.loads(path.read_text())
+    sample["reform"]["ctc_effects"]["derived"]["households_increased"] = 5
+    path.write_text(json.dumps(sample))
+    with pytest.raises(ValueError, match="CTC effects contradict household differences"):
+        compare.compare(results)
+
+
+def mutate_parts(results, change, pattern="bundle-*/*.json"):
+    paths = list(results.glob(pattern))
+    assert paths
+    for path in paths:
+        part = json.loads(path.read_text())
+        change(part)
+        path.write_text(json.dumps(part))
+
+
+@pytest.mark.parametrize("key", RUN)
+def test_missing_run_field_even_when_all_parts_agree(results, key):
+    mutate_parts(results, lambda part: part["run"].pop(key))
+    with pytest.raises(ValueError, match="workflow run identity"):
+        compare.compare(results)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("github_run_attempt", "0"), ("github_run_attempt", True), ("github_sha", "abc"),
+    ("github_sha", "z" * 40), ("github_run_id", ""),
+])
+def test_invalid_run_identity(results, field, value):
+    mutate_parts(results, lambda part: part["run"].update({field: value}))
+    with pytest.raises(ValueError, match="workflow run identity"):
+        compare.compare(results)
+
+
+def test_missing_checkout_in_reform(results):
+    mutate_parts(results, lambda part: part["run"].pop("github_sha"), "bundle-api/reform.json")
+    with pytest.raises(ValueError, match="workflow run identity"):
+        compare.compare(results)
+
+
+def test_refuse_other_workflow(results):
+    with pytest.raises(ValueError, match="another workflow run or attempt"):
+        compare.compare(results, {**RUN, "github_sha": "b" * 40})
+
+
+def test_refuse_mixed_attempts(results):
+    mutate_parts(results, lambda part: part["run"].update(github_run_attempt="2"), "bundle-next/*.json")
+    with pytest.raises(ValueError, match="bundle-next: results mix environments or run attempts"):
+        compare.compare(results)
+
+
+def test_refuse_mixed_environments(results):
+    mutate_parts(results, lambda part: part.update(python="3.13.99"), "bundle-api/panel-2026.json")
+    with pytest.raises(ValueError, match="bundle-api: results mix environments or run attempts"):
+        compare.compare(results)
+
+
+def test_refuse_stale_code(results):
+    mutate_parts(results, lambda part: part["code_sha256"].update({"scripts/measure_bundle.py": "0" * 64}))
+    with pytest.raises(ValueError, match="different code than this checkout"):
+        compare.compare(results)
+
+
+def test_refuse_missing_code(results):
+    mutate_parts(results, lambda part: part.update(code_sha256={}), "bundle-next/panel-2026.json")
+    with pytest.raises(ValueError, match="records no code hashes"):
+        compare.compare(results)
+
+
+def test_refuse_freeze_different_from_lock(results):
+    path = results / "bundle-next/freeze.txt"
+    path.write_text(path.read_text() + "extra==1\n")
+    with pytest.raises(ValueError, match="installed packages differ from the lock"):
+        compare.compare(results)
+
+
+@pytest.mark.parametrize("label", ["bundle-api", "bundle-next"])
+@pytest.mark.parametrize("package", ["microdf-python", "h5py", "numpy", "pandas", "tables", "huggingface-hub", "extra"])
+def test_refuse_consistently_wrong_package(results, label, package):
+    mutate_parts(results, lambda part: part["packages"].update({package: "9.99.99"}), f"{label}/*.json")
+    with pytest.raises(ValueError, match=f"recorded {package} differs from the freeze"):
+        compare.compare(results)
+
+
+@pytest.mark.parametrize("info", [
+    None, {}, {"vcs": "git", "commit_id": "short"}, {"vcs": "hg", "commit_id": REVISION},
+])
+def test_installed_git_revision_required(monkeypatch, info):
+    git_install(monkeypatch, info)
+    with pytest.raises(mb.Refusal, match="installed policyengine Git revision"):
+        mb.installed_revision()
+
+
+@pytest.mark.parametrize("revision", [None, "d" * 40])
+def test_wrong_git_revision_in_both_next_parts(results, revision):
+    def change(part):
+        if revision is None:
+            del part["policyengine_git_revision"]
+        else:
+            part["policyengine_git_revision"] = revision
+
+    mutate_parts(results, change, "bundle-next/*.json")
+    with pytest.raises(ValueError, match="recorded policyengine differs from the freeze"):
+        compare.compare(results)
+
+
+@pytest.mark.parametrize("when", [
+    None, "18 December 2026", "2026-9-1T1:2:3Z", "2026-02-30T12:00:00Z", "2026-12-18T00:00:00+00:00",
+])
+def test_only_canonical_utc_dates(results, when):
+    def change(part):
+        if when is None:
+            del part["computed_utc"]
+        else:
+            part["computed_utc"] = when
+
+    mutate_parts(results, change, "bundle-next/panel-2026.json")
+    with pytest.raises(ValueError, match="canonical UTC date"):
+        compare.compare(results)
+
+
+def test_refuse_nonfinite_serialization(results):
+    result = compare.compare(results)
+    result["rows"][0]["relative_difference"] = float("inf")
+    with pytest.raises(ValueError, match="Out of range float"):
+        compare.write(results, result)
+    assert not list(results.glob("comparison.*"))
+
+
+@pytest.mark.parametrize("filename", ["comparison.json", "comparison.md"])
+@pytest.mark.parametrize("dangling", [False, True])
+def test_output_preflight(results, filename, dangling):
+    result = compare.compare(results)
+    existing = results / filename
+    target = results / "missing"
+    if dangling:
+        existing.symlink_to(target)
+    else:
+        existing.write_text("keep")
+    with pytest.raises(FileExistsError, match="refusing to replace an existing comparison"):
+        compare.write(results, result)
+    assert list(results.glob("comparison.*")) == [existing]
+    assert not target.exists()
+    if dangling:
+        assert existing.is_symlink() and existing.readlink() == target
+    else:
+        assert existing.read_text() == "keep"

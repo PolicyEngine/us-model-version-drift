@@ -10,6 +10,7 @@ import json
 import math
 import os
 import platform
+import re
 import sys
 import time
 import traceback
@@ -72,6 +73,17 @@ def metrics(period: int) -> list[tuple[str, str, str, str]]:
     ]
 
 
+def validate_run(run: dict) -> None:
+    if (
+        not isinstance(run, dict)
+        or not all(isinstance(run.get(key), str) and run[key].strip() for key in run_identity({}))
+        or not re.fullmatch("[1-9][0-9]*", run["github_run_id"])
+        or not re.fullmatch("[1-9][0-9]*", run["github_run_attempt"])
+        or not re.fullmatch("[0-9a-f]{40}", run["github_sha"])
+    ):
+        raise Refusal("incomplete or invalid workflow run identity")
+
+
 def validate_environment(payload: dict, label: str) -> None:
     expected = BUNDLES[label]
     if payload["label"] != label:
@@ -82,7 +94,7 @@ def validate_environment(payload: dict, label: str) -> None:
         ("policyengine-core", "3.43.0"),
         ("spm-calculator", "1.1.0"),
     ):
-        if payload["packages"][name] != version:
+        if payload.get("packages", {}).get(name) != version:
             raise Refusal(f"{label} requires {name} {version}")
     data = payload["dataset"]
     for key in ("build", "file", "revision", "sha256"):
@@ -96,6 +108,17 @@ def validate_environment(payload: dict, label: str) -> None:
         raise Refusal(f"{label} did not load its certified default URI")
     if data["certified_sha256"] != data["sha256"] or data["runtime_sha256"] != data["sha256"]:
         raise Refusal("certified and runtime hashes must match the file")
+    validate_run(payload.get("run"))
+
+
+def installed_revision() -> str:
+    """Read the commit actually installed by uv from the distribution's PEP 610 record."""
+    raw = metadata.distribution("policyengine").read_text("direct_url.json")
+    vcs = json.loads(raw or "{}").get("vcs_info", {})
+    revision = vcs.get("commit_id")
+    if vcs.get("vcs") != "git" or not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision):
+        raise Refusal("bundle-next requires the installed policyengine Git revision")
+    return revision
 
 
 def environment(label: str, bundle: dict) -> dict:
@@ -122,8 +145,17 @@ def environment(label: str, bundle: dict) -> dict:
         "run": run_identity(os.environ),
         "code_sha256": file_hashes(ROOT, MEASUREMENT_CODE),
     }
+    if label == "bundle-next":
+        stamp["policyengine_git_revision"] = installed_revision()
     validate_environment(stamp, label)
     return stamp
+
+
+def valid_metric(value, unit: str) -> bool:
+    return (
+        type(value) in (int, float) and math.isfinite(value)
+        and (unit != "rate" or 0 <= value <= 1)
+    )
 
 
 def panel(sim, period: int) -> list[dict]:
@@ -137,7 +169,7 @@ def panel(sim, period: int) -> list[dict]:
             raise Refusal(f"{variable} has no MicroSeries weights")
         # Preserve missing values through the package's weighted reductions.
         value = float(series.mean(skipna=False) if kind == "mean" else series.sum(skipna=False))
-        if not math.isfinite(value) or (unit == "rate" and not 0 <= value <= 1):
+        if not valid_metric(value, unit):
             raise Refusal(f"invalid {kind} for {variable}")
         row = {"variable": variable, "kind": kind, "value": value}
         print(json.dumps(row), flush=True)

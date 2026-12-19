@@ -17,14 +17,14 @@ from rules import compare_values, file_hashes, run_identity, stamped_by_one_run 
 
 
 def panel_values(panel: dict, period: int) -> list[float]:
-    expected = [(variable, kind) for variable, kind, _, _ in mb.metrics(period)]
+    metrics = mb.metrics(period)
+    expected = [(variable, kind) for variable, kind, _, _ in metrics]
     rows = panel["rows"]
-    if panel["period"] != period or [(row["variable"], row["kind"]) for row in rows] != expected:
+    if panel.get("period") != period or [(row.get("variable"), row.get("kind")) for row in rows] != expected:
         raise ValueError(f"{period}: missing, repeated or unexpected panel rows")
-    for row in rows:
-        value = row.get("value")
-        if row.get("error") is not None or type(value) not in (int, float) or not math.isfinite(value):
-            raise ValueError(f"{period}: no finite value for {row['variable']}")
+    for row, (variable, kind, _, unit) in zip(rows, metrics):
+        if row.get("error") is not None or not mb.valid_metric(row.get("value"), unit):
+            raise ValueError(f"{period}: invalid {kind} for {variable}")
     return [row["value"] for row in rows]
 
 
@@ -74,18 +74,39 @@ def validate_reform(sample: dict) -> dict:
         raise ValueError("reform difference counts must be integers")
     if any(n < 0 or n > total for n in counts.values()) or not 0 <= total <= min(size, sum(counts.values())):
         raise ValueError("inconsistent reform difference counts")
+    derived, rebuilt = effects["derived"], effects["rebuilt"]
+    if (
+        abs(derived["households_increased"] - rebuilt["households_increased"]) > counts["ctc"]
+        or (counts["ctc"] == 0 and derived != rebuilt)
+    ):
+        raise ValueError("CTC effects contradict household differences")
     return reform
+
+
+def check_packages(part: dict, label: str, freeze: set[str]) -> None:
+    for name, version in part["packages"].items():
+        if label == "bundle-next" and name == "policyengine":
+            # The Git requirement pins a commit. validate_environment checks the version.
+            revision = part.get("policyengine_git_revision")
+            requirement = f"policyengine @ git+https://github.com/PolicyEngine/policyengine.py@{revision}"
+        else:
+            requirement = f"{name}=={version}"
+        if requirement not in freeze:
+            raise ValueError(f"{label}: recorded {name} differs from the freeze")
 
 
 def compare(root: Path, expected_run: dict | None = None) -> dict:
     environments = {}
+    freezes = {}
     stamps = []
     panels = {}
     for label in mb.BUNDLES:
         folder = root / label
         lock = mb.ROOT / "envs" / f"{label}.lock.txt"
-        if (folder / "freeze.txt").read_bytes() != lock.read_bytes():
+        freeze = (folder / "freeze.txt").read_bytes()
+        if freeze != lock.read_bytes():
             raise ValueError(f"{label}: installed packages differ from the lock")
+        freezes[label] = set(freeze.decode().splitlines())
         for period in mb.PERIODS:
             panel = json.loads((folder / f"panel-{period}.json").read_text())
             panels[label, period] = panel_values(panel, period)
@@ -94,6 +115,9 @@ def compare(root: Path, expected_run: dict | None = None) -> dict:
     sample = json.loads((root / "bundle-api/reform.json").read_text())
     reform = validate_reform(sample)
     stamps.append(("bundle-api", sample))
+    for label, part in stamps:
+        mb.validate_environment(part, label)
+        check_packages(part, label, freezes[label])
     run = stamps[0][1]["run"]
     hashes = stamped_by_one_run(
         [part for _, part in stamps], "PolicyEngine/us-model-version-drift", int(run["github_run_id"])
@@ -104,12 +128,13 @@ def compare(root: Path, expected_run: dict | None = None) -> dict:
         raise ValueError("results come from another workflow run or attempt")
     computed = []
     for label, part in stamps:
-        mb.validate_environment(part, label)
         when = part.get("computed_utc")
         try:
-            datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ")
+            parsed = datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ")
+            if parsed.isoformat() + "Z" != when:
+                raise ValueError
         except (TypeError, ValueError):
-            raise ValueError(f"{label}: a results file has no UTC date") from None
+            raise ValueError(f"{label}: a results file has no canonical UTC date") from None
         computed.append(when)
         env = {
             key: value
