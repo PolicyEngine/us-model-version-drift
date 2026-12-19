@@ -146,13 +146,38 @@ def panel(sim, period: int) -> list[dict]:
 
 
 CTC = "gov.irs.credits.ctc.amount.base[0].amount"
+BASE_CTC = 2_200
+REFORM_CTC = 3_200
+CTC_PERIOD = "2026-01-01.2026-12-31"
 SAMPLE_SIZE = 2_000
+# The deterministic compatibility cohort in run 50363671163, attempt 1.
+SAMPLE_SALT = "policyengine-compatibility-sample-v1"
+SAMPLE_SHA256 = "ff895be9fa684954f4e4434dbc98b45768d23e772ada0a113eef72da48cc012d"
 HOUSEHOLD_OUTPUTS = ("ctc", "income_tax", "household_net_income")
 
 
-def reform_arm(scope, reform, amount, *, rebuild: bool):
-    """Exercise the two branches of 2.2.3's SPMSimulationMixin._reform_system."""
+def household_values(sim, selected, amount, variables):
+    """Align each simulation to the original selection, independent of its scope."""
     import numpy as np
+
+    stamp = environment("bundle-api", sim.policyengine_bundle)
+    if sim.tax_benefit_system.parameters.get_child(CTC)("2026-01-01") != amount:
+        raise Refusal("unexpected 2026 CTC parameter")
+    ids = measure.integer_ids(sim.populations["household"].ids, "sample")
+    order = np.argsort(ids)
+    if not np.array_equal(ids[order], selected):
+        raise Refusal("the simulation does not hold exactly the sampled households")
+    values = {}
+    for variable in variables:
+        result = np.asarray(sim.calculate(variable, 2026, map_to="household", use_weights=False))
+        if result.shape != ids.shape or not np.isfinite(result).all():
+            raise Refusal(f"incomplete household values for {variable}")
+        values[variable] = result[order]
+    return stamp, values
+
+
+def reform_arm(scope, selected, reform, *, rebuild: bool):
+    """Exercise the two branches of 2.2.3's SPMSimulationMixin._reform_system."""
     import policyengine as pe
     from policyengine_us import Microsimulation
 
@@ -170,60 +195,77 @@ def reform_arm(scope, reform, amount, *, rebuild: bool):
             if derive.call_count != 2:
                 raise Refusal("could not verify default derivation")
 
-    stamp = environment("bundle-api", sim.policyengine_bundle)
-    if sim.tax_benefit_system.parameters.get_child(CTC)("2026-01-01") != amount:
-        raise Refusal("the CTC reform did not take effect")
-    ids = measure.integer_ids(sim.populations["household"].ids, "sample")
-    order = np.argsort(ids)
-    if not np.array_equal(ids[order], scope.variable_value):
-        raise Refusal("the simulation does not hold exactly the sampled households")
-    values = {}
-    for variable in HOUSEHOLD_OUTPUTS:
-        result = np.asarray(sim.calculate(variable, 2026, map_to="household", use_weights=False))
-        if result.shape != ids.shape or not np.isfinite(result).all():
-            raise Refusal(f"incomplete household values for {variable}")
-        values[variable] = result[order]
-    return stamp, values
+    path = {"derive_calls": derive.call_count, "forced_veto_calls": veto.call_count if rebuild else 0}
+    stamp, values = household_values(sim, selected, REFORM_CTC, HOUSEHOLD_OUTPUTS)
+    return stamp, values, path
+
+
+def ctc_effect(baseline, reformed, arm):
+    """Use the same unreformed 2026 household weights in both arms."""
+    delta = reformed["ctc"].astype(float) - baseline["ctc"]
+    increased = int((delta > 0).sum())
+    if not increased:
+        raise Refusal(f"{arm}: no household CTC increase over baseline")
+    return {
+        "households_increased": increased,
+        "weighted_change": float(delta @ baseline["household_weight"]),
+        "unweighted_change": float(delta.sum()),
+    }
 
 
 def check_reform() -> dict:
     import numpy as np
     import pandas as pd
+    import policyengine as pe
     from policyengine.core.scoping_strategy import RowFilterStrategy
     from policyengine.provenance.compatibility_probe import (
-        SAMPLE_SALT,
+        SAMPLE_SALT as salt,
         household_ids_sha256,
         sample_household_ids,
     )
     from policyengine.provenance.dataset_materialization import materialize_dataset
-    from policyengine_us import Microsimulation
 
     source = materialize_dataset("us")
+    source_hash = measure.sha256_of(Path(source.path))
+    if source_hash != BUNDLES["bundle-api"]["sha256"]:
+        raise Refusal("sampling file does not match the certified bundle-api dataset")
     ids = sample_household_ids(pd.read_hdf(source.path, key="household")["household_id"], SAMPLE_SIZE)
-    if len(ids) != SAMPLE_SIZE:
-        raise Refusal("too few households for the reform check")
+    selected = np.sort(measure.integer_ids(ids, "selection"))
+    if selected.shape != (SAMPLE_SIZE,) or np.unique(selected).size != SAMPLE_SIZE:
+        raise Refusal("the reform check requires 2,000 distinct household IDs")
+    selected.setflags(write=False)
+    digest = household_ids_sha256(ids)
+    if salt != SAMPLE_SALT or digest != SAMPLE_SHA256:
+        raise Refusal("unexpected compatibility sample salt or digest")
     scope = RowFilterStrategy(variable_name="household_id", variable_value=ids)
-    default = Microsimulation.default_tax_benefit_system_instance
-    base = float(default.parameters.get_child(CTC)("2026-01-01"))
-    amount = base + 1_000
-    reform = {CTC: {"2026-01-01.2026-12-31": amount}}
-    print("Checking #11129, derived system", flush=True)
-    stamp, derived = reform_arm(scope, reform, amount, rebuild=False)
+    print("Checking #11129, unreformed system", flush=True)
+    stamp, baseline = household_values(
+        pe.us.managed_microsimulation(scoping_strategy=scope),
+        selected, BASE_CTC, ("ctc", "household_weight"),
+    )
     gc.collect()
-    print("Checking #11129, full rebuild", flush=True)
-    other, rebuilt = reform_arm(scope, reform, amount, rebuild=True)
-    if stamp != other:
-        raise Refusal("the two reform arms ran in different environments")
-    differs = {name: derived[name] != rebuilt[name] for name in HOUSEHOLD_OUTPUTS}
+    reform = {CTC: {CTC_PERIOD: REFORM_CTC}}
+    outputs, paths, effects = {}, {}, {}
+    for arm in ("derived", "rebuilt"):
+        print(f"Checking #11129, {arm} system", flush=True)
+        other, outputs[arm], paths[arm] = reform_arm(scope, selected, reform, rebuild=arm == "rebuilt")
+        if stamp != other:
+            raise Refusal("the baseline and reform arms ran in different environments")
+        effects[arm] = ctc_effect(baseline, outputs[arm], arm)
+        gc.collect()
+    differs = {name: outputs["derived"][name] != outputs["rebuilt"][name] for name in HOUSEHOLD_OUTPUTS}
     return {
         **stamp,
         "period": 2026,
         "reform": {
             "change": reform,
-            "baseline_ctc_amount": base,
-            "sample_salt": SAMPLE_SALT,
-            "sample_sha256": household_ids_sha256(ids),
-            "households": len(ids),
+            "baseline_ctc_amount": BASE_CTC,
+            "sample_source_sha256": source_hash,
+            "sample_salt": salt,
+            "sample_sha256": digest,
+            "households": len(selected),
+            "build_paths": paths,
+            "ctc_effects": effects,
             "differing_households": int(np.logical_or.reduce(list(differs.values())).sum()),
             "differences_by_variable": {name: int(mask.sum()) for name, mask in differs.items()},
         },
