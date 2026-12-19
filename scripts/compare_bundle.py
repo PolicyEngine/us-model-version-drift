@@ -28,6 +28,55 @@ def panel_values(panel: dict, period: int) -> list[float]:
     return [row["value"] for row in rows]
 
 
+def validate_reform(sample: dict) -> dict:
+    reform = sample.get("reform")
+    if (
+        sample.get("period") != 2026
+        or not isinstance(reform, dict)
+        or reform.get("baseline_ctc_amount") != mb.BASE_CTC
+        or reform.get("change") != {mb.CTC: {mb.CTC_PERIOD: mb.REFORM_CTC}}
+    ):
+        raise ValueError("unexpected 2026 CTC reform")
+    size = reform.get("households")
+    if (
+        type(size) is not int or size != mb.SAMPLE_SIZE
+        or reform.get("sample_source_sha256") != mb.BUNDLES["bundle-api"]["sha256"]
+        or reform.get("sample_salt") != mb.SAMPLE_SALT
+        or reform.get("sample_sha256") != mb.SAMPLE_SHA256
+    ):
+        raise ValueError("unexpected reform sample")
+
+    paths = reform.get("build_paths")
+    if paths != {
+        "derived": {"derive_calls": 2, "forced_veto_calls": 0},
+        "rebuilt": {"derive_calls": 0, "forced_veto_calls": 2},
+    } or any(type(n) is not int for path in paths.values() for n in path.values()):
+        raise ValueError("unverified reform build paths")
+    effects = reform.get("ctc_effects")
+    if not isinstance(effects, dict) or effects.keys() != paths.keys():
+        raise ValueError("missing reform CTC effects")
+    for arm, effect in effects.items():
+        if not isinstance(effect, dict):
+            raise ValueError(f"{arm}: missing CTC effect")
+        increased = effect.get("households_increased")
+        if type(increased) is not int or not 0 < increased <= size:
+            raise ValueError(f"{arm}: invalid count of households with a CTC increase")
+        for key in ("weighted_change", "unweighted_change"):
+            value = effect.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"{arm}: missing or invalid CTC {key}")
+
+    counts = reform.get("differences_by_variable")
+    total = reform.get("differing_households")
+    if not isinstance(counts, dict) or set(counts) != set(mb.HOUSEHOLD_OUTPUTS):
+        raise ValueError("unexpected reform outputs")
+    if type(total) is not int or any(type(n) is not int for n in counts.values()):
+        raise ValueError("reform difference counts must be integers")
+    if any(n < 0 or n > total for n in counts.values()) or not 0 <= total <= min(size, sum(counts.values())):
+        raise ValueError("inconsistent reform difference counts")
+    return reform
+
+
 def compare(root: Path, expected_run: dict | None = None) -> dict:
     environments = {}
     stamps = []
@@ -43,16 +92,7 @@ def compare(root: Path, expected_run: dict | None = None) -> dict:
             stamps.append((label, panel))
 
     sample = json.loads((root / "bundle-api/reform.json").read_text())
-    reform = sample["reform"]
-    counts = reform["differences_by_variable"]
-    total = reform["differing_households"]
-    if (
-        sample["period"] != 2026 or reform["households"] != mb.SAMPLE_SIZE
-        or set(counts) != set(mb.HOUSEHOLD_OUTPUTS)
-        or not all(type(n) is int and 0 <= n <= total for n in counts.values())
-        or not 0 <= total <= min(mb.SAMPLE_SIZE, sum(counts.values()))
-    ):
-        raise ValueError("incomplete or inconsistent 2026 reform check")
+    reform = validate_reform(sample)
     stamps.append(("bundle-api", sample))
     run = stamps[0][1]["run"]
     hashes = stamped_by_one_run(
@@ -134,6 +174,27 @@ def markdown(result: dict) -> str:
             f"| {amount(row['tested'], unit)} | {amount(row['difference'], unit, True)} "
             f"| {change} |"
         )
+    reform = result["reform"]
+    base = reform["baseline_ctc_amount"]
+    changed = reform["change"][mb.CTC][mb.CTC_PERIOD]
+    effects = reform["ctc_effects"]
+    counts = reform["differences_by_variable"]
+    lines.extend([
+        "",
+        "### 2026 child tax credit check (bundle-api)",
+        "",
+        f"`{mb.CTC}` changed from ${base:,.0f} to ${changed:,.0f}. "
+        f"Of {reform['households']:,} sampled households, calculated CTC rose over baseline for "
+        f"{effects['derived']['households_increased']:,} under default derivation and "
+        f"{effects['rebuilt']['households_increased']:,} under forced rebuild.",
+        "",
+        "| Output | Households differing between arms |",
+        "|---|---:|",
+        f"| CTC | {counts['ctc']:,} |",
+        f"| Federal income tax | {counts['income_tax']:,} |",
+        f"| Household net income | {counts['household_net_income']:,} |",
+        f"| Any output | {reform['differing_households']:,} |",
+    ])
     return "\n".join(lines) + "\n"
 
 
