@@ -132,8 +132,10 @@ def test_environments():
 
 def test_release_labels():
     """Every policyengine-us release the README names is one the results
-    name or the one the defect replay installs, so a label cannot go stale
-    after the next measurement."""
+    name, a point of the weekly series or the one the defect replay
+    installs, so a label cannot go stale after the next measurement."""
+    points = json.loads((ROOT / "envs" / "series" / "points.json").read_text())["points"]
+    series = {point["version"] for point in points}
     replayed = {
         line.split("==")[1].strip()
         for line in (ROOT / "envs" / "replay" / "engine-shipped.txt").read_text().splitlines()
@@ -142,7 +144,7 @@ def test_release_labels():
     assert len(replayed) == 1
     named = set(re.findall(r"\b2\.\d+\.\d+\b", README))
     assert {PINNED, HEAD, EARLIER_HEAD} <= named
-    assert named <= {PINNED, HEAD, EARLIER_HEAD} | replayed
+    assert named <= {PINNED, HEAD, EARLIER_HEAD} | series | replayed
 
 
 # The README's level-two sections that this measurement writes. A section that
