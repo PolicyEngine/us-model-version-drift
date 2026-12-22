@@ -4,17 +4,19 @@
     python -B moves.py --selftest
 
 A copied record (person_support_clone_index above 0) still carries the person's raw survey answers, so no matching to the survey
-record is needed and every copy is covered. After the change a dependent on a copy holds what they reported, column by column, and
-none of what the survey doesn't ask about. Two arms differ in where the rest goes:
+record is needed and every copy is covered (a file with copied ACS rows, which have no such answers, stops the run). After the change a
+dependent on a copy holds what they reported in each column listed below, in the file's own dollars and within 0.1%, and none of the
+listed amounts the survey doesn't ask about. Two arms differ in where the rest goes:
   moved     to the unit's head
-  dropped   income leaves the file. Deductions still go to the head: the model already counts a dependent's mortgage interest, gifts,
-            property tax, casualty loss and employee expenses on the parents' return, and a rebuilt file keeps them there
+  dropped   income leaves the file. Deductions still go to the head. The model already counts a dependent's mortgage and investment interest,
+            gifts, property tax, casualty loss and employee expenses on the parents' return. It doesn't count their alimony paid, student loan
+            interest, educator expenses or Form 4952 election there, so those four change parents' tax a little in this arm too
 These are two ways to take the income off dependents, on the build's own weights. Neither is a rebuilt file, and a rebuilt file can fall
 outside them: the prediction, the level pin and calibration aren't rerun.
 Where a dependent holds less than they reported, the difference is given back in both arms and nobody pays for it, because in the real
 fix the filers keep the whole predicted amount. So the moved arm's total rises by what is given back.
-Left as they are: tuition, pension contributions, bank and stock assets, last year's self-employment, health premiums, and every ACS and
-survey record. Everything that moves goes to the head, also where only the spouse has that kind of income.
+Left as they are: tuition, pension contributions, bank and stock assets, last year's self-employment, health premiums, disability benefits,
+workers' compensation, child support paid and received, care expenses, and every ACS and survey record. Everything that moves goes to the head, also where only the spouse has that kind of income.
 """
 import os, sys
 import numpy as np, pandas as pd
@@ -73,6 +75,7 @@ def reported(p, who):
         said = number(p[a])
         for c in cols:  # the build carries a fixed fraction, and may drop some small amounts later, so read it off those who hold any
             x = number(p[c]); m = survey & (said != 0) & (x != 0); own[c] = said * (float(np.median(x[m] / said[m])) if m.any() else float(cols[0] == c and c not in (SSTB, *UNTAXED)))
+    if SSTB in own: assert not own[SSTB].any(), "a survey record holds service-business income: SEMP_VAL would count twice"
     code = {s: number(p[f"DST_SC{s}"]) for s in SLOTS}
     for k, c in CODED.items():
         if c in p: own[c] = sum(np.where(code[s] == k, number(p[f"DST_VAL{s}"]), 0.0) for s in SLOTS)
@@ -82,16 +85,17 @@ def reported(p, who):
     ss, r1, r2, age = number(p.SS_VAL), number(p.RESNSS1), number(p.RESNSS2), number(p.A_AGE)
     why = lambda *k: np.isin(r1, k) | np.isin(r2, k); retired, disabled, survivor, child = why(1), why(2), why(3, 5), why(4, 6, 7); none = (ss > 0) & ~retired & ~disabled & ~survivor & ~child
     kinds = (retired | (none & (age >= 62)), (disabled & ~retired) | (none & (age < 62)), survivor & ~retired & ~disabled, child & ~retired & ~disabled & ~survivor)
-    for c, m in zip(SOCIAL, kinds):
-        if c in p: own[c] = np.where(m, ss, 0.0)
+    for c, m in zip(SOCIAL, kinds):  # the release multiplies each part by one factor to meet its SSA total, so read the factor off the survey half
+        if c in p: x = number(p[c]); h = survey & m & (ss > 0) & (x > 0); ratio = float(np.median(x[h] / ss[h])) if h.any() else 1.0; own[c] = np.where(m, ss, 0.0) * ratio; checks[f"{c}, file over answer"] = round(ratio, 4)
     for c, o in own.items():
-        x = number(p[c]); m = survey & ((x != 0) | (o != 0)); checks[c] = round(float(np.isclose(x[m], o[m], rtol=.01, atol=1).mean()), 4) if m.any() else None
+        x = number(p[c]); m = survey & (o != 0); checks[c] = round(float(np.isclose(x[m], o[m], rtol=.01, atol=1).mean()), 4) if m.any() else None
     return own, checks
 
 
 def plan(p, who):
     """For each column: the share of what a person holds that leaves them, and the dollars given back. Nothing for anybody but a dependent on a copy."""
-    own, checks = reported(p, who); share, back, off = {}, {}, who["off"]
+    own, checks = reported(p, who); share, back, off = {}, {}, who["off"]; source, wages = p.person_source_id.to_numpy(), ASKED["WSAL_VAL"][0]
+    if wages in p: assert not np.isin(source[off], source[~who["copy"] & (number(p.WSAL_VAL) == 0) & (number(p[wages]) != 0)]).any(), "copies of records with no survey answers (ACS): this would take their own income off them"
     for c in AMOUNTS:
         if c not in p or c == FEDERAL: continue
         x, o = number(p[c]), own.get(c, np.zeros(len(p))); o = np.where(np.abs(x - o) <= 1e-3 * np.abs(o), x, o); keep = np.where(x * o > 0, np.sign(x) * np.minimum(np.abs(x), np.abs(o)), 0.0)
@@ -140,7 +144,7 @@ def selftest():
     p["DST_SC1"] = [6., 0, 6, 0, 7, 0]; p["DST_VAL1"] = [3., 0, 3, 0, 9, 0]; p["taxable_sep_distributions"] = [3., 0, 13, 0, 8, 0]; p["OI_OFF"] = [20., 0, 20, 0, 12, 0]; p["OI_VAL"] = [7., 0, 7, 0, 7, 0]; p["alimony_income"] = [7., 0, 0, 0, 2, 0]
     p["SS_VAL"] = [6., 0, 6, 0, 0, 0]; p["RESNSS1"] = [3., 0, 3, 0, 0, 0]; p[SOCIAL[2]] = [6., 0, 0, 0, 7, 0]; p[SOCIAL[0]] = [0., 0, 5, 0, 0, 0]; p["home_mortgage_interest"] = [0., 0, 0, 5, 11, 0]
     who = people(p); s, b, checks = plan(p, who); m = {c: after(c, p[c], s, b, who, "moved") for c in s}; d = {c: after(c, p[c], s, b, who, "dropped") for c in s}
-    ok = lambda got, want: np.testing.assert_allclose(got, want, atol=1e-9); assert set(checks.values()) <= {1.0, None}, checks
+    ok = lambda got, want: np.testing.assert_allclose(got, want, atol=1e-9); assert {v for k, v in checks.items() if "over answer" not in k} <= {1.0, None}, checks
     ok(m[w], [9, 50, 9, 60, 9, 91]); ok(d[w], [9, 50, 9, 60, 9, 70])
     ok(m["taxable_interest_income"], [68, 0, 68, 0, 68, 132]); ok(m["partnership_income"], [0, 0, 0, 80, 0, -25]); ok(d["partnership_income"], [0, 0, 0, 0, 0, 5])
     ok(m["qualified_dividend_income"], [8, 0, 8, 0, 8, 73]); ok(m["non_qualified_dividend_income"], [2, 0, 2, 0, 2, 18]); ok(m[gain], [9, 0, 9, 591, 0, 0]); ok(m[loss], [1, 0, 1, -590, 0, 0])
@@ -148,6 +152,7 @@ def selftest():
     ok(m["taxable_private_pension_income"], [0, 59, 11.8, 28.2, 0, 0]); ok(m[PUBLIC], [0, 0, 0, 0, 0, 50]); ok(m[FEDERAL], [0, 0, 0, 0, 0, 30]); ok(d[FEDERAL], [0] * 6)
     ok(m["taxable_sep_distributions"], [3, 0, 3, 10, 0, 8]); ok(m["alimony_income"], [7, 0, 7, 0, 0, 2]); ok(m["home_mortgage_interest"], [0, 0, 0, 5, 0, 11]); ok(d["home_mortgage_interest"], [0, 0, 0, 5, 0, 11])
     ok(m[SOCIAL[2]], [6, 0, 6, 0, 0, 7]); ok(m[SOCIAL[0]], [0, 0, 0, 5, 0, 0]); ok(d[SOCIAL[0]], [0] * 6)
+    q = p.copy(); q[SOCIAL[2]] = [15., 0, 15, 0, 0, 7]; ok(after(SOCIAL[2], q[SOCIAL[2]], *plan(q, who)[:2], who, "dropped"), [15, 0, 15, 0, 0, 7])  # the release multiplied this part by 2.5: the child already holds their own
     f = flags_after(p, s, who, "moved"); both = "partnership_s_corp_income_would_be_qualified"; assert list(f[both]) == [False, False, True, True, True, False], f  # unit 3's head had some already
     assert list(f[IS_SSTB]) == [False, False, False, True, False, False] and list(flags_after(p, s, who, "dropped")[IS_SSTB]) == [False] * 6
     q = p.copy(); q["s_corp_income"] = [0., 0, 0, 0, 0, 200]; q["partnership_income"] = [0., 0, 0, 0, 30, 0]; q[both] = [False] * 5 + [True]; assert flags_after(q, plan(q, who)[0], who, "moved")[both][5]  # their own S corporation keeps its flag
@@ -178,7 +183,7 @@ def table(path, out=None):
         have = list(s.select("person", start=0, stop=1).columns); cols = [c for c in AMOUNTS if c in have]; flags = [f for f in FLAG_COLUMNS if f in have]
         p = s.select("person", columns=KEYS + RAW + [c for c in UNTAXED if c in have] + cols + flags); h = s.select("household", columns=["household_id", "household_weight"]).set_index("household_id"); w = p.person_household_id.map(h.household_weight).to_numpy(float)
         who = people(p); share, back, checks = plan(p, who); survey, copies = who["dep"] & ~who["copy"], who["dep"] & who["copy"]; b = lambda x, m: float((np.asarray(x, float) * w)[m].sum() / 1e9); every = np.ones(len(p), bool)
-        print("not in this file:", [c for c in AMOUNTS if c not in have]); print("share of survey-half holders whose column equals their own answer:", checks)
+        print("not in this file:", [c for c in AMOUNTS if c not in have]); print("share of survey-half reporters whose column equals their own answer, and the Social Security factors:", checks)
         print("dependents, millions: survey", round(w[survey].sum() / 1e6, 2), "copies", round(w[copies].sum() / 1e6, 2))
         rows = []
         for c in cols:
