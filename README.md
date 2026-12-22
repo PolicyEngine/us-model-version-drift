@@ -238,7 +238,7 @@ gh workflow run measure-bundle.yml -f before=<version> -f after=<version>
 
 Each side installs `policyengine[us]` at its version on its own runner and builds the release's managed simulation (`pe.us.managed_microsimulation()`). The run writes one table to its summary page, and uploads the table with a JSON file that holds every figure (the `comparison` artifact). The report covers:
 
-- Taxes, credits and programs in 2026, in dollars, with the number of people or units that receive the main ones and the sample records behind each figure. Household net income is shown with and without health benefits, and neither counts Medicare spending. SPM poverty covers 2024 and 2026. A row one release does not define reads "not in this release".
+- Taxes, credits and programs in 2026, in dollars, with the number of people or units that receive the main ones and the sample records behind each figure. Household net income is shown with and without health benefits. Neither counts Medicare spending, except Part D Extra Help in releases that count it as a health benefit. SPM poverty covers 2024 and 2026. A row one release does not define reads "not in this release".
 - The terms behind the change in household net income. Each release declares what it adds and subtracts, so the script reads the terms from the release, opens market income, benefits, refundable credits and taxes into their parts, and names a term only one release has. The terms and a remainder add up to the total.
 - Yes/no inputs that default to true and that the data file does not store, so the model takes them as true for everyone unless the loader fills them in. It marks those that are new since the earlier release.
 

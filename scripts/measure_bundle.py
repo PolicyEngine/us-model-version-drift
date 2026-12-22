@@ -58,7 +58,7 @@ POVERTY = (
 ROWS = {
     2026: (
         ("Net income", "Household net income", "household_net_income", "usd"),
-        ("Net income", "Household net income with health benefits (not Medicare spending)",
+        ("Net income", "Household net income with health benefits (not Medicare, except Part D Extra Help)",
          "household_net_income_including_health_benefits", "usd"),
         ("Taxes", "Federal income tax, net of refundable credits", "income_tax", "usd"),
         ("Taxes", "Federal income tax on dependents' own returns", "dependent_income_tax", "usd"),
@@ -137,21 +137,30 @@ def loaded_dataset(bundle: dict) -> dict:
 
 
 def measured(sim, variable: str, kind: str, period: int) -> dict:
-    """One weighted figure or, in its place, a note that says why there is none."""
+    """One weighted figure or, in its place, a note that says why there is none.
+
+    ``records`` is how many sample records the figure rests on: those with an
+    amount or, for a count, those it counts.
+    """
     import numpy as np
 
     if variable not in sim.tax_benefit_system.variables:
         return {"value": None, "note": ABSENT}
     try:
         series = sim.calculate(variable, period)
-        records = int(np.count_nonzero(np.asarray(series)))
+        series.weights  # A series without weights would give a sample figure.
+        values = np.asarray(series, dtype=float)
+        records = int(np.count_nonzero(values > 0 if kind == "count" else values))
         weighted = {"usd": series.sum, "count": (series > 0).sum, "rate": series.mean}[kind]
         value = float(weighted(skipna=False))
     except Exception as exc:
         frame = traceback.extract_tb(exc.__traceback__)[-1]
         return {"value": None, "note": f"{ERROR}{type(exc).__name__} at {Path(frame.filename).name}:{frame.lineno}"}
-    if not math.isfinite(value):
+    # A count would pass over a missing value without a word.
+    if not (np.isfinite(values).all() and math.isfinite(value)):
         return {"value": None, "note": f"{ERROR}not a finite number"}
+    if kind == "rate" and not 0 <= value <= 1:
+        return {"value": None, "note": f"{ERROR}a rate outside 0 to 1"}
     if 0 < records < MIN_RECORDS:
         return {"value": None, "note": SMALL}
     return {"value": value, "note": None, "records": records}

@@ -110,31 +110,35 @@ def compare(root: Path) -> dict:
         "before": before,
         "after": after,
         "rows": rows,
-        "net_income": break_down(*parts, total),
+        "net_income": {"period": total["period"], **break_down(*parts, total)},
         "inputs_left_on": [{"variable": name, "new": name not in left_on[0]} for name in left_on[1]],
     }
 
 
+def nothing(value: float, kind: str) -> bool:
+    """Whether a figure is too small to show. Two sums of the same records can
+    differ in the last digits, and dollars that cancel can miss zero."""
+    return abs(value) < 5e-7 if kind == "rate" else abs(value) <= 0.5
+
+
 def amount(value: float, kind: str, signed: bool = False) -> str:
     size = abs(value)
-    # A sum of dollars that cancel can miss zero by a fraction of a cent.
-    zero = size < 0.5 and kind != "rate"
-    sign = "" if zero else "−" if value < 0 else "+" if signed else ""
+    sign = "" if nothing(value, kind) else "−" if value < 0 else "+" if signed else ""
     if kind == "rate":
-        return f"{sign}{size * 100:.2f}{' pp' if signed else '%'}"
-    unit, scale = next(((u, s) for u, s in (("bn", 1e9), ("m", 1e6)) if size >= s), ("", 1))
+        return f"{sign}{size * 100:.4f} pp" if signed else f"{sign}{size * 100:.2f}%"
+    # Just under a unit, a figure would round up to 1,000.00 of the one below.
+    unit, scale = next(((u, s) for u, s in (("bn", 1e9), ("m", 1e6)) if size >= 0.999995 * s), ("", 1))
     return f"{sign}{'$' if kind == 'usd' else ''}{size / scale:,.{2 if unit else 0}f}{unit}"
 
 
 def table_row(label: str, entry: dict, kind: str, percent: bool = True) -> str:
     cells = [entry[f"{side}_note"] or amount(entry[side], kind) for side in ("before", "after")]
     change, relative = entry["change"], entry["relative_change"]
-    # Two sums of the same dollars can differ in the last digits.
-    moved = bool(change) and (kind == "rate" or abs(change) >= 0.5)
+    moved = change is not None and not nothing(change, kind)
     cells.append(amount(change, kind, signed=True) if moved else "" if change is None else "none")
     cells.append(f"{relative:+.2%}".replace("-", "−") if percent and moved and relative is not None else "")
     records = [entry.get(f"{side}_records") for side in ("before", "after")]
-    cells.append(" to ".join("–" if count is None else f"{count:,}" for count in records) if any(records) else "")
+    cells.append(" to ".join("–" if count is None else f"{count:,}" for count in records) if any(count is not None for count in records) else "")
     return f"| {label} | " + " | ".join(cells) + " |"
 
 
@@ -204,7 +208,8 @@ def markdown(result: dict) -> str:
         "",
         f"Other packages that differ: {', '.join(other_packages(before, after)) or 'none'}.",
         "",
-        "Records are the sample records with an amount, before and after. A small change can rest on one or two of them.",
+        "Records are the sample records with an amount or, for a count, those counted, before and after. A small change "
+        "can rest on one or two of them.",
         "",
         f"| | {old} | {new} | Change | Change, % | Records |",
         "|---|---:|---:|---:|---:|---:|",
