@@ -1,0 +1,158 @@
+"""Measure one bundle for a comparison of two pins on the same data build.
+
+Scratch script for the 2026-12-21 re-evaluation of the bundling plan. Parts:
+
+- ``2024`` / ``2026``: weighted national totals, with household net income
+  broken into its components, so a move can be traced to a programme.
+- ``sample``: the same 2026 rows on the 2,000 households policyengine.py's own
+  compatibility check draws. Shows what a comparison on that sample would see.
+- ``replay``: the same sample with everyone eligible taking up WIC, the effect
+  the stored ``would_claim_wic`` draw had when no release read it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.metadata as metadata
+import json
+import math
+import os
+import platform
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import measure  # noqa: E402
+from rules import file_hashes, run_identity  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+SHA256 = "23f749c812fca2c4674a51ec82d9e03c223816d26f72f3617f3856d602647f08"
+EXPECTED = {"move-prev": "2.145.3", "move-next": "2.230.2"}
+#: policyengine.py's check reads these five and asks only that each is finite and positive.
+CHECK_ROWS = ("household_net_income", "income_tax", "snap", "ssi", "social_security")
+ROWS = CHECK_ROWS + (
+    "household_net_income_including_health_benefits", "state_income_tax", "eitc", "ctc",
+    "refundable_ctc", "medicaid", "chip", "aca_ptc", "assigned_aca_ptc", "medicare_cost",
+    "part_d_lis", "wic", "tanf", "unemployment_compensation", "adjusted_gross_income",
+    "taxable_income", "spm_unit_net_income", "spm_unit_spm_expenses", "spm_unit_benefits",
+    "spm_unit_taxes", "spm_unit_health_insurance_premiums", "housing_assistance",
+    "child_care_subsidies", "free_school_meals",
+)
+PEOPLE = ("medicaid_enrolled", "person_in_poverty")
+CODE = ("scripts/measure_move.py", "scripts/measure.py", "scripts/rules.py",
+        *(f"envs/{label}{end}" for label in EXPECTED for end in (".txt", ".lock.txt")))
+
+
+def children(system, name: str, period: int) -> list[str]:
+    """The variables a sum variable adds and subtracts, from its own declaration."""
+    variable = system.variables.get(name)
+    if variable is None:
+        return []
+    found: list[str] = []
+    if name == "household_benefits":
+        return list(system.parameters(f"{period}-01-01").gov.household.household_benefits)
+    for part in (getattr(variable, "adds", None), getattr(variable, "subtracts", None)):
+        if isinstance(part, str):
+            node = system.parameters(f"{period}-01-01")
+            for key in part.split("."):
+                node = getattr(node, key)
+            part = list(node)
+        found += [x for x in (part or []) if x in system.variables]
+    return found
+
+
+def tree(system, period: int) -> list[str]:
+    """Names three levels under household net income and its health-inclusive form."""
+    names, level = [], ["household_net_income", "household_net_income_including_health_benefits"]
+    for _ in range(4):
+        level = [c for n in level for c in children(system, n, period)]
+        names += level
+    return list(dict.fromkeys(names))
+
+
+def rows(sim, period: int, wanted) -> list[dict]:
+    import numpy as np
+
+    out = []
+    for name in wanted:
+        variable = sim.tax_benefit_system.variables.get(name)
+        if variable is None:
+            out.append({"variable": name, "absent": True})
+            continue
+        try:
+            series = sim.calculate(name, period)
+            values = np.asarray(series.values, dtype=float)
+            weights = np.asarray(series.weights, dtype=float)
+            row = {"variable": name, "entity": variable.entity.key,
+                   "total": float(values @ weights),
+                   "weighted_nonzero": float(weights[values != 0].sum())}
+            if not all(math.isfinite(row[k]) for k in ("total", "weighted_nonzero")):
+                row = {"variable": name, "error": "not finite"}
+        except Exception as exc:  # name the failure's type only: no record values in public logs
+            row = {"variable": name, "error": type(exc).__name__}
+        print(json.dumps(row), flush=True)
+        out.append(row)
+    return out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--label", choices=EXPECTED, required=True)
+    parser.add_argument("--part", choices=("2024", "2026", "sample", "replay"), required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    path = args.out / f"{args.part}.json"
+    if path.exists():
+        raise SystemExit(f"refusing to overwrite {path}")
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    import numpy as np
+    import policyengine as pe
+
+    started = time.monotonic()
+    period = 2024 if args.part == "2024" else 2026
+    selected = {}
+    if args.part in ("sample", "replay"):
+        import pandas as pd
+        from policyengine.core.scoping_strategy import RowFilterStrategy
+        from policyengine.provenance.compatibility_probe import household_ids_sha256, sample_household_ids
+        from policyengine.provenance.dataset_materialization import materialize_dataset
+
+        source = materialize_dataset("us")
+        ids = sample_household_ids(pd.read_hdf(source.path, key="household")["household_id"], 2000)
+        selected = {"households": len(ids), "household_ids_sha256": household_ids_sha256(ids)}
+        sim = pe.us.managed_microsimulation(
+            scoping_strategy=RowFilterStrategy(variable_name="household_id", variable_value=ids))
+    else:
+        sim = pe.us.managed_microsimulation()
+    bundle = sim.policyengine_bundle
+    source = Path(bundle["runtime_dataset_source"])
+    stamp = {
+        "label": args.label, "part": args.part, "period": period,
+        "packages": {**measure.package_versions(), "policyengine": metadata.version("policyengine")},
+        "python": platform.python_version(),
+        "dataset": {"build": bundle["certified_data_build_id"], "file": source.name,
+                    "revision": bundle["runtime_dataset_revision"], "sha256": measure.sha256_of(source)},
+        "sample": selected, "run": run_identity(os.environ), "code_sha256": file_hashes(ROOT, CODE),
+    }
+    if stamp["dataset"]["sha256"] != SHA256 or stamp["packages"]["policyengine-us"] != EXPECTED[args.label]:
+        raise SystemExit("wrong data or model for this label")
+    print(json.dumps(stamp, indent=2), flush=True)
+    system = sim.tax_benefit_system
+    if args.part == "replay":
+        people = sim.populations["person"].count
+        for month in range(1, 13):
+            sim.set_input("takes_up_wic_if_eligible", f"{period}-{month:02d}", np.ones(people, dtype=bool))
+        wanted = [*CHECK_ROWS, "wic"]
+    else:
+        wanted = list(dict.fromkeys([*ROWS, *PEOPLE, *tree(system, period)]))
+    payload = {**stamp, "rows": rows(sim, period, wanted), "seconds": round(time.monotonic() - started, 1),
+               "computed_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    path.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
+
+
+if __name__ == "__main__":
+    main()
