@@ -17,6 +17,7 @@ import numpy as np, pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dependents_held as d
 from routes import FLOORED, SIGNED
+FLOORED = FLOORED + ["sstb_self_employment_income_before_lsr"]  # US + core found it missing
 
 ASKED = ("employment_income_before_lsr", "self_employment_income_before_lsr")
 KEYS = ["person_household_id", "person_tax_unit_id", "person_source_id", "person_support_clone_index", "tax_unit_role_input", "age"]
