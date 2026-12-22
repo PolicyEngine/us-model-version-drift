@@ -37,6 +37,7 @@ def main():
     tables, n = cut(file, start, count); fips = tables["household"].state_fips.to_numpy(int)
     o = dict(label=label, run=run, year=year, households_in_file=n, start=start, households=count, people=len(tables["person"]),
              households_in=dict(Colorado=int((fips == 8).sum()), Virginia=int((fips == 51).sum()), Missouri=int((fips == 29).sum()), states=int(len(np.unique(fips)))),
+             households_by_state={int(c): int(k) for c, k in zip(*np.unique(fips, return_counts=True))},
              model=f"policyengine-us {version('policyengine-us')} ({label}), policyengine-core {version('policyengine-core')}", processor=next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), ""))
     print(json.dumps(o), flush=True)
     from policyengine_us.system import system
