@@ -122,54 +122,56 @@ def amount(value: float, kind: str, signed: bool = False) -> str:
     return f"{sign}{'$' if kind == 'usd' else ''}{size / scale:,.{2 if unit else 0}f}{unit}"
 
 
-def table_row(label: str, entry: dict, kind: str) -> str:
-    cells = [
-        entry[f"{side}_note"] or amount(entry[side], kind) for side in ("before", "after")
-    ]
+def table_row(label: str, entry: dict, kind: str, percent: bool = True) -> str:
+    cells = [entry[f"{side}_note"] or amount(entry[side], kind) for side in ("before", "after")]
     change, relative = entry["change"], entry["relative_change"]
     # Two sums of the same dollars can differ in the last digits.
     moved = bool(change) and (kind == "rate" or abs(change) >= 0.5)
     cells.append(amount(change, kind, signed=True) if moved else "" if change is None else "none")
-    cells.append(f"{relative:+.2%}".replace("-", "−") if moved and relative is not None else "")
+    cells.append(f"{relative:+.2%}".replace("-", "−") if percent and moved and relative is not None else "")
     return f"| {label} | " + " | ".join(cells) + " |"
 
 
 def net_income_rows(net_income: dict) -> list[str]:
-    def one_sided(term):
-        return NOT_A_TERM in (term["before_note"], term["after_note"])
+    """The terms that moved most, then one line for the rest and one for the remainder.
 
-    lines, folded, withheld = [], [], 0
-    for term in net_income["terms"]:
-        withheld += term["change"] is None
-        if one_sided(term) or abs(term["change"] or 0) >= SHOWN_MOVE:
-            lines.append(table_row(f"{'less ' if term['subtracted'] else ''}`{term['variable']}`", term, "usd"))
-        elif term["change"] is not None:
-            folded.append(term)
-    if folded:
-        both = [{"value": sum(term[side] for term in folded), "note": None} for side in ("before", "after")]
-        label = f"{len(folded)} other terms, each moving less than ${SHOWN_MOVE / 1e6:.0f}m"
-        lines.append(table_row(label, line(*both), "usd"))
-    label = "Remainder" + (f", with {withheld} terms withheld or failed" if withheld else "")
-    return [*lines, table_row(label, net_income["remainder"], "usd")]
+    No percentages here: a tax that rises 4% would read as a 4% fall.
+    """
+    terms = net_income["terms"]
+    moved = [term for term in terms if abs(term["change"] or 0) >= SHOWN_MOVE]
+    rest = [term for term in terms if term["change"] is not None and term not in moved]
+    withheld = len(terms) - len(moved) - len(rest)
+    both = [{"value": sum(term[side] for term in rest), "note": None} for side in ("before", "after")]
+    lines = [
+        *((f"{'less ' if term['subtracted'] else ''}`{term['variable']}`", term) for term in moved),
+        (f"{len(rest)} other terms, each moving less than ${SHOWN_MOVE / 1e6:.0f}m", line(*both)),
+        ("Remainder" + (f", with {withheld} terms withheld or failed" if withheld else ""), net_income["remainder"]),
+    ]
+    return [table_row(label, entry, "usd", percent=False) for label, entry in lines]
+
+
+def names(variables) -> str:
+    return ", ".join(f"`{name}`" for name in variables) or "none"
 
 
 def markdown(result: dict) -> str:
     before, after = result["before"], result["after"]
-    names = [f"policyengine {side['packages']['policyengine']}" for side in (before, after)]
+    old, new = (side["packages"]["policyengine"] for side in (before, after))
     run = before["run"]
     url = f"https://github.com/{run['github_repository']}/actions/runs/{run['github_run_id']}"
     lines = [
-        f"# {names[0]} to {names[1]}",
+        f"# policyengine {old} to {new}",
         "",
-        f"Computed {max(side['computed_utc'] for side in (before, after))} by [workflow run {run['github_run_id']}]({url}).",
+        f"Computed {max(side['computed_utc'] for side in (before, after))} by "
+        f"[workflow run {run['github_run_id']}]({url}).",
         "",
     ]
-    for name, side in zip(names, (before, after)):
+    for side in (before, after):
         packages, data = side["packages"], side["dataset"]
         lines.append(
-            f"- {name}: policyengine-us {packages['policyengine-us']}, policyengine-core "
-            f"{packages['policyengine-core']}, data build `{data['build']}` at revision `{data['revision']}` "
-            f"(sha256 `{data['sha256']}`)."
+            f"- policyengine {packages['policyengine']}: policyengine-us {packages['policyengine-us']}, "
+            f"policyengine-core {packages['policyengine-core']}, data build `{data['build']}` at revision "
+            f"`{data['revision']}` (sha256 `{data['sha256']}`)."
         )
     same = before["dataset"]["sha256"] == after["dataset"]["sha256"]
     lines += [
@@ -177,30 +179,32 @@ def markdown(result: dict) -> str:
         "Both read the same data file, so every move comes from the packages." if same
         else "They read different data files, so a move can come from the data or the packages.",
         "",
-        f"| | {before['packages']['policyengine']} | {after['packages']['policyengine']} | Change | |",
+        f"| | {old} | {new} | Change | Change, % |",
         "|---|---:|---:|---:|---:|",
     ]
     section = None
     for row in result["rows"]:
-        if row["section"] == "Taxes" and section == "Net income":
-            lines.append("| **Terms of household net income, 2026**, each as its effect on the total | | | | |")
-            lines += net_income_rows(result["net_income"])
         if row["section"] != section:
+            if section == "Net income":
+                lines.append("| **Terms of household net income, 2026**, each as its effect on the total | | | | |")
+                lines += net_income_rows(result["net_income"])
             section = row["section"]
-            lines.append(f"| **{section}{'' if section == 'SPM poverty' else ', 2026'}** | | | | |")
-        label = f"{row['label']}, {row['period']}" if section == "SPM poverty" else row["label"]
-        lines.append(table_row(label, row, row["kind"]))
+            lines.append(f"| **{section}** | | | | |")
+        lines.append(table_row(f"{row['label']}, {row['period']}", row, row["kind"]))
 
-    left_on = result["inputs_left_on"]
-    new = [f"`{entry['variable']}`" for entry in left_on if entry["new"]]
-    old = [f"`{entry['variable']}`" for entry in left_on if not entry["new"]]
+    terms, left_on = result["net_income"]["terms"], result["inputs_left_on"]
     lines += [
         "",
-        f"{names[1]} treats {len(left_on)} yes/no inputs as true for everyone, because they default to true and the "
-        "data file does not store them.",
+        "Terms of household net income that only one release has:",
         "",
-        f"- New since {names[0]}: {', '.join(new) or 'none'}.",
-        f"- Also on in {names[0]}: {', '.join(old) or 'none'}.",
+        f"- {old}: {names(term['variable'] for term in terms if term['after_note'] == NOT_A_TERM)}.",
+        f"- {new}: {names(term['variable'] for term in terms if term['before_note'] == NOT_A_TERM)}.",
+        "",
+        f"{len(left_on)} yes/no inputs in {new} default to true and are missing from its data file. Unless the loader "
+        "fills one in, the model takes it as true for everyone:",
+        "",
+        f"- New since {old}: {names(entry['variable'] for entry in left_on if entry['new'])}.",
+        f"- Already so in {old}: {names(entry['variable'] for entry in left_on if not entry['new'])}.",
     ]
     return "\n".join(lines) + "\n"
 

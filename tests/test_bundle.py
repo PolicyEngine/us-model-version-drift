@@ -154,7 +154,7 @@ def test_a_row_one_release_lacks_does_not_fail_the_run(run):
     result = run(release({}), release({"part_d_lis": 10}))
     row = rows(result)["Part D Extra Help", 2026]
     assert (row["before"], row["before_note"], row["after"], row["change"]) == (None, mb.ABSENT, 1e9, None)
-    assert "| Part D Extra Help | not in this release | $1.00bn |  |  |" in cb.markdown(result)
+    assert "| Part D Extra Help, 2026 | not in this release | $1.00bn |  |  |" in cb.markdown(result)
 
 
 def test_an_error_fails_the_run_only_where_both_releases_define_the_row(run):
@@ -246,9 +246,9 @@ def test_inputs_left_on(run):
     assert result["inputs_left_on"] == [
         {"variable": "takes_up_a", "new": False}, {"variable": "takes_up_b", "new": True},
     ]
-    assert "- New since policyengine 1.0.0: `takes_up_b`.\n- Also on in policyengine 1.0.0: `takes_up_a`.\n" in (
-        cb.markdown(result)
-    )
+    report = cb.markdown(result)
+    assert "\n2 yes/no inputs in 1.0.1 default to true and are missing from its data file." in report
+    assert report.endswith("\n- New since 1.0.0: `takes_up_b`.\n- Already so in 1.0.0: `takes_up_a`.\n")
 
 
 def test_the_report(run, monkeypatch, capsys):
@@ -271,23 +271,23 @@ def test_the_report(run, monkeypatch, capsys):
     ) in report
     table = [row for row in report.splitlines() if row.startswith("|") and mb.ABSENT not in row]
     assert table == [
-        "| | 1.0.0 | 1.0.1 | Change | |",
+        "| | 1.0.0 | 1.0.1 | Change | Change, % |",
         "|---|---:|---:|---:|---:|",
-        "| **Net income, 2026** | | | | |",
-        "| Household net income | $4,750.00bn | $4,670.00bn | −$80.00bn | −1.68% |",
+        "| **Net income** | | | | |",
+        "| Household net income, 2026 | $4,750.00bn | $4,670.00bn | −$80.00bn | −1.68% |",
         "| **Terms of household net income, 2026**, each as its effect on the total | | | | |",
         "| less `dependent_income_tax` | not a term in this release | −$70.00bn | −$70.00bn |  |",
-        "| `snap` | $100.00bn | $90.00bn | −$10.00bn | −10.00% |",
-        "| 3 other terms, each moving less than $50m | $4,650.00bn | $4,650.00bn | +$20,000 | +0.00% |",
+        "| `snap` | $100.00bn | $90.00bn | −$10.00bn |  |",
+        "| 3 other terms, each moving less than $50m | $4,650.00bn | $4,650.00bn | +$20,000 |  |",
         "| Remainder | $0 | $0 | none |  |",
-        "| **Taxes, 2026** | | | | |",
-        "| Employee payroll tax | $400.00bn | $400.00bn | none |  |",
-        "| **Tax credits, 2026** | | | | |",
-        "| **Programs, 2026** | | | | |",
-        "| SNAP | $100.00bn | $90.00bn | −$10.00bn | −10.00% |",
-        "| SNAP, SPM units | 100.00m | 100.00m | none |  |",
-        "| WIC | $50.00bn | $50.00bn | +$20,000 | +0.00% |",
-        "| WIC, people | 100.00m | 100.00m | none |  |",
+        "| **Taxes** | | | | |",
+        "| Employee payroll tax, 2026 | $400.00bn | $400.00bn | none |  |",
+        "| **Tax credits** | | | | |",
+        "| **Programs** | | | | |",
+        "| SNAP, 2026 | $100.00bn | $90.00bn | −$10.00bn | −10.00% |",
+        "| SNAP, SPM units, 2026 | 100.00m | 100.00m | none |  |",
+        "| WIC, 2026 | $50.00bn | $50.00bn | +$20,000 | +0.00% |",
+        "| WIC, people, 2026 | 100.00m | 100.00m | none |  |",
         "| **SPM poverty** | | | | |",
         "| People in SPM poverty, 2026 | 40.00m | 40.00m | none |  |",
         "| SPM poverty rate, 2026 | 40.00% | 40.00% | none |  |",
@@ -296,4 +296,6 @@ def test_the_report(run, monkeypatch, capsys):
     ]
     saved = json.loads((run.root / "comparison.json").read_text())
     assert saved["after"]["freeze"] == ["policyengine==1.0.1"]
-    assert saved["after"]["dataset"]["build"] == "build-1"
+    assert "\n- 1.0.0: none.\n- 1.0.1: `dependent_income_tax`.\n" in report
+    saved["after"]["dataset"]["sha256"] = "0" * 64
+    assert "\nThey read different data files, so a move can come from the data or the packages.\n" in cb.markdown(saved)
