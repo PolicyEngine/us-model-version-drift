@@ -16,7 +16,9 @@ OUT_PREFIX.json (national, stamped) and OUT_PREFIX-states.csv (current law, by s
 turns it off (-1, the model's own default), because the model reads an income change as a price change; an extra run, published, leaves it on.
 Limits to state beside any result: earlier years keep the old amounts (Medicare's income-related premium reads two years back); bank and stock
 assets, premiums and last year's self-employment stay as they are, so SNAP, SSI and Medicaid move only through income; a dependent's
-service business that goes to a head with their own business takes the head's flag. ACS and survey records are untouched.
+service business that goes to a head with their own business takes the head's flag. ACS and survey records are untouched, and so are
+disability benefits, workers' compensation, child support and care expenses on copies. In reform runs the model's own baseline copy keeps the
+stored amounts; in 2.180.7 nothing saved here reads it (not checked in 2.230.2).
 The Gini is of household net income by person, not adjusted for household size, so it isn't PolicyEngine's published one. peak_rss is KB on Linux.
 National files have few records behind a state: use the state table for direction and rough size only.
 What this is not: a rebuilt file. The prediction, the level pin and calibration aren't rerun.
@@ -61,14 +63,20 @@ def load(path, year, **kw):
     except TypeError: return Microsimulation(dataset=path, **kw)
 
 
+def no_fit(checks):
+    """Stop if people's own answers don't reproduce the survey half. Interest fits fewer, because the build drops some small survey amounts."""
+    poor = {c: v for c, v in checks.items() if "over answer" not in c and v is not None and v < (0.5 if c == "taxable_interest_income" else 0.95)}; assert not poor, f"own answers don't fit the survey half: {poor}"
+
+
 def main(path, year, out, arms):
+    assert set(arms) <= set(ARMS), f"unknown arm in {arms}"
     assert not os.path.exists(out + ".json"), f"{out}.json is there already"
     from importlib.metadata import version
     with pd.HDFStore(path, "r") as s:
         have = list(s.select("person", start=0, stop=1).columns); n = s.get_storer("person").nrows
         listed = [c for c in AMOUNTS if c in have]; flags = [f for f in FLAG_COLUMNS if f in have]; draw_in_file = "aca_take_up_draw" in s.select("tax_unit", start=0, stop=1).columns
         p = pd.concat([s.select("person", columns=KEYS + RAW + [c for c in UNTAXED if c in have] + listed, start=a, stop=min(a + 100_000, n)) for a in range(0, n, 100_000)]).reset_index(drop=True)
-    who = people(p); share, back, checks = plan(p, who); held = {c: number(p[c]) for c in listed}; p = p[KEYS].copy(); print("share of survey-half holders whose column equals their own answer:", checks, flush=True); sha = hashlib.sha256()
+    who = people(p); share, back, checks = plan(p, who); held = {c: number(p[c]) for c in listed}; p = p[KEYS].copy(); print("share of survey-half reporters whose column equals their own answer, and the Social Security factors:", checks, flush=True); no_fit(checks); sha = hashlib.sha256()
     with open(path, "rb") as fh:
         for b in iter(lambda: fh.read(1 << 24), b""): sha.update(b)
     inputs, runs, states = None, [], []
@@ -91,7 +99,7 @@ def main(path, year, out, arms):
     size = {c: dict(copied_dependents_hold_b=b(x, copies), leaves_b=b(x * share[c], copies), given_back_b=b(back[c] * factor[c], copies), leaves_size_b=b(np.abs(x) * share[c], copies), records=int((x * share[c] != 0).sum()), year_factor=round(float(factor[c]), 5)) for c, x in inputs.items()}; print("leaves", json.dumps(size), flush=True)
     print("in the file but not in this model:", [c for c in listed if c not in known], "| outputs not in this model:", [v for v in SUMS if v not in known], flush=True)
     stamp = dict(model=f"policyengine-us {version('policyengine-us')}, policyengine-core {version('policyengine-core')}", dataset=os.path.basename(os.path.dirname(os.path.abspath(path))), dataset_sha256=sha.hexdigest(), year=year, reforms=REFORMS,
-                 weights="the build's own, not recalibrated", share_of_survey_holders_equal_to_own_answer=checks, leaves=size, left_as_they_are="tuition, pension contributions, assets, premiums, last year's self-employment, ACS and survey records", aca_take_up_draw_in_file=draw_in_file, script_sha256={f: hashlib.sha256(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f), "rb").read()).hexdigest() for f in ("kinds.py", "moves.py")})
+                 weights="the build's own, not recalibrated", share_of_survey_holders_equal_to_own_answer=checks, leaves=size, left_as_they_are="tuition, pension contributions, assets, premiums, last year's self-employment, disability benefits, workers' compensation, child support, care expenses, ACS and survey records, and every column in earlier years", aca_take_up_draw_in_file=draw_in_file, script_sha256={f: hashlib.sha256(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f), "rb").read()).hexdigest() for f in ("kinds.py", "moves.py")})
     plans, failed = {arm: wanted(arm) for arm in arms}, []
 
     def one(arm, law):
@@ -109,7 +117,7 @@ def main(path, year, out, arms):
         if law == "current_law":
             hh = np.asarray(sim.calculate("household_id", year).values); pos = pd.Series(np.arange(len(hh)), index=hh); hw = np.asarray(sim.calculate("household_weight", year).values, float); st = np.asarray(sim.calculate("state_fips", year).values, int)
             t = pd.DataFrame({v: np.asarray(sim.calculate(v, year, map_to="household").values, float) * hw / 1e9 for v in ("household_net_income", "income_tax", "dependent_income_tax", "taxable_income", "state_income_tax", "snap") if v in known}).groupby(st).sum()
-            ps = st[pos.reindex(p.person_household_id).to_numpy()]; t["child_spm_poverty_pct"] = 100 * pd.Series(poor * w * kid).groupby(ps).sum() / pd.Series(w * kid).groupby(ps).sum(); t["households"] = pd.Series(hw).groupby(st).size()
+            ps = st[pos.reindex(p.person_household_id).to_numpy()]; t["child_spm_poverty_pct"] = 100 * pd.Series(poor * w * kid).groupby(ps).sum() / pd.Series(w * kid).groupby(ps).sum(); t["household_records"] = pd.Series(hw).groupby(st).size()
             states.append(t.assign(arm=arm)); pd.concat(states).rename_axis("state_fips").round(5).to_csv(out + "-states.csv")
         r["seconds"], r["peak_rss"] = round(time.time() - t0), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; return r
 
@@ -118,7 +126,7 @@ def main(path, year, out, arms):
         try: r = one(arm, law); runs.append(r)
         except Exception as e: r = dict(arm=arm, law=law, error=f"{type(e).__name__}: {e}"[:400]); failed.append(r)
         print(json.dumps(r), flush=True); gc.collect()
-        json.dump(dict(stamp=dict(stamp, run_date=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")), runs=runs, failed=failed), open(out + ".json", "w"), indent=1)
+        json.dump(dict(stamp=dict(stamp, run_date=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")), runs=runs, failed=failed, planned=todo), open(out + ".json", "w"), indent=1)
     sys.exit(1 if failed else 0)
 
 
