@@ -238,13 +238,13 @@ gh workflow run measure-bundle.yml -f before=<version> -f after=<version>
 
 Each side installs `policyengine[us]` at its version on its own runner and builds the release's managed simulation (`pe.us.managed_microsimulation()`). The run writes one table to its summary page, and uploads the table with a JSON file that holds every figure (the `comparison` artifact). The report covers:
 
-- Taxes, credits and programs in 2026, in dollars, with the number of people or units that receive the main ones, and household net income with and without health benefits. SPM poverty covers 2024 and 2026. A row one release does not define reads "not in this release".
+- Taxes, credits and programs in 2026, in dollars, with the number of people or units that receive the main ones and the sample records behind each figure. Household net income is shown with and without health benefits, and neither counts Medicare spending. SPM poverty covers 2024 and 2026. A row one release does not define reads "not in this release".
 - The terms behind the change in household net income. Each release declares what it adds and subtracts, so the script reads the terms from the release, opens market income, benefits, refundable credits and taxes into their parts, and names a term only one release has. The terms and a remainder add up to the total.
-- Yes/no inputs that default to true and that the data file does not store, so the later release treats them as true for everyone. It marks those that are new since the earlier release.
+- Yes/no inputs that default to true and that the data file does not store, so the model takes them as true for everyone unless the loader fills them in. It marks those that are new since the earlier release.
 
-The report sets no limit on how far a figure may move. A run fails if a figure both releases define raises an error, or if the data file a simulation loaded does not match the hash the release certifies. It withholds any figure that rests on fewer than 30 records. The two installs take whatever versions of other packages PyPI offers that day, and the JSON file lists them.
+The report sets no limit on how far a figure may move. A run fails if a figure both releases define raises an error, or if the data file a simulation loaded does not match the hash the release certifies. It withholds a release's figure that rests on fewer than 30 records, and shows no breakdown of net income if one of its terms does. A change can still come from fewer records than that. The two installs take whatever versions of other packages PyPI offers that day, and the report names any that differ.
 
-This workflow replaced one that compared two fixed bundles and checked policyengine-us#11129 once. Git keeps that version (`scripts/measure_bundle.py` at commit `422e639`), and [run 50493158860](https://github.com/PolicyEngine/us-model-version-drift/actions/runs/50493158860) keeps its results.
+This workflow replaced one that compared two fixed bundles and checked policyengine-us#11129 once. Git keeps that version (`scripts/measure_bundle.py` at commit `422e639`), and [run 50493158860](https://github.com/PolicyEngine/us-model-version-drift/actions/runs/50493158860) keeps its results until 19 March 2027.
 
 ## Run one environment yourself
 

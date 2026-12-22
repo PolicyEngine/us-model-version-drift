@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import yaml
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -59,13 +60,13 @@ def release(amounts, *, taxes=("employee_payroll_tax",), defaults=()):
     amounts = {"wages": 50_000, "snap": 1_000, "wic": 500, "employee_payroll_tax": 4_000, **amounts}
     sources = ["wages", "no_such_variable"]
     variables = {
+        **{name: variable() for name in [*amounts, "person_in_poverty"]},
         "household_net_income": variable(
             ["household_market_income", "household_benefits"], ["household_tax_before_refundable_credits"]
         ),
         "household_market_income": variable("gov.household.market_income_sources"),
         "household_benefits": variable(),
         "household_tax_before_refundable_credits": variable(list(taxes)),
-        **{name: variable() for name in [*amounts, "person_in_poverty"]},
         **{name: variable(value_type=bool, default_value=True) for name in defaults},
     }
     household = SimpleNamespace(market_income_sources=sources, household_benefits=["snap", "wic"])
@@ -102,11 +103,12 @@ def run(tmp_path, monkeypatch):
         mb.measure, "package_versions", lambda: {"policyengine-us": "2.0.0", "policyengine-core": "3.0.0"}
     )
 
-    def bundle(sha256=hashlib.sha256(b"synthetic").hexdigest()):
+    def bundle(**changes):
+        sha256 = hashlib.sha256(b"synthetic").hexdigest()
         return {
             "runtime_dataset_source": str(data), "runtime_dataset_uri": "hf://data", "runtime_dataset_revision": "r1",
             "certified_data_build_id": "build-1", "certified_data_artifact_sha256": sha256,
-            "runtime_dataset_sha256": sha256, "legacy_input_renames": {"old_draw": "renamed_draw"},
+            "runtime_dataset_sha256": sha256, "legacy_input_renames": {"old_draw": "renamed_draw"}, **changes,
         }
 
     def go(before, after, **changes):
@@ -143,18 +145,23 @@ def test_anything_but_an_exact_version_is_refused(text):
 
 
 def test_workflow_passes_versions_through_the_environment():
-    text = (ROOT / ".github/workflows/measure-bundle.yml").read_text()
-    for number, content in enumerate(text.splitlines(), 1):
-        if "${{" in content:
-            assert re.match(r"\s*(run-name|name|VERSION|OUT|path): ", content), number
-    assert text.index('measure_bundle.py "$VERSION")') < text.index('uv pip install --python .venv/bin/python "$req')
+    workflow = yaml.safe_load((ROOT / ".github/workflows/measure-bundle.yml").read_text())
+    jobs = workflow["jobs"]
+    scripts = [step for job in jobs.values() for step in job["steps"] if "run" in step]
+    assert scripts and not any("${{" in step["run"] for step in scripts)
+    assert jobs["measure"]["env"]["VERSION"] == "${{ inputs[matrix.side] }}"
+    assert jobs["measure"]["strategy"]["matrix"]["side"] == ["before", "after"]
+    install = next(step["run"] for step in scripts if "uv pip install" in step["run"])
+    assert install.index('measure_bundle.py "$VERSION")') < install.index('uv pip install --python .venv/bin/python "$req')
+    # GitHub's default shell lets a failed command pass through a pipe.
+    assert all(step.get("shell") == "bash" for step in scripts if "| tee" in step["run"])
 
 
 def test_a_row_one_release_lacks_does_not_fail_the_run(run):
     result = run(release({}), release({"part_d_lis": 10}))
     row = rows(result)["Part D Extra Help", 2026]
     assert (row["before"], row["before_note"], row["after"], row["change"]) == (None, mb.ABSENT, 1e9, None)
-    assert "| Part D Extra Help, 2026 | not in this release | $1.00bn |  |  |" in cb.markdown(result)
+    assert "| Part D Extra Help, 2026 | not in this release | $1.00bn |  |  | – to 100 |" in cb.markdown(result)
 
 
 def test_an_error_fails_the_run_only_where_both_releases_define_the_row(run):
@@ -189,7 +196,7 @@ def test_net_income_parts_reconcile(run):
 values = st.floats(-1e13, 1e13)
 parts = st.dictionaries(
     st.sampled_from("abcdef"),
-    st.one_of(values.map(lambda v: {"value": v, "note": None}), st.just({"value": None, "note": mb.SMALL})).flatmap(
+    st.one_of(values.map(lambda v: {"value": v, "note": None}), st.just({"value": None, "note": f"{mb.ERROR}KeyError"})).flatmap(
         lambda cell: st.sampled_from([-1, 1]).map(lambda times: {"times": times, **cell})
     ),
 )
@@ -203,19 +210,48 @@ def test_terms_and_remainder_always_add_up(before, after, old, new):
         assert sum(shown) + split["remainder"][side] == pytest.approx(total, abs=1)
 
 
-def test_a_small_group_is_withheld_and_not_left_alone_in_the_remainder(run):
-    few, some = (np.arange(100) < n for n in (29, 60))
-    result = run(release({}), release({"wic": few * 500, "snap": some * 1_000}))
-    assert rows(result)["WIC", 2026]["after_note"] == rows(result)["WIC, people", 2026]["after_note"] == mb.SMALL
-    terms = {term["variable"]: term for term in result["net_income"]["terms"]}
-    assert (terms["wic"]["after_note"], terms["snap"]["after_note"]) == (mb.SMALL, mb.POOLED)
-    assert result["net_income"]["remainder"]["after"] == pytest.approx(29 * 500e6 + 60 * 1_000e6)
-    assert "| Remainder, with 2 terms withheld or failed |" in cb.markdown(result)
+def test_a_figure_needs_30_records():
+    few, enough = (mb.measured(release({"wic": (np.arange(100) < n) * 1}), "wic", "usd", 2026) for n in (29, 30))
+    assert (few["value"], few["note"]) == (None, mb.SMALL)
+    assert (enough["value"], enough["records"]) == (30e6, 30)
 
 
-def test_a_file_its_certificate_does_not_name_is_refused(run):
+@pytest.mark.parametrize("small_side", ["before", "after"])
+def test_a_small_term_withholds_the_whole_breakdown(run, small_side):
+    small = release({"wic": (np.arange(100) < 29) * 500})
+    result = run(*((small, release({})) if small_side == "before" else (release({}), small)))
+    assert rows(result)["WIC", 2026][f"{small_side}_note"] == mb.SMALL
+    assert rows(result)["WIC, people", 2026][f"{small_side}_note"] == mb.SMALL
+    assert result["net_income"]["remainder"] is None
+    assert len(result["net_income"]["terms"]) == 4
+    for term in result["net_income"]["terms"]:
+        assert {term[key] for key in ("before", "after", "change", "before_records", "after_records")} == {None}
+    # The file the small side publishes gives nothing away either.
+    parts = json.loads((run.root / small_side / "2026.json").read_text())["net_income_parts"]
+    assert {part["value"] for part in parts.values()} == {None}
+    report = cb.markdown(result)
+    assert "| Not shown: `wic` rests on under 30 records, and the other terms would reveal it | | | | | |" in report
+    assert "Remainder" not in report
+
+
+@pytest.mark.parametrize("wrong", ["certified_data_artifact_sha256", "runtime_dataset_sha256"])
+def test_a_file_either_hash_does_not_name_is_refused(run, wrong):
     with pytest.raises(mb.Refusal, match="which its certificate does not name"):
-        run(release({}), release({}), sha256="0" * 64)
+        run(release({}), release({}), **{wrong: "0" * 64})
+
+
+def test_a_term_that_fails_in_both_releases_fails_the_run(run):
+    broken = {"employee_payroll_tax": 4_000, "local_tax": KeyError("a stored value"), "household_net_income": 0}
+    taxes = ("employee_payroll_tax", "local_tax")
+    with pytest.raises(ValueError, match="local_tax: error: KeyError.* before, error: KeyError"):
+        run(release(broken, taxes=taxes), release(broken, taxes=taxes))
+
+
+def test_a_term_that_fails_in_the_only_release_with_it_is_named(run):
+    after = release(
+        {"local_tax": KeyError("a stored value"), "household_net_income": 0}, taxes=("employee_payroll_tax", "local_tax")
+    )
+    assert "| Remainder, with terms that raised an error: `local_tax` |" in cb.markdown(run(release({}), after))
 
 
 def test_another_installed_version_is_refused(run, monkeypatch):
@@ -236,6 +272,24 @@ def test_results_from_two_runs_are_refused(run):
     path.write_text(path.read_text().replace('"github_run_id": "7"', '"github_run_id": "8"'))
     with pytest.raises(ValueError, match="comes from run 8, not 7"):
         cb.compare(run.root)
+
+
+def test_only_yes_no_inputs_that_default_to_true_are_listed():
+    names = {
+        "on": variable(value_type=bool, default_value=True),
+        "stored": variable(value_type=bool, default_value=True),
+        "off": variable(value_type=bool, default_value=False),
+        "number": variable(default_value=1),
+        "computed": variable(adds=["on"], value_type=bool, default_value=True),
+    }
+    assert mb.inputs_left_on(names, {"stored"}) == ["on"]
+
+
+def test_other_packages_that_differ_are_named():
+    versions = {"policyengine": "", "policyengine-us": "", "policyengine-core": ""}
+    before = {"packages": versions, "freeze": ["policyengine==1", "numpy==2.0", "same==1", "gone==1"]}
+    after = {"packages": versions, "freeze": ["policyengine==2", "numpy==2.1", "same==1", "new==1"]}
+    assert cb.other_packages(before, after) == ["`gone` (1 to absent)", "`new` (absent to 1)", "`numpy` (2.0 to 2.1)"]
 
 
 def test_inputs_left_on(run):
@@ -267,32 +321,33 @@ def test_the_report(run, monkeypatch, capsys):
     assert re.search(rf"^Computed 20\S+Z by {re.escape(link)}\.$", report, re.M)
     assert (
         "- policyengine 1.0.1: policyengine-us 2.0.0, policyengine-core 3.0.0, data build `build-1` at revision "
-        f"`r1` (sha256 `{sha}`).\n\nBoth read the same data file, so every move comes from the packages.\n"
+        f"`r1` (sha256 `{sha}`).\n\nBoth read the same data file, so the packages made every move. A new rule can still act on a fault in "
+        "the data.\n\nOther packages that differ: none.\n"
     ) in report
     table = [row for row in report.splitlines() if row.startswith("|") and mb.ABSENT not in row]
     assert table == [
-        "| | 1.0.0 | 1.0.1 | Change | Change, % |",
-        "|---|---:|---:|---:|---:|",
-        "| **Net income** | | | | |",
-        "| Household net income, 2026 | $4,750.00bn | $4,670.00bn | −$80.00bn | −1.68% |",
-        "| **Terms of household net income, 2026**, each as its effect on the total | | | | |",
-        "| less `dependent_income_tax` | not a term in this release | −$70.00bn | −$70.00bn |  |",
-        "| `snap` | $100.00bn | $90.00bn | −$10.00bn |  |",
-        "| 3 other terms, each moving less than $50m | $4,650.00bn | $4,650.00bn | +$20,000 |  |",
-        "| Remainder | $0 | $0 | none |  |",
-        "| **Taxes** | | | | |",
-        "| Employee payroll tax, 2026 | $400.00bn | $400.00bn | none |  |",
-        "| **Tax credits** | | | | |",
-        "| **Programs** | | | | |",
-        "| SNAP, 2026 | $100.00bn | $90.00bn | −$10.00bn | −10.00% |",
-        "| SNAP, SPM units, 2026 | 100.00m | 100.00m | none |  |",
-        "| WIC, 2026 | $50.00bn | $50.00bn | +$20,000 | +0.00% |",
-        "| WIC, people, 2026 | 100.00m | 100.00m | none |  |",
-        "| **SPM poverty** | | | | |",
-        "| People in SPM poverty, 2026 | 40.00m | 40.00m | none |  |",
-        "| SPM poverty rate, 2026 | 40.00% | 40.00% | none |  |",
-        "| People in SPM poverty, 2024 | 40.00m | 40.00m | none |  |",
-        "| SPM poverty rate, 2024 | 40.00% | 40.00% | none |  |",
+        "| | 1.0.0 | 1.0.1 | Change | Change, % | Records |",
+        "|---|---:|---:|---:|---:|---:|",
+        "| **Net income** | | | | | |",
+        "| Household net income, 2026 | $4,750.00bn | $4,670.00bn | −$80.00bn | −1.68% | 100 to 100 |",
+        "| **Terms of household net income, 2026**, each as its effect on the total | | | | | |",
+        "| less `dependent_income_tax` | not a term in this release | −$70.00bn | −$70.00bn |  | – to 100 |",
+        "| `snap` | $100.00bn | $90.00bn | −$10.00bn |  | 100 to 100 |",
+        "| 3 other terms, each moving less than $50m | $4,650.00bn | $4,650.00bn | +$20,000 |  |  |",
+        "| Remainder | $0 | $0 | none |  |  |",
+        "| **Taxes** | | | | | |",
+        "| Employee payroll tax, 2026 | $400.00bn | $400.00bn | none |  | 100 to 100 |",
+        "| **Tax credits** | | | | | |",
+        "| **Programs** | | | | | |",
+        "| SNAP, 2026 | $100.00bn | $90.00bn | −$10.00bn | −10.00% | 100 to 100 |",
+        "| SNAP, SPM units, 2026 | 100.00m | 100.00m | none |  | 100 to 100 |",
+        "| WIC, 2026 | $50.00bn | $50.00bn | +$20,000 | +0.00% | 100 to 100 |",
+        "| WIC, people, 2026 | 100.00m | 100.00m | none |  | 100 to 100 |",
+        "| **SPM poverty** | | | | | |",
+        "| People in SPM poverty, 2026 | 40.00m | 40.00m | none |  | 40 to 40 |",
+        "| SPM poverty rate, 2026 | 40.00% | 40.00% | none |  | 40 to 40 |",
+        "| People in SPM poverty, 2024 | 40.00m | 40.00m | none |  | 40 to 40 |",
+        "| SPM poverty rate, 2024 | 40.00% | 40.00% | none |  | 40 to 40 |",
     ]
     saved = json.loads((run.root / "comparison.json").read_text())
     assert saved["after"]["freeze"] == ["policyengine==1.0.1"]

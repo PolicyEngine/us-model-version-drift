@@ -49,6 +49,8 @@ def line(before: dict, after: dict) -> dict:
         "after": new,
         "change": new - old if both else None,
         "relative_change": relative_difference(old, new),
+        "before_records": before.get("records"),
+        "after_records": after.get("records"),
         "before_note": before["note"],
         "after_note": after["note"],
     }
@@ -59,8 +61,10 @@ def break_down(before: dict, after: dict, totals: dict) -> dict:
 
     Each term is its effect on net income: a tax the release subtracts is
     negative. The remainder is the total less every term with a value on both
-    sides, so terms and remainder always add up to the total.
+    sides, so terms and remainder always add up to the total. If a term on
+    either side rests on too few records, there are no amounts and no remainder.
     """
+    withheld = mb.withhold_with_small(before, after)
     missing = {"times": 0, "value": 0.0, "note": NOT_A_TERM}
     terms = []
     for name in dict.fromkeys([*before, *after]):
@@ -74,7 +78,7 @@ def break_down(before: dict, after: dict, totals: dict) -> dict:
     rest = [
         {"value": totals[side] - sum(term[side] for term in split), "note": None} for side in ("before", "after")
     ]
-    return {"terms": terms, "remainder": line(*rest)}
+    return {"terms": terms, "remainder": None if withheld else line(*rest)}
 
 
 def compare(root: Path) -> dict:
@@ -129,6 +133,8 @@ def table_row(label: str, entry: dict, kind: str, percent: bool = True) -> str:
     moved = bool(change) and (kind == "rate" or abs(change) >= 0.5)
     cells.append(amount(change, kind, signed=True) if moved else "" if change is None else "none")
     cells.append(f"{relative:+.2%}".replace("-", "−") if percent and moved and relative is not None else "")
+    records = [entry.get(f"{side}_records") for side in ("before", "after")]
+    cells.append(" to ".join("–" if count is None else f"{count:,}" for count in records) if any(records) else "")
     return f"| {label} | " + " | ".join(cells) + " |"
 
 
@@ -138,16 +144,31 @@ def net_income_rows(net_income: dict) -> list[str]:
     No percentages here: a tax that rises 4% would read as a 4% fall.
     """
     terms = net_income["terms"]
+    if net_income["remainder"] is None:
+        small = [term["variable"] for term in terms if mb.SMALL in (term["before_note"], term["after_note"])]
+        reason = f"rests on {mb.SMALL}, and the other terms would reveal it"
+        return [f"| Not shown: {names(small)} {reason} | | | | | |"]
     moved = [term for term in terms if abs(term["change"] or 0) >= SHOWN_MOVE]
     rest = [term for term in terms if term["change"] is not None and term not in moved]
-    withheld = len(terms) - len(moved) - len(rest)
+    failed = [term["variable"] for term in terms if term["change"] is None]
     both = [{"value": sum(term[side] for term in rest), "note": None} for side in ("before", "after")]
     lines = [
         *((f"{'less ' if term['subtracted'] else ''}`{term['variable']}`", term) for term in moved),
         (f"{len(rest)} other terms, each moving less than ${SHOWN_MOVE / 1e6:.0f}m", line(*both)),
-        ("Remainder" + (f", with {withheld} terms withheld or failed" if withheld else ""), net_income["remainder"]),
+        ("Remainder" + (f", with terms that raised an error: {names(failed)}" if failed else ""),
+         net_income["remainder"]),
     ]
     return [table_row(label, entry, "usd", percent=False) for label, entry in lines]
+
+
+def other_packages(before: dict, after: dict) -> list[str]:
+    """Installed packages, other than those the report names, that differ between the sides."""
+    old, new = (dict(item.partition("==")[::2] for item in side["freeze"]) for side in (before, after))
+    return [
+        f"`{name}` ({old.get(name, 'absent')} to {new.get(name, 'absent')})"
+        for name in sorted(old.keys() | new.keys())
+        if name not in ("policyengine", "policyengine-us", "policyengine-core") and old.get(name) != new.get(name)
+    ]
 
 
 def names(variables) -> str:
@@ -176,26 +197,33 @@ def markdown(result: dict) -> str:
     same = before["dataset"]["sha256"] == after["dataset"]["sha256"]
     lines += [
         "",
-        "Both read the same data file, so every move comes from the packages." if same
+        "Both read the same data file, so the packages made every move. A new rule can still act on a fault in the "
+        "data."
+        if same
         else "They read different data files, so a move can come from the data or the packages.",
         "",
-        f"| | {old} | {new} | Change | Change, % |",
-        "|---|---:|---:|---:|---:|",
+        f"Other packages that differ: {', '.join(other_packages(before, after)) or 'none'}.",
+        "",
+        "Records are the sample records with an amount, before and after. A small change can rest on one or two of them.",
+        "",
+        f"| | {old} | {new} | Change | Change, % | Records |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
     section = None
     for row in result["rows"]:
         if row["section"] != section:
             if section == "Net income":
-                lines.append("| **Terms of household net income, 2026**, each as its effect on the total | | | | |")
+                lines.append("| **Terms of household net income, 2026**, each as its effect on the total | | | | | |")
                 lines += net_income_rows(result["net_income"])
             section = row["section"]
-            lines.append(f"| **{section}** | | | | |")
+            lines.append(f"| **{section}** | | | | | |")
         lines.append(table_row(f"{row['label']}, {row['period']}", row, row["kind"]))
 
     terms, left_on = result["net_income"]["terms"], result["inputs_left_on"]
     lines += [
         "",
-        "Terms of household net income that only one release has:",
+        "Terms of household net income that only one release has. A release can rename or split a term, so read one that "
+        "disappears together with those that appear:",
         "",
         f"- {old}: {names(term['variable'] for term in terms if term['after_note'] == NOT_A_TERM)}.",
         f"- {new}: {names(term['variable'] for term in terms if term['before_note'] == NOT_A_TERM)}.",

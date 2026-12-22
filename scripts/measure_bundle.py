@@ -9,7 +9,8 @@ writes weighted national figures for one year. ``compare_bundle.py`` joins two
 bundles.
 
 A figure that rests on fewer than 30 records is withheld here, so neither the
-log nor the file holds it. An error keeps its type and place only, since its
+log nor the file holds it. If a term of net income is that small, so is every
+other term: net income less the rest would give it away. An error keeps its type and place only, since its
 message may quote a stored value.
 """
 
@@ -45,7 +46,7 @@ CODE = (
 MIN_RECORDS = 30
 ABSENT = "not in this release"
 SMALL = f"under {MIN_RECORDS} records"
-POOLED = f"pooled with a term {SMALL}"
+WITH_SMALL = f"withheld with a term {SMALL}"
 ERROR = "error: "
 
 # (section, label, variable, kind). ``usd`` is a weighted total, ``count`` the
@@ -57,7 +58,7 @@ POVERTY = (
 ROWS = {
     2026: (
         ("Net income", "Household net income", "household_net_income", "usd"),
-        ("Net income", "Household net income with health benefits",
+        ("Net income", "Household net income with health benefits (not Medicare spending)",
          "household_net_income_including_health_benefits", "usd"),
         ("Taxes", "Federal income tax, net of refundable credits", "income_tax", "usd"),
         ("Taxes", "Federal income tax on dependents' own returns", "dependent_income_tax", "usd"),
@@ -66,11 +67,12 @@ ROWS = {
         ("Taxes", "Self-employment tax", "self_employment_tax", "usd"),
         ("Tax credits", "EITC", "eitc", "usd"),
         ("Tax credits", "EITC, tax units", "eitc", "count"),
-        ("Tax credits", "Child Tax Credit", "ctc", "usd"),
-        ("Tax credits", "Child Tax Credit, tax units", "ctc", "count"),
+        ("Tax credits", "Child Tax Credit", "ctc_value", "usd"),
+        ("Tax credits", "Child Tax Credit, tax units", "ctc_value", "count"),
         ("Tax credits", "Child Tax Credit, refundable part", "refundable_ctc", "usd"),
         ("Tax credits", "ACA premium tax credit available", "aca_ptc", "usd"),
-        ("Tax credits", "ACA premium tax credit taken up", "assigned_aca_ptc", "usd"),
+        ("Tax credits", "ACA premium tax credit taken up, before the plan-premium cap",
+         "assigned_aca_ptc", "usd"),
         ("Tax credits", "ACA premium tax credit taken up, tax units", "assigned_aca_ptc", "count"),
         ("Programs", "Social Security", "social_security", "usd"),
         ("Programs", "Social Security, people", "social_security", "count"),
@@ -185,18 +187,22 @@ def net_income_terms(system, period: int) -> dict[str, int]:
     return terms
 
 
+def withhold_with_small(*sides: dict[str, dict]) -> bool:
+    """If any side has a term on too few records, withhold every term of all of them."""
+    small = any(part["note"] == SMALL for parts in sides for part in parts.values())
+    if small:
+        for part in (part for parts in sides for part in parts.values() if part["note"] is None):
+            part.update(value=None, note=WITH_SMALL)
+            part.pop("records", None)
+    return small
+
+
 def net_income_parts(sim, period: int) -> dict[str, dict]:
     parts = {
         name: {"times": times, **measured(sim, name, "usd", period)}
         for name, times in net_income_terms(sim.tax_benefit_system, period).items()
     }
-    # The remainder holds every withheld term. Withhold the next smallest too,
-    # so the remainder never comes down to one small group.
-    shown = [part for part in parts.values() if part.get("records")]
-    if shown and any(part["note"] == SMALL for part in parts.values()):
-        smallest = min(shown, key=lambda part: part["records"])
-        smallest.update(value=None, note=POOLED)
-        del smallest["records"]
+    withhold_with_small(parts)
     return parts
 
 
