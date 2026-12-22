@@ -98,10 +98,52 @@ def rows(sim, period: int, wanted) -> list[dict]:
     return out
 
 
+def dependents(sim, period: int) -> dict:
+    """Who pays ``dependent_income_tax``: grouped totals only, no group under 30 records."""
+    import numpy as np
+
+    def person(name):
+        return np.asarray(sim.calculate(name, period, map_to="person").values, dtype=float)
+
+    tax_series = sim.calculate("dependent_income_tax", period)
+    weight = np.asarray(tax_series.weights, dtype=float)
+    tax = np.asarray(tax_series.values, dtype=float)
+    dependent = person("is_tax_unit_dependent") > 0
+    agi, age = person("dependent_adjusted_gross_income"), person("age")
+    wages, student = person("employment_income"), person("is_full_time_student") > 0
+    own_unit_agi = person("adjusted_gross_income")
+    # IRC 152(d)(1)(B): a dependent who is not a qualifying child must have gross
+    # income under the exemption amount (about $5,000). Qualifying children are
+    # under 19, or under 24 and full-time students (152(c)(3)), or disabled.
+    child_age = (age < 19) | ((age < 24) & student)
+    over_limit = ~child_age & (agi > 6_000)
+
+    def cell(mask):
+        n = int(mask.sum())
+        if n < 30:
+            return {"records": "under 30"}
+        return {"records": n, "people": float(weight[mask].sum()),
+                "agi": float((agi * weight)[mask].sum()), "wages": float((wages * weight)[mask].sum()),
+                "tax": float((tax * weight)[mask].sum())}
+
+    ages = [(0, 14), (14, 19), (19, 24), (24, 35), (35, 50), (50, 65), (65, 200)]
+    incomes = [(-1e12, 1), (1, 6e3), (6e3, 2e4), (2e4, 5e4), (5e4, 1e5), (1e5, 2.5e5), (2.5e5, 1e12)]
+    tables = {
+        "all_dependents": cell(dependent), "paying": cell(dependent & (tax > 0)),
+        "over_the_relative_income_test": cell(dependent & over_limit),
+        "over_the_relative_income_test_paying": cell(dependent & over_limit & (tax > 0)),
+        "by_age": {f"{a}-{b - 1}": cell(dependent & (age >= a) & (age < b)) for a, b in ages},
+        "by_own_agi": {f"{a:g} to {b:g}": cell(dependent & (agi >= a) & (agi < b)) for a, b in incomes},
+        "own_agi_above_claimants": cell(dependent & (agi > own_unit_agi) & (agi > 6_000)),
+    }
+    print(json.dumps(tables, indent=2), flush=True)
+    return tables
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--label", choices=EXPECTED, required=True)
-    parser.add_argument("--part", choices=("2024", "2026", "sample", "replay"), required=True)
+    parser.add_argument("--part", choices=("2024", "2026", "sample", "replay", "dependents"), required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     path = args.out / f"{args.part}.json"
@@ -142,6 +184,12 @@ def main() -> None:
         raise SystemExit("wrong data or model for this label")
     print(json.dumps(stamp, indent=2), flush=True)
     system = sim.tax_benefit_system
+    if args.part == "dependents":
+        payload = {**stamp, "tables": dependents(sim, period),
+                   "seconds": round(time.monotonic() - started, 1),
+                   "computed_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        path.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
+        return
     if args.part == "replay":
         people = sim.populations["person"].count
         for month in range(1, 13):
