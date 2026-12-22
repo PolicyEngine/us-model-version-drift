@@ -1,6 +1,8 @@
 """How much of dependents' federal tax in the certified US build comes from misplaced income? (PolicyEngine/microcosm#2105)
 
-    python -B misplaced_tax.py CERTIFIED.h5 DENSE.h5 OUT.json
+    python -B misplaced_tax.py CERTIFIED.h5 DENSE.h5 OUT.json [--other-build]
+
+--other-build runs a file whose total has not been measured before, so there is nothing to reproduce.
 
 A copied record gets its income totals from a tax-return draw, split over the tax unit by what each person reported in the
 survey. The dense build kept every survey record, so each copied person's own survey amounts can be read there. This moves
@@ -92,15 +94,18 @@ def measure(t, clone, reform=None):
     return out
 
 
-def main(certified, dense, target):
+def main(certified, dense, target, other=None):
+    assert other in (None, "--other-build")
     started = time.monotonic(); t = tables(certified); t.pop("_time_period"); p = t["person"]
     with pd.HDFStore(dense, "r") as s:
         q = s.select("person", columns=KEYS + [c for c in COLUMNS] + ["taxable_public_pension_income", "age", "is_female"]); q = q[q.person_support_clone_index == 0].copy()
         h = s.select("household", columns=["household_id", "household_source_id"]).set_index("household_id").household_source_id
-    q["taxable_private_pension_income"] = q.taxable_private_pension_income.astype(float) + q.taxable_public_pension_income.astype(float)
+    if "taxable_public_pension_income" not in p: q["taxable_private_pension_income"] = q.taxable_private_pension_income.astype(float) + q.taxable_public_pension_income.astype(float)
     q["hs"] = q.person_household_id.map(h); q = q.set_index(["hs", "person_source_id"]); assert q.index.is_unique
     hs = p.person_household_id.map(t["household"].set_index("household_id").household_source_id)
     twin = q.reindex(pd.MultiIndex.from_arrays([hs, p.person_source_id])).reset_index(drop=True)
+    missing = [k for k in KEYS + ["age", "is_female"] + COLUMNS if k not in p]; print("not in this file:", missing, flush=True); p[[c for c in missing if c in COLUMNS]] = 0.0
+    print("matched", round(float(twin.age.notna().mean()), 6), "same age", round(float((twin.age.to_numpy(float) == p.age.to_numpy(float)).mean()), 6), flush=True)
     assert twin.age.notna().all() and np.array_equal(twin.age.to_numpy(float), p.age.to_numpy(float)) and np.array_equal(twin.is_female.to_numpy(bool), p.is_female.to_numpy(bool))
     survey = twin[COLUMNS].apply(pd.to_numeric).fillna(0.0).astype(float)
     p[COLUMNS] = p[COLUMNS].apply(pd.to_numeric).fillna(0.0).astype(float)
@@ -111,8 +116,10 @@ def main(certified, dense, target):
     work = p[COLUMNS].assign(unit=p.person_tax_unit_id, dep=role.eq("DEPENDENT"), copied=~original)
     heads = pd.Series(np.flatnonzero(role.eq("HEAD")), index=p.person_tax_unit_id[role.eq("HEAD")]); assert heads.index.is_unique
     work["head"] = work.unit.map(heads).fillna(-1).astype(int)
-    income = [c for c in p.columns if pd.api.types.is_numeric_dtype(p[c]) and p[c].dtype != bool and any(k in c for k in ("income", "gains", "social_security", "pension", "ira_dist", "unemployment", "compensation"))]
-    chosen = p.person_household_id[role.eq("DEPENDENT").to_numpy() & (p[income].abs().sum(axis=1) > 0).to_numpy()].unique()
+    income = [c for c in p.columns if pd.api.types.is_numeric_dtype(p[c]) and p[c].dtype != bool and any(k in c for k in ("income", "gains", "social_security", "pension", "distribution", "unemployment", "compensation", "benefit", "gambling", "debt_relief", "conversion"))]
+    earner = (p[income].abs().sum(axis=1) > 0).to_numpy()
+    if other is None: earner |= (p.age >= 15).to_numpy()  # some income is modeled, not stored, so take every dependent old enough to have it
+    chosen = p.person_household_id[role.eq("DEPENDENT").to_numpy() & earner].unique()
     small = cut(t, chosen); rows = p.person_household_id.isin(chosen).to_numpy(); clone = p.person_support_clone_index.to_numpy()[rows]
     cases = {"as built": [], "first row": ["first row"], "only reporter": ["first row", "only reporter"], "survey cap": ["first row", "only reporter", "survey cap"]}
     result = {"what": __doc__.split("\n")[0], "year": YEAR, "households": int(len(chosen)), "units without a head": int((work["head"] < 0).sum()),
@@ -125,7 +132,7 @@ def main(certified, dense, target):
         new = repair(work, survey, steps); s = {k: v.copy() for k, v in small.items()}
         for c in COLUMNS: s["person"][c] = new[c][rows]
         result["cases"][name] = {"current law": measure(s, clone)}
-        if name == "as built":
+        if name == "as built" and other is None:
             got = result["cases"][name]["current law"]; assert abs(got["dependent_income_tax"] / EXPECTED_TAX - 1) < 1e-5 and got["paying_records"] == EXPECTED_PAYERS, got
         for label, reform in REFORMS.items(): result["cases"][name][label] = measure(s, clone, reform)
         print(name, json.dumps(result["cases"][name], indent=1), flush=True)
@@ -145,4 +152,4 @@ def selftest():
 
 
 if __name__ == "__main__":
-    selftest() if sys.argv[1:] == ["--selftest"] else main(*sys.argv[1:4])
+    selftest() if sys.argv[1:] == ["--selftest"] else main(*sys.argv[1:5])
