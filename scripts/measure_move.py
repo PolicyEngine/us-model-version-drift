@@ -183,17 +183,18 @@ def halves(sim, period: int, source: Path) -> dict:
         DEPENDENT_GROSS_INCOME_SOURCE_OVERRIDES as OVERRIDES)
     from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.social_security.dependent_taxable_ss_magi import (
         BUSINESS_LOSS_SOURCES)
-    income, skipped = {}, []
+    income, raw, skipped = {}, {}, []
     for source_name in sim.tax_benefit_system.parameters(f"{period}-01-01").gov.irs.gross_income.sources:
         for name in OVERRIDES.get(source_name, [source_name]):
             if name not in variables or variables[name].entity.key != "person":
                 skipped.append(name)
                 continue
             value = person(name)
+            raw[name] = value
             # Losses count for business income and capital gains, and nowhere else.
             income[name] = value if name in BUSINESS_LOSS_SOURCES else np.maximum(value, 0)
     if "capital_gains" in variables:
-        income["capital_gains"] = person("capital_gains")
+        income["capital_gains"] = raw["capital_gains"] = person("capital_gains")
     income["dependent_taxable_social_security"] = person("dependent_taxable_social_security")
 
     def cell(mask):
@@ -263,6 +264,9 @@ def halves(sim, period: int, source: Path) -> dict:
             return {"records": "under 30"}
         out = {"records": n, "people": float(weight[mask].sum()), "agi": float((agi * weight)[mask].sum()),
                "income": {k: float((v * weight)[mask].sum()) for k, v in income.items()}}
+        out["signed"] = {k: {"gains": float((np.maximum(v, 0) * weight)[mask].sum()),
+                             "losses": float((np.minimum(v, 0) * weight)[mask].sum())}
+                         for k, v in raw.items()}
         out["listed_income"] = sum(out["income"].values())
         out["agi_not_explained"] = out["agi"] - out["listed_income"]
         if tax is not None:
