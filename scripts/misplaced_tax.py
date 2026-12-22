@@ -116,8 +116,10 @@ def main(certified, dense, target, other=None):
     work = p[COLUMNS].assign(unit=p.person_tax_unit_id, dep=role.eq("DEPENDENT"), copied=~original)
     heads = pd.Series(np.flatnonzero(role.eq("HEAD")), index=p.person_tax_unit_id[role.eq("HEAD")]); assert heads.index.is_unique
     work["head"] = work.unit.map(heads).fillna(-1).astype(int)
-    income = [c for c in p.columns if pd.api.types.is_numeric_dtype(p[c]) and p[c].dtype != bool and any(k in c for k in ("income", "gains", "social_security", "pension", "ira_dist", "unemployment", "compensation"))]
-    chosen = p.person_household_id[role.eq("DEPENDENT").to_numpy() & (p[income].abs().sum(axis=1) > 0).to_numpy()].unique()
+    income = [c for c in p.columns if pd.api.types.is_numeric_dtype(p[c]) and p[c].dtype != bool and any(k in c for k in ("income", "gains", "social_security", "pension", "distribution", "unemployment", "compensation", "benefit", "gambling", "debt_relief", "conversion"))]
+    earner = (p[income].abs().sum(axis=1) > 0).to_numpy()
+    if other is None: earner |= (p.age >= 15).to_numpy()  # some income is modeled, not stored, so take every dependent old enough to have it
+    chosen = p.person_household_id[role.eq("DEPENDENT").to_numpy() & earner].unique()
     small = cut(t, chosen); rows = p.person_household_id.isin(chosen).to_numpy(); clone = p.person_support_clone_index.to_numpy()[rows]
     cases = {"as built": [], "first row": ["first row"], "only reporter": ["first row", "only reporter"], "survey cap": ["first row", "only reporter", "survey cap"]}
     result = {"what": __doc__.split("\n")[0], "year": YEAR, "households": int(len(chosen)), "units without a head": int((work["head"] < 0).sum()),
