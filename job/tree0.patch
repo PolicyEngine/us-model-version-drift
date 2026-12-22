@@ -1,0 +1,1350 @@
+diff --git a/changelog.d/release-temporary-branch-arrays.fixed.md b/changelog.d/release-temporary-branch-arrays.fixed.md
+new file mode 100644
+index 00000000000..b2fe443ef5a
+--- /dev/null
++++ b/changelog.d/release-temporary-branch-arrays.fixed.md
+@@ -0,0 +1 @@
++Free the arrays of the temporary branches that Medicaid, state tax, marginal tax rate and other formulas open as soon as each formula has finished with its branch, instead of when the whole calculation ends.
+diff --git a/policyengine_us/tests/core/test_behavioral_response_measurements.py b/policyengine_us/tests/core/test_behavioral_response_measurements.py
+index 80766c8b1dd..eee89f73419 100644
+--- a/policyengine_us/tests/core/test_behavioral_response_measurements.py
++++ b/policyengine_us/tests/core/test_behavioral_response_measurements.py
+@@ -43,6 +43,7 @@ from policyengine_us.variables.gov.simulation.labor_supply_response.substitution
+ 
+ class FakePopulation:
+     def __init__(self, net_income, mtr, capital_gains_mtr):
++        self._holders = {}
+         self.net_income = net_income
+         self.mtr = mtr
+         self.capital_gains_mtr = capital_gains_mtr
+@@ -70,6 +71,9 @@ class FakeTaxBenefitSystem:
+ 
+ 
+ class FakeBranch:
++    # Read when the branch is emptied.
++    _open_frames = None
++
+     def __init__(self, population=None, child_branches=None):
+         self.tax_benefit_system = FakeTaxBenefitSystem()
+         self.populations = {"person": population} if population is not None else {}
+@@ -179,6 +183,9 @@ def test_behavioral_response_measurements_use_one_neutralized_pass(monkeypatch):
+             capital_gains_mtr=np.array([0.15, 0.2]),
+         )
+     )
++    # Emptying the branches drops their references to these.
++    reform_system = reform_measurement.tax_benefit_system
++    baseline_system = baseline_measurement.tax_benefit_system
+     simulation = FakeSimulation(reform_measurement, baseline_measurement)
+     person = FakePerson(simulation)
+     # The baseline branch's construction needs a real simulation; it is
+@@ -207,17 +214,17 @@ def test_behavioral_response_measurements_use_one_neutralized_pass(monkeypatch):
+         (BASELINE_BEHAVIORAL_RESPONSE_MEASUREMENT_BRANCH, False),
+     ]
+     assert built_from == [simulation]
+-    for branch in (reform_measurement, baseline_measurement):
+-        assert branch.tax_benefit_system.neutralized_variables == list(
++    for branch, system in (
++        (reform_measurement, reform_system),
++        (baseline_measurement, baseline_system),
++    ):
++        assert system.neutralized_variables == list(
+             NEUTRALIZED_BEHAVIORAL_RESPONSE_VARIABLES
+         )
+         assert [call[0] for call in branch.input_calls] == list(
+             BEHAVIORAL_RESPONSE_INPUT_VARIABLES
+         )
+-    assert (
+-        baseline_measurement.tax_benefit_system.parameters.simulation
+-        is reform_measurement.tax_benefit_system.parameters.simulation
+-    )
++    assert baseline_system.parameters.simulation is reform_system.parameters.simulation
+ 
+     assert simulation.macro_cache_read is False
+     assert simulation.macro_cache_write is False
+diff --git a/policyengine_us/tests/core/test_released_temporary_branches.py b/policyengine_us/tests/core/test_released_temporary_branches.py
+new file mode 100644
+index 00000000000..7c76e4a8129
+--- /dev/null
++++ b/policyengine_us/tests/core/test_released_temporary_branches.py
+@@ -0,0 +1,543 @@
++"""A branch a formula opens and drops holds no array once the formula has it no more.
++
++Many formulas open a branch, calculate in it and drop it. While a calculation
++runs, policyengine-core records every branch created during it and keeps the
++records until the outermost calculation returns, so a dropped branch would keep
++its copy of the simulation's arrays until then. ``release_branch`` empties it.
++
++The first test checks each formula that does this, while its outermost
++calculation is still running. The others check the rules in ``release_branch``
++and ``open_temporarily`` on a small household.
++"""
++
++import gc
++import weakref
++
++import numpy as np
++import pytest
++from policyengine_core.holders import Holder
++from policyengine_core.periods import period
++from policyengine_core.populations import Population
++from policyengine_core.reforms import Reform
++from policyengine_core.simulations import Simulation as CoreSimulation
++
++from policyengine_us import Simulation
++from policyengine_us.spm import BEHAVIORAL_RESPONSE_CACHE_ATTR
++from policyengine_us.tools.period_branch import (
++    release_branch,
++    released,
++    temporary_override_branch,
++)
++
++YEAR = 2026
++AGI = "adjusted_gross_income"
++WAGES = "employment_income_before_lsr"
++
++# Attributes that refer to what a branch shares with other simulations.
++SHARED = {
++    "_current_law",
++    "_supplied_current_law",
++    "branches",
++    "dataset",
++    "parent_branch",
++    "tax_benefit_system",
++    "tracer",
++}
++
++
++def arrays_held(simulation):
++    """Where ``simulation`` holds arrays, in its holders or anywhere else."""
++    found = []
++    waiting = [item for item in vars(simulation).items() if item[0] not in SHARED]
++    while waiting:
++        name, value = waiting.pop()
++        if isinstance(value, np.ndarray):
++            found.append(name)
++        elif isinstance(value, dict):
++            waiting += [(f"{name}[{key}]", held) for key, held in value.items()]
++        elif isinstance(value, (list, tuple, set)):
++            waiting += [(name, held) for held in value]
++        elif isinstance(value, Holder):
++            waiting.append((name, value._memory_storage._arrays))
++        elif isinstance(value, Population):
++            waiting += [
++                (f"{name}.{key}", held)
++                for key, held in vars(value).items()
++                if key not in ("entity", "members", "simulation")
++            ]
++    return found
++
++
++@pytest.fixture
++def branches_made(monkeypatch):
++    """Every branch created, as (the simulation it was made from, name, branch)."""
++    made = []
++    get_branch = CoreSimulation.get_branch
++
++    def recording(self, name="branch", clone_system=False):
++        known = self.branches.get(name)
++        branch = get_branch(self, name, clone_system)
++        if branch is not known and branch is not self:
++            made.append((self, name, branch))
++        return branch
++
++    monkeypatch.setattr(CoreSimulation, "get_branch", recording)
++    return made
++
++
++def household(state, people, year=YEAR, **tax_unit):
++    def dated(inputs):
++        return {
++            name: value if isinstance(value, dict) else {str(year): value}
++            for name, value in inputs.items()
++        }
++
++    members = list(people)
++    return {
++        "people": {name: dated(inputs) for name, inputs in people.items()},
++        "tax_units": {"tax_unit": {"members": members, **dated(tax_unit)}},
++        "households": {
++            "household": {"members": members, **dated({"state_code": state})}
++        },
++    }
++
++
++THREE_GENERATIONS = {
++    "grandparent": {"age": 45, "employment_income": 9_000},
++    "parent": {"age": 20, "employment_income": 4_000},
++    "child": {"age": 2},
++}
++AGED_COUPLE = {
++    "one": {"age": 70, "social_security_retirement": 6_000},
++    "other": {"age": 67, "employment_income": 3_000},
++}
++EMPLOYER_PAYROLL_TAX_IN_INCOME = {
++    "gov.contrib.crfb.tax_employer_payroll_tax.in_effect": {
++        "2020-01-01.2100-12-31": True
++    },
++    "gov.contrib.crfb.tax_employer_payroll_tax.percentage": {
++        "2020-01-01.2100-12-31": 1.0
++    },
++}
++
++
++def ny_filer(year):
++    return household(
++        "NY",
++        {
++            "filer": {
++                "age": 30,
++                "employment_income": 60_000,
++                "charitable_cash_donations": 20_000,
++            }
++        },
++        year,
++        ny_allowable_college_tuition_expenses=10_000,
++    )
++
++
++# The household, the variable and period calculated, words in the names of the
++# branches its formulas drop, and the reform, if any.
++FORMULAS = {
++    "Medicaid adult group": (
++        household("VA", THREE_GENERATIONS),
++        "household_net_income",
++        YEAR,
++        ["medicaid_adult_group_child_coverage"],
++        None,
++    ),
++    "SSI state supplement": (
++        household("KS", AGED_COUPLE, 2027),
++        "medicaid_enrolled_for_ssi_state_supplement",
++        2027,
++        ["ssi_state_supplement_medicaid"],
++        None,
++    ),
++    "Colorado adult financial": (
++        household("CO", AGED_COUPLE, 2027),
++        "co_adult_financial_medicaid_enrolled",
++        2027,
++        ["co_adult_financial_medicaid"],
++        None,
++    ),
++    "Illinois SMIB": (
++        household(
++            "IL",
++            {
++                "person": {
++                    "age": 67,
++                    "medicare_quarters_of_coverage": 40,
++                    "social_security_retirement": {"2025": 21_360, "2026": 21_948},
++                }
++            },
++        ),
++        "il_smib_eligible",
++        "2026-01",
++        ["il_smib"],
++        None,
++    ),
++    "Missouri TANF": (
++        household(
++            "MO",
++            {
++                "grandparent": {"age": 55, "mo_tanf_is_non_parent_caretaker": True},
++                "grandchild": {"age": 6},
++            },
++        ),
++        "mo_tanf",
++        "2026-01",
++        ["mo_tanf_npcr_included", "mo_tanf_npcr_excluded"],
++        None,
++    ),
++    "Virginia parental deeming": (
++        household(
++            "VA",
++            {
++                "parent": {"person_id": 1, "age": 40, "employment_income": 20_000},
++                "child": {
++                    "person_id": 2,
++                    "parent_1_id": 1,
++                    "age": 9,
++                    "is_ssi_disabled": True,
++                },
++            },
++        ),
++        "va_medicaid_parent_eligible",
++        YEAR,
++        ["va_medicaid_parent_coverage"],
++        None,
++    ),
++    "Virginia credit choice": (
++        household("VA", {"filer": {"age": 66, "employment_income": 15_000}}),
++        "va_income_tax",
++        YEAR,
++        ["va_claims_eitc", "va_forgoes_eitc"],
++        None,
++    ),
++    "New York itemizing": (
++        ny_filer(YEAR),
++        "ny_income_tax",
++        YEAR,
++        ["ny_itemizing", "ny_not_itemizing"],
++        None,
++    ),
++    "New York itemizing before 2018": (
++        ny_filer(2017),
++        "ny_income_tax",
++        2017,
++        ["ny_itemizing", "ny_not_itemizing"],
++        None,
++    ),
++    "marginal tax rate": (
++        household("TX", {"person": {"age": 40, "employment_income": 30_000}}),
++        "marginal_tax_rate",
++        YEAR,
++        ["mtr_for_adult_1", "mtr_for_adult_2"],
++        None,
++    ),
++    "tax without Social Security": (
++        household("TX", AGED_COUPLE),
++        "income_tax_without_social_security",
++        YEAR,
++        ["_tob_no_social_security"],
++        None,
++    ),
++    "behavioral response measurements": (
++        household("TX", {"person": {"age": 40, "employment_income": 30_000}}),
++        "relative_capital_gains_mtr_change",
++        YEAR,
++        ["baseline_behavioral_response", "behavioral_response_measurement"],
++        None,
++    ),
++    "employer Social Security tax": (
++        household("TX", {"person": {"age": 40, "employment_income": 50_000}}),
++        "employer_ss_tax_income_tax_revenue",
++        YEAR,
++        ["without_employer_ss"],
++        EMPLOYER_PAYROLL_TAX_IN_INCOME,
++    ),
++    "employer Medicare tax": (
++        household("TX", {"person": {"age": 40, "employment_income": 50_000}}),
++        "employer_medicare_tax_income_tax_revenue",
++        YEAR,
++        ["without_employer_medicare"],
++        EMPLOYER_PAYROLL_TAX_IN_INCOME,
++    ),
++}
++
++
++@pytest.mark.parametrize("read_only", [False, True], ids=["plain", "read-only"])
++@pytest.mark.parametrize("formula", FORMULAS)
++def test_dropped_branches_hold_no_array_while_the_calculation_runs(
++    monkeypatch, branches_made, formula, read_only
++):
++    situation, variable, when, words, changes = FORMULAS[formula]
++    reform = Reform.from_dict(changes, country_id="us") if changes else None
++    simulation = Simulation(situation=situation, reform=reform)
++    if read_only:
++        simulation.make_read_only()
++    branches_made.clear()
++    held_by = {}
++    calculate = CoreSimulation._calculate
++
++    def checking(self, name, *args, **kwargs):
++        result = calculate(self, name, *args, **kwargs)
++        if self is simulation and name == variable:
++            # Core still holds the records of this calculation.
++            assert simulation._open_frames
++            dropped = []
++            for parent, branch_name, branch in branches_made:
++                if parent in dropped or (
++                    parent.branches.get(branch_name) is not branch
++                    # A read-only simulation registers no branch, so there the
++                    # names tell which ones the formulas drop.
++                    and (not parent.read_only or any(w in branch_name for w in words))
++                ):
++                    dropped.append(branch)
++                    held_by[branch_name] = arrays_held(branch)
++        return result
++
++    monkeypatch.setattr(CoreSimulation, "_calculate", checking)
++    simulation.calculate(variable, when)
++    for word in words:
++        assert any(word in name for name in held_by), (word, list(held_by))
++    assert {name: held[:3] for name, held in held_by.items() if held} == {}
++
++
++@pytest.fixture
++def simulation():
++    return Simulation(
++        situation=household("TX", {"person": {"age": 40, "employment_income": 30_000}})
++    )
++
++
++def raised(simulation, name="trial", wages=(50_000,)):
++    """A temporary branch of ``simulation`` with ``wages``."""
++    return temporary_override_branch(
++        simulation, name, period(YEAR), {WAGES: np.array(wages, dtype=float)}
++    )
++
++
++@pytest.mark.parametrize("read_only", [False, True], ids=["plain", "read-only"])
++def test_branch_is_removed_and_emptied_after_its_block(simulation, read_only):
++    if read_only:
++        simulation.make_read_only()
++    with raised(simulation) as branch:
++        agi = branch.calculate(AGI, YEAR)
++        assert arrays_held(branch)
++    assert "trial" not in simulation.branches
++    assert arrays_held(branch) == []
++    # What the block read keeps its value, and the simulation keeps its own.
++    assert agi.tolist() == [50_000]
++    assert simulation.calculate(AGI, YEAR).tolist() == [30_000]
++
++
++@pytest.mark.parametrize("read_only", [False, True], ids=["plain", "read-only"])
++def test_branch_is_removed_and_emptied_when_its_block_raises(simulation, read_only):
++    if read_only:
++        simulation.make_read_only()
++    with pytest.raises(ZeroDivisionError):
++        with raised(simulation) as branch:
++            branch.calculate(AGI, YEAR)
++            raise ZeroDivisionError
++    assert "trial" not in simulation.branches
++    assert arrays_held(branch) == []
++
++
++def test_cores_temporary_branch_is_emptied_when_its_block_raises(simulation):
++    with pytest.raises(ZeroDivisionError):
++        with released(simulation.temporary_branch("trial")) as branch:
++            branch.calculate(AGI, YEAR)
++            assert arrays_held(branch)
++            raise ZeroDivisionError
++    assert "trial" not in simulation.branches
++    assert arrays_held(branch) == []
++
++
++def test_branch_is_removed_and_emptied_when_opening_it_raises(
++    simulation, branches_made
++):
++    held = simulation.get_branch("trial")
++    with pytest.raises(ValueError):
++        with raised(simulation, wages=(1, 2)):
++            pass
++    assert simulation.branches["trial"] is held
++    _, _, opened = branches_made[-1]
++    assert opened is not held
++    assert arrays_held(opened) == []
++
++
++@pytest.mark.parametrize("read_only", [False, True], ids=["plain", "read-only"])
++@pytest.mark.parametrize("wages", [20_000, 50_000], ids=["other", "same"])
++def test_a_branch_already_there_is_put_back_as_it_was(simulation, wages, read_only):
++    from policyengine_us.tools.period_branch import get_override_branch
++
++    held = get_override_branch(
++        simulation, "trial", period(YEAR), {WAGES: np.array([wages], dtype=float)}
++    )
++    # An input the block's own branch must not see.
++    held.set_input("taxable_interest_income", YEAR, np.array([7.0]))
++    assert held.calculate(AGI, YEAR).tolist() == [wages + 7]
++    before = sorted(arrays_held(held))
++    if read_only:
++        simulation.make_read_only()
++    with raised(simulation) as branch:
++        assert branch is not held
++        assert branch.calculate(AGI, YEAR).tolist() == [50_000]
++    assert simulation.branches["trial"] is held
++    assert sorted(arrays_held(held)) == before
++    assert held.calculate(AGI, YEAR).tolist() == [wages + 7]
++
++
++def test_the_simulation_itself_is_neither_removed_nor_emptied(simulation):
++    # In a branch called "trial", core's get_branch("trial") gives that branch.
++    own = simulation.get_branch("trial")
++    with raised(own) as branch:
++        assert branch is own
++    assert simulation.branches["trial"] is own
++    assert own.calculate(AGI, YEAR).tolist() == [50_000]
++
++
++def test_another_branch_the_block_puts_under_the_name_stays(simulation):
++    other = simulation.get_branch("other")
++    with raised(simulation) as branch:
++        simulation.branches["trial"] = other
++    assert simulation.branches["trial"] is other
++    assert other.calculate(AGI, YEAR).tolist() == [30_000]
++    assert arrays_held(branch) == []
++
++
++def test_branches_of_the_branch_are_emptied_but_not_one_it_shares(simulation):
++    shared = simulation.get_branch("shared")
++    shared.calculate(AGI, YEAR)
++    with raised(simulation) as branch:
++        child = branch.get_branch("child")
++        grandchild = child.get_branch("grandchild")
++        for member in (branch, child, grandchild):
++            assert member.calculate(AGI, YEAR).tolist() == [50_000]
++        branch.branches["shared"] = shared
++    for member in (branch, child, grandchild):
++        assert arrays_held(member) == []
++    assert shared.calculate(AGI, YEAR).tolist() == [30_000]
++
++
++def test_the_current_law_copy_the_branch_shares_is_kept():
++    simulation = Simulation(
++        situation=household("TX", {"person": {"age": 40, "employment_income": 30_000}}),
++        reform=Reform.from_dict(
++            {"gov.irs.deductions.standard.amount.SINGLE": {f"{YEAR}-01-01": 0}},
++            country_id="us",
++        ),
++    )
++    with raised(simulation) as branch:
++        current_law = branch.baseline
++        tax = current_law.calculate("income_tax", YEAR).copy()
++        branch.calculate("income_tax", YEAR)
++    assert simulation.baseline is current_law
++    assert arrays_held(current_law)
++    np.testing.assert_array_equal(current_law.calculate("income_tax", YEAR), tax)
++
++
++@pytest.mark.parametrize("where", ["branch", "child"])
++def test_nothing_is_emptied_while_a_calculation_runs_in_it(
++    monkeypatch, simulation, where
++):
++    calculate = CoreSimulation._calculate
++    with raised(simulation) as branch:
++        running = {"branch": branch, "child": branch.get_branch("child")}[where]
++
++        def releasing(self, *args, **kwargs):
++            if self is running:
++                release_branch(branch)
++            return calculate(self, *args, **kwargs)
++
++        monkeypatch.setattr(CoreSimulation, "_calculate", releasing)
++        assert running.calculate(AGI, YEAR).tolist() == [50_000]
++        assert arrays_held(branch)
++        assert arrays_held(running)
++    assert arrays_held(running) == []
++
++
++@pytest.mark.parametrize("clone_system", [False, True])
++def test_calculating_in_an_emptied_branch_raises(simulation, clone_system):
++    simulation.calculate(AGI, YEAR)
++    with released(simulation.temporary_branch("trial", clone_system)) as branch:
++        person = branch.person
++        branch.calculate(AGI, YEAR)
++    for calculate in (
++        lambda: branch.calculate(AGI, YEAR),
++        lambda: branch.calculate("age", YEAR),
++        lambda: person("age", YEAR),
++    ):
++        with pytest.raises(RuntimeError, match="was emptied"):
++            calculate()
++    for use in (
++        lambda: branch.calc(AGI, YEAR),
++        lambda: branch.calculate_add(AGI, YEAR),
++        lambda: branch.person("age", YEAR),
++        lambda: branch.set_input("age", YEAR, np.array([1])),
++        lambda: branch.get_array("age", YEAR),
++        lambda: branch.get_branch("child"),
++    ):
++        with pytest.raises((AttributeError, RuntimeError)):
++            use()
++
++
++def test_arrays_kept_outside_the_holders_are_dropped(simulation):
++    values = np.ones(1)
++    simulation.__dict__[BEHAVIORAL_RESPONSE_CACHE_ATTR] = {"2026": {"rate": values}}
++    simulation._ltss_explicit_companion_override_masks = {"age": values}
++    with raised(simulation) as branch:
++        branch._ltss_csra_resolved_cache = {"key": (0, None, values)}
++        names = " ".join(arrays_held(branch))
++        for name in (
++            BEHAVIORAL_RESPONSE_CACHE_ATTR,
++            "_ltss_explicit_companion_override_masks",
++            "_ltss_csra_resolved_cache",
++            "branch_overrides",
++        ):
++            assert name in names
++    assert arrays_held(branch) == []
++
++
++def test_memory_is_given_back_without_the_garbage_collector(simulation):
++    def calculated(branch):
++        branch.calculate(AGI, YEAR)
++        storage = branch.get_holder(AGI)._memory_storage._arrays
++        return [weakref.ref(array) for array in storage.values()]
++
++    collecting = gc.isenabled()
++    gc.disable()
++    try:
++        with raised(simulation) as branch:
++            person = branch.person
++            arrays = calculated(branch)
++            assert arrays and all(array() is not None for array in arrays)
++        assert all(array() is None for array in arrays)
++        # Nor does a population the block kept hold any.
++        assert person.simulation is branch
++        assert not person._holders
++    finally:
++        if collecting:
++            gc.enable()
++
++
++def test_the_branchs_own_copy_of_the_system_is_dropped(simulation):
++    with released(simulation.temporary_branch("trial", clone_system=True)) as branch:
++        system = weakref.ref(branch.tax_benefit_system)
++        assert system() is not simulation.tax_benefit_system
++        branch.calculate(AGI, YEAR)
++    gc.collect()
++    # The branch itself is still referred to, as core's records do.
++    assert branch.parent_branch is simulation
++    assert system() is None
++
++
++def test_what_core_compares_in_its_records_stays(simulation):
++    names = ("branch_name", "parent_branch", "branches", "_input_epoch", "_inputs_set")
++    with raised(simulation) as branch:
++        branch.get_branch("child")
++        branch.calculate(AGI, YEAR)
++        before = {name: getattr(branch, name) for name in names}
++        before["branches"] = dict(branch.branches)
++    assert {name: getattr(branch, name) for name in names} == before
+diff --git a/policyengine_us/tests/core/test_tob_branch_lifecycle.py b/policyengine_us/tests/core/test_tob_branch_lifecycle.py
+index f798d518ba6..58b383c2ec0 100644
+--- a/policyengine_us/tests/core/test_tob_branch_lifecycle.py
++++ b/policyengine_us/tests/core/test_tob_branch_lifecycle.py
+@@ -10,8 +10,13 @@ from policyengine_us.tools import tob
+ 
+ 
+ class FakeBranch:
++    # Read when the branch is emptied.
++    _open_frames = None
++
+     def __init__(self, parent):
+         self.parent = parent
++        self.branches = {}
++        self.populations = {}
+         self.cycle = self
+         self.tax_benefit_system = SimpleNamespace(
+             neutralize_variable=lambda name: parent.events.append(("neutralize", name))
+diff --git a/policyengine_us/tools/general.py b/policyengine_us/tools/general.py
+index 884eb64ef67..fcb44a03ca6 100644
+--- a/policyengine_us/tools/general.py
++++ b/policyengine_us/tools/general.py
+@@ -5,6 +5,8 @@ from policyengine_us.entities import *
+ from policyengine_us.tools.period_branch import (
+     get_branch_for_period,
+     get_override_branch,
++    released,
++    temporary_override_branch,
+ )
+ import enum
+ import sys
+diff --git a/policyengine_us/tools/period_branch.py b/policyengine_us/tools/period_branch.py
+index b4aad803906..898d9d93e0f 100644
+--- a/policyengine_us/tools/period_branch.py
++++ b/policyengine_us/tools/period_branch.py
+@@ -38,17 +38,33 @@ calculates:
+ change the tax-benefit system rather than inputs: the caller swaps the system
+ and drops the values of the formula variables it recalculates with
+ ``drop_recomputed_values``, which keeps plain inputs.
++
++``temporary_override_branch`` is for a formula that needs its branch only for a
++moment: it opens one for a ``with`` block, then removes and empties it.
+ """
+ 
+-from typing import Dict, Iterable, Optional, Set, Tuple, Union
++from contextlib import contextmanager
++from typing import Callable, Dict, Iterable, Iterator, Optional, Set, Tuple, Union
+ 
+ import numpy as np
+ from policyengine_core.periods import ETERNITY, Period
+ from policyengine_core.periods import period as to_period
++from policyengine_core.populations import Population
+ from policyengine_core.simulations import Simulation
+ 
+ Override = Union[np.ndarray, Tuple[Period, np.ndarray]]
+ 
++# What a simulation keeps outside its populations that can hold arrays, and
++# its reference to its tax-benefit system.
++_HELD_OUTSIDE_POPULATIONS = (
++    "_fast_cache",
++    "_behavioral_response_measurements",
++    "_ltss_csra_resolved_cache",
++    "_ltss_explicit_companion_override_masks",
++    "branch_overrides",
++    "tax_benefit_system",
++)
++
+ 
+ def _overrides(period: Period, inputs: Dict[str, Override]):
+     for variable, value in inputs.items():
+@@ -255,3 +271,95 @@ def get_branch_for_period(
+     dropped and created again from the parent as it stands now.
+     """
+     return get_override_branch(simulation, name, period, {})
++
++
++def _refuse_released(*args, **kwargs):
++    raise RuntimeError(
++        "This branch was emptied when the formula that opened it had finished "
++        "with it. Calculate inside the block that opens the branch."
++    )
++
++
++def release_branch(branch: Simulation) -> None:
++    """Empty a branch that the formula which opened it has finished with.
++
++    Removing a branch from ``branches`` does not free its memory. While a
++    calculation runs, policyengine-core records every branch created during it,
++    and keeps the records until the outermost calculation returns. This drops
++    what the recorded object holds, and leaves what core compares in its
++    records: names, parents, child branches and counts of inputs. Arrays
++    already read from the branch keep their values. Calculating in the branch
++    afterwards raises ``RuntimeError``.
++
++    Branches created from it, at any depth, are emptied too; one it only
++    refers to, such as a shared current-law copy, is not. If a calculation is
++    still running in any of them, nothing is emptied.
++
++    Pass a branch, never the main simulation: that is emptied without an error.
++    """
++    family = [branch]
++    for member in family:
++        family += [c for c in member.branches.values() if c.parent_branch is member]
++    if any(member._open_frames for member in family):
++        return
++    for member in family:
++        for population in member.populations.values():
++            population._holders.clear()
++        state = vars(member)
++        for name, value in list(state.items()):
++            if name in _HELD_OUTSIDE_POPULATIONS or isinstance(value, Population):
++                del state[name]
++        member.populations = {}
++        member.calculate = _refuse_released
++
++
++@contextmanager
++def released(opened) -> Iterator[Simulation]:
++    """Enter ``opened``, a context manager that gives a branch, and empty the
++    branch once ``opened`` has ended (see ``release_branch``).
++    """
++    branch = None
++    try:
++        with opened as branch:
++            yield branch
++    finally:
++        if branch is not None:
++            release_branch(branch)
++
++
++@contextmanager
++def open_temporarily(
++    simulation: Simulation, name: str, open_branch: Callable[[], Simulation]
++) -> Iterator[Simulation]:
++    """Give the branch ``open_branch`` makes under ``name`` for one block, then
++    remove it and empty it (see ``release_branch``), even if the block raises.
++
++    A branch ``simulation`` already holds under ``name`` is set aside for the
++    block and put back as it was. In a simulation that is itself called
++    ``name``, core gives that simulation, which is neither removed nor emptied.
++    """
++    held = simulation.branches.pop(name, None)
++    branch = None
++    try:
++        branch = open_branch()
++        yield branch
++    finally:
++        # If opening failed, core may have registered the branch before that.
++        # A read-only simulation never registers one.
++        registered = simulation.branches.get(name)
++        branch = registered if branch is None else branch
++        if branch is not None and branch is not simulation:
++            if registered is branch:
++                del simulation.branches[name]
++            release_branch(branch)
++        if held is not None:
++            simulation.branches[name] = held
++
++
++def temporary_override_branch(
++    simulation: Simulation, name: str, period: Period, inputs: Dict[str, Override]
++):
++    """``get_override_branch`` for one ``with`` block (see ``open_temporarily``)."""
++    return open_temporarily(
++        simulation, name, lambda: get_override_branch(simulation, name, period, inputs)
++    )
+diff --git a/policyengine_us/tools/tob.py b/policyengine_us/tools/tob.py
+index 614339ee124..f3db9a21a11 100644
+--- a/policyengine_us/tools/tob.py
++++ b/policyengine_us/tools/tob.py
+@@ -2,7 +2,10 @@
+ 
+ import gc
+ 
+-from policyengine_us.tools.period_branch import drop_inherited_values
++from policyengine_us.tools.period_branch import (
++    drop_inherited_values,
++    open_temporarily,
++)
+ 
+ 
+ class TobCalculationMixin:
+@@ -97,8 +100,9 @@ def income_tax_with_social_security_override(
+         if taxable_social_security is None
+         else "_tob_pre_1993_social_security"
+     )
+-    branch = simulation.get_branch(name, clone_system=True)
+-    try:
++    with open_temporarily(
++        simulation, name, lambda: simulation.get_branch(name, clone_system=True)
++    ) as branch:
+         if taxable_social_security is None:
+             branch.tax_benefit_system.neutralize_variable(
+                 "tax_unit_taxable_social_security"
+@@ -109,10 +113,9 @@ def income_tax_with_social_security_override(
+                 period, taxable_social_security
+             )
+         # The result must not keep a view into a branch's cached storage.
+-        return branch.tax_unit("income_tax_chapter_1", period).copy()
+-    finally:
+-        simulation.branches.pop(name, None)
+-        del branch
+-        # Simulations and populations refer to each other. Collect their cycles
+-        # before another counterfactual clones the parent simulation.
+-        gc.collect()
++        tax = branch.tax_unit("income_tax_chapter_1", period).copy()
++    del branch
++    # The branch's copy of the tax-benefit system holds reference cycles.
++    # Collect them before another counterfactual clones the parent simulation.
++    gc.collect()
++    return tax
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/adult/meets_medicaid_adult_group_child_coverage_requirement.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/adult/meets_medicaid_adult_group_child_coverage_requirement.py
+index 11398ab5594..6d5a7346339 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/adult/meets_medicaid_adult_group_child_coverage_requirement.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/adult/meets_medicaid_adult_group_child_coverage_requirement.py
+@@ -76,26 +76,21 @@ class meets_medicaid_adult_group_child_coverage_requirement(Variable):
+         branch_name = (
+             f"{simulation.branch_name}_medicaid_adult_group_child_coverage_{period}"
+         )
+-        try:
+-            branch = get_override_branch(
+-                simulation,
+-                branch_name,
+-                period,
+-                {
+-                    "meets_medicaid_adult_group_child_coverage_requirement": np.ones(
+-                        person.count, dtype=bool
+-                    )
+-                },
+-            )
++        with temporary_override_branch(
++            simulation,
++            branch_name,
++            period,
++            {
++                "meets_medicaid_adult_group_child_coverage_requirement": np.ones(
++                    person.count, dtype=bool
++                )
++            },
++        ) as branch:
+             # A microsimulation branch returns a weighted series; the parent
+             # id lookup indexes with a plain array.
+             covered = np.asarray(
+                 branch.calculate("has_child_coverage_for_medicaid_adult_group", period)
+             )
+-        finally:
+-            # A branch clones cached arrays; retaining it would duplicate a
+-            # substantial part of the full-population simulation in memory.
+-            simulation.branches.pop(branch_name, None)
+ 
+         # Every child under the age counts, including one eligible for none
+         # of Medicaid, CHIP or the Marketplace, as 42 CFR 435.119(c)(1), the
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py b/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
+index 741612c79a2..e0b63a40405 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
+@@ -46,17 +46,10 @@ class medicaid_enrolled_for_ssi_state_supplement(Variable):
+         # SNAP counts these supplements as income. Calculate Medicaid without
+         # the SNAP/TANF exclusion to avoid recursing into SNAP.
+         branch_name = f"{simulation.branch_name}_ssi_state_supplement_medicaid_{period}"
+-        try:
+-            branch = get_override_branch(
+-                simulation,
+-                branch_name,
+-                period,
+-                {
+-                    pass_through: (january, np.zeros(person.count, dtype=bool)),
+-                },
+-            )
++        with temporary_override_branch(
++            simulation,
++            branch_name,
++            period,
++            {pass_through: (january, np.zeros(person.count, dtype=bool))},
++        ) as branch:
+             return branch.calculate("medicaid_enrolled", period)
+-        finally:
+-            # A branch clones cached arrays; retaining it would duplicate a
+-            # substantial part of the full-population simulation in memory.
+-            simulation.branches.pop(branch_name, None)
+diff --git a/policyengine_us/variables/gov/simulation/behavioral_response_measurements.py b/policyengine_us/variables/gov/simulation/behavioral_response_measurements.py
+index 4d96a51aee0..d1a575a9776 100644
+--- a/policyengine_us/variables/gov/simulation/behavioral_response_measurements.py
++++ b/policyengine_us/variables/gov/simulation/behavioral_response_measurements.py
+@@ -1,6 +1,9 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.spm import BEHAVIORAL_RESPONSE_CACHE_ATTR, clone_spm_system
+-from policyengine_us.tools.period_branch import drop_inherited_values
++from policyengine_us.tools.period_branch import (
++    drop_inherited_values,
++    open_temporarily,
++)
+ 
+ BEHAVIORAL_RESPONSE_MEASUREMENT_BRANCH = "behavioral_response_measurement"
+ BASELINE_BEHAVIORAL_RESPONSE_MEASUREMENT_BRANCH = (
+@@ -117,11 +120,20 @@ def get_behavioral_response_measurements(person, period):  # pragma: no cover
+     if period_key in cache:
+         return cache[period_key]
+ 
+-    try:
+-        measurement_branch = simulation.get_branch(
+-            BEHAVIORAL_RESPONSE_MEASUREMENT_BRANCH, clone_system=True
+-        )
+-        baseline_branch = _baseline_measurement_branch(simulation)
++    with (
++        open_temporarily(
++            simulation,
++            BEHAVIORAL_RESPONSE_MEASUREMENT_BRANCH,
++            lambda: simulation.get_branch(
++                BEHAVIORAL_RESPONSE_MEASUREMENT_BRANCH, clone_system=True
++            ),
++        ) as measurement_branch,
++        open_temporarily(
++            simulation,
++            BASELINE_BEHAVIORAL_RESPONSE_MEASUREMENT_BRANCH,
++            lambda: _baseline_measurement_branch(simulation),
++        ) as baseline_branch,
++    ):
+         baseline_branch.tax_benefit_system.parameters.simulation = (
+             measurement_branch.tax_benefit_system.parameters.simulation
+         )
+@@ -151,9 +163,6 @@ def get_behavioral_response_measurements(person, period):  # pragma: no cover
+         simulation.macro_cache_read = False
+         simulation.macro_cache_write = False
+         return measurements
+-    finally:
+-        simulation.branches.pop(BASELINE_BEHAVIORAL_RESPONSE_MEASUREMENT_BRANCH, None)
+-        simulation.branches.pop(BEHAVIORAL_RESPONSE_MEASUREMENT_BRANCH, None)
+ 
+ 
+ def earnings_before_lsr(person, period):
+diff --git a/policyengine_us/variables/gov/ssa/revenue/employer_medicare_tax_income_tax_revenue.py b/policyengine_us/variables/gov/ssa/revenue/employer_medicare_tax_income_tax_revenue.py
+index 4d63e9b7185..a279b9a0295 100644
+--- a/policyengine_us/variables/gov/ssa/revenue/employer_medicare_tax_income_tax_revenue.py
++++ b/policyengine_us/variables/gov/ssa/revenue/employer_medicare_tax_income_tax_revenue.py
+@@ -38,10 +38,10 @@ class employer_medicare_tax_income_tax_revenue(Variable):
+ 
+         # === Branch: Tax WITHOUT employer Medicare (neutralize source) ===
+         # The branch is part of this simulation for the length of the block,
+-        # with its own copy of the tax-benefit system; temporary_branch
+-        # removes it afterwards, even when the calculation in it raises.
+-        with sim.temporary_branch(
+-            "without_employer_medicare", clone_system=True
++        # with its own copy of the tax-benefit system; it is removed and
++        # emptied afterwards, even when the calculation in it raises.
++        with released(
++            sim.temporary_branch("without_employer_medicare", clone_system=True)
+         ) as branch:
+             # Neutralize the source variable - reform formula will pick up 0 for Medicare
+             branch.tax_benefit_system.neutralize_variable("employer_medicare_tax")
+diff --git a/policyengine_us/variables/gov/ssa/revenue/employer_ss_tax_income_tax_revenue.py b/policyengine_us/variables/gov/ssa/revenue/employer_ss_tax_income_tax_revenue.py
+index 7f776684ec4..e8021429487 100644
+--- a/policyengine_us/variables/gov/ssa/revenue/employer_ss_tax_income_tax_revenue.py
++++ b/policyengine_us/variables/gov/ssa/revenue/employer_ss_tax_income_tax_revenue.py
+@@ -38,9 +38,11 @@ class employer_ss_tax_income_tax_revenue(Variable):
+ 
+         # === Branch: Tax WITHOUT employer SS (neutralize source) ===
+         # The branch is part of this simulation for the length of the block,
+-        # with its own copy of the tax-benefit system; temporary_branch
+-        # removes it afterwards, even when the calculation in it raises.
+-        with sim.temporary_branch("without_employer_ss", clone_system=True) as branch:
++        # with its own copy of the tax-benefit system; it is removed and
++        # emptied afterwards, even when the calculation in it raises.
++        with released(
++            sim.temporary_branch("without_employer_ss", clone_system=True)
++        ) as branch:
+             # Neutralize the source variable - reform formula will pick up 0 for SS
+             branch.tax_benefit_system.neutralize_variable(
+                 "employer_social_security_tax"
+diff --git a/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py b/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py
+index 12f60a7ddd3..9bc8ea7d005 100644
+--- a/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py
++++ b/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py
+@@ -52,19 +52,10 @@ class co_adult_financial_medicaid_enrolled(Variable):
+         # all of their income deemed, which need not be self-consistent.
+         simulation = person.simulation
+         branch_name = f"{simulation.branch_name}_co_adult_financial_medicaid_{period}"
+-        try:
+-            branch = get_override_branch(
+-                simulation,
+-                branch_name,
+-                period,
+-                {
+-                    "co_adult_financial_medicaid_enrolled": np.asarray(
+-                        reported, dtype=bool
+-                    )
+-                },
+-            )
++        with temporary_override_branch(
++            simulation,
++            branch_name,
++            period,
++            {"co_adult_financial_medicaid_enrolled": np.asarray(reported, dtype=bool)},
++        ) as branch:
+             return branch.calculate("medicaid_enrolled", period) | reported
+-        finally:
+-            # A branch clones cached arrays; retaining it would duplicate a
+-            # substantial part of the full-population simulation in memory.
+-            simulation.branches.pop(branch_name, None)
+diff --git a/policyengine_us/variables/gov/states/il/hfs/smib/eligibility/il_smib_eligible.py b/policyengine_us/variables/gov/states/il/hfs/smib/eligibility/il_smib_eligible.py
+index 55c9f1237d8..4651f2cc9a0 100644
+--- a/policyengine_us/variables/gov/states/il/hfs/smib/eligibility/il_smib_eligible.py
++++ b/policyengine_us/variables/gov/states/il/hfs/smib/eligibility/il_smib_eligible.py
+@@ -47,24 +47,21 @@ def _smib_msp_eligible(person, period, parameters):
+     # across the 100% FPL QMB/SLIB boundary.
+     simulation = person.simulation
+     name = f"{simulation.branch_name}_il_smib_{period}"
+-    try:
+-        branch = get_override_branch(
+-            simulation,
+-            name,
+-            period,
+-            {
+-                "ssi_unearned_income": (
+-                    year,
+-                    max_(person("ssi_unearned_income", year) - cola, 0),
+-                ),
+-                "uncapped_ssi": person("uncapped_ssi", period),
+-                "is_medicaid_eligible": (year, person("is_medicaid_eligible", year)),
+-                "is_qmb_eligible": person("is_qmb_eligible", period),
+-            },
+-        )
++    with temporary_override_branch(
++        simulation,
++        name,
++        period,
++        {
++            "ssi_unearned_income": (
++                year,
++                max_(person("ssi_unearned_income", year) - cola, 0),
++            ),
++            "uncapped_ssi": person("uncapped_ssi", period),
++            "is_medicaid_eligible": (year, person("is_medicaid_eligible", year)),
++            "is_qmb_eligible": person("is_qmb_eligible", period),
++        },
++    ) as branch:
+         return base_msp | branch.calculate("msp_eligible", period)
+-    finally:
+-        simulation.branches.pop(name, None)
+ 
+ 
+ class il_smib_eligible(Variable):
+diff --git a/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_if_non_parent_caretaker_excluded.py b/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_if_non_parent_caretaker_excluded.py
+index a2cfb749a93..71664cd6023 100644
+--- a/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_if_non_parent_caretaker_excluded.py
++++ b/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_if_non_parent_caretaker_excluded.py
+@@ -19,17 +19,14 @@ class mo_tanf_if_non_parent_caretaker_excluded(Variable):
+         # mo_tanf_if_non_parent_caretaker_included.
+         simulation = spm_unit.simulation
+         branch_name = f"{simulation.branch_name}_mo_tanf_npcr_excluded_{period}"
+-        try:
+-            branch = get_override_branch(
+-                simulation,
+-                branch_name,
+-                period,
+-                {
+-                    "mo_tanf_non_parent_caretaker_included": np.zeros(
+-                        spm_unit.count, dtype=bool
+-                    )
+-                },
+-            )
++        with temporary_override_branch(
++            simulation,
++            branch_name,
++            period,
++            {
++                "mo_tanf_non_parent_caretaker_included": np.zeros(
++                    spm_unit.count, dtype=bool
++                )
++            },
++        ) as branch:
+             return branch.calculate("mo_tanf", period)
+-        finally:
+-            simulation.branches.pop(branch_name, None)
+diff --git a/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_if_non_parent_caretaker_included.py b/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_if_non_parent_caretaker_included.py
+index 3ffd42c9ac6..316c4e1b3b2 100644
+--- a/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_if_non_parent_caretaker_included.py
++++ b/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_if_non_parent_caretaker_included.py
+@@ -20,14 +20,10 @@ class mo_tanf_if_non_parent_caretaker_included(Variable):
+         needy = spm_unit("mo_tanf_non_parent_caretaker_needy", period)
+         simulation = spm_unit.simulation
+         branch_name = f"{simulation.branch_name}_mo_tanf_npcr_included_{period}"
+-        try:
+-            branch = get_override_branch(
+-                simulation,
+-                branch_name,
+-                period,
+-                {"mo_tanf_non_parent_caretaker_included": needy},
+-            )
++        with temporary_override_branch(
++            simulation,
++            branch_name,
++            period,
++            {"mo_tanf_non_parent_caretaker_included": needy},
++        ) as branch:
+             return branch.calculate("mo_tanf", period)
+-        finally:
+-            # A branch clones cached arrays; drop it once the grant is read.
+-            simulation.branches.pop(branch_name, None)
+diff --git a/policyengine_us/variables/gov/states/ny/tax/income/taxable_income/deductions/itemized/ny_itemizes.py b/policyengine_us/variables/gov/states/ny/tax/income/taxable_income/deductions/itemized/ny_itemizes.py
+index aff8b80baf2..8eb38a1a5ab 100644
+--- a/policyengine_us/variables/gov/states/ny/tax/income/taxable_income/deductions/itemized/ny_itemizes.py
++++ b/policyengine_us/variables/gov/states/ny/tax/income/taxable_income/deductions/itemized/ny_itemizes.py
+@@ -1,3 +1,5 @@
++from contextlib import ExitStack
++
+ from policyengine_us.model_api import *
+ 
+ # The State and City tax the election can move. Tax before refundable
+@@ -24,14 +26,14 @@ CREDITS_THE_ELECTION_MOVES = [
+ EITCS_THE_ELECTION_MOVES = ["ny_eitc", "ny_supplemental_eitc"]
+ 
+ 
+-def get_ny_itemization_branch(tax_unit, period, itemizes: bool):
++def ny_itemization_branch(tax_unit, period, itemizes: bool):
+     """
+-    The branch of ``tax_unit``'s simulation that fixes ``ny_itemizes``.
++    A temporary branch of ``tax_unit``'s simulation that fixes ``ny_itemizes``.
+ 
+     With the election an input, the branch calculates New York taxes without
+     calling the ``ny_itemizes`` formula that asks for them.
+     """
+-    return get_override_branch(
++    return temporary_override_branch(
+         tax_unit.simulation,
+         "ny_itemizing" if itemizes else "ny_not_itemizing",
+         period,
+@@ -98,19 +100,17 @@ class ny_itemizes(Variable):
+         standard = tax_unit("ny_standard_deduction", period)
+         itemized = tax_unit("ny_itemized_deductions", period)
+         tuition = tax_unit("ny_allowable_college_tuition_expenses", period)
+-        simulation = tax_unit.simulation
+-        sentinel = object()
+-        previous_itemizing = simulation.branches.get("ny_itemizing", sentinel)
+-        previous_not_itemizing = simulation.branches.get("ny_not_itemizing", sentinel)
+         itemizing = None
+-        not_itemizing = None
+-        try:
++        # Each branch is removed and emptied when this block ends.
++        with ExitStack() as branches:
+             if p.federal_itemization_required:
+                 # Before 2018, N.Y. Tax Law 615(a) lets only a filer who itemized
+                 # federally elect the New York itemized deduction. The federal
+                 # choice is the one made when New York itemizes, as it is taken
+                 # from the branch where New York itemizes.
+-                itemizing = get_ny_itemization_branch(tax_unit, period, itemizes=True)
++                itemizing = branches.enter_context(
++                    ny_itemization_branch(tax_unit, period, itemizes=True)
++                )
+                 may_itemize = itemizing.calculate("tax_unit_itemizes", period)
+                 if not may_itemize.any():
+                     return may_itemize
+@@ -123,8 +123,13 @@ class ny_itemizes(Variable):
+             trades_credit = may_itemize & larger & (tuition > 0)
+             if not trades_credit.any():
+                 return may_itemize & larger
+-            itemizing = get_ny_itemization_branch(tax_unit, period, itemizes=True)
+-            not_itemizing = get_ny_itemization_branch(tax_unit, period, itemizes=False)
++            if itemizing is None:
++                itemizing = branches.enter_context(
++                    ny_itemization_branch(tax_unit, period, itemizes=True)
++                )
++            not_itemizing = branches.enter_context(
++                ny_itemization_branch(tax_unit, period, itemizes=False)
++            )
+             # The election moves New York taxable income, which New York City
+             # taxable income adds, and it decides the college tuition credit, so
+             # the choices are compared on the State plus City tax they move. The
+@@ -144,27 +149,6 @@ class ny_itemizes(Variable):
+             tax_if_not_itemizing = tax_the_election_moves(
+                 not_itemizing, period, credits
+             )
+-        finally:
+-            if previous_itemizing is sentinel:
+-                if itemizing is None:
+-                    simulation.branches.pop("ny_itemizing", None)
+-                elif (
+-                    itemizing is not simulation
+-                    and simulation.branches.get("ny_itemizing") is itemizing
+-                ):
+-                    del simulation.branches["ny_itemizing"]
+-            else:
+-                simulation.branches["ny_itemizing"] = previous_itemizing
+-            if previous_not_itemizing is sentinel:
+-                if not_itemizing is None:
+-                    simulation.branches.pop("ny_not_itemizing", None)
+-                elif (
+-                    not_itemizing is not simulation
+-                    and simulation.branches.get("ny_not_itemizing") is not_itemizing
+-                ):
+-                    del simulation.branches["ny_not_itemizing"]
+-            else:
+-                simulation.branches["ny_not_itemizing"] = previous_not_itemizing
+         # Itemize only when it saves more than a rounding error: a tie takes
+         # the standard deduction, which keeps the college tuition credit.
+         TOLERANCE = 0.01
+diff --git a/policyengine_us/variables/gov/states/va/dmas/medicaid/va_medicaid_parent_eligible.py b/policyengine_us/variables/gov/states/va/dmas/medicaid/va_medicaid_parent_eligible.py
+index 3abf365b9fa..4d58cbdb374 100644
+--- a/policyengine_us/variables/gov/states/va/dmas/medicaid/va_medicaid_parent_eligible.py
++++ b/policyengine_us/variables/gov/states/va/dmas/medicaid/va_medicaid_parent_eligible.py
+@@ -37,13 +37,10 @@ class va_medicaid_parent_eligible(Variable):
+         # into whether that child's parent is eligible.
+         simulation = person.simulation
+         name = f"{simulation.branch_name}_va_medicaid_parent_coverage_{period}"
+-        try:
+-            branch = get_override_branch(
+-                simulation,
+-                name,
+-                period,
+-                {"va_medicaid_parent_eligible": np.ones_like(parents)},
+-            )
++        with temporary_override_branch(
++            simulation,
++            name,
++            period,
++            {"va_medicaid_parent_eligible": np.ones_like(parents)},
++        ) as branch:
+             return parents & branch.calculate("is_medicaid_eligible", period)
+-        finally:
+-            simulation.branches.pop(name, None)
+diff --git a/policyengine_us/variables/gov/states/va/tax/income/credits/va_claims_eitc_or_low_income_credit.py b/policyengine_us/variables/gov/states/va/tax/income/credits/va_claims_eitc_or_low_income_credit.py
+index 5c71331ac11..611d3840872 100644
+--- a/policyengine_us/variables/gov/states/va/tax/income/credits/va_claims_eitc_or_low_income_credit.py
++++ b/policyengine_us/variables/gov/states/va/tax/income/credits/va_claims_eitc_or_low_income_credit.py
+@@ -51,68 +51,23 @@ class va_claims_eitc_or_low_income_credit(Variable):
+         if not has_barred_item.any():
+             return has_barred_item
+         simulation = tax_unit.simulation
+-        claiming_name = "va_claims_eitc_or_low_income_credit"
+-        not_claiming_name = "va_forgoes_eitc_or_low_income_credit"
+-        sentinel = object()
+-        previous_claiming = simulation.branches.get(claiming_name, sentinel)
+-        claiming_branch = None
+-        try:
+-            claiming_branch = get_override_branch(
+-                simulation,
+-                claiming_name,
+-                period,
+-                {
+-                    "va_claims_eitc_or_low_income_credit": np.ones(
+-                        (tax_unit.count,), dtype=bool
+-                    )
+-                },
+-            )
++        choice = "va_claims_eitc_or_low_income_credit"
++        with temporary_override_branch(
++            simulation, choice, period, {choice: np.ones(tax_unit.count, dtype=bool)}
++        ) as claiming:
+             # Without a federal EITC or a low-income credit once the items are
+             # given up, claiming gives up the items for nothing.
+-            low_income_credit = claiming_branch.calculate(
+-                "va_low_income_tax_credit", period
+-            )
++            low_income_credit = claiming.calculate("va_low_income_tax_credit", period)
+             may_gain_credit = (tax_unit("eitc", period) > 0) | (low_income_credit > 0)
+             has_choice = has_barred_item & may_gain_credit
+             if not has_choice.any():
+                 return has_choice
+-            tax_if_claiming = claiming_branch.calculate("va_income_tax", period)
+-        finally:
+-            if previous_claiming is sentinel:
+-                if claiming_branch is None:
+-                    simulation.branches.pop(claiming_name, None)
+-                elif (
+-                    claiming_branch is not simulation
+-                    and simulation.branches.get(claiming_name) is claiming_branch
+-                ):
+-                    del simulation.branches[claiming_name]
+-            else:
+-                simulation.branches[claiming_name] = previous_claiming
+-
+-        previous_not_claiming = simulation.branches.get(not_claiming_name, sentinel)
+-        not_claiming_branch = None
+-        try:
+-            not_claiming_branch = get_override_branch(
+-                simulation,
+-                not_claiming_name,
+-                period,
+-                {
+-                    "va_claims_eitc_or_low_income_credit": np.zeros(
+-                        (tax_unit.count,), dtype=bool
+-                    )
+-                },
+-            )
+-            tax_if_not_claiming = not_claiming_branch.calculate("va_income_tax", period)
+-        finally:
+-            if previous_not_claiming is sentinel:
+-                if not_claiming_branch is None:
+-                    simulation.branches.pop(not_claiming_name, None)
+-                elif (
+-                    not_claiming_branch is not simulation
+-                    and simulation.branches.get(not_claiming_name)
+-                    is not_claiming_branch
+-                ):
+-                    del simulation.branches[not_claiming_name]
+-            else:
+-                simulation.branches[not_claiming_name] = previous_not_claiming
++            tax_if_claiming = claiming.calculate("va_income_tax", period)
++        with temporary_override_branch(
++            simulation,
++            "va_forgoes_eitc_or_low_income_credit",
++            period,
++            {choice: np.zeros(tax_unit.count, dtype=bool)},
++        ) as forgoing:
++            tax_if_not_claiming = forgoing.calculate("va_income_tax", period)
+         return has_choice & (tax_if_claiming < tax_if_not_claiming)
+diff --git a/policyengine_us/variables/household/marginal_tax_rate_helpers.py b/policyengine_us/variables/household/marginal_tax_rate_helpers.py
+index 15f40e9bfff..26bbd62cee5 100644
+--- a/policyengine_us/variables/household/marginal_tax_rate_helpers.py
++++ b/policyengine_us/variables/household/marginal_tax_rate_helpers.py
+@@ -3,7 +3,7 @@ from dataclasses import dataclass
+ 
+ from policyengine_us.model_api import *
+ from policyengine_core.periods import period as make_period
+-from policyengine_us.tools.period_branch import drop_inherited_values
++from policyengine_us.tools.period_branch import drop_inherited_values, released
+ from policyengine_us.variables.gov.simulation.behavioral_response_measurements import (
+     NEUTRALIZED_BEHAVIORAL_RESPONSE_VARIABLES,
+     PRE_RESPONSE_INPUTS,
+@@ -146,7 +146,8 @@ def perturbed_branch(simulation, period, branch_name, increments):
+     everything the branch needs has been read from ``simulation``. A
+     simulation that keeps its branches holds it only while the block runs,
+     and drops it when the block ends, even when a calculation in it raises;
+-    a read-only simulation never keeps it.
++    a read-only simulation never keeps it. Either way the branch is then
++    emptied (see ``release_branch``).
+ 
+     Args:
+         simulation: The simulation to branch from.
+@@ -162,7 +163,7 @@ def perturbed_branch(simulation, period, branch_name, increments):
+             the name of a branch it holds (see ``temporary_branch``).
+     """
+     perturbation = prepare_perturbation(simulation, period, increments)
+-    with simulation.temporary_branch(branch_name) as branch:
++    with released(simulation.temporary_branch(branch_name)) as branch:
+         apply_perturbation(branch, period, perturbation)
+         yield branch
+ 
