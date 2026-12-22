@@ -1,0 +1,1173 @@
+diff --git a/changelog.d/ssi-deeming-speed.fixed.md b/changelog.d/ssi-deeming-speed.fixed.md
+new file mode 100644
+index 00000000000..ba4da64a0f1
+--- /dev/null
++++ b/changelog.d/ssi-deeming-speed.fixed.md
+@@ -0,0 +1 @@
++Simulations of many households no longer repeat the same spouse, parent and student-earnings lookups, or calculate Medicaid for state supplements no one could receive, so SSI and Medicaid deeming run faster with the same results.
+diff --git a/policyengine_us/system.py b/policyengine_us/system.py
+index 773160375ae..52f40281bdf 100644
+--- a/policyengine_us/system.py
++++ b/policyengine_us/system.py
+@@ -7595,6 +7595,37 @@ class Microsimulation(
+         _after_ltss_set_input(self, super().set_input, variable_name, period)
+ 
+ 
++# Person-level lookups that many formulas read in place of a helper function.
++_SHARED_PERSON_LOOKUPS = (
++    "co_resident_parent_1_index",
++    "co_resident_parent_2_index",
++    "ssi_co_resident_spouse_index",
++    "is_ssi_married",
++    "is_ssi_married_and_co_resident",
++    "ssi_student_earned_income",
++    "ssi_ineligible_spouse_student_earned_income",
++)
++
++
++def _drop_shared_person_lookups(simulation):
++    """Make the main simulation work out the shared lookups again.
++
++    Called when an input is set or deleted. Core then drops the calculated
++    values that may depend on it, but only on a branch. A lookup stored by one
++    calculation, such as adjusted gross income, would otherwise give the next
++    one, such as SSI, the parents from before the change. Supplied values stay.
++    """
++    if getattr(simulation, "parent_branch", None) is not None:
++        return
++    holders = getattr(simulation.populations.get("person"), "_holders", {})
++    used = [name for name in _SHARED_PERSON_LOOKUPS if name in holders]
++    for name in used:
++        holders[name]._drop_computed()
++    if used:
++        for key in [key for key in simulation._fast_cache if key[0] in used]:
++            del simulation._fast_cache[key]
++
++
+ def _install_ltss_core_delete_hook():
+     from functools import wraps
+     from policyengine_core.holders import Holder
+@@ -7701,6 +7732,7 @@ def _install_ltss_core_delete_hook():
+                         if mask is not None:
+                             saved_masks[check_p] = np.array(mask, copy=True)
+             result = orig_set(self, variable_name, period, value)
++            _drop_shared_person_lookups(self)
+             if not _is_ignored and not _is_noop:
+                 _sync_ltss_marital_separation_set_input(
+                     self, variable_name, period, value, raw_set_input=orig_set
+@@ -7718,6 +7750,7 @@ def _install_ltss_core_delete_hook():
+         @wraps(orig_del)
+         def _delete_arrays_with_ltss_sync(self, variable, period=None):
+             result = orig_del(self, variable, period)
++            _drop_shared_person_lookups(self)
+             _sync_ltss_marital_separation_delete_arrays(self, variable, period)
+             return result
+ 
+diff --git a/policyengine_us/tests/core/test_ssi_annual_income_inputs.py b/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
+index 26115a21e83..a4c050fb725 100644
+--- a/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
++++ b/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
+@@ -46,6 +46,9 @@ def make_small_system(parameters):
+     names = (
+         "parent_1_id",
+         "parent_2_id",
++        "co_resident_parent_1_index",
++        "co_resident_parent_2_index",
++        "ssi_co_resident_spouse_index",
+         "age",
+         "is_full_time_student",
+         "is_full_time_college_student",
+@@ -59,6 +62,8 @@ def make_small_system(parameters):
+         "is_ssi_ineligible_spouse",
+         "ssi_earned_income",
+         "ssi_unearned_income",
++        "ssi_student_earned_income",
++        "ssi_ineligible_spouse_student_earned_income",
+         "child_support_expense",
+         "alimony_expense",
+         "ssi_spousal_deeming_child_allocations",
+diff --git a/policyengine_us/tests/core/test_ssi_deeming_calculation_counts.py b/policyengine_us/tests/core/test_ssi_deeming_calculation_counts.py
+new file mode 100644
+index 00000000000..09f13a415ae
+--- /dev/null
++++ b/policyengine_us/tests/core/test_ssi_deeming_calculation_counts.py
+@@ -0,0 +1,287 @@
++"""SSI and Medicaid deeming must not repeat work for each month, caller or state.
++
++YAML tests check values. These count calculations, so a slowdown shows without
++timing anything.
++"""
++
++import cProfile
++import pstats
++from collections import Counter
++
++import numpy as np
++import pytest
++from policyengine_core.periods import period
++from policyengine_core.simulations import Simulation as CoreSimulation
++
++from policyengine_us import Simulation
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_ineligible_parent._ssi_parental_child_allocation_scope import (
++    ssi_parental_child_allocation_total,
++)
++
++# The Medicaid community engagement requirement applies in 2027, so the state
++# supplements calculate Medicaid in a branch.
++YEAR = 2027
++ROWS = [
++    "co_resident_parent_1_index",
++    "co_resident_parent_2_index",
++    "ssi_co_resident_spouse_index",
++    "is_ssi_married",
++    "is_ssi_married_and_co_resident",
++]
++STUDENT_EARNINGS = [
++    "ssi_student_earned_income",
++    "ssi_ineligible_spouse_student_earned_income",
++]
++FACILITY = {
++    "KS": ["ssi_lives_in_medical_treatment_facility"],
++    "UT": ["ssi_lives_in_medical_treatment_facility"],
++    "IN": ["in_resides_in_licensed_residential_facility"],
++    "OH": ["oh_rss_certified"],
++}
++
++
++def family():
++    """Working parents, a blind child and a working student sibling."""
++    return {
++        "mother": {"age": 40, "employment_income": 18_000},
++        "father": {"age": 41},
++        "child": {"age": 10, "is_blind": True, "parents": (1, 2)},
++        "student": {
++            "age": 17,
++            "is_full_time_student": True,
++            "employment_income": 3_000,
++            "parents": (1, 2),
++        },
++    }
++
++
++def student_couple():
++    """A blind adult whose ineligible spouse is a working student."""
++    return {
++        "mother": {
++            "age": 21,
++            "is_full_time_student": True,
++            "employment_income": 9_000,
++        },
++        "father": {"age": 25, "is_blind": True},
++    }
++
++
++def student_parent():
++    """A blind child whose mother is a working student."""
++    return {
++        "mother": {
++            "age": 20,
++            "is_full_time_student": True,
++            "employment_income": 9_000,
++        },
++        "father": {"age": 23, "employment_income": 6_000},
++        "child": {"age": 2, "is_blind": True, "parents": (1, 2)},
++    }
++
++
++def situation(*households):
++    """Each household is a state code and its people."""
++    entities = ("tax_units", "spm_units", "families", "marital_units", "households")
++    result = {"people": {}, **{entity: {} for entity in entities}}
++    for number, (state, people) in enumerate(households):
++        members = [f"{name}_{number}" for name in people]
++        for position, (name, inputs) in enumerate(zip(members, people.values())):
++            inputs = dict(inputs, person_id=10 * number + position + 1)
++            for slot, parent in enumerate(inputs.pop("parents", ())):
++                inputs[f"parent_{slot + 1}_id"] = 10 * number + parent
++            result["people"][name] = {k: {YEAR: v} for k, v in inputs.items()}
++        for entity in ("tax_units", "spm_units", "families", "households"):
++            result[entity][f"unit_{number}"] = {"members": members}
++        result["households"][f"unit_{number}"]["state_code"] = {YEAR: state}
++        result["marital_units"][f"couple_{number}"] = {"members": members[:2]}
++        for name in members[2:]:
++            result["marital_units"][name] = {"members": [name]}
++    return result
++
++
++def count_formulas(monkeypatch, households):
++    """Formula runs in calculating benefits, by (branch, variable, period)."""
++    runs = Counter()
++    original = CoreSimulation._run_formula
++
++    def run_formula(simulation, variable, population, when):
++        runs[id(simulation), simulation.branch_name, variable.name, str(when)] += 1
++        kept.append(simulation)
++        return original(simulation, variable, population, when)
++
++    kept = []  # Keeps each branch alive, so no two share an id.
++    simulation = Simulation(situation=situation(*households))
++    with monkeypatch.context() as patch:
++        patch.setattr(CoreSimulation, "_run_formula", run_formula)
++        simulation.calculate("household_benefits", YEAR)
++    return runs
++
++
++def branches(runs):
++    return {(key, name) for key, name, _, _ in runs}
++
++
++def test_states_that_open_branches_do_not_multiply_each_others_work(monkeypatch):
++    """Utah's supplement and Virginia's parental deeming each calculate Medicaid
++    in a branch. Were both open, each would repeat the other's inside its own."""
++    alone = [count_formulas(monkeypatch, [(state, family())]) for state in ("UT", "VA")]
++    together = count_formulas(monkeypatch, [("UT", family()), ("VA", family())])
++    assert len(branches(together)) <= max(len(branches(runs)) for runs in alone)
++    assert sum(together.values()) < 1.2 * max(sum(runs.values()) for runs in alone)
++
++
++@pytest.mark.parametrize("state", FACILITY)
++def test_supplements_calculate_medicaid_only_for_a_candidate(monkeypatch, state):
++    def opened(people):
++        runs = count_formulas(monkeypatch, [(state, people)])
++        return any(
++            "ssi_state_supplement_medicaid" in name for _, name in branches(runs)
++        )
++
++    assert not opened(family())
++    resident = {"age": 70, **{name: True for name in FACILITY[state]}}
++    if state in ("KS", "UT"):
++        resident["ssi_medicaid_pays_majority_of_care"] = True
++    if state == "IN":
++        # Social Security leaves no SSI payment, so Medicaid decides.
++        resident["social_security_retirement"] = 14_000
++    assert opened({"resident": resident})
++
++
++def test_each_simulation_resolves_relationships_and_student_earnings_once(monkeypatch):
++    households = [("VA", family()), ("MO", family()), ("TX", student_couple())]
++    runs = count_formulas(monkeypatch, households)
++    for name in ROWS + STUDENT_EARNINGS:
++        counts = [n for (_, _, variable, _), n in runs.items() if variable == name]
++        assert counts and max(counts) == 1, name
++
++
++def count_calls(*households):
++    """Function calls in calculating benefits, by function name."""
++    simulation = Simulation(situation=situation(*households))
++    profile = cProfile.Profile()
++    profile.enable()
++    simulation.calculate("household_benefits", YEAR)
++    profile.disable()
++    calls = Counter()
++    for (_, _, name), (_, count, *_) in pstats.Stats(profile).stats.items():
++        calls[name] += count
++    return calls
++
++
++def test_formulas_share_the_relationship_rows():
++    """A formula that called these helpers itself would repeat them each month."""
++    calls = count_calls(
++        ("TX", family()), ("TX", student_couple()), ("TX", student_parent())
++    )
++    # The main simulation and the two itemization branches may each resolve
++    # them once.
++    assert 1 <= calls["_ssi_established_spouse_indices"] <= 3
++    assert 1 <= calls["_ssi_established_marriage"] <= 6
++    assert 1 <= calls["_parent_indices"] <= 12
++    # Each month's student earnings, not each earlier month again.
++    assert 12 <= calls["ssi_student_earnings"] <= 36
++    assert 12 <= calls["ineligible_spouse_income_after_support"] <= 60
++
++
++def test_virginia_shares_a_student_parents_earnings():
++    """Virginia's Medicaid adds up a parent's student earnings in its own way."""
++    calls = count_calls(("VA", student_parent()))
++    assert 12 <= calls["ssi_student_earnings"] <= 36
++
++
++@pytest.mark.parametrize(
++    "people, name, changed",
++    [
++        (family(), "parent_1_id", [0, 1, 0, 1]),
++        (
++            {"wife": {"age": 40}, "husband": {"age": 41}},
++            "is_tax_unit_dependent",
++            [0, 1],
++        ),
++    ],
++    ids=["parent", "dependent"],
++)
++def test_a_changed_relationship_input_is_resolved_again(people, name, changed):
++    people = situation(("TX", people))
++    # In one default marital unit, no one is the spouse of their own dependent.
++    del people["marital_units"]
++    changed = np.array(changed)
++
++    def rows(simulation):
++        return {row: np.array(simulation.calculate(row, YEAR)) for row in ROWS}
++
++    simulation = Simulation(situation=people)
++    before = rows(simulation)
++    branch = simulation.get_branch("changed")
++    branch.set_input(name, YEAR, changed)
++    fresh = Simulation(situation=people)
++    fresh.set_input(name, YEAR, changed)
++    after, expected = rows(branch), rows(fresh)
++    for row in ROWS:
++        np.testing.assert_array_equal(after[row], expected[row], err_msg=row)
++    assert any(np.any(before[row] != after[row]) for row in ROWS)
++    unchanged = rows(simulation)
++    for row in ROWS:
++        np.testing.assert_array_equal(unchanged[row], before[row], err_msg=row)
++    # Core drops what depends on a changed input only on a branch.
++    simulation.set_input(name, YEAR, changed)
++    after = rows(simulation)
++    for row in ROWS:
++        np.testing.assert_array_equal(after[row], expected[row], err_msg=row)
++
++
++@pytest.mark.parametrize("change", ["set", "deleted"])
++def test_ssi_uses_parent_ids_changed_after_a_tax_calculation(change):
++    """Adjusted gross income stores the parents' rows, which SSI reads too."""
++    people = family()
++    people["mother"]["employment_income"] = 60_000
++    people = situation(("TX", people))
++
++    def child_ssi(first=None, change=None):
++        simulation = Simulation(situation=people)
++        if first:
++            simulation.calculate(first, YEAR)
++        for name in ("parent_1_id", "parent_2_id"):
++            if change == "set":
++                simulation.set_input(name, YEAR, np.zeros(4))
++            elif change == "deleted":
++                simulation.delete_arrays(name, YEAR)
++        return simulation.calculate("ssi", YEAR)[2]
++
++    # Income is deemed to the child from the parents the ids name.
++    assert 0 < child_ssi() < child_ssi(change=change)
++    assert child_ssi("adjusted_gross_income", change) == child_ssi(change=change)
++
++
++def test_supplied_student_earnings_survive_a_later_input():
++    people = situation(("TX", student_couple()))
++    supplied = {f"{YEAR}-01": 123}
++    people["people"]["mother_0"]["ssi_student_earned_income"] = supplied
++    simulation = Simulation(situation=people)
++    simulation.calculate("ssi_student_earned_income", YEAR)
++    simulation.set_input("is_full_time_student", YEAR, np.zeros(2, dtype=bool))
++    january, february = (
++        simulation.calculate("ssi_student_earned_income", f"{YEAR}-{month}")[0]
++        for month in ("01", "02")
++    )
++    assert (january, february) == (123, 0)
++
++
++def test_allocations_are_resolved_only_for_recipients():
++    simulation = Simulation(situation=situation(("TX", family())))
++    person = simulation.populations["person"]
++    month = period(f"{YEAR}-01")
++    nobody = np.zeros(4, dtype=bool)
++    np.testing.assert_array_equal(
++        ssi_parental_child_allocation_total(person, month, nobody), np.zeros(4)
++    )
++    allocation = simulation.get_holder("ssi_ineligible_child_allocation_monthly")
++    assert not allocation.get_known_periods()
++    amounts = np.array([1.0, 2.0, 4.0, 8.0])
++    child = np.array([False, False, True, False])
++    np.testing.assert_array_equal(
++        ssi_parental_child_allocation_total(person, month, child, amounts),
++        [0, 0, 8, 0],
++    )
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/income/deemed/from_ineligible_parent/medicaid_optional_senior_or_disabled_unearned_income_deemed_from_ineligible_parent_monthly.py b/policyengine_us/variables/gov/hhs/medicaid/income/deemed/from_ineligible_parent/medicaid_optional_senior_or_disabled_unearned_income_deemed_from_ineligible_parent_monthly.py
+index 142b95a44a1..89c5d755ef2 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/income/deemed/from_ineligible_parent/medicaid_optional_senior_or_disabled_unearned_income_deemed_from_ineligible_parent_monthly.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/income/deemed/from_ineligible_parent/medicaid_optional_senior_or_disabled_unearned_income_deemed_from_ineligible_parent_monthly.py
+@@ -19,7 +19,6 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._apply_ssi_exclusi
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._ssi_student_exclusion import (
+     ssi_earned_in_month,
+-    ssi_student_earnings,
+     ssi_student_exclusion,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+@@ -110,11 +109,7 @@ class medicaid_optional_senior_or_disabled_unearned_income_deemed_from_ineligibl
+             person,
+             period,
+             parameters,
+-            lambda month: parent_total(
+-                ssi_student_earnings(
+-                    person, month, parameters, ssi_earned_in_month(person, month)
+-                )
+-            ),
++            lambda month: parent_total(person("ssi_student_earned_income", month)),
+             family_budget=True,
+             deemor=True,
+             pool_any=pool_any,
+@@ -183,10 +178,7 @@ class medicaid_optional_senior_or_disabled_unearned_income_deemed_from_ineligibl
+                 period,
+                 parameters,
+                 lambda month: va_parent_total(
+-                    rows,
+-                    ssi_student_earnings(
+-                        person, month, parameters, ssi_earned_in_month(person, month)
+-                    ),
++                    rows, person("ssi_student_earned_income", month)
+                 ),
+                 family_budget=True,
+                 deemor=True,
+diff --git a/policyengine_us/variables/gov/ssa/ssi/_ssi_state_supplement.py b/policyengine_us/variables/gov/ssa/ssi/_ssi_state_supplement.py
+index 2d9553dd8f4..f807357afab 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/_ssi_state_supplement.py
++++ b/policyengine_us/variables/gov/ssa/ssi/_ssi_state_supplement.py
+@@ -19,6 +19,22 @@ def federal_supplement_payment(payment, parameters, period):
+     return where(rounded > 0, max_(rounded, minimum), 0)
+ 
+ 
++def supplement_medicaid_enrolled(person, period, candidate, state):
++    """Medicaid enrollment of a state supplement's candidates, false for others.
++
++    Pass the people for whom Medicaid enrollment decides the supplement: those
++    who meet its other conditions. Once the Medicaid community engagement
++    requirement applies, medicaid_enrolled_for_ssi_state_supplement calculates
++    Medicaid again in a private branch for everyone in the simulation, so read
++    it only when a candidate lives in the state.
++    """
++    year = period.this_year
++    candidate = candidate & (person.household("state_code_str", year) == state)
++    if not np.any(candidate):
++        return candidate
++    return candidate & person("medicaid_enrolled_for_ssi_state_supplement", year)
++
++
+ def ssi_state_supplement(
+     person,
+     period,
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_child_allocation_scope.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_child_allocation_scope.py
+index 52a368fcb88..b1f0df8197c 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_child_allocation_scope.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_child_allocation_scope.py
+@@ -3,7 +3,7 @@
+ import numpy as np
+ 
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+-    _ssi_established_spouse_indices,
++    _ssi_spouse_index,
+ )
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     co_resident_parent_indices,
+@@ -15,36 +15,38 @@ from policyengine_us.variables.household.demographic.person._parent_links import
+ )
+ 
+ 
+-def _allocation_parent_rows(person, period, first, second):
++def _allocation_parent_rows(person, period, own, first, second, unlinked):
+     """Resolve the co-resident parents and their spouses for allocation scope.
+ 
+-    Parent ids take precedence. Without ids, only unlinked parents enter
+-    the tax-unit proxy, together with their co-resident spouses, as in the
+-    existing SSI resource-deeming relationship contract.
++    ``own`` holds the rows of the people to resolve; the result has one line
++    for each. Parent ids take precedence. Without ids, only unlinked parents
++    enter the tax-unit proxy, together with their co-resident spouses, as in
++    the existing SSI resource-deeming relationship contract.
+     """
+-    linked = has_parent_ids(person, period)
+-    spouse = _ssi_established_spouse_indices(person, period, first, second)
++    linked = has_parent_ids(person, period)[own]
++    spouse = _ssi_spouse_index(person, period)
++    first, second = first[own], second[own]
+     first_spouse = np.where(first >= 0, spouse[np.maximum(first, 0)], -1)
+     second_spouse = np.where(second >= 0, spouse[np.maximum(second, 0)], -1)
+     named = np.column_stack((first, second, first_spouse, second_spouse))
+     rows = [np.where(linked[:, None], named, -1)]
+ 
+-    unlinked = unlinked_parent(person, period)
+     parent_or_spouse = unlinked | ((spouse >= 0) & unlinked[np.maximum(spouse, 0)])
+     households = person.household.reference_entity.members_entity_id
+     tax_units = person.tax_unit.reference_entity.members_entity_id
+-    for member in group_member_indices(person.tax_unit):
++    for members in group_member_indices(person.tax_unit):
++        member = members[own]
+         safe = np.maximum(member, 0)
+         selected = (
+             ~linked
+             & (member >= 0)
+-            & (households[safe] == households)
++            & (households[safe] == households[own])
+             & parent_or_spouse[safe]
+         )
+         rows.append(np.where(selected, member, -1)[:, None])
+         # A parent's spouse can file in a different tax unit.
+         partner = np.where(selected, spouse[safe], -1)
+-        outside = (partner >= 0) & (tax_units[np.maximum(partner, 0)] != tax_units)
++        outside = (partner >= 0) & (tax_units[np.maximum(partner, 0)] != tax_units[own])
+         rows.append(np.where(outside, partner, -1)[:, None])
+     return np.column_stack(rows)
+ 
+@@ -60,24 +62,32 @@ def ssi_parental_child_allocation_total(person, period, recipients, allocations=
+ 
+     Medicaid callers can supply allocations after applying their state's
+     child definition, while retaining the same relationship scope.
++
++    The result is zero for everyone who is not a recipient. Few people are,
++    so only their rows are resolved, and none when there is no recipient.
+     """
+-    first, second = co_resident_parent_indices(person, period)
+-    parents = _allocation_parent_rows(person, period, first, second)
+-    own_index = np.arange(person.count)
+-    relatives = np.column_stack((own_index, parents))
++    total = np.zeros(person.count)
++    own = np.flatnonzero(recipients)
++    if not own.size:
++        return total
++    # The parent ids and the relationships they establish are annual.
++    year = period.this_year
++    first, second = co_resident_parent_indices(person, year)
++    unlinked = unlinked_parent(person, year)
++    parents = _allocation_parent_rows(person, year, own, first, second, unlinked)
++    relatives = np.column_stack((own, parents))
+     present = relatives >= 0
+     safe_relatives = np.maximum(relatives, 0)
+     tax_unit = person.tax_unit.reference_entity.members_entity_id
+     relative_tax_units = np.where(present, tax_unit[safe_relatives], -1)
+-    unlinked = unlinked_parent(person, period)
+-    may_presume = ~household_has_parent_ids(person, period) | np.any(
++    may_presume = ~household_has_parent_ids(person, year)[own] | np.any(
+         present & unlinked[safe_relatives], axis=1
+     )
+-    linked = has_parent_ids(person, period)
++    linked = has_parent_ids(person, year)
+     if allocations is None:
+         allocations = person("ssi_ineligible_child_allocation_monthly", period)
+-    total = np.zeros(person.count)
+-    for child in household_member_indices(person):
++    for members in household_member_indices(person):
++        child = members[own]
+         safe = np.maximum(child, 0)
+         named = np.any(
+             present
+@@ -93,10 +103,10 @@ def ssi_parental_child_allocation_total(person, period, recipients, allocations=
+         is_parent = np.any(parents == child[:, None], axis=1)
+         counts = (
+             (child >= 0)
+-            & (child != own_index)
++            & (child != own)
+             & ~is_parent
+             & ~recipients[safe]
+             & np.where(linked[safe], named, presumed)
+         )
+-        total += np.where(counts, allocations[safe], 0)
++        total[own] += np.where(counts, allocations[safe], 0)
+     return total
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_deemed_income.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_deemed_income.py
+index 8d7c731e780..ed450304f13 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_deemed_income.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_deemed_income.py
+@@ -125,6 +125,11 @@ def ssi_parental_deemed_income(
+             return earned_income(month)
+         return earned_income
+ 
++    def _student_earned_for(month):
++        if earned_income is None:
++            return person("ssi_student_earned_income", month)
++        return ssi_student_earnings(person, month, parameters, _earned_for(month))
++
+     earned = _earned_for(period)
+     if unearned is None:
+         unearned = person("ssi_unearned_income", period)
+@@ -146,9 +151,7 @@ def ssi_parental_deemed_income(
+         person,
+         period,
+         parameters,
+-        lambda month: parent_total(
+-            ssi_student_earnings(person, month, parameters, _earned_for(month))
+-        ),
++        lambda month: parent_total(_student_earned_for(month)),
+         family_budget=True,
+         deemor=True,
+         pool_any=lambda mask: pool_total(mask & eligible_child) > 0,
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/ssi_earned_income_deemed_from_ineligible_spouse_monthly.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/ssi_earned_income_deemed_from_ineligible_spouse_monthly.py
+index 6e2f5db8b4b..d0ea24e772f 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/ssi_earned_income_deemed_from_ineligible_spouse_monthly.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/ssi_earned_income_deemed_from_ineligible_spouse_monthly.py
+@@ -3,16 +3,11 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input impo
+     annual_input,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._ssi_student_exclusion import (
+-    ssi_earned_in_month,
+-    ssi_student_earnings,
+     ssi_student_exclusion,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_ineligible_spouse._spouse_income_after_support import (
+     ineligible_spouse_income_after_support,
+ )
+-from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+-    _ssi_spouse_index,
+-)
+ 
+ 
+ class ssi_earned_income_deemed_from_ineligible_spouse_monthly(Variable):
+@@ -43,31 +38,15 @@ class ssi_earned_income_deemed_from_ineligible_spouse_monthly(Variable):
+ 
+         # SI 00820.510 E.1 gives a student spouse a separate exclusion
+         # even if the claimant is also a working student.
+-        def spouse_student_earned_for(month):
+-            spouse = _ssi_spouse_index(person, month)
+-            safe_spouse = np.maximum(spouse, 0)
+-            has_ineligible_spouse = (spouse >= 0) & person(
+-                "is_ssi_ineligible_spouse", month
+-            )[safe_spouse]
+-            earned_m = ssi_earned_in_month(person, month)
+-            student_m = ssi_student_earnings(person, month, parameters, earned_m)
+-            earned_after_support_m = (
+-                ineligible_spousal_earned_income
+-                if month == period
+-                else ineligible_spouse_income_after_support(person, month)[1]
+-            )
+-            return where(
+-                has_ineligible_spouse,
+-                min_(student_m[safe_spouse], earned_after_support_m),
+-                0,
+-            )
+-
++        student_exclusion = ssi_student_exclusion(
++            person,
++            period,
++            parameters,
++            lambda month: person("ssi_ineligible_spouse_student_earned_income", month),
++            deemor=True,
++        )
+         ineligible_spousal_earned_income = max_(
+-            0,
+-            ineligible_spousal_earned_income
+-            - ssi_student_exclusion(
+-                person, period, parameters, spouse_student_earned_for, deemor=True
+-            ),
++            0, ineligible_spousal_earned_income - student_exclusion
+         )
+ 
+         # Next, (b) determine and subtract allocations for ineligible children.
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/ssi_ineligible_spouse_student_earned_income.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/ssi_ineligible_spouse_student_earned_income.py
+new file mode 100644
+index 00000000000..1a48451b65f
+--- /dev/null
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/ssi_ineligible_spouse_student_earned_income.py
+@@ -0,0 +1,24 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_ineligible_spouse._spouse_income_after_support import (
++    ineligible_spouse_income_after_support,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_spouse_index,
++)
++
++
++class ssi_ineligible_spouse_student_earned_income(Variable):
++    value_type = float
++    entity = Person
++    label = "Ineligible spouse's student earnings, less the support the spouse pays"
++    unit = USD
++    definition_period = MONTH
++    documentation = "Zero without an ineligible spouse who is a working student."
++    reference = "https://secure.ssa.gov/poms.nsf/lnx/0500820510"
++
++    def formula(person, period, parameters):
++        spouse = np.maximum(_ssi_spouse_index(person, period), 0)
++        student_earned = person("ssi_student_earned_income", period)[spouse]
++        # Zero without an ineligible spouse.
++        earned_after_support = ineligible_spouse_income_after_support(person, period)[1]
++        return min_(student_earned, earned_after_support)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/ssi_spousal_deeming_child_allocations.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/ssi_spousal_deeming_child_allocations.py
+index c6967df93df..356c852361f 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/ssi_spousal_deeming_child_allocations.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/ssi_spousal_deeming_child_allocations.py
+@@ -1,6 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+-    _ssi_established_spouse_indices,
++    _ssi_spouse_index,
+ )
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     co_resident_parent_indices,
+@@ -63,7 +63,7 @@ class ssi_spousal_deeming_child_allocations(Variable):
+         # follows the regulation. Parent ids resolve among household members,
+         # so a child who lives elsewhere names no co-resident parent.
+         first, second = co_resident_parent_indices(person, period)
+-        spouse = _ssi_established_spouse_indices(person, period, first, second)
++        spouse = _ssi_spouse_index(person, period)
+         has_spouse = spouse >= 0
+         safe_spouse = np.maximum(spouse, 0)
+         own_index = np.arange(person.count)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/ssi_ineligible_child_allocation_monthly.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/ssi_ineligible_child_allocation_monthly.py
+index 556a6f5e0b6..f30186dcc29 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/ssi_ineligible_child_allocation_monthly.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/ssi_ineligible_child_allocation_monthly.py
+@@ -7,7 +7,6 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._monthly_input imp
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._ssi_student_exclusion import (
+     ssi_earned_in_month,
+-    ssi_student_earnings,
+     ssi_student_exclusion,
+ )
+ 
+@@ -72,9 +71,7 @@ def ssi_child_allocation(
+         person,
+         period,
+         parameters,
+-        lambda month: ssi_student_earnings(
+-            person, month, parameters, max_(0, ssi_earned_in_month(person, month))
+-        ),
++        lambda month: person("ssi_student_earned_income", month),
+         family_budget=True,
+     )
+     return allocated * max_(0, base_amount - (earned - exclusion + unearned))
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ssi_student_earned_income.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ssi_student_earned_income.py
+new file mode 100644
+index 00000000000..bf556b1638d
+--- /dev/null
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ssi_student_earned_income.py
+@@ -0,0 +1,22 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._ssi_student_exclusion import (
++    ssi_earned_in_month,
++    ssi_student_earnings,
++)
++
++
++class ssi_student_earned_income(Variable):
++    value_type = float
++    entity = Person
++    label = "SSI earned income of a student young enough for the student exclusion"
++    unit = USD
++    definition_period = MONTH
++    documentation = (
++        "Zero for anyone else. The student exclusion's yearly limit reads "
++        "every earlier month, so each month is calculated once here."
++    )
++    reference = "https://secure.ssa.gov/poms.nsf/lnx/0500820510"
++
++    def formula(person, period, parameters):
++        earned = ssi_earned_in_month(person, period)
++        return ssi_student_earnings(person, period, parameters, earned)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py
+index 43a8e0d4374..1ad0bb6b0a0 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py
+@@ -1,7 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     _parent_indices,
+-    co_resident_parent_indices,
+     group_member_indices,
+     tax_unit_parent_indices,
+ )
+@@ -68,9 +67,12 @@ def _ssi_established_spouse_indices(person, period, first, second):
+ 
+ 
+ def _ssi_spouse_index(person, period):
+-    """The row of each person's co-resident spouse, or -1."""
+-    first, second = co_resident_parent_indices(person, period)
+-    return _ssi_established_spouse_indices(person, period, first, second)
++    """The row of each person's co-resident spouse, or -1.
++
++    The row is a person-level variable, so a simulation runs the test in
++    _ssi_established_spouse_indices once a year however many formulas ask.
++    """
++    return person("ssi_co_resident_spouse_index", period.this_year)
+ 
+ 
+ def _ssi_eligible_apart_from_means(person, period):
+@@ -160,13 +162,22 @@ def _ssi_couple_budget_total(person, period, values):
+ def _ssi_is_married(person, period, *, co_resident=False):
+     """Marriage classification, optionally limited to co-resident spouses.
+ 
++    The flags are person-level variables, so a simulation runs the test in
++    _ssi_established_marriage once a year however many formulas ask.
++    """
++    name = "is_ssi_married_and_co_resident" if co_resident else "is_ssi_married"
++    return person(name, period.this_year)
++
++
++def _ssi_established_marriage(person, period, *, co_resident=False):
++    """Test each person's marriage, optionally limited to co-resident spouses.
++
+     Legal spouses can live apart (416.1806(a)(1)). A two-person marital
+     unit establishes marriage, as does a tax unit's head/spouse pair, even
+     when they have separate marital units. Apply the spouse lookup's
+     parent-link and default-marital-unit safeguards to both sources;
+     ambiguous candidates do not establish marriage.
+     """
+-    period = period.this_year
+     head_or_spouse = person("is_tax_unit_head_or_spouse", period)
+     dependent = person("is_tax_unit_dependent", period)
+     joint = head_or_spouse & person.tax_unit("tax_unit_married", period)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/ssi_co_resident_spouse_index.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/ssi_co_resident_spouse_index.py
+new file mode 100644
+index 00000000000..2352f305564
+--- /dev/null
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/ssi_co_resident_spouse_index.py
+@@ -0,0 +1,30 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_established_spouse_indices,
++)
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++)
++
++
++class ssi_co_resident_spouse_index(Variable):
++    value_type = int
++    entity = Person
++    label = "Row of the spouse SSI recognizes in the household"
++    definition_period = YEAR
++    default_value = -1
++    documentation = (
++        "The position, in this simulation's list of people, of the co-resident "
++        "spouse whose income and resources SSI considers, or -1 without one. "
++        "Formulas share this lookup so each simulation finds spouses once. "
++        "Positions change with the people in the simulation: supply marital "
++        "units and tax roles, not this variable."
++    )
++    reference = (
++        "https://www.ecfr.gov/current/title-20/section-416.1202",
++        "https://www.ecfr.gov/current/title-20/section-416.1806",
++    )
++
++    def formula(person, period, parameters):
++        first, second = co_resident_parent_indices(person, period)
++        return _ssi_established_spouse_indices(person, period, first, second)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/ssi_resources_deemed_from_ineligible_parent.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/ssi_resources_deemed_from_ineligible_parent.py
+index a1c99d3c6ae..521932ff1a5 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/ssi_resources_deemed_from_ineligible_parent.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/ssi_resources_deemed_from_ineligible_parent.py
+@@ -1,6 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+-    _ssi_established_spouse_indices,
++    _ssi_spouse_index,
+ )
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     co_resident_parent_indices,
+@@ -66,7 +66,7 @@ def _ssi_parental_resource_pool(person, period, resources):
+     than tax units, including when linked and unlinked children share a set.
+     """
+     first, second = co_resident_parent_indices(person, period)
+-    spouse = _ssi_established_spouse_indices(person, period, first, second)
++    spouse = _ssi_spouse_index(person, period)
+     total, count, keys = _ssi_unlinked_parental_resource_pool(
+         person, resources, unlinked_parent(person, period), spouse
+     )
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_ineligible_parent.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_ineligible_parent.py
+index 3ea37d9a0e9..8250f1cc6ea 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_ineligible_parent.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_ineligible_parent.py
+@@ -9,7 +9,7 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_inelig
+     ssi_budget_spousal_deeming_applies,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+-    _ssi_established_spouse_indices,
++    _ssi_spouse_index,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_parental_deeming_child import (
+     _ssi_parental_deeming_child,
+@@ -18,7 +18,6 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_parent_supple
+     _ssi_parent_supplement_level,
+ )
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+-    co_resident_parent_indices,
+     is_parent_of_any,
+ )
+ 
+@@ -83,8 +82,7 @@ def _ssi_ineligible_parent(person, period, parameters, deeming_child):
+     )
+     resources = person("ssi_countable_resources", period)
+     limit = p.eligibility.resources.limit
+-    first, second = co_resident_parent_indices(person, period)
+-    spouse = _ssi_established_spouse_indices(person, period, first, second)
++    spouse = _ssi_spouse_index(person, period)
+     # 20 CFR 416.1205(a) tests a married person against the couple limit,
+     # including the resources of an ineligible spouse.
+     meets_resource_test = where(
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_married.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_married.py
+new file mode 100644
+index 00000000000..9c1473f518c
+--- /dev/null
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_married.py
+@@ -0,0 +1,23 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_established_marriage,
++)
++
++
++class is_ssi_married(Variable):
++    value_type = bool
++    entity = Person
++    label = "Is married for SSI's child definitions"
++    documentation = (
++        "Whether a marital unit or a tax unit's head and spouse roles "
++        "establish this person's marriage, including to a spouse who lives "
++        "apart. SSI does not treat a married person as a child."
++    )
++    definition_period = YEAR
++    reference = (
++        "https://www.ecfr.gov/current/title-20/section-416.1806",
++        "https://www.ecfr.gov/current/title-20/section-416.1856",
++    )
++
++    def formula(person, period, parameters):
++        return _ssi_established_marriage(person, period)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_married_and_co_resident.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_married_and_co_resident.py
+new file mode 100644
+index 00000000000..80b8e5dfe9c
+--- /dev/null
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_married_and_co_resident.py
+@@ -0,0 +1,19 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_established_marriage,
++)
++
++
++class is_ssi_married_and_co_resident(Variable):
++    value_type = bool
++    entity = Person
++    label = "Is married for SSI's child definitions and lives with the spouse"
++    documentation = (
++        "is_ssi_married, counting only a spouse in the same household. "
++        "Missouri's Medicaid parental deeming uses this narrower test."
++    )
++    definition_period = YEAR
++    reference = "https://dssmanuals.mo.gov/mo-healthnet-for-the-aged-blind-and-disabled/0805-000-00/0805-020-00/0805-020-05-definition-of-living-with-a-parent/"
++
++    def formula(person, period, parameters):
++        return _ssi_established_marriage(person, period, co_resident=True)
+diff --git a/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.py b/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.py
+index 039a2647da5..3f2ec8e3fcf 100644
+--- a/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.py
++++ b/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi._ssi_state_supplement import (
++    supplement_medicaid_enrolled,
++)
+ 
+ 
+ class in_ssp_rcap_eligible(Variable):
+@@ -19,10 +22,6 @@ class in_ssp_rcap_eligible(Variable):
+         # Indiana RCAP page: "at least 65 years of age, or blind or disabled."
+         is_abd = person("is_ssi_aged_blind_disabled", period.this_year)
+         receives_ssi = (person("ssi", period) > 0) | person("receives_ssi", period)
+-        on_medicaid = person(
+-            "medicaid_enrolled_for_ssi_state_supplement", period.this_year
+-        )
+-        is_recipient = receives_ssi | on_medicaid
+         age = person("age", period.this_year)
+         p = parameters(period).gov.states["in"].fssa.ssp
+         age_eligible = age >= p.age_threshold
+@@ -31,4 +30,7 @@ class in_ssp_rcap_eligible(Variable):
+         in_residential = (living_arrangement == arrangements.LICENSED_RESIDENTIAL) | (
+             living_arrangement == arrangements.UNLICENSED_RESIDENTIAL
+         )
+-        return is_abd & is_recipient & age_eligible & in_residential
++        candidate = is_abd & age_eligible & in_residential
++        return (candidate & receives_ssi) | supplement_medicaid_enrolled(
++            person, period, candidate & ~receives_ssi, "IN"
++        )
+diff --git a/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_sapn_eligible.py b/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_sapn_eligible.py
+index addd2052cb2..76d190d6f32 100644
+--- a/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_sapn_eligible.py
++++ b/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_sapn_eligible.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi._ssi_state_supplement import (
++    supplement_medicaid_enrolled,
++)
+ 
+ 
+ class in_ssp_sapn_eligible(Variable):
+@@ -15,9 +18,6 @@ class in_ssp_sapn_eligible(Variable):
+     def formula_2002_07_01(person, period, parameters):
+         # IC 12-15-32-6.5: must be "a recipient of assistance under the federal SSI program"
+         is_ssi_recipient = (person("ssi", period) > 0) | person("receives_ssi", period)
+-        on_medicaid = person(
+-            "medicaid_enrolled_for_ssi_state_supplement", period.this_year
+-        )
+         age = person("age", period.this_year)
+         p = parameters(period).gov.states["in"].fssa.ssp
+         age_eligible = age >= p.age_threshold
+@@ -25,4 +25,5 @@ class in_ssp_sapn_eligible(Variable):
+         in_medicaid_facility = (
+             arrangement == arrangement.possible_values.MEDICAL_TREATMENT_FACILITY
+         )
+-        return is_ssi_recipient & on_medicaid & age_eligible & in_medicaid_facility
++        candidate = is_ssi_recipient & age_eligible & in_medicaid_facility
++        return supplement_medicaid_enrolled(person, period, candidate, "IN")
+diff --git a/policyengine_us/variables/gov/states/ks/kdhe/sspp/ks_sspp_eligible.py b/policyengine_us/variables/gov/states/ks/kdhe/sspp/ks_sspp_eligible.py
+index 0cf355e3afe..471608eefb5 100644
+--- a/policyengine_us/variables/gov/states/ks/kdhe/sspp/ks_sspp_eligible.py
++++ b/policyengine_us/variables/gov/states/ks/kdhe/sspp/ks_sspp_eligible.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi._ssi_state_supplement import (
++    supplement_medicaid_enrolled,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.status.ssi_federal_living_arrangement import (
+     SSIFederalLivingArrangement,
+ )
+@@ -24,14 +27,11 @@ class ks_sspp_eligible(Variable):
+         in_medical_facility = (
+             federal_la == SSIFederalLivingArrangement.MEDICAL_TREATMENT_FACILITY
+         )
+-        on_medicaid = person(
+-            "medicaid_enrolled_for_ssi_state_supplement", period.this_year
+-        )
+         age = person("age", period.this_year)
+-        return (
++        candidate = (
+             receives_ssi
+             & in_medical_facility
+-            & on_medicaid
+             & (age >= p.states.ks.kdhe.sspp.eligibility.age_threshold)
+             & (ssi <= p.ssa.ssi.amount.medical_facility)
+         )
++        return supplement_medicaid_enrolled(person, period, candidate, "KS")
+diff --git a/policyengine_us/variables/gov/states/oh/dbh/rss/oh_rss_eligible.py b/policyengine_us/variables/gov/states/oh/dbh/rss/oh_rss_eligible.py
+index 78eb386f666..897da0ae65b 100644
+--- a/policyengine_us/variables/gov/states/oh/dbh/rss/oh_rss_eligible.py
++++ b/policyengine_us/variables/gov/states/oh/dbh/rss/oh_rss_eligible.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi._ssi_state_supplement import (
++    supplement_medicaid_enrolled,
++)
+ 
+ 
+ class oh_rss_eligible(Variable):
+@@ -27,9 +30,6 @@ class oh_rss_eligible(Variable):
+         # 15-16). RSS pays the difference between countable income and its
+         # income standard in cash, so a candidate who meets SSI's other
+         # criteria but whose income is too high for SSI meets the condition.
+-        medicaid = person(
+-            "medicaid_enrolled_for_ssi_state_supplement", period.this_year
+-        )
+         state_supplement_only = person("is_ssi_eligible", period) & (
+             person("uncapped_ssi", period) <= 0
+         )
+@@ -40,9 +40,11 @@ class oh_rss_eligible(Variable):
+         # B.2.b lists Ohio among the States that do not supplement 1619(a)
+         # payments; the model follows the Ohio rules (candidate
+         # us:ssi-state-supplement-section-1619a-recipients).
+-        return (
++        candidate = (
+             person("oh_rss_certified", period)
+             & (person("age", period.this_year) >= p.minimum_age)
+             & person("is_ssi_aged_blind_disabled", period.this_year)
+-            & (medicaid | state_supplement_only)
++        )
++        return (candidate & state_supplement_only) | supplement_medicaid_enrolled(
++            person, period, candidate & ~state_supplement_only, "OH"
+         )
+diff --git a/policyengine_us/variables/gov/states/ut/dhhs/ssp/ut_dhhs_ssp_eligible.py b/policyengine_us/variables/gov/states/ut/dhhs/ssp/ut_dhhs_ssp_eligible.py
+index 96abbd92d01..3283c5119de 100644
+--- a/policyengine_us/variables/gov/states/ut/dhhs/ssp/ut_dhhs_ssp_eligible.py
++++ b/policyengine_us/variables/gov/states/ut/dhhs/ssp/ut_dhhs_ssp_eligible.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi._ssi_state_supplement import (
++    supplement_medicaid_enrolled,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.status.ssi_federal_living_arrangement import (
+     SSIFederalLivingArrangement,
+ )
+@@ -38,7 +41,5 @@ class ut_dhhs_ssp_eligible(Variable):
+         )
+         arrangement = person("ssi_federal_living_arrangement", period)
+         medical = arrangement == SSIFederalLivingArrangement.MEDICAL_TREATMENT_FACILITY
+-        medicaid = person(
+-            "medicaid_enrolled_for_ssi_state_supplement", period.this_year
+-        )
+-        return receives_ssi & medical & medicaid
++        candidate = receives_ssi & medical
++        return supplement_medicaid_enrolled(person, period, candidate, "UT")
+diff --git a/policyengine_us/variables/household/demographic/person/_parent_links.py b/policyengine_us/variables/household/demographic/person/_parent_links.py
+index 4dc2487102a..4d136ce0c4b 100644
+--- a/policyengine_us/variables/household/demographic/person/_parent_links.py
++++ b/policyengine_us/variables/household/demographic/person/_parent_links.py
+@@ -105,8 +105,16 @@ def _parent_indices(person, period, group):
+ 
+ 
+ def co_resident_parent_indices(person, period):
+-    """Rows of the parents each person's ids name within their household."""
+-    return _parent_indices(person, period, person.household)
++    """Rows of the parents each person's ids name within their household.
++
++    The rows are person-level variables, so a simulation resolves them once
++    a year however many formulas ask.
++    """
++    year = period.this_year
++    return (
++        person("co_resident_parent_1_index", year),
++        person("co_resident_parent_2_index", year),
++    )
+ 
+ 
+ def tax_unit_parent_indices(person, period):
+diff --git a/policyengine_us/variables/household/demographic/person/co_resident_parent_1_index.py b/policyengine_us/variables/household/demographic/person/co_resident_parent_1_index.py
+new file mode 100644
+index 00000000000..416aba7abd3
+--- /dev/null
++++ b/policyengine_us/variables/household/demographic/person/co_resident_parent_1_index.py
+@@ -0,0 +1,22 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    _parent_indices,
++)
++
++
++class co_resident_parent_1_index(Variable):
++    value_type = int
++    entity = Person
++    label = "Row of the co-resident parent that parent_1_id names"
++    definition_period = YEAR
++    default_value = -1
++    documentation = (
++        "The position, in this simulation's list of people, of the household "
++        "member parent_1_id names, or -1 when it names none. Formulas share "
++        "this lookup so each simulation resolves the ids once. Positions "
++        "change with the people in the simulation: supply parent_1_id, not "
++        "this variable."
++    )
++
++    def formula(person, period, parameters):
++        return _parent_indices(person, period, person.household)[0]
+diff --git a/policyengine_us/variables/household/demographic/person/co_resident_parent_2_index.py b/policyengine_us/variables/household/demographic/person/co_resident_parent_2_index.py
+new file mode 100644
+index 00000000000..e36a788484e
+--- /dev/null
++++ b/policyengine_us/variables/household/demographic/person/co_resident_parent_2_index.py
+@@ -0,0 +1,22 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    _parent_indices,
++)
++
++
++class co_resident_parent_2_index(Variable):
++    value_type = int
++    entity = Person
++    label = "Row of the co-resident parent that parent_2_id names"
++    definition_period = YEAR
++    default_value = -1
++    documentation = (
++        "The position, in this simulation's list of people, of the household "
++        "member parent_2_id names, or -1 when it names none or repeats the "
++        "first parent. Formulas share this lookup so each simulation resolves "
++        "the ids once. Positions change with the people in the simulation: "
++        "supply parent_2_id, not this variable."
++    )
++
++    def formula(person, period, parameters):
++        return _parent_indices(person, period, person.household)[1]
