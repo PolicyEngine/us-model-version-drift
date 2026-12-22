@@ -1,4 +1,4 @@
-# Scratch branch only: a size for the withdrawals difference in PolicyEngine/microcosm#2134. A size, not a correction.
+# Scratch branch only: does policyengine-core change how TANF answers a cut in one income? Totals and counts only.
 name: Measure bundle
 
 on:
@@ -8,26 +8,18 @@ permissions:
   contents: read
 
 env:
-  BASE: https://huggingface.co/datasets/policyengine/populace-us/resolve
+  URL: https://huggingface.co/datasets/policyengine/populace-us/resolve/0ff35303e4e5c10bf1cfb2da8f65c83d7dfa9ab3/releases/microcosm-us-2024-national/populace-us-2024-spm-20260915/populace_us_2024.h5
+  SHA: 6496cc4393d4d3c6574f76eca231de5898c803b9067645591fd5c4d3e65aee84
 
 jobs:
-  size:
-    name: size, ${{ matrix.job.arm }}, ${{ matrix.job.law }}
+  tanf:
+    name: tanf, core ${{ matrix.core }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        job:
-          - { arm: later_level, law: every_rate_plus_1 }
-          - { arm: stored, law: every_rate_plus_1 }
-          - { arm: later_level, law: top_rate_39_6 }
-          - { arm: stored, law: top_rate_39_6 }
-          - { arm: later_level, law: ctc_fully_refundable }
-          - { arm: stored, law: ctc_fully_refundable }
-    env:
-      BUILD: populace-us-2024-spm-20260915
-      SHA: 6496cc4393d4d3c6574f76eca231de5898c803b9067645591fd5c4d3e65aee84
+        core: ['3.43.0', '3.49.11', '3.49.22', '3.49.27', '3.49.37']
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v8.1.0
@@ -35,20 +27,18 @@ jobs:
           version: "0.13.4"
       - name: Environment
         run: |
-          mkdir -p out "data/$BUILD"
-          uv venv --python 3.13 .venv
-          uv pip install --python .venv/bin/python -r envs/move-next.txt -c envs/move-next.lock.txt
-          uv pip freeze --python .venv/bin/python > out/freeze.txt
-          diff envs/move-next.lock.txt out/freeze.txt
-          .venv/bin/python -B scripts/moves.py --selftest
-          echo "scripts $(sha256sum scripts/{sep,kinds,moves}.py | cut -c1-16 | tr '\n' ' '); run ${{ github.run_id }}; $(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee out/stamp.txt
-      - name: Check outputs and reform parameters
-        shell: bash
-        run: .venv/bin/python -B scripts/kinds.py --check 2>&1 | tee out/check.txt
+          mkdir -p out data
+          for v in 3.43.0 ${{ matrix.core }}; do
+            test -d "venv-$v" && continue
+            uv venv --python 3.13 "venv-$v"
+            uv pip install --python "venv-$v/bin/python" -r envs/move-next.txt -c envs/move-next.lock.txt
+            uv pip install --python "venv-$v/bin/python" --no-deps "policyengine-core==$v"
+            uv pip freeze --python "venv-$v/bin/python" > "out/freeze-$v.txt"
+          done
       - name: Download the build and check its hash
         run: |
-          curl -fsSL --retry 5 -o "data/$BUILD/build.h5" "$BASE/0ff35303e4e5c10bf1cfb2da8f65c83d7dfa9ab3/releases/microcosm-us-2024-national/populace-us-2024-spm-20260915/populace_us_2024.h5"
-          echo "$SHA  data/$BUILD/build.h5" | sha256sum -c -
+          curl -fsSL --retry 5 -o data/build.h5 "$URL"
+          echo "$SHA  data/build.h5" | sha256sum -c -
       - name: Add swap on the runner's temporary disk
         run: |
           avail=$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)
@@ -59,11 +49,24 @@ jobs:
           sudo chmod 600 "$swap"
           sudo mkswap "$swap"
           sudo swapon "$swap"
-      - name: Measure
+      - name: TANF, both arms, worked out first and last
         shell: bash
-        run: timeout --signal=INT 320m /usr/bin/time -v .venv/bin/python -B -u scripts/sep.py "data/$BUILD/build.h5" 2026 "out/sep-${{ matrix.job.arm }}-${{ matrix.job.law }}" ${{ matrix.job.arm }} current_law ${{ matrix.job.law }} 2>&1 | tee out/log.txt
+        run: |
+          mkdir -p keep
+          for order in first last; do for arm in stored later_level; do
+            "venv-${{ matrix.core }}/bin/python" -B -u scripts/tanf_core.py run data/build.h5 2026 $arm $order "keep/new-$arm-$order.npz" 2>&1 | grep -v "person columns" | tee -a out/tanf.txt
+          done; done
+      - name: What differs from 3.43.0
+        if: matrix.core == '3.49.37'
+        shell: bash
+        run: |
+          for arm in stored later_level; do venv-3.43.0/bin/python -B -u scripts/tanf_core.py run data/build.h5 2026 $arm last "keep/old-$arm-last.npz" 2>&1 | tee -a out/tanf-old.txt; done
+          a=keep/old-later_level-last.npz; b=keep/new-later_level-last.npz
+          venv-3.43.0/bin/python -B -u scripts/tanf_core.py dump data/build.h5 2026 later_level last $a $b keep/old.pkl 2>&1 | tee -a out/diff.txt
+          venv-3.49.37/bin/python -B -u scripts/tanf_core.py dump data/build.h5 2026 later_level last $a $b keep/new.pkl 2>&1 | tee -a out/diff.txt
+          venv-3.49.37/bin/python -B -u scripts/tanf_core.py diff keep/old.pkl keep/new.pkl 2>&1 | tee -a out/diff.txt
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: sep-${{ matrix.job.arm }}-${{ matrix.job.law }}
+          name: tanf-${{ matrix.core }}
           path: out
