@@ -1,245 +1,257 @@
-"""Compare one run's managed US bundles without loading either model."""
+"""Join the two bundles ``measure_bundle.py`` measured into one report.
+
+    python scripts/compare_bundle.py out
+
+Reads ``out/before`` and ``out/after``; writes ``out/comparison.json`` and
+``out/comparison.md``. It reports what moved and sets no limit on it. It stops
+only if a figure both releases define raised an error, or if the files don't
+come from one workflow run.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
-import os
 import sys
-from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import measure_bundle as mb  # noqa: E402
-from rules import compare_values, file_hashes, run_identity, stamped_by_one_run  # noqa: E402
+from rules import relative_difference, stamped_by_one_run  # noqa: E402
+
+NOT_A_TERM = "not a term in this release"
+# The table folds smaller moves into one line. The JSON file lists every term.
+SHOWN_MOVE = 50e6
 
 
-def panel_values(panel: dict, period: int) -> list[float]:
-    metrics = mb.metrics(period)
-    expected = [(variable, kind) for variable, kind, _, _ in metrics]
-    rows = panel["rows"]
-    if panel.get("period") != period or [(row.get("variable"), row.get("kind")) for row in rows] != expected:
-        raise ValueError(f"{period}: missing, repeated or unexpected panel rows")
-    for row, (variable, kind, _, unit) in zip(rows, metrics):
-        if row.get("error") is not None or not mb.valid_metric(row.get("value"), unit):
-            raise ValueError(f"{period}: invalid {kind} for {variable}")
-    return [row["value"] for row in rows]
-
-
-def validate_reform(sample: dict) -> dict:
-    reform = sample.get("reform")
-    if (
-        sample.get("period") != 2026
-        or not isinstance(reform, dict)
-        or reform.get("baseline_ctc_amount") != mb.BASE_CTC
-        or reform.get("change") != {mb.CTC: {mb.CTC_PERIOD: mb.REFORM_CTC}}
-    ):
-        raise ValueError("unexpected 2026 CTC reform")
-    size = reform.get("households")
-    if (
-        type(size) is not int or size != mb.SAMPLE_SIZE
-        or reform.get("sample_source_sha256") != mb.BUNDLES["bundle-api"]["sha256"]
-        or reform.get("sample_salt") != mb.SAMPLE_SALT
-        or reform.get("sample_sha256") != mb.SAMPLE_SHA256
-    ):
-        raise ValueError("unexpected reform sample")
-
-    paths = reform.get("build_paths")
-    if paths != {
-        "derived": {"derive_calls": 2, "forced_veto_calls": 0},
-        "rebuilt": {"derive_calls": 0, "forced_veto_calls": 2},
-    } or any(type(n) is not int for path in paths.values() for n in path.values()):
-        raise ValueError("unverified reform build paths")
-    effects = reform.get("ctc_effects")
-    if not isinstance(effects, dict) or effects.keys() != paths.keys():
-        raise ValueError("missing reform CTC effects")
-    for arm, effect in effects.items():
-        if not isinstance(effect, dict):
-            raise ValueError(f"{arm}: missing CTC effect")
-        increased = effect.get("households_increased")
-        if type(increased) is not int or not 0 < increased <= size:
-            raise ValueError(f"{arm}: invalid count of households with a CTC increase")
-        for key in ("weighted_change", "unweighted_change"):
-            value = effect.get(key)
-            if type(value) not in (int, float) or not math.isfinite(value):
-                raise ValueError(f"{arm}: missing or invalid CTC {key}")
-
-    counts = reform.get("differences_by_variable")
-    total = reform.get("differing_households")
-    if not isinstance(counts, dict) or set(counts) != set(mb.HOUSEHOLD_OUTPUTS):
-        raise ValueError("unexpected reform outputs")
-    if type(total) is not int or any(type(n) is not int for n in counts.values()):
-        raise ValueError("reform difference counts must be integers")
-    if any(n < 0 or n > total for n in counts.values()) or not 0 <= total <= min(size, sum(counts.values())):
-        raise ValueError("inconsistent reform difference counts")
-    derived, rebuilt = effects["derived"], effects["rebuilt"]
-    if (
-        abs(derived["households_increased"] - rebuilt["households_increased"]) > counts["ctc"]
-        or (counts["ctc"] == 0 and derived != rebuilt)
-    ):
-        raise ValueError("CTC effects contradict household differences")
-    return reform
-
-
-def check_packages(part: dict, label: str, freeze: set[str]) -> None:
-    for name, version in part["packages"].items():
-        if label == "bundle-next" and name == "policyengine":
-            # The Git requirement pins a commit. validate_environment checks the version.
-            revision = part.get("policyengine_git_revision")
-            requirement = f"policyengine @ git+https://github.com/PolicyEngine/policyengine.py@{revision}"
-        else:
-            requirement = f"{name}=={version}"
-        if requirement not in freeze:
-            raise ValueError(f"{label}: recorded {name} differs from the freeze")
-
-
-def compare(root: Path, expected_run: dict | None = None) -> dict:
-    environments = {}
-    freezes = {}
-    stamps = []
-    panels = {}
-    for label in mb.BUNDLES:
-        folder = root / label
-        lock = mb.ROOT / "envs" / f"{label}.lock.txt"
-        freeze = (folder / "freeze.txt").read_bytes()
-        if freeze != lock.read_bytes():
-            raise ValueError(f"{label}: installed packages differ from the lock")
-        freezes[label] = set(freeze.decode().splitlines())
-        for period in mb.PERIODS:
-            panel = json.loads((folder / f"panel-{period}.json").read_text())
-            panels[label, period] = panel_values(panel, period)
-            stamps.append((label, panel))
-
-    sample = json.loads((root / "bundle-api/reform.json").read_text())
-    reform = validate_reform(sample)
-    stamps.append(("bundle-api", sample))
-    for label, part in stamps:
-        mb.validate_environment(part, label)
-        check_packages(part, label, freezes[label])
-    run = stamps[0][1]["run"]
-    hashes = stamped_by_one_run(
-        [part for _, part in stamps], "PolicyEngine/us-model-version-drift", int(run["github_run_id"])
-    )
-    if hashes != file_hashes(mb.ROOT, mb.MEASUREMENT_CODE):
-        raise ValueError("results come from different code than this checkout")
-    if expected_run is not None and run != expected_run:
-        raise ValueError("results come from another workflow run or attempt")
-    computed = []
-    for label, part in stamps:
-        when = part.get("computed_utc")
-        try:
-            parsed = datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ")
-            if parsed.isoformat() + "Z" != when:
-                raise ValueError
-        except (TypeError, ValueError):
-            raise ValueError(f"{label}: a results file has no canonical UTC date") from None
-        computed.append(when)
-        env = {
-            key: value
-            for key, value in part.items()
-            if key not in ("rows", "period", "reform", "seconds", "computed_utc")
-        }
-        if part["run"] != run or env != environments.setdefault(label, env):
-            raise ValueError(f"{label}: results mix environments or run attempts")
-
-    rows = []
-    for period in mb.PERIODS:
-        for i, (variable, kind, name, unit) in enumerate(mb.metrics(period)):
-            rows.append({
-                "period": period, "variable": variable, "kind": kind, "name": name, "unit": unit,
-                **compare_values(panels["bundle-api", period][i], panels["bundle-next", period][i]),
-            })
+def load(folder: Path) -> dict:
+    parts = {period: json.loads((folder / f"{period}.json").read_text()) for period in mb.ROWS}
+    stamp = parts[2026]["stamp"]
+    if any(part["stamp"] != stamp for part in parts.values()):
+        raise ValueError(f"{folder.name}: the years ran in different environments")
     return {
-        "environments": environments,
-        "reform": reform,
-        "rows": rows,
-        "computed_utc": {"first": min(computed), "last": max(computed)},
+        **stamp,
+        "computed_utc": max(part["computed_utc"] for part in parts.values()),
+        "freeze": (folder / "freeze.txt").read_text().splitlines(),
+        "rows": [row for part in parts.values() for row in part["rows"]],
+        "net_income_parts": parts[2026]["net_income_parts"],
+        "inputs_left_on": parts[2026]["inputs_left_on"],
     }
 
 
-def amount(value: float, unit: str, difference: bool = False) -> str:
-    sign = "−" if value < 0 else "+" if difference and value > 0 else ""
-    if unit == "rate":
-        return f"{sign}{abs(value) * 100:.4f}" + (" pp" if difference else "%")
-    return f"{sign}{'$' if unit == 'usd' else ''}{abs(value):,.0f}"
+def line(before: dict, after: dict) -> dict:
+    """Two measured figures side by side, with the change where both have a value."""
+    old, new = before["value"], after["value"]
+    both = old is not None and new is not None
+    return {
+        "before": old,
+        "after": new,
+        "change": new - old if both else None,
+        "relative_change": relative_difference(old, new),
+        "before_records": before.get("records"),
+        "after_records": after.get("records"),
+        "before_note": before["note"],
+        "after_note": after["note"],
+    }
 
 
-def stamp(result: dict) -> list[str]:
-    """Say which code, data and run produced the table, and when."""
-    run = next(iter(result["environments"].values()))["run"]
-    attempt = run.get("github_run_attempt")
-    lines = [
-        f"Computed {result['computed_utc']['last'][:10]} (UTC) by workflow run "
-        f"{run.get('github_run_id')}" + (f", attempt {attempt}" if attempt else "") + ".",
-        "",
+def break_down(before: dict, after: dict, totals: dict) -> dict:
+    """Split the change in household net income into its terms and a remainder.
+
+    Each term is its effect on net income: a tax the release subtracts is
+    negative. The remainder is the total less every term with a value on both
+    sides, so terms and remainder always add up to the total. If a term on
+    either side rests on too few records, there are no amounts and no remainder.
+    """
+    withheld = mb.withhold_with_small(before, after)
+    missing = {"times": 0, "value": 0.0, "note": NOT_A_TERM}
+    terms = []
+    for name in dict.fromkeys([*before, *after]):
+        sides = [side.get(name, missing) for side in (before, after)]
+        effects = [
+            {**side, "value": None if side["value"] is None else side["value"] * side["times"]} for side in sides
+        ]
+        terms.append({"variable": name, "subtracted": min(side["times"] for side in sides) < 0, **line(*effects)})
+    terms.sort(key=lambda term: -abs(term["change"] or 0))
+    split = [term for term in terms if term["change"] is not None]
+    rest = [
+        {"value": totals[side] - sum(term[side] for term in split), "note": None} for side in ("before", "after")
     ]
-    for label, env in result["environments"].items():
-        packages, data = env["packages"], env["dataset"]
-        lines.append(
-            f"- {label}: policyengine {packages['policyengine']}, policyengine-us "
-            f"{packages['policyengine-us']}, policyengine-core {packages['policyengine-core']}; "
-            f"data build `{data['build']}` (`{data['file']}`, sha256 `{data['sha256']}`)."
-        )
-    return lines + [""]
+    return {"terms": terms, "remainder": None if withheld else line(*rest)}
+
+
+def compare(root: Path) -> dict:
+    before, after = load(root / "before"), load(root / "after")
+    run = before["run"]
+    stamped_by_one_run([before, after], run["github_repository"], run["github_run_id"])
+
+    rows = [
+        {**{key: old[key] for key in ("period", "section", "label", "variable", "kind")}, **line(old, new)}
+        for old, new in zip(before.pop("rows"), after.pop("rows"), strict=True)
+    ]
+    total = next(row for row in rows if row["variable"] == mb.NET_INCOME)
+    parts = [side.pop("net_income_parts") for side in (before, after)]
+    left_on = [side.pop("inputs_left_on") for side in (before, after)]
+
+    # A figure one release lacks can't fail the run, whatever the other did.
+    failed = [
+        f"{name}: {old['note'] or 'measured'} before, {new['note'] or 'measured'} after"
+        for name, old, new in [
+            *((row["label"], {"note": row["before_note"]}, {"note": row["after_note"]}) for row in rows),
+            *((name, parts[0][name], parts[1][name]) for name in parts[0].keys() & parts[1].keys()),
+        ]
+        if mb.ABSENT not in (old["note"], new["note"])
+        and any((side["note"] or "").startswith(mb.ERROR) for side in (old, new))
+    ]
+    if failed:
+        raise ValueError("figures both releases define raised errors:\n" + "\n".join(failed))
+    return {
+        "before": before,
+        "after": after,
+        "rows": rows,
+        "net_income": {"period": total["period"], **break_down(*parts, total)},
+        "inputs_left_on": [{"variable": name, "new": name not in left_on[0]} for name in left_on[1]],
+    }
+
+
+def nothing(value: float, kind: str) -> bool:
+    """Whether a figure is too small to show. Two sums of the same records can
+    differ in the last digits, and dollars that cancel can miss zero."""
+    return abs(value) <= 5e-7 if kind == "rate" else abs(value) <= 0.5
+
+
+def amount(value: float, kind: str, signed: bool = False) -> str:
+    size = abs(value)
+    sign = "" if nothing(value, kind) else "−" if value < 0 else "+" if signed else ""
+    if kind == "rate":
+        return f"{sign}{size * 100:.4f} pp" if signed else f"{sign}{size * 100:.2f}%"
+    # Just under a unit, a figure would round up to 1,000.00 of the one below.
+    unit, scale = next(((u, s) for u, s in (("bn", 1e9), ("m", 1e6)) if size >= 0.999995 * s), ("", 1))
+    return f"{sign}{'$' if kind == 'usd' else ''}{size / scale:,.{2 if unit else 0}f}{unit}"
+
+
+def table_row(label: str, entry: dict, kind: str, percent: bool = True) -> str:
+    cells = [entry[f"{side}_note"] or amount(entry[side], kind) for side in ("before", "after")]
+    change, relative = entry["change"], entry["relative_change"]
+    moved = change is not None and not nothing(change, kind)
+    cells.append(amount(change, kind, signed=True) if moved else "" if change is None else "none")
+    cells.append(f"{relative:+.2%}".replace("-", "−") if percent and moved and relative is not None and not nothing(entry["before"], kind) else "")
+    records = [entry.get(f"{side}_records") for side in ("before", "after")]
+    cells.append(" to ".join("–" if count is None else f"{count:,}" for count in records) if any(count is not None for count in records) else "")
+    return f"| {label} | " + " | ".join(cells) + " |"
+
+
+def net_income_rows(net_income: dict) -> list[str]:
+    """The terms that moved most, then one line for the rest and one for the remainder.
+
+    No percentages here: a tax that rises 4% would read as a 4% fall.
+    """
+    terms = net_income["terms"]
+    if net_income["remainder"] is None:
+        small = [term["variable"] for term in terms if mb.SMALL in (term["before_note"], term["after_note"])]
+        reason = f"rests on {mb.SMALL}, and the other terms would reveal it"
+        return [f"| Not shown: {names(small)} {reason} | | | | | |"]
+    moved = [term for term in terms if abs(term["change"] or 0) >= SHOWN_MOVE]
+    rest = [term for term in terms if term["change"] is not None and term not in moved]
+    failed = [term["variable"] for term in terms if term["change"] is None]
+    both = [{"value": sum(term[side] for term in rest), "note": None} for side in ("before", "after")]
+    lines = [
+        *((f"{'less ' if term['subtracted'] else ''}`{term['variable']}`", term) for term in moved),
+        (f"{len(rest)} other terms, each moving less than ${SHOWN_MOVE / 1e6:.0f}m", line(*both)),
+        ("Remainder" + (f", with terms that raised an error: {names(failed)}" if failed else ""),
+         net_income["remainder"]),
+    ]
+    return [table_row(label, entry, "usd", percent=False) for label, entry in lines]
+
+
+def other_packages(before: dict, after: dict) -> list[str]:
+    """Installed packages, other than those the report names, that differ between the sides."""
+    old, new = (dict(item.partition("==")[::2] for item in side["freeze"]) for side in (before, after))
+    return [
+        f"`{name}` ({old.get(name, 'absent')} to {new.get(name, 'absent')})"
+        for name in sorted(old.keys() | new.keys())
+        if name not in ("policyengine", "policyengine-us", "policyengine-core") and old.get(name) != new.get(name)
+    ]
+
+
+def names(variables) -> str:
+    return ", ".join(f"`{name}`" for name in variables) or "none"
 
 
 def markdown(result: dict) -> str:
-    lines = stamp(result) + [
-        "| Year | Output | bundle-api | bundle-next | Difference | Change |",
-        "|---|---|---:|---:|---:|---:|",
+    before, after = result["before"], result["after"]
+    old, new = (side["packages"]["policyengine"] for side in (before, after))
+    run = before["run"]
+    url = f"https://github.com/{run['github_repository']}/actions/runs/{run['github_run_id']}"
+    lines = [
+        f"# policyengine {old} to {new}",
+        "",
+        f"Computed {max(side['computed_utc'] for side in (before, after))} by "
+        f"[workflow run {run['github_run_id']}]({url}).",
+        "",
     ]
-    for row in result["rows"]:
-        unit = row["unit"]
-        ratio = row["relative_difference"]
-        change = "n/a" if ratio is None else f"{ratio:+.3%}".replace("-", "−")
+    for side in (before, after):
+        packages, data = side["packages"], side["dataset"]
         lines.append(
-            f"| {row['period']} | {row['name']} | {amount(row['baseline'], unit)} "
-            f"| {amount(row['tested'], unit)} | {amount(row['difference'], unit, True)} "
-            f"| {change} |"
+            f"- policyengine {packages['policyengine']}: policyengine-us {packages['policyengine-us']}, "
+            f"policyengine-core {packages['policyengine-core']}, data build `{data['build']}` at revision "
+            f"`{data['revision']}` (sha256 `{data['sha256']}`)."
         )
-    reform = result["reform"]
-    base = reform["baseline_ctc_amount"]
-    changed = reform["change"][mb.CTC][mb.CTC_PERIOD]
-    effects = reform["ctc_effects"]
-    counts = reform["differences_by_variable"]
-    lines.extend([
+    same = before["dataset"]["sha256"] == after["dataset"]["sha256"]
+    lines += [
         "",
-        "### 2026 child tax credit check (bundle-api)",
+        "Both read the same data file, so the packages made every move. A new rule can still act on a fault in the "
+        "data."
+        if same
+        else "They read different data files, so a move can come from the data or the packages.",
         "",
-        f"`{mb.CTC}` changed from ${base:,.0f} to ${changed:,.0f}. "
-        f"Of {reform['households']:,} sampled households, calculated CTC rose over baseline for "
-        f"{effects['derived']['households_increased']:,} under default derivation and "
-        f"{effects['rebuilt']['households_increased']:,} under forced rebuild.",
+        f"Other packages that differ: {', '.join(other_packages(before, after)) or 'none'}.",
         "",
-        "| Output | Households differing between arms |",
-        "|---|---:|",
-        f"| CTC | {counts['ctc']:,} |",
-        f"| Federal income tax | {counts['income_tax']:,} |",
-        f"| Household net income | {counts['household_net_income']:,} |",
-        f"| Any output | {reform['differing_households']:,} |",
-    ])
+        "Records are the sample records with an amount or, for a count, those counted, before and after. A small change "
+        "can rest on one or two of them.",
+        "",
+        f"| | {old} | {new} | Change | Change, % | Records |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    section = None
+    for row in result["rows"]:
+        if row["section"] != section:
+            if section == "Net income":
+                lines.append("| **Terms of household net income, 2026**, each as its effect on the total | | | | | |")
+                lines += net_income_rows(result["net_income"])
+            section = row["section"]
+            lines.append(f"| **{section}** | | | | | |")
+        lines.append(table_row(f"{row['label']}, {row['period']}", row, row["kind"]))
+
+    terms, left_on = result["net_income"]["terms"], result["inputs_left_on"]
+    lines += [
+        "",
+        "Terms of household net income that only one release has. A release can rename or split a term, so read one that "
+        "disappears together with those that appear:",
+        "",
+        f"- {old}: {names(term['variable'] for term in terms if term['after_note'] == NOT_A_TERM)}.",
+        f"- {new}: {names(term['variable'] for term in terms if term['before_note'] == NOT_A_TERM)}.",
+        "",
+        f"{len(left_on)} yes/no inputs in {new} default to true and are missing from its data file. Unless the loader "
+        "fills one in, the model takes it as true for everyone:",
+        "",
+        f"- New since {old}: {names(entry['variable'] for entry in left_on if entry['new'])}.",
+        f"- Already so in {old}: {names(entry['variable'] for entry in left_on if not entry['new'])}.",
+    ]
     return "\n".join(lines) + "\n"
 
 
-def write(out: Path, result: dict) -> str:
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("root", type=Path)
+    root = parser.parse_args().root
+    result = compare(root)
     report = markdown(result)
-    data = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    out.mkdir(parents=True, exist_ok=True)
-    files = {out / "comparison.json": data, out / "comparison.md": report}
-    if any(path.exists() or path.is_symlink() for path in files):
-        raise FileExistsError("refusing to replace an existing comparison")
-    for path, content in files.items():
-        with path.open("x") as handle:
-            handle.write(content)
-    return report
+    mb.measure.write(root / "comparison.json", result)
+    (root / "comparison.md").write_text(report)
+    print(report, end="")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path)
-    parser.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args()
-    expected_run = run_identity(os.environ) if os.environ.get("GITHUB_RUN_ID") else None
-    print(write(args.out, compare(args.root, expected_run)), end="")
+    main()

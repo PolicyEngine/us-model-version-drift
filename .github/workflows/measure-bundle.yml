@@ -1,57 +1,50 @@
 name: Measure bundle
+run-name: Compare policyengine ${{ inputs.before }} with ${{ inputs.after }}
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/measure-bundle.yml
-      - envs/bundle-*.txt
-      - scripts/measure_bundle.py
-      - scripts/compare_bundle.py
-      - scripts/measure.py
-      - scripts/rules.py
-      - tests/test_bundle*.py
+    inputs:
+      before:
+        description: The policyengine release to move from, such as 6.28.5
+        required: true
+        type: string
+      after:
+        description: The policyengine release to move to, such as 6.28.9
+        required: true
+        type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: measure-bundle-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   measure:
-    name: Measure (${{ matrix.env }})
+    name: Measure (${{ matrix.side }})
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        env: [bundle-api, bundle-next]
+        side: [before, after]
     env:
-      OUT: out/${{ matrix.env }}
+      VERSION: ${{ inputs[matrix.side] }}
+      OUT: out/${{ matrix.side }}
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v8.1.0
         with:
           version: "0.13.4"
-      - name: Build the environment
+      - name: Install the release
+        shell: bash
         run: |
-          test ! -e out
+          requirement=$(python3 scripts/measure_bundle.py "$VERSION")
           mkdir -p "$OUT"
           uv venv --python 3.13 .venv
-          uv pip install --python .venv/bin/python \
-            -r envs/${{ matrix.env }}.txt \
-            -c envs/${{ matrix.env }}.lock.txt
-          uv pip freeze --python .venv/bin/python > "$OUT/freeze.txt"
-          cat "$OUT/freeze.txt"
-      - name: The environment is the locked one
-        run: diff envs/${{ matrix.env }}.lock.txt "$OUT/freeze.txt"
+          uv pip install --python .venv/bin/python "$requirement"
+          uv pip freeze --python .venv/bin/python | tee "$OUT/freeze.txt"
       # Run 50359932860 lost a runner inside the first national calculation.
       # Give the full population room to page out cold arrays, as in Replay.
       - name: Add swap on the runner's temporary disk
         run: |
-          free -m
           avail=$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)
           size=$(( avail - 8 < 48 ? avail - 8 : 48 ))
           test "$size" -ge 16
@@ -60,51 +53,35 @@ jobs:
           sudo mkswap "$swap"
           sudo swapon "$swap"
           free -m
-      # Each step releases the simulation before the next part starts.
-      - name: Compare derived and rebuilt CTC reforms (policyengine-us#11129)
-        if: matrix.env == 'bundle-api'
-        run: .venv/bin/python -u scripts/measure_bundle.py --label bundle-api --out "$OUT" --part reform
+      # One process for each year, so the first simulation's memory is free
+      # before the second starts.
       - name: SPM poverty, 2024
-        run: /usr/bin/time -v .venv/bin/python -u scripts/measure_bundle.py --label ${{ matrix.env }} --out "$OUT" --part 2024
-      - name: National totals and SPM poverty, 2026
-        run: /usr/bin/time -v .venv/bin/python -u scripts/measure_bundle.py --label ${{ matrix.env }} --out "$OUT" --part 2026
-      - name: Record final memory and swap use
-        if: always()
-        run: free -m
+        run: /usr/bin/time -v .venv/bin/python -u scripts/measure_bundle.py "$VERSION" --period 2024 --out "$OUT"
+      - name: National figures, 2026
+        run: /usr/bin/time -v .venv/bin/python -u scripts/measure_bundle.py "$VERSION" --period 2026 --out "$OUT"
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          name: results-${{ matrix.env }}
+          name: ${{ matrix.side }}
           path: ${{ env.OUT }}
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        if: failure()
-        with:
-          name: incomplete-${{ matrix.env }}
-          path: ${{ env.OUT }}
-          if-no-files-found: ignore
 
   compare:
-    name: Compare bundles
+    name: Compare
     needs: measure
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
-      - run: test ! -e out
       - uses: actions/download-artifact@v8
         with:
-          name: results-bundle-api
-          path: out/bundle-api
-      - uses: actions/download-artifact@v8
-        with:
-          name: results-bundle-next
-          path: out/bundle-next
+          path: out
       - name: Compare
         shell: bash
-        run: python3 scripts/compare_bundle.py out --out out | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 scripts/compare_bundle.py out | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
-          name: results-bundle-comparison
+          name: comparison
           path: |
             out/comparison.json
             out/comparison.md

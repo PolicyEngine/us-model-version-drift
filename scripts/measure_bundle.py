@@ -1,10 +1,22 @@
-"""Measure one year or the #11129 reform check through the installed US bundle."""
+"""Measure the US bundle that one policyengine release installs.
+
+    python scripts/measure_bundle.py 6.28.9
+    python scripts/measure_bundle.py 6.28.9 --period 2026 --out out/after
+
+The first form checks the version and prints what to install. The second runs
+inside that installation: it builds the release's managed simulation and
+writes weighted national figures for one year. ``compare_bundle.py`` joins two
+bundles.
+
+A figure that rests on fewer than 30 records is withheld here, so neither the
+log nor the file holds it. If a term of net income is that small, so is every
+other term: net income less the rest would give it away. An error keeps its type and place only, since its
+message may quote a stored value.
+"""
 
 from __future__ import annotations
 
 import argparse
-import contextlib
-import gc
 import importlib.metadata as metadata
 import json
 import math
@@ -12,12 +24,10 @@ import os
 import platform
 import re
 import sys
-import time
 import traceback
-from datetime import datetime, timezone
 import warnings
+from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -26,329 +36,243 @@ from measure import Refusal  # noqa: E402
 from rules import file_hashes, run_identity  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PERIODS = (2024, 2026)
-BUNDLES = {
-    "bundle-api": {
-        "policyengine": "6.25.2",
-        "policyengine-us": "2.2.3",
-        "build": "populace-us-2024-spm-20260915",
-        "file": "populace_us_2024.h5",
-        "revision": "0ff35303e4e5c10bf1cfb2da8f65c83d7dfa9ab3",
-        "sha256": "6496cc4393d4d3c6574f76eca231de5898c803b9067645591fd5c4d3e65aee84",
-    },
-    "bundle-next": {
-        "policyengine": "6.28.4",
-        "policyengine-us": "2.145.3",
-        "build": "populace-us-2024-3b3de63-5f8ee819d241-20261216T170247Z",
-        "file": "microcosm_us_2024.h5",
-        "revision": "2155df16b8cae2c30b30000355835a3a2d2c2a19",
-        "sha256": "23f749c812fca2c4674a51ec82d9e03c223816d26f72f3617f3856d602647f08",
-    },
-}
-MEASUREMENT_CODE = (
+CODE = (
     "scripts/measure_bundle.py",
+    "scripts/compare_bundle.py",
     "scripts/measure.py",
     "scripts/rules.py",
-    "scripts/compare_bundle.py",
     ".github/workflows/measure-bundle.yml",
-    *(f"envs/{label}{suffix}" for label in BUNDLES for suffix in (".txt", ".lock.txt")),
 )
+MIN_RECORDS = 30
+ABSENT = "not in this release"
+SMALL = f"under {MIN_RECORDS} records"
+WITH_SMALL = f"withheld with a term {SMALL}"
+ERROR = "error: "
+
+# (section, label, variable, kind). ``usd`` is a weighted total, ``count`` the
+# weighted number of units with a positive value, ``rate`` a weighted mean.
+POVERTY = (
+    ("SPM poverty", "People in SPM poverty", "person_in_poverty", "count"),
+    ("SPM poverty", "SPM poverty rate", "person_in_poverty", "rate"),
+)
+ROWS = {
+    2026: (
+        ("Net income", "Household net income", "household_net_income", "usd"),
+        ("Net income", "Household net income with health benefits (not Medicare, except Part D Extra Help where the release counts it)",
+         "household_net_income_including_health_benefits", "usd"),
+        ("Taxes", "Federal income tax, net of refundable credits", "income_tax", "usd"),
+        ("Taxes", "Federal income tax on dependents' own returns", "dependent_income_tax", "usd"),
+        ("Taxes", "State income tax, net of refundable credits", "state_income_tax", "usd"),
+        ("Taxes", "Employee payroll tax", "employee_payroll_tax", "usd"),
+        ("Taxes", "Self-employment tax", "self_employment_tax", "usd"),
+        ("Tax credits", "EITC", "eitc", "usd"),
+        ("Tax credits", "EITC, tax units", "eitc", "count"),
+        ("Tax credits", "Child Tax Credit", "ctc_value", "usd"),
+        ("Tax credits", "Child Tax Credit, tax units", "ctc_value", "count"),
+        ("Tax credits", "Child Tax Credit, refundable part", "refundable_ctc", "usd"),
+        ("Tax credits", "ACA premium tax credit available", "aca_ptc", "usd"),
+        ("Tax credits", "ACA premium tax credit taken up, before the plan-premium cap",
+         "assigned_aca_ptc", "usd"),
+        ("Tax credits", "ACA premium tax credit taken up, tax units", "assigned_aca_ptc", "count"),
+        ("Programs", "Social Security", "social_security", "usd"),
+        ("Programs", "Social Security, people", "social_security", "count"),
+        ("Programs", "SSI", "ssi", "usd"),
+        ("Programs", "SSI, people", "ssi", "count"),
+        ("Programs", "SNAP", "snap", "usd"),
+        ("Programs", "SNAP, SPM units", "snap", "count"),
+        ("Programs", "TANF", "tanf", "usd"),
+        ("Programs", "TANF, SPM units", "tanf", "count"),
+        ("Programs", "WIC", "wic", "usd"),
+        ("Programs", "WIC, people", "wic", "count"),
+        ("Programs", "Medicaid", "medicaid", "usd"),
+        ("Programs", "Medicaid, people enrolled", "medicaid_enrolled", "count"),
+        ("Programs", "CHIP", "chip", "usd"),
+        ("Programs", "CHIP, people enrolled", "chip_enrolled", "count"),
+        ("Programs", "Medicare, net of premiums", "medicare_cost", "usd"),
+        ("Programs", "Medicare, people enrolled", "medicare_enrolled", "count"),
+        ("Programs", "Part D Extra Help", "part_d_lis", "usd"),
+        ("Programs", "Part D Extra Help, people", "part_d_lis", "count"),
+        ("Programs", "Unemployment compensation, as reported", "unemployment_compensation", "usd"),
+        ("Programs", "Housing assistance", "housing_assistance", "usd"),
+        ("Programs", "Housing assistance, SPM units", "housing_assistance", "count"),
+        ("Programs", "Free school meals", "free_school_meals", "usd"),
+        ("Programs", "Child care subsidies", "child_care_subsidies", "usd"),
+        *POVERTY,
+    ),
+    2024: POVERTY,
+}
+
+NET_INCOME = "household_net_income"
+# The sums the breakdown opens up. Every other term stays whole.
+OPENED = (
+    NET_INCOME,
+    "household_market_income",
+    "household_benefits",
+    "household_refundable_tax_credits",
+    "household_tax_before_refundable_credits",
+)
+# This one sums a parameter list in a formula, so it declares no ``adds``.
+FORMULA_LISTS = {"household_benefits": "gov.household.household_benefits"}
 
 
-def metrics(period: int) -> list[tuple[str, str, str, str]]:
-    rows = [
-        ("income_tax", "sum", "Federal income tax", "usd"),
-        ("state_income_tax", "sum", "State income tax", "usd"),
-        ("snap", "sum", "SNAP", "usd"),
-        ("medicaid", "sum", "Medicaid spending", "usd"),
-        ("medicaid_enrolled", "sum", "Medicaid enrollment", "people"),
-        ("eitc", "sum", "EITC", "usd"),
-        ("tanf", "sum", "TANF", "usd"),
-        ("ssi", "sum", "SSI", "usd"),
-        ("household_net_income", "sum", "Household net income", "usd"),
-    ] if period == 2026 else []
-    return rows + [
-        ("person_in_poverty", "sum", "People in SPM poverty", "people"),
-        ("person_in_poverty", "mean", "SPM poverty rate", "rate"),
-    ]
+def exact_version(text: str) -> str:
+    number = "(0|[1-9][0-9]{0,4})"
+    if not re.fullmatch(rf"{number}\.{number}\.{number}", text):
+        raise argparse.ArgumentTypeError("give one exact release, such as 6.28.9")
+    return text
 
 
-def validate_run(run: dict) -> None:
-    if (
-        not isinstance(run, dict)
-        or not all(isinstance(run.get(key), str) and run[key].strip() for key in run_identity({}))
-        or not re.fullmatch("[1-9][0-9]*", run["github_run_id"])
-        or not re.fullmatch("[1-9][0-9]*", run["github_run_attempt"])
-        or not re.fullmatch("[0-9a-f]{40}", run["github_sha"])
-    ):
-        raise Refusal("incomplete or invalid workflow run identity")
-
-
-def validate_environment(payload: dict, label: str) -> None:
-    expected = BUNDLES[label]
-    if payload["label"] != label:
-        raise Refusal("wrong bundle label")
-    for name, version in (
-        ("policyengine", expected["policyengine"]),
-        ("policyengine-us", expected["policyengine-us"]),
-        ("policyengine-core", "3.43.0"),
-        ("spm-calculator", "1.1.0"),
-    ):
-        if payload.get("packages", {}).get(name) != version:
-            raise Refusal(f"{label} requires {name} {version}")
-    data = payload["dataset"]
-    for key in ("build", "file", "revision", "sha256"):
-        if data[key] != expected[key]:
-            raise Refusal(f"{label} resolved an unexpected dataset {key}")
-    uri = (
-        "hf://policyengine/populace-us/releases/microcosm-us-2024-national/"
-        f"{data['build']}/{data['file']}@{data['revision']}"
-    )
-    if data["uri"] != uri or data["default_uri"] != uri:
-        raise Refusal(f"{label} did not load its certified default URI")
-    if data["certified_sha256"] != data["sha256"] or data["runtime_sha256"] != data["sha256"]:
-        raise Refusal("certified and runtime hashes must match the file")
-    validate_run(payload.get("run"))
-
-
-def installed_revision() -> str:
-    """Read the commit actually installed by uv from the distribution's PEP 610 record."""
-    raw = metadata.distribution("policyengine").read_text("direct_url.json")
-    vcs = json.loads(raw or "{}").get("vcs_info", {})
-    revision = vcs.get("commit_id")
-    if vcs.get("vcs") != "git" or not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision):
-        raise Refusal("bundle-next requires the installed policyengine Git revision")
-    return revision
-
-
-def environment(label: str, bundle: dict) -> dict:
-    """Hash the actual source the managed constructor says it loaded."""
+def loaded_dataset(bundle: dict) -> dict:
+    """The data file the simulation says it loaded, checked against its certificate."""
     path = Path(bundle["runtime_dataset_source"])
-    stamp = {
-        "label": label,
-        "packages": {**measure.package_versions(), "policyengine": metadata.version("policyengine")},
-        "python": platform.python_version(),
-        "platform": platform.platform(),
-        "dataset": {
-            "build": bundle["certified_data_build_id"],
-            "file": path.name,
-            "revision": bundle["runtime_dataset_revision"],
-            "uri": bundle["runtime_dataset_uri"],
-            "default_uri": bundle["default_dataset_uri"],
-            "certified_sha256": bundle["certified_data_artifact_sha256"],
-            "runtime_sha256": bundle["runtime_dataset_sha256"],
-            "sha256": measure.sha256_of(path),
-            "bytes": path.stat().st_size,
-        },
-        "spm": bundle["spm"],
-        "legacy_input_renames": bundle["legacy_input_renames"],
-        "run": run_identity(os.environ),
-        "code_sha256": file_hashes(ROOT, MEASUREMENT_CODE),
+    actual = measure.sha256_of(path)
+    if {bundle["certified_data_artifact_sha256"], bundle["runtime_dataset_sha256"]} != {actual}:
+        raise Refusal(f"the data file has sha256 {actual}, which its certificate does not name")
+    return {
+        "build": bundle["certified_data_build_id"],
+        "revision": bundle["runtime_dataset_revision"],
+        "uri": bundle["runtime_dataset_uri"],
+        "sha256": actual,
     }
-    if label == "bundle-next":
-        stamp["policyengine_git_revision"] = installed_revision()
-    validate_environment(stamp, label)
-    return stamp
 
 
-def valid_metric(value, unit: str) -> bool:
-    return (
-        type(value) in (int, float) and math.isfinite(value)
-        and (unit != "rate" or 0 <= value <= 1)
-    )
+def measured(sim, variable: str, kind: str, period: int) -> dict:
+    """One weighted figure or, in its place, a note that says why there is none.
 
+    ``records`` is how many sample records the figure rests on: those with an
+    amount or, for a count, those it counts.
+    """
+    import numpy as np
 
-def panel(sim, period: int) -> list[dict]:
-    from microdf import MicroSeries
-
-    rows = []
-    for variable, kind, _, unit in metrics(period):
-        print(f"Calculating {variable} {kind} for {period}", flush=True)
+    if variable not in sim.tax_benefit_system.variables:
+        return {"value": None, "note": ABSENT}
+    try:
         series = sim.calculate(variable, period)
-        if not isinstance(series, MicroSeries):
-            raise Refusal(f"{variable} has no MicroSeries weights")
-        # Preserve missing values through the package's weighted reductions.
-        value = float(series.mean(skipna=False) if kind == "mean" else series.sum(skipna=False))
-        if not valid_metric(value, unit):
-            raise Refusal(f"invalid {kind} for {variable}")
-        row = {"variable": variable, "kind": kind, "value": value}
-        print(json.dumps(row), flush=True)
-        rows.append(row)
-    return rows
+        series.weights  # A series without weights would give a sample figure.
+        values = np.asarray(series, dtype=float)
+        records = int(np.count_nonzero(values > 0 if kind == "count" else values))
+        weighted = {"usd": series.sum, "count": (series > 0).sum, "rate": series.mean}[kind]
+        value = float(weighted(skipna=False))
+    except Exception as exc:
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        return {"value": None, "note": f"{ERROR}{type(exc).__name__} at {Path(frame.filename).name}:{frame.lineno}"}
+    # A count would pass over a missing value without a word.
+    if not (np.isfinite(values).all() and math.isfinite(value)):
+        return {"value": None, "note": f"{ERROR}not a finite number"}
+    if kind == "rate" and not 0 <= value <= 1:
+        return {"value": None, "note": f"{ERROR}a rate outside 0 to 1"}
+    if 0 < records < MIN_RECORDS:
+        return {"value": None, "note": SMALL}
+    return {"value": value, "note": None, "records": records}
 
 
-CTC = "gov.irs.credits.ctc.amount.base[0].amount"
-BASE_CTC = 2_200
-REFORM_CTC = 3_200
-CTC_PERIOD = "2026-01-01.2026-12-31"
-SAMPLE_SIZE = 2_000
-# The deterministic compatibility cohort in run 50363671163, attempt 1.
-SAMPLE_SALT = "policyengine-compatibility-sample-v1"
-SAMPLE_SHA256 = "ff895be9fa684954f4e4434dbc98b45768d23e772ada0a113eef72da48cc012d"
-HOUSEHOLD_OUTPUTS = ("ctc", "income_tax", "household_net_income")
+def net_income_terms(system, period: int) -> dict[str, int]:
+    """How this release builds household net income: each term, and how many
+    times the release adds it (or, below zero, subtracts it)."""
+    terms: dict[str, int] = {}
+
+    def children(declared) -> list[str]:
+        if isinstance(declared, str):
+            node = system.parameters(f"{period}-01-01")
+            for key in declared.split("."):
+                node = getattr(node, key)
+            declared = node
+        # A name that is no variable stays in the remainder.
+        return [name for name in declared or () if name in system.variables]
+
+    def visit(name: str, times: int) -> None:
+        variable = system.variables[name]
+        adds = children(variable.adds or FORMULA_LISTS.get(name))
+        subtracts = children(variable.subtracts)
+        if name in OPENED and (adds or subtracts):
+            for child in adds:
+                visit(child, times)
+            for child in subtracts:
+                visit(child, -times)
+        elif name != NET_INCOME:
+            terms[name] = terms.get(name, 0) + times
+
+    visit(NET_INCOME, 1)
+    return terms
 
 
-def household_values(sim, selected, amount, variables):
-    """Align each simulation to the original selection, independent of its scope."""
-    import numpy as np
-
-    stamp = environment("bundle-api", sim.policyengine_bundle)
-    if sim.tax_benefit_system.parameters.get_child(CTC)("2026-01-01") != amount:
-        raise Refusal("unexpected 2026 CTC parameter")
-    ids = measure.integer_ids(sim.populations["household"].ids, "sample")
-    order = np.argsort(ids)
-    if not np.array_equal(ids[order], selected):
-        raise Refusal("the simulation does not hold exactly the sampled households")
-    values = {}
-    for variable in variables:
-        result = np.asarray(sim.calculate(variable, 2026, map_to="household", use_weights=False))
-        if result.shape != ids.shape or not np.isfinite(result).all():
-            raise Refusal(f"incomplete household values for {variable}")
-        values[variable] = result[order]
-    return stamp, values
+def withhold_with_small(*sides: dict[str, dict]) -> bool:
+    """If any side has a term on too few records, withhold every term of all of them."""
+    small = any(part["note"] == SMALL for parts in sides for part in parts.values())
+    if small:
+        for part in (part for parts in sides for part in parts.values() if part["note"] is None):
+            part.update(value=None, note=WITH_SMALL)
+            part.pop("records", None)
+    return small
 
 
-def reform_arm(scope, selected, reform, *, rebuild: bool):
-    """Exercise the two branches of 2.2.3's SPMSimulationMixin._reform_system."""
-    import policyengine as pe
-    from policyengine_us import Microsimulation
-
-    default = Microsimulation.default_tax_benefit_system_instance
-    # Managed scoping constructs the input-only simulation and then the
-    # selected cohort. Verify the branch for both constructions.
-    with patch.object(default, "derive_reform_system", wraps=default.derive_reform_system) as derive:
-        if rebuild:
-            with patch.object(default, "can_derive_reform_systems", return_value=False) as veto:
-                sim = pe.us.managed_microsimulation(scoping_strategy=scope, reform=reform)
-            if veto.call_count != 2 or derive.called:
-                raise Refusal("could not verify the full rebuild")
-        else:
-            sim = pe.us.managed_microsimulation(scoping_strategy=scope, reform=reform)
-            if derive.call_count != 2:
-                raise Refusal("could not verify default derivation")
-
-    path = {"derive_calls": derive.call_count, "forced_veto_calls": veto.call_count if rebuild else 0}
-    stamp, values = household_values(sim, selected, REFORM_CTC, HOUSEHOLD_OUTPUTS)
-    return stamp, values, path
-
-
-def ctc_effect(baseline, reformed, arm):
-    """Use the same unreformed 2026 household weights in both arms."""
-    delta = reformed["ctc"].astype(float) - baseline["ctc"]
-    increased = int((delta > 0).sum())
-    if not increased:
-        raise Refusal(f"{arm}: no household CTC increase over baseline")
-    return {
-        "households_increased": increased,
-        "weighted_change": float(delta @ baseline["household_weight"]),
-        "unweighted_change": float(delta.sum()),
+def net_income_parts(sim, period: int) -> dict[str, dict]:
+    parts = {
+        name: {"times": times, **measured(sim, name, "usd", period)}
+        for name, times in net_income_terms(sim.tax_benefit_system, period).items()
     }
+    withhold_with_small(parts)
+    return parts
 
 
-def check_reform() -> dict:
-    import numpy as np
-    import pandas as pd
-    import policyengine as pe
-    from policyengine.core.scoping_strategy import RowFilterStrategy
-    from policyengine.provenance.compatibility_probe import (
-        SAMPLE_SALT as salt,
-        household_ids_sha256,
-        sample_household_ids,
+def inputs_left_on(variables: dict, stored: set[str]) -> list[str]:
+    """Yes/no inputs that default to true and that the data does not supply."""
+    return sorted(
+        name for name, variable in variables.items()
+        if variable.value_type is bool and variable.default_value
+        and variable.is_input_variable() and name not in stored
     )
-    from policyengine.provenance.dataset_materialization import materialize_dataset
 
-    source = materialize_dataset("us")
-    source_hash = measure.sha256_of(Path(source.path))
-    if source_hash != BUNDLES["bundle-api"]["sha256"]:
-        raise Refusal("sampling file does not match the certified bundle-api dataset")
-    ids = sample_household_ids(pd.read_hdf(source.path, key="household")["household_id"], SAMPLE_SIZE)
-    selected = np.sort(measure.integer_ids(ids, "selection"))
-    if selected.shape != (SAMPLE_SIZE,) or np.unique(selected).size != SAMPLE_SIZE:
-        raise Refusal("the reform check requires 2,000 distinct household IDs")
-    selected.setflags(write=False)
-    digest = household_ids_sha256(ids)
-    if salt != SAMPLE_SALT or digest != SAMPLE_SHA256:
-        raise Refusal("unexpected compatibility sample salt or digest")
-    scope = RowFilterStrategy(variable_name="household_id", variable_value=ids)
-    print("Checking #11129, unreformed system", flush=True)
-    stamp, baseline = household_values(
-        pe.us.managed_microsimulation(scoping_strategy=scope),
-        selected, BASE_CTC, ("ctc", "household_weight"),
-    )
-    gc.collect()
-    reform = {CTC: {CTC_PERIOD: REFORM_CTC}}
-    outputs, paths, effects = {}, {}, {}
-    for arm in ("derived", "rebuilt"):
-        print(f"Checking #11129, {arm} system", flush=True)
-        other, outputs[arm], paths[arm] = reform_arm(scope, selected, reform, rebuild=arm == "rebuilt")
-        if stamp != other:
-            raise Refusal("the baseline and reform arms ran in different environments")
-        effects[arm] = ctc_effect(baseline, outputs[arm], arm)
-        gc.collect()
-    differs = {name: outputs["derived"][name] != outputs["rebuilt"][name] for name in HOUSEHOLD_OUTPUTS}
-    return {
-        **stamp,
-        "period": 2026,
-        "reform": {
-            "change": reform,
-            "baseline_ctc_amount": BASE_CTC,
-            "sample_source_sha256": source_hash,
-            "sample_salt": salt,
-            "sample_sha256": digest,
-            "households": len(selected),
-            "build_paths": paths,
-            "ctc_effects": effects,
-            "differing_households": int(np.logical_or.reduce(list(differs.values())).sum()),
-            "differences_by_variable": {name: int(mask.sum()) for name, mask in differs.items()},
+
+def measure_period(sim, version: str, period: int) -> dict:
+    bundle = sim.policyengine_bundle
+    packages = {**measure.package_versions(), "policyengine": metadata.version("policyengine")}
+    if packages["policyengine"] != version:
+        raise Refusal(f"policyengine {packages['policyengine']} is installed, not {version}")
+    payload = {
+        "stamp": {
+            "packages": packages,
+            "python": platform.python_version(),
+            "dataset": loaded_dataset(bundle),
+            "run": run_identity(os.environ),
+            "code_sha256": file_hashes(ROOT, CODE),
         },
+        "rows": [],
     }
-
-
-@contextlib.contextmanager
-def safe_diagnostics(part: str):
-    """Keep call sites for debugging without exposing inputs in errors or warnings."""
-    with measure.log_safe(f"cannot measure {part}"), warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        try:
-            yield
-        except Refusal:
-            raise
-        except Exception as exc:
-            for frame in traceback.extract_tb(exc.__traceback__):
-                print(f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}", file=sys.stderr)
-            raise
+    for section, label, variable, kind in ROWS[period]:
+        row = {"period": period, "section": section, "label": label, "variable": variable, "kind": kind,
+               **measured(sim, variable, kind, period)}
+        print(json.dumps(row), flush=True)
+        payload["rows"].append(row)
+    if period == 2026:
+        stored = {name for names in measure.stored_columns(Path(bundle["runtime_dataset_source"])).values()
+                  for name in names}
+        # policyengine fills these from a stored column with an older name.
+        stored |= set(bundle.get("legacy_input_renames", {}).values())
+        payload["net_income_parts"] = net_income_parts(sim, period)
+        payload["inputs_left_on"] = inputs_left_on(sim.tax_benefit_system.variables, stored)
+    payload["computed_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return payload
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--label", choices=BUNDLES, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--part", choices=[*map(str, PERIODS), "reform"], required=True)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("version", type=exact_version)
+    parser.add_argument("--period", type=int, choices=ROWS)
+    parser.add_argument("--out", type=Path, default=Path("out"))
     args = parser.parse_args()
-    if args.part == "reform" and args.label != "bundle-api":
-        parser.error("the #11129 check requires bundle-api")
-    args.out.mkdir(parents=True, exist_ok=True)
-    path = args.out / ("reform.json" if args.part == "reform" else f"panel-{args.part}.json")
-    if path.exists():
-        raise SystemExit(f"refusing to overwrite {path}")
+    if args.period is None:
+        print(f"policyengine[us]=={args.version}")
+        return
 
     import policyengine as pe
 
-    started = time.monotonic()
-    with safe_diagnostics(args.part):
-        if args.part == "reform":
-            payload = check_reform()
-        else:
-            sim = pe.us.managed_microsimulation()
-            stamp = environment(args.label, sim.policyengine_bundle)
-            print(json.dumps(stamp, indent=2), flush=True)
-            period = int(args.part)
-            payload = {**stamp, "period": period, "rows": panel(sim, period)}
-        payload["seconds"] = round(time.monotonic() - started, 1)
-        # When this part finished, so every results file carries its date.
-        payload["computed_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        measure.write(path, payload)
-        print(json.dumps(payload, indent=2), flush=True)
+    args.out.mkdir(parents=True, exist_ok=True)
+    with measure.log_safe(f"cannot measure policyengine {args.version} in {args.period}"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        payload = measure_period(pe.us.managed_microsimulation(), args.version, args.period)
+        measure.write(args.out / f"{args.period}.json", payload)
+    print(json.dumps(payload, indent=2))
 
 
 if __name__ == "__main__":
