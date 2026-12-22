@@ -20,14 +20,17 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import compare_bundle as cb  # noqa: E402
 import measure_bundle as mb  # noqa: E402
 
-WEIGHT = 1e6
+# The first 50 records stand for half a million units each, the rest for three
+# times as many. Together they stand for 100 million.
+WEIGHTS = np.repeat([0.5e6, 1.5e6], 50)
 
 
 class Weighted:
-    """The part of MicroSeries the script uses, with one weight for every record."""
+    """The part of MicroSeries the script uses."""
 
     def __init__(self, values):
         self.values = np.asarray(values, dtype=float)
+        self.weights = WEIGHTS
 
     def __array__(self, dtype=None, copy=None):
         return self.values
@@ -35,13 +38,15 @@ class Weighted:
     def __gt__(self, other):
         return Weighted(self.values > other)
 
+    def __ne__(self, other):
+        return Weighted(self.values != other)
+
     def sum(self, *, skipna):
         assert skipna is False
-        return self.values.sum() * WEIGHT
+        return (self.values * self.weights).sum()
 
     def mean(self, *, skipna):
-        assert skipna is False
-        return self.values.mean()
+        return self.sum(skipna=skipna) / self.weights.sum()
 
 
 def variable(adds=None, subtracts=None, value_type=float, default_value=0):
@@ -54,8 +59,9 @@ def variable(adds=None, subtracts=None, value_type=float, default_value=0):
 def release(amounts, *, taxes=("employee_payroll_tax",), defaults=()):
     """A simulation whose net income adds wages and two benefits, less ``taxes``.
 
-    ``amounts`` maps a variable to what each household has, to one array, or to
-    an error to raise.
+    ``amounts`` maps a variable to what each household has in 2026, to one
+    array, or to an error to raise. The model has no amounts for another year,
+    only poverty: records 0 to 39 in 2026 and 0 to 49 in 2024.
     """
     amounts = {"wages": 50_000, "snap": 1_000, "wic": 500, "employee_payroll_tax": 4_000, **amounts}
     sources = ["wages", "no_such_variable"]
@@ -72,8 +78,9 @@ def release(amounts, *, taxes=("employee_payroll_tax",), defaults=()):
     household = SimpleNamespace(market_income_sources=sources, household_benefits=["snap", "wic"])
 
     def calculate(name, period):
-        if name == "person_in_poverty":
-            return Weighted(np.arange(100) < 40)
+        if name == "person_in_poverty" and (period == 2024 or name not in amounts):
+            return Weighted(np.arange(100) < {2024: 50, 2026: 40}[period])
+        assert period == 2026
         if name == "household_net_income" and name not in amounts:
             return Weighted(sum(
                 sign * calculate(part, period).values
@@ -83,10 +90,11 @@ def release(amounts, *, taxes=("employee_payroll_tax",), defaults=()):
             raise amounts[name]
         return Weighted(np.broadcast_to(amounts[name], 100))
 
-    system = SimpleNamespace(
-        variables=variables,
-        parameters=lambda at: SimpleNamespace(gov=SimpleNamespace(household=household)),
-    )
+    def parameters(at):
+        assert at == "2026-01-01"
+        return SimpleNamespace(gov=SimpleNamespace(household=household))
+
+    system = SimpleNamespace(variables=variables, parameters=parameters)
     return SimpleNamespace(tax_benefit_system=system, calculate=calculate)
 
 
@@ -153,6 +161,9 @@ def test_workflow_passes_versions_through_the_environment():
     assert jobs["measure"]["strategy"]["matrix"]["side"] == ["before", "after"]
     install = next(step["run"] for step in scripts if "uv pip install" in step["run"])
     assert install.index('measure_bundle.py "$VERSION")') < install.index('uv pip install --python .venv/bin/python "$req')
+    # A failed side stops the run before the comparison.
+    assert jobs["compare"]["needs"] == "measure" and "if" not in jobs["compare"]
+    assert not any("continue-on-error" in part for part in (*jobs.values(), *scripts))
     # GitHub's default shell lets a failed command pass through a pipe.
     assert all(step.get("shell") == "bash" for step in scripts if "| tee" in step["run"])
 
@@ -210,10 +221,44 @@ def test_terms_and_remainder_always_add_up(before, after, old, new):
         assert sum(shown) + split["remainder"][side] == pytest.approx(total, abs=1)
 
 
+def test_each_record_counts_by_its_weight():
+    sim = release({"snap": np.where(np.arange(100) < 30, 1_000, 0), "person_in_poverty": np.arange(100) < 30})
+    assert mb.measured(sim, "snap", "usd", 2026)["value"] == 15e9
+    assert mb.measured(sim, "snap", "count", 2026)["value"] == 15e6
+    assert mb.measured(sim, "person_in_poverty", "rate", 2026)["value"] == 0.15
+
+
+def test_a_count_and_its_records_leave_out_negative_amounts():
+    sim = release({"snap": np.repeat([-5, 0, 5], [40, 20, 40])})
+    count, total = (mb.measured(sim, "snap", kind, 2026) for kind in ("count", "usd"))
+    assert (count["value"], count["records"]) == (60e6, 40)
+    assert (total["value"], total["records"]) == (200e6, 80)
+
+
+@pytest.mark.parametrize("kind", ["usd", "count", "rate"])
+@pytest.mark.parametrize("hole", [float("nan"), float("inf")])
+def test_one_missing_or_infinite_value_is_an_error(kind, hole):
+    sim = release({"snap": np.where(np.arange(100) == 7, hole, 0.5)})
+    assert mb.measured(sim, "snap", kind, 2026) == {"value": None, "note": "error: not a finite number"}
+
+
+def test_a_result_without_weights_is_an_error():
+    sim = SimpleNamespace(
+        tax_benefit_system=SimpleNamespace(variables={"snap": None}), calculate=lambda name, period: np.ones(100)
+    )
+    for kind in ("usd", "count", "rate"):
+        assert mb.measured(sim, "snap", kind, 2026)["note"].startswith("error: AttributeError")
+
+
+@pytest.mark.parametrize("value", [-0.5, 1.5])
+def test_a_rate_outside_0_to_1_is_an_error(value):
+    assert mb.measured(release({"snap": value}), "snap", "rate", 2026)["note"] == "error: a rate outside 0 to 1"
+
+
 def test_a_figure_needs_30_records():
     few, enough = (mb.measured(release({"wic": (np.arange(100) < n) * 1}), "wic", "usd", 2026) for n in (29, 30))
     assert (few["value"], few["note"]) == (None, mb.SMALL)
-    assert (enough["value"], enough["records"]) == (30e6, 30)
+    assert (enough["value"], enough["records"]) == (15e6, 30)
 
 
 @pytest.mark.parametrize("small_side", ["before", "after"])
@@ -252,6 +297,39 @@ def test_a_term_that_fails_in_the_only_release_with_it_is_named(run):
         {"local_tax": KeyError("a stored value"), "household_net_income": 0}, taxes=("employee_payroll_tax", "local_tax")
     )
     assert "| Remainder, with terms that raised an error: `local_tax` |" in cb.markdown(run(release({}), after))
+
+
+def test_a_term_listed_twice_counts_twice(run):
+    result = run(release({}), release({}, taxes=("employee_payroll_tax",) * 2))
+    tax = next(term for term in result["net_income"]["terms"] if term["variable"] == "employee_payroll_tax")
+    assert (tax["before"], tax["after"], result["net_income"]["remainder"]["change"]) == (-400e9, -800e9, 0)
+
+
+def test_the_child_tax_credit_row_shows_what_families_get(run):
+    credit = {"ctc": 900, "ctc_value": 700}
+    row = rows(run(release(credit), release(credit)))["Child Tax Credit", 2026]
+    assert row["after"] == 70e9
+
+
+def test_a_term_that_moves_exactly_50m_gets_its_own_line():
+    before = {name: {"times": 1, "value": 0.0, "note": None} for name in ("wic", "snap")}
+    after = {"wic": {**before["wic"], "value": 50e6}, "snap": {**before["snap"], "value": 49_999_999.0}}
+    lines = cb.net_income_rows(cb.break_down(before, after, {"before": 0.0, "after": 99_999_999.0}))
+    assert [line.split(" | ")[0] for line in lines] == [
+        "| `wic`", "| 1 other terms, each moving less than $50m", "| Remainder",
+    ]
+
+
+@pytest.mark.parametrize("old,new,kind,cells", [
+    (0.1226, 0.122555, "rate", "12.26% | 12.26% | −0.0045 pp | −0.04% | 0 to 0"),
+    (0.1, 0.1 + 1e-16, "rate", "10.00% | 10.00% | none |  | 0 to 0"),
+    (0.0, 0.5, "usd", "$0 | $0 | none |  | 0 to 0"),
+    (0.0, 999_999_600.0, "usd", "$0 | $1.00bn | +$1.00bn |  | 0 to 0"),
+    (0.0, 999_999.6, "count", "0 | 1.00m | +1.00m |  | 0 to 0"),
+])
+def test_how_a_figure_is_shown(old, new, kind, cells):
+    sides = [{"value": value, "note": None, "records": 0} for value in (old, new)]
+    assert cb.table_row("x", cb.line(*sides), kind) == f"| x | {cells} |"
 
 
 def test_another_installed_version_is_refused(run, monkeypatch):
@@ -307,7 +385,7 @@ def test_inputs_left_on(run):
 
 def test_the_report(run, monkeypatch, capsys):
     after = release(
-        {"snap": 900, "wic": 500.0002, "dependent_income_tax": 700},
+        {"snap": 900, "wic": 500.0002, "dependent_income_tax": 700, "person_in_poverty": np.arange(100) < 41},
         taxes=("employee_payroll_tax", "dependent_income_tax"),
     )
     run(release({}), after)
@@ -344,10 +422,10 @@ def test_the_report(run, monkeypatch, capsys):
         "| WIC, 2026 | $50.00bn | $50.00bn | +$20,000 | +0.00% | 100 to 100 |",
         "| WIC, people, 2026 | 100.00m | 100.00m | none |  | 100 to 100 |",
         "| **SPM poverty** | | | | | |",
-        "| People in SPM poverty, 2026 | 40.00m | 40.00m | none |  | 40 to 40 |",
-        "| SPM poverty rate, 2026 | 40.00% | 40.00% | none |  | 40 to 40 |",
-        "| People in SPM poverty, 2024 | 40.00m | 40.00m | none |  | 40 to 40 |",
-        "| SPM poverty rate, 2024 | 40.00% | 40.00% | none |  | 40 to 40 |",
+        "| People in SPM poverty, 2026 | 20.00m | 20.50m | +500,000 | +2.50% | 40 to 41 |",
+        "| SPM poverty rate, 2026 | 20.00% | 20.50% | +0.5000 pp | +2.50% | 40 to 41 |",
+        "| People in SPM poverty, 2024 | 25.00m | 25.00m | none |  | 50 to 50 |",
+        "| SPM poverty rate, 2024 | 25.00% | 25.00% | none |  | 50 to 50 |",
     ]
     saved = json.loads((run.root / "comparison.json").read_text())
     assert saved["after"]["freeze"] == ["policyengine==1.0.1"]
