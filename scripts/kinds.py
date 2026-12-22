@@ -60,7 +60,11 @@ def load(path, year, **kw):
     """The model on the file, without the years after this one where the model allows it: they only take memory."""
     from policyengine_us import Microsimulation
     try: return Microsimulation(dataset=path, dataset_end_year=year, **kw)
-    except TypeError: return Microsimulation(dataset=path, **kw)
+    except TypeError: pass
+    import functools
+    from policyengine_us.data import economic_assumptions as e
+    whole = getattr(e.extend_single_year_dataset, "func", e.extend_single_year_dataset); e.extend_single_year_dataset = functools.partial(whole, end_year=year)  # the loader looks this up at each call
+    sim = Microsimulation(dataset=path, **kw); years = sorted(int(str(p)[:4]) for p in sim.get_holder("age").get_known_periods()); assert years == list(range(2024, year + 1)), years; return sim
 
 
 def no_fit(checks):
