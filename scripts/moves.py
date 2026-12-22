@@ -6,7 +6,7 @@
 A copied record (person_support_clone_index above 0) still carries the person's raw survey answers, so no matching to the survey
 record is needed and every copy is covered (a file with copied ACS rows, which have no such answers, stops the run). After the change a
 dependent on a copy holds what they reported in each column listed below, in the file's own dollars and within 0.1%, and none of the
-listed amounts the survey doesn't ask about. Two arms differ in where the rest goes:
+listed amounts the survey doesn't ask about (a dependent in a unit with no head is left alone, and counted). Two arms differ in where the rest goes:
   moved     to the unit's head
   dropped   income leaves the file. Deductions still go to the head. The model already counts a dependent's mortgage and investment interest,
             gifts, property tax, casualty loss and employee expenses on the parents' return. It doesn't count their alimony paid, student loan
@@ -153,6 +153,12 @@ def selftest():
     ok(m["taxable_sep_distributions"], [3, 0, 3, 10, 0, 8]); ok(m["alimony_income"], [7, 0, 7, 0, 0, 2]); ok(m["home_mortgage_interest"], [0, 0, 0, 5, 0, 11]); ok(d["home_mortgage_interest"], [0, 0, 0, 5, 0, 11])
     ok(m[SOCIAL[2]], [6, 0, 6, 0, 0, 7]); ok(m[SOCIAL[0]], [0, 0, 0, 5, 0, 0]); ok(d[SOCIAL[0]], [0] * 6)
     q = p.copy(); q[SOCIAL[2]] = [15., 0, 15, 0, 0, 7]; ok(after(SOCIAL[2], q[SOCIAL[2]], *plan(q, who)[:2], who, "dropped"), [15, 0, 15, 0, 0, 7])  # the release multiplied this part by 2.5: the child already holds their own
+    q = p.copy(); q["SS_VAL"] = [6., 4, 6, 4, 0, 0]; q["RESNSS1"] = [3., 1, 3, 1, 0, 0]; q[SOCIAL[2]] = [15., 0, 20, 0, 0, 0]; q[SOCIAL[0]] = [0., 5, 0, 5, 3, 0]; t, g, k = plan(q, who)  # each part has its own factor
+    ok(after(SOCIAL[2], q[SOCIAL[2]], t, g, who, "moved"), [15, 0, 15, 5, 0, 0]); ok(after(SOCIAL[0], q[SOCIAL[0]], t, g, who, "moved"), [0, 5, 0, 5, 0, 3]); assert k[SOCIAL[0]] == k[SOCIAL[2]] == 1.0, k
+    q = p.copy(); q.loc[[0, 2], "WSAL_VAL"] = 0.0; stopped = False
+    try: plan(q, who)
+    except AssertionError: stopped = True
+    assert stopped, "copies of records with no survey answers must stop the run"
     f = flags_after(p, s, who, "moved"); both = "partnership_s_corp_income_would_be_qualified"; assert list(f[both]) == [False, False, True, True, True, False], f  # unit 3's head had some already
     assert list(f[IS_SSTB]) == [False, False, False, True, False, False] and list(flags_after(p, s, who, "dropped")[IS_SSTB]) == [False] * 6
     q = p.copy(); q["s_corp_income"] = [0., 0, 0, 0, 0, 200]; q["partnership_income"] = [0., 0, 0, 0, 30, 0]; q[both] = [False] * 5 + [True]; assert flags_after(q, plan(q, who)[0], who, "moved")[both][5]  # their own S corporation keeps its flag

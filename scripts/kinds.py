@@ -1,7 +1,10 @@
 """Which kinds of result does moving tax-return income off dependents change (microcosm#2105)?
 
-    python -B kinds.py BUILD.h5 YEAR OUT_PREFIX [arm ...]     needs policyengine-us, and moves.py beside it
+    python -B kinds.py BUILD.h5 YEAR OUT_PREFIX [arm ...] [law ...]     needs policyengine-us, and moves.py beside it
     python -B kinds.py --check                                 are the outputs and reform parameters in this model?
+
+Name the arms and laws one job should run; with none named it runs them all. Laws: current_law and the reforms below. A reform's effect needs
+current law from the same arm.
 
 Arms: stored, the file as it is; moved, where each dependent on a copied record holds what they reported and the rest goes to the
 unit's head; and dropped, where the rest of the income leaves the file. moves.py says what leaves and what is given back.
@@ -17,8 +20,9 @@ turns it off (-1, the model's own default), because the model reads an income ch
 Limits to state beside any result: earlier years keep the old amounts (Medicare's income-related premium reads two years back); bank and stock
 assets, premiums and last year's self-employment stay as they are, so SNAP, SSI and Medicaid move only through income; a dependent's
 service business that goes to a head with their own business takes the head's flag. ACS and survey records are untouched, and so are
-disability benefits, workers' compensation, child support and care expenses on copies. In reform runs the model's own baseline copy keeps the
-stored amounts; in 2.180.7 nothing saved here reads it (not checked in 2.230.2).
+disability benefits, workers' compensation, child support and care expenses on copies. A reform run carries its own current-law copy of the
+file, and in 2.230.2 child care costs compare the two, so every change is made in both. Versions of this script before 22 December 2026, 05:00 UTC changed only
+the run: their reform effects for moved and dropped hold a part that isn't the reform. Their current-law rows and stored rows are right.
 The Gini is of household net income by person, not adjusted for household size, so it isn't PolicyEngine's published one. peak_rss is KB on Linux.
 National files have few records behind a state: use the state table for direction and rough size only.
 What this is not: a rebuilt file. The prediction, the level pin and calibration aren't rerun.
@@ -66,10 +70,12 @@ def load(path, year, **kw):
 def no_fit(checks):
     """Stop if people's own answers don't reproduce the survey half. Interest fits fewer, because the build drops some small survey amounts."""
     poor = {c: v for c, v in checks.items() if "over answer" not in c and v is not None and v < (0.5 if c == "taxable_interest_income" else 0.95)}; assert not poor, f"own answers don't fit the survey half: {poor}"
+    blind = [c for c in (*SOCIAL, "employment_income_before_lsr") if c in checks and checks[c] is None]; assert not blind, f"no survey record reports {blind}, so there is nothing to check copies against"
 
 
-def main(path, year, out, arms):
-    assert set(arms) <= set(ARMS), f"unknown arm in {arms}"
+def main(path, year, out, words):
+    every = ("current_law", *REFORMS); assert set(words) <= set(ARMS) | set(every), f"unknown arm or law in {words}"
+    arms, laws = [a for a in ARMS if a in words] or list(ARMS), [l for l in every if l in words] or list(every)
     assert not os.path.exists(out + ".json"), f"{out}.json is there already"
     from importlib.metadata import version
     with pd.HDFStore(path, "r") as s:
@@ -87,9 +93,12 @@ def main(path, year, out, arms):
         return {c: y for c, y in new.items() if not np.array_equal(y, marks[c] if c in marks else inputs[c])}
     def sim_for(arm, law, new):
         sim = load(path, year, **({} if law == "current_law" else {"reform": reform(law, year)}))
-        if draw_in_file and arm != "published" and "aca_take_up_draw" in known: sim.set_input("aca_take_up_draw", year, np.full(len(sim.calculate("tax_unit_id", year)), -1.0, np.float32))
-        for c, y in new.items(): sim.set_input(c, year, y if y.dtype == bool else y.astype(np.float32))
-        return sim
+        copy = None if law == "current_law" else sim.baseline; assert law == "current_law" or copy is not None, "the reform run has no current-law copy"
+        both = [sim] if copy is None else [sim, copy]
+        for s in both:
+            if draw_in_file and arm != "published" and "aca_take_up_draw" in known: s.set_input("aca_take_up_draw", year, np.full(len(s.calculate("tax_unit_id", year)), -1.0, np.float32))
+            for c, y in new.items(): s.set_input(c, year, y if y.dtype == bool else y.astype(np.float32))
+        return sim, both
     s0 = load(path, year); known = s0.tax_benefit_system.variables; assert (np.asarray(s0.calculate("person_id", year).values) == p.person_id.to_numpy()).all(), "the model's rows are in another order"
     inputs = {c: np.asarray(s0.calculate(c, year).values, float) for c in listed if c in known}; marks = {f: np.asarray(s0.calculate(f, year).values, bool) for f in flags if f in known}; w0 = np.asarray(s0.calculate("person_weight", year).values, float); del s0; gc.collect()
     factor = {c: (np.abs(x).sum() / np.abs(held[c]).sum() if held[c].any() else 1.0) for c, x in inputs.items()}
@@ -99,15 +108,16 @@ def main(path, year, out, arms):
     size = {c: dict(copied_dependents_hold_b=b(x, copies), leaves_b=b(x * share[c], copies), given_back_b=b(back[c] * factor[c], copies), leaves_size_b=b(np.abs(x) * share[c], copies), records=int((x * share[c] != 0).sum()), year_factor=round(float(factor[c]), 5)) for c, x in inputs.items()}; print("leaves", json.dumps(size), flush=True)
     print("in the file but not in this model:", [c for c in listed if c not in known], "| outputs not in this model:", [v for v in SUMS if v not in known], flush=True)
     stamp = dict(model=f"policyengine-us {version('policyengine-us')}, policyengine-core {version('policyengine-core')}", dataset=os.path.basename(os.path.dirname(os.path.abspath(path))), dataset_sha256=sha.hexdigest(), year=year, reforms=REFORMS,
-                 weights="the build's own, not recalibrated", share_of_survey_holders_equal_to_own_answer=checks, leaves=size, left_as_they_are="tuition, pension contributions, assets, premiums, last year's self-employment, disability benefits, workers' compensation, child support, care expenses, ACS and survey records, and every column in earlier years", aca_take_up_draw_in_file=draw_in_file, script_sha256={f: hashlib.sha256(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f), "rb").read()).hexdigest() for f in ("kinds.py", "moves.py")})
+                 weights="the build's own, not recalibrated", share_of_survey_reporters_equal_to_own_answer_and_social_security_factors=checks, leaves=size, left_as_they_are="tuition, pension contributions, assets, premiums, last year's self-employment, disability benefits, workers' compensation, child support, care expenses, ACS and survey records, and every column in earlier years", aca_take_up_draw_in_file=draw_in_file, script_sha256={f: hashlib.sha256(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f), "rb").read()).hexdigest() for f in ("kinds.py", "moves.py")})
     plans, failed = {arm: wanted(arm) for arm in arms}, []
 
     def one(arm, law):
-        new = plans.get(arm, {}); t0 = time.time(); sim = sim_for(arm, law, new); w = np.asarray(sim.calculate("person_weight", year).values, float); r = dict(arm=arm, law=law)
-        for c, y in new.items():  # the change must have reached the model, person by person
-            got = np.asarray(sim.calculate(c, year).values); assert np.array_equal(got, y) if y.dtype == bool else np.allclose(got, y, rtol=1e-5, atol=0.01), f"{c}: the change didn't take"
-        if all(c in inputs for c in SOCIAL):  # and what the programs read is the sum of the parts as changed
-            assert np.allclose(np.asarray(sim.calculate("social_security", year).values, float), sum(new.get(c, inputs[c]) for c in SOCIAL), rtol=1e-4, atol=0.1), "social_security isn't the sum of its parts"
+        new = plans.get(arm, {}); t0 = time.time(); sim, both = sim_for(arm, law, new); w = np.asarray(sim.calculate("person_weight", year).values, float); r = dict(arm=arm, law=law)
+        for s in both:
+            for c, y in new.items():  # the change must have reached the model and its current-law copy, person by person
+                got = np.asarray(s.calculate(c, year)); assert np.array_equal(got, y) if y.dtype == bool else np.allclose(got, y, rtol=1e-5, atol=0.01), f"{c}: the change didn't take"
+            if all(c in inputs for c in SOCIAL):  # and what the programs read is the sum of the parts as changed
+                assert np.allclose(np.asarray(s.calculate("social_security", year), float), sum(new.get(c, inputs[c]) for c in SOCIAL), rtol=1e-4, atol=0.1), "social_security isn't the sum of its parts"
         r["columns_changed"] = len(new)
         for v in SUMS if law == "current_law" else REFORM_SUMS:
             if v in known: r[v + "_b"] = round(float(sim.calculate(v, year).sum() / 1e9), 3)
@@ -121,12 +131,12 @@ def main(path, year, out, arms):
             states.append(t.assign(arm=arm)); pd.concat(states).rename_axis("state_fips").round(5).to_csv(out + "-states.csv")
         r["seconds"], r["peak_rss"] = round(time.time() - t0), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; return r
 
-    todo = [(arm, law) for law in ("current_law", *REFORMS) for arm in arms] + ([("published", "current_law")] if draw_in_file and "stored" in arms else [])
+    todo = [(arm, law) for law in laws for arm in arms] + ([("published", "current_law")] if draw_in_file and "stored" in arms and "current_law" in laws else [])
     for arm, law in todo:  # current law for every arm first; one failure doesn't lose the rest
         try: r = one(arm, law); runs.append(r)
         except Exception as e: r = dict(arm=arm, law=law, error=f"{type(e).__name__}: {e}"[:400]); failed.append(r)
         print(json.dumps(r), flush=True); gc.collect()
-        json.dump(dict(stamp=dict(stamp, run_date=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")), runs=runs, failed=failed, planned=todo), open(out + ".json", "w"), indent=1)
+        json.dump(dict(stamp=dict(stamp, run_date=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")), complete=len(runs) == len(todo), runs=runs, failed=failed, planned=todo), open(out + ".json", "w"), indent=1)
     sys.exit(1 if failed else 0)
 
 
