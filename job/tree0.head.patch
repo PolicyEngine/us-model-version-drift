@@ -1,0 +1,448 @@
+diff --git a/changelog.d/restore-text-arrays.fixed.md b/changelog.d/restore-text-arrays.fixed.md
+new file mode 100644
+index 00000000..43a4bf4d
+--- /dev/null
++++ b/changelog.d/restore-text-arrays.fixed.md
+@@ -0,0 +1 @@
++Core now restores computed text values and string population IDs from simulation dumps without using pickle.
+diff --git a/policyengine_core/data_storage/on_disk_storage.py b/policyengine_core/data_storage/on_disk_storage.py
+index 39288acb..f709b1f2 100644
+--- a/policyengine_core/data_storage/on_disk_storage.py
++++ b/policyengine_core/data_storage/on_disk_storage.py
+@@ -1,3 +1,4 @@
++import json
+ import os
+ import shutil
+ import tempfile
+@@ -29,6 +30,8 @@ from policyengine_core.periods import Period
+ # reads these.
+ REPLACEMENTS_DIR = "replaced"
+ 
++_OBJECT_JSON = numpy.dtype([("policyengine_object_json", "u1")])
++
+ # The storage that removes each storage directory when collected (the last
+ # one made without ``preserve_storage_dir`` or set to remove it), by
+ # ``path_key``, among those alive in this process: what a copy of a storage
+@@ -93,6 +96,49 @@ def _is_within(key: str, branch_name: str, period: Period) -> bool:
+     )
+ 
+ 
++def encode_array(value: ArrayLike, context: str) -> numpy.ndarray:
++    """Tag JSON bytes with a field name to distinguish them from plain arrays."""
++    if isinstance(value, numpy.ma.MaskedArray):
++        # A file has no place for the mask, so hidden values would come back.
++        message = f"Cannot store {context} with masked values"
++        raise TypeError(message)
++    array = numpy.asarray(value)
++    if array.dtype != object:
++        return array
++    items: list[object] = []
++    for item in array.flat:
++        if item is None or type(item) in (str, bool, int, float):
++            items.append(item)
++        elif isinstance(item, numpy.generic) and item.dtype.char == "g":
++            items.append({"longdouble": str(item)})
++        elif isinstance(item, numpy.str_):
++            # NumPy's own conversions drop trailing NUL characters.
++            items.append(str.__str__(item))
++        elif isinstance(item, numpy.generic) and item.dtype.kind in "biuf":
++            items.append(item.item())
++        else:
++            message = f"Cannot store {context} with unsupported {type(item).__name__}"
++            raise TypeError(message)
++    data = json.dumps((array.shape, items)).encode("ascii")
++    return numpy.frombuffer(data, dtype=_OBJECT_JSON)
++
++
++def load_array(path: str) -> numpy.ndarray:
++    """Restore an encoded object array or read a regular NumPy file."""
++    array = numpy.load(path, allow_pickle=False)
++    if array.dtype != _OBJECT_JSON:
++        return array
++    shape, items = json.loads(
++        array.tobytes(), object_hook=lambda x: numpy.longdouble(x["longdouble"])
++    )
++    return numpy.array(items, dtype=object).reshape(shape)
++
++
++def _can_hold_enum_codes(array: numpy.ndarray) -> bool:
++    """Whether ``array`` holds integers. An enum's codes are always integers."""
++    return array.dtype.kind in "iu"
++
++
+ class OnDiskStorage:
+     """Low-level class responsible for storing and retrieving calculated vectors on disk
+ 
+@@ -309,10 +355,14 @@ class OnDiskStorage:
+         self.read_only = True
+ 
+     def _decode_file(self, file: str) -> ArrayLike:
++        array = load_array(file)
+         enum = self._enums.get(file)
+-        if enum is not None:
+-            return EnumArray(numpy.load(file), enum)
+-        return numpy.load(file)
++        # Another storage may have written something else over the enum.
++        if enum is None or not _can_hold_enum_codes(array):
++            return array
++        codes = array.view(EnumArray)
++        codes.possible_values = enum
++        return codes
+ 
+     def get(self, period: Period, branch_name: str = "default") -> ArrayLike:
+         if self.is_eternal:
+@@ -367,17 +417,18 @@ class OnDiskStorage:
+         # ``InMemoryStorage.put`` rejects. A month anchored mid-month, say,
+         # would be stored under the key of the calendar month.
+         check_storable(branch_name, period)
++        array = encode_array(value, str(period))
+         if self.read_only:
+             make_non_writable(value)
+ 
+         filename = f"{branch_name}_{period}"
+         path = self._path_to_write(filename)
+-        if isinstance(value, EnumArray):
++        # An enum's ``astype(str)`` is still an ``EnumArray``, but holds text.
++        if isinstance(value, EnumArray) and _can_hold_enum_codes(array):
+             self._enums[path] = value.possible_values
+-            value = value.view(numpy.ndarray)
+         else:
+             self._enums.pop(path, None)
+-        numpy.save(path, value)
++        numpy.save(path, array, allow_pickle=False)
+         self._files[filename] = path
+         self._own_paths[filename] = path
+         self._family_files.add(path)
+diff --git a/policyengine_core/tools/simulation_dumper.py b/policyengine_core/tools/simulation_dumper.py
+index 60364fbd..cec88f1f 100644
+--- a/policyengine_core/tools/simulation_dumper.py
++++ b/policyengine_core/tools/simulation_dumper.py
+@@ -5,6 +5,7 @@ import warnings
+ import numpy as np
+ 
+ from policyengine_core.data_storage import OnDiskStorage
++from policyengine_core.data_storage.on_disk_storage import encode_array, load_array
+ from policyengine_core.data_storage.store_history import next_sequence_number
+ from policyengine_core.periods import ETERNITY
+ from policyengine_core.simulations import Simulation
+@@ -172,7 +173,8 @@ def _dump_holder(holder, directory):
+ def _dump_entity(population, directory):
+     path = os.path.join(directory, population.entity.key)
+     os.mkdir(path)
+-    np.save(os.path.join(path, "id.npy"), population.ids)
++    ids = encode_array(population.ids, f"{population.entity.key} IDs")
++    np.save(os.path.join(path, "id.npy"), ids, allow_pickle=False)
+     try:
+         # Any integer, such as a NumPy one or a 0-d or masked array, as int64.
+         count = np.int64(operator.index(population.count))
+@@ -181,15 +183,17 @@ def _dump_entity(population, directory):
+         # infers it, as it does for an older dump.
+         count = None
+     if count is not None:
+-        np.save(os.path.join(path, COUNT_FILE), count)
++        np.save(os.path.join(path, COUNT_FILE), count, allow_pickle=False)
+ 
+     if population.entity.is_person:
+         return
+ 
+-    np.save(os.path.join(path, "members_position.npy"), population.members_position)
++    positions = population.members_position
++    np.save(os.path.join(path, "members_position.npy"), positions, allow_pickle=False)
+     np.save(
+         os.path.join(path, "members_entity_id.npy"),
+         population.members_entity_id,
++        allow_pickle=False,
+     )
+ 
+     flattened_roles = population.entity.flattened_roles
+@@ -201,13 +205,13 @@ def _dump_entity(population, directory):
+             [str(role.key) for role in flattened_roles],
+             default="unknown",
+         )
+-    np.save(os.path.join(path, "members_role.npy"), encoded_roles)
++    np.save(os.path.join(path, "members_role.npy"), encoded_roles, allow_pickle=False)
+ 
+ 
+ def _restore_entity(population, directory):
+     path = os.path.join(directory, population.entity.key)
+ 
+-    population.ids = np.load(os.path.join(path, "id.npy"))
++    population.ids = load_array(os.path.join(path, "id.npy"))
+ 
+     if population.entity.is_person:
+         return
+diff --git a/tests/core/test_dump_restore.py b/tests/core/test_dump_restore.py
+index 112a880c..5049747e 100644
+--- a/tests/core/test_dump_restore.py
++++ b/tests/core/test_dump_restore.py
+@@ -1,15 +1,26 @@
+ import shutil
+ import tempfile
++from pathlib import Path
+ 
+ import numpy as np
+ import pytest
+ from numpy import testing
+ 
+ from policyengine_core.country_template import situation_examples
++from policyengine_core.country_template.entities import Household, Person
++from policyengine_core.country_template.variables.housing import (
++    HousingOccupancyStatus,
++)
++from policyengine_core.data_storage import OnDiskStorage
+ from policyengine_core.entities import build_entity
++from policyengine_core.enums import EnumArray
++from policyengine_core.periods import MONTH, YEAR, Instant, Period
++from policyengine_core.populations import Population
+ from policyengine_core.simulations import Simulation, SimulationBuilder
+ from policyengine_core.taxbenefitsystems import TaxBenefitSystem
+ from policyengine_core.tools import simulation_dumper
++from policyengine_core.variables import Variable
++from tests.fixtures.disk_storage import build_simulation
+ 
+ 
+ def test_dump(tax_benefit_system):
+@@ -82,6 +93,243 @@ def _round_trip(simulation, tax_benefit_system, directory, *, without_counts=Fal
+     return simulation_dumper.restore_simulation(str(directory), tax_benefit_system)
+ 
+ 
++YEAR_2026 = Period((YEAR, Instant((2026, 1, 1)), 1))
++TEXT_VALUES = [
++    "CA",
++    "Québec",
++    "",
++    "NaN",
++    None,
++    np.nan,
++    True,
++    1,
++    2.5,
++    np.int64(2**60 + 1),
++    np.float32(0.25),
++]
++
++
++class ComputedText(Variable):
++    value_type = str
++    entity = Person
++    definition_period = YEAR
++    label = "Text with missing and mixed values"
++
++    def formula(self, period: Period) -> np.ndarray:
++        return np.array(TEXT_VALUES, dtype=object)
++
++
++@pytest.fixture
++def text_simulation(isolated_tax_benefit_system: TaxBenefitSystem) -> Simulation:
++    isolated_tax_benefit_system.add_variable(ComputedText)
++    return SimulationBuilder().build_default_simulation(
++        isolated_tax_benefit_system, count=len(TEXT_VALUES)
++    )
++
++
++def _assert_text_values(values: object) -> None:
++    assert isinstance(values, np.ndarray)
++    assert values.dtype == object
++    expected = [x.item() if isinstance(x, np.generic) else x for x in TEXT_VALUES]
++    assert [type(item) for item in values] == [type(item) for item in expected]
++    testing.assert_equal(values.tolist(), expected)
++
++
++def test_disk_storage_round_trips_computed_text(
++    text_simulation: Simulation, tmp_path: Path
++) -> None:
++    storage = OnDiskStorage(str(tmp_path), preserve_storage_dir=True)
++    storage.put(text_simulation.calculate("ComputedText", YEAR_2026), YEAR_2026)
++
++    _assert_text_values(storage.get(YEAR_2026))
++    assert not np.load(
++        tmp_path / "default_2026.npy", allow_pickle=False
++    ).dtype.hasobject
++
++
++def test_dump_restores_computed_text(
++    text_simulation: Simulation, tmp_path: Path
++) -> None:
++    text_simulation.calculate("ComputedText", YEAR_2026)
++
++    restored = _round_trip(
++        text_simulation, text_simulation.tax_benefit_system, tmp_path
++    )
++
++    holder = restored.get_holder("ComputedText")
++    assert holder.is_derived(YEAR_2026)
++    _assert_text_values(holder.get_array(YEAR_2026))
++
++
++def test_dump_restores_object_string_ids(
++    tax_benefit_system: TaxBenefitSystem,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    simulation = SimulationBuilder().build_default_simulation(
++        tax_benefit_system, count=2
++    )
++    ids = np.array(["001", "béa"], dtype=object)
++    monkeypatch.setattr(simulation.persons, "ids", ids)
++
++    restored = _round_trip(simulation, tax_benefit_system, tmp_path)
++
++    testing.assert_array_equal(restored.persons.ids, ids, strict=True)
++
++
++@pytest.mark.parametrize("dtype", [float, object])
++def test_disk_storage_never_stores_an_array_without_its_mask(
++    tmp_path: Path, dtype: type
++) -> None:
++    storage = OnDiskStorage(str(tmp_path), preserve_storage_dir=True)
++    values = np.ma.masked_array(np.array([1, 2], dtype=dtype), mask=[False, True])
++    with pytest.raises(TypeError, match=r"2026.*masked"):
++        storage.put(values, YEAR_2026)
++    assert not list(tmp_path.iterdir())
++
++
++def test_disk_storage_rejects_unsupported_objects_before_writing(
++    tmp_path: Path,
++) -> None:
++    storage = OnDiskStorage(str(tmp_path), preserve_storage_dir=True)
++    with pytest.raises(TypeError, match=r"2026.*dict"):
++        storage.put(np.array(["CA", {"code": "MA"}], dtype=object), YEAR_2026)
++    assert not list(tmp_path.iterdir())
++
++
++JANUARY_2026 = Period((MONTH, Instant((2026, 1, 1)), 1))
++
++
++def _occupancy_code_text(household: Population, period: Period) -> np.ndarray:
++    codes = household("housing_occupancy_status", period)
++    assert isinstance(codes, EnumArray)
++    return codes.astype(str)
++
++
++class OccupancyCodeText(Variable):
++    value_type = str
++    entity = Household
++    definition_period = MONTH
++    label = "Code of the housing occupancy status, as text"
++    formula = _occupancy_code_text
++
++
++def _occupancy_codes() -> EnumArray:
++    return HousingOccupancyStatus.encode(np.array(["owner", "tenant"]))
++
++
++def _assert_plain_array(values: object, expected: np.ndarray) -> None:
++    """Check the values, shape and dtype, and that no enum is attached."""
++    assert type(values) is np.ndarray
++    testing.assert_array_equal(values, expected, strict=True)
++
++
++@pytest.fixture
++def occupancy_simulation() -> Simulation:
++    """Return a simulation that has stored text made from an enum on disk."""
++    simulation = build_simulation(count=2)
++    simulation.tax_benefit_system.add_variable(OccupancyCodeText)
++    status = np.array(["owner", "tenant"])
++    simulation.set_input("housing_occupancy_status", JANUARY_2026, status)
++    simulation.calculate("OccupancyCodeText", JANUARY_2026)
++    storage = simulation.get_holder("OccupancyCodeText")._disk_storage
++    assert storage is not None
++    assert storage.has(JANUARY_2026)
++    return simulation
++
++
++@pytest.mark.parametrize("reader", ["get_array", "clone", "branch"])
++def test_text_made_from_an_enum_reads_back_from_disk_as_text(
++    occupancy_simulation: Simulation, reader: str
++) -> None:
++    name = "OccupancyCodeText"
++    if reader == "get_array":
++        values = occupancy_simulation.get_holder(name).get_array(JANUARY_2026)
++    elif reader == "clone":
++        values = occupancy_simulation.clone().calculate(name, JANUARY_2026)
++    else:
++        branch = occupancy_simulation.get_branch("branch")
++        values = branch.calculate(name, JANUARY_2026)
++
++    _assert_plain_array(values, np.array(["0", "1"], dtype=object))
++
++
++@pytest.mark.parametrize(
++    "replacement",
++    [
++        np.array(["NY", "CA"], dtype=object),
++        np.array([["NY"], ["CA"]], dtype=object),
++        np.array(["NY", "CA"]),
++        np.array([True, False]),
++        np.array([0.5, 1.5]),
++    ],
++    ids=["text", "two-dimensional text", "fixed-width text", "Booleans", "floats"],
++)
++def test_what_another_storage_wrote_over_an_enum_reads_back_as_written(
++    tmp_path: Path, replacement: np.ndarray
++) -> None:
++    first, second = (
++        OnDiskStorage(str(tmp_path), preserve_storage_dir=True) for _ in range(2)
++    )
++    first.put(_occupancy_codes(), YEAR_2026)
++
++    second.put(replacement, YEAR_2026)
++
++    _assert_plain_array(first.get(YEAR_2026), replacement)
++    _assert_plain_array(first.clone().get(YEAR_2026), replacement)
++    first.restore()
++    _assert_plain_array(first.get(YEAR_2026), replacement)
++
++
++@pytest.mark.parametrize("dtype", [str, object])
++def test_numbers_another_storage_wrote_over_text_made_from_an_enum_read_back_plain(
++    tmp_path: Path, dtype: type
++) -> None:
++    first, second = (
++        OnDiskStorage(str(tmp_path), preserve_storage_dir=True) for _ in range(2)
++    )
++    text = _occupancy_codes().astype(str).astype(dtype)
++    assert isinstance(text, EnumArray)
++    first.put(text, YEAR_2026)
++    _assert_plain_array(first.get(YEAR_2026), np.asarray(text))
++
++    second.put(np.array([7, 8]), YEAR_2026)
++
++    _assert_plain_array(first.get(YEAR_2026), np.array([7, 8]))
++
++
++NUMPY_TEXT = [np.str_("AZ\x00"), np.str_("AZ"), np.str_("\x00\x00"), np.str_("")]
++
++
++def _assert_numpy_text(values: object) -> None:
++    _assert_plain_array(
++        values, np.array(["AZ\x00", "AZ", "\x00\x00", ""], dtype=object)
++    )
++
++
++def test_disk_storage_keeps_the_trailing_nul_of_numpy_text(tmp_path: Path) -> None:
++    storage = OnDiskStorage(str(tmp_path), preserve_storage_dir=True)
++
++    storage.put(np.array(NUMPY_TEXT, dtype=object), YEAR_2026)
++
++    _assert_numpy_text(storage.get(YEAR_2026))
++
++
++def test_dump_keeps_the_trailing_nul_of_numpy_text_ids(
++    tax_benefit_system: TaxBenefitSystem,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    simulation = SimulationBuilder().build_default_simulation(
++        tax_benefit_system, count=len(NUMPY_TEXT)
++    )
++    monkeypatch.setattr(simulation.persons, "ids", np.array(NUMPY_TEXT, dtype=object))
++
++    restored = _round_trip(simulation, tax_benefit_system, tmp_path)
++
++    _assert_numpy_text(restored.persons.ids)
++
++
+ def _assert_same_structure(simulation, restored):
+     for key, population in simulation.populations.items():
+         restored_population = restored.populations[key]
