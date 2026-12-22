@@ -200,7 +200,7 @@ def _cases():
              _ballot(-3660291878.250116, 4220628936.153, 0.0, 59591.78, 0.998803, 37934, 2881717.007, 3660293204.0, 447)),
             ("wa_i645_2029", 53, 2029, "wa_income_tax", 1, now | {"measure": law(WA_REPEAL)}, plain, "first",
              _ballot(-3946572690.419114, 4467049307.341, 0.0, 61454.24, 0.998662, 37934, 2892857.177, 3946574379.0, 495))]
-    credit = {"flat_rate": law(co_flat_rate), "graduated": law(co_graduated), "flat_rate_credit": law(co_with_credit(co_flat_rate)), "graduated_credit": law(co_with_credit(co_graduated))}
+    credit = {"current_law": law(), "flat_rate": law(co_flat_rate), "graduated": law(co_graduated), "flat_rate_credit": law(co_with_credit(co_flat_rate)), "graduated_credit": law(co_with_credit(co_graduated))}
     todo.append(("co_amendment87_2027_credit", 8, 2027, "co_income_tax", 1, credit, {"": ("flat_rate_credit", "graduated_credit"), "_credit_off": ("flat_rate", "graduated"),
                  "_credit_back_flat": ("flat_rate", "flat_rate_credit")}, "first", next(x[-1] for x in todo if x[0] == "co_amendment87_2027")))
     half = {"rate_only": law(MT_RATE), "credit_only": law(MT_CREDIT)}; halves = plain | {"_rate_only": ("current_law", "rate_only"), "_credit_only": ("current_law", "credit_only")}
