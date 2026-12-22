@@ -24,7 +24,8 @@ def laws(year):
             "itemized": {"gov.irs.deductions.deductions_if_itemizing": keep}}
     status = ("SINGLE", "JOINT", "SEPARATE", "HEAD_OF_HOUSEHOLD", "SURVIVING_SPOUSE"); d = "gov.irs.deductions."
     five = {**one["ctc"], **one["eitc"], **one["itemized"], "gov.irs.credits.cdcc.max": 0, **{f"{d}standard.{k}.{f}": 0 for k in ("amount", "aged_or_blind.amount") for f in status}}
-    every = {**five, "gov.irs.ald.deductions": ["alimony_expense"], f"{d}senior_deduction.amount": 0, f"{d}tip_income.cap": 0, f"{d}auto_loan_interest.cap": 0, **{f"{d}overtime_income.cap.{f}": 0 for f in status},
+    # The page keeps alimony as the only deduction above the line, by its old name, alimony_expense. alimony_expense_ald is the name in the model's own list; the file has no divorce years, so both count all alimony.
+    every = {**five, "gov.irs.ald.deductions": ["alimony_expense_ald"], f"{d}senior_deduction.amount": 0, f"{d}tip_income.cap": 0, f"{d}auto_loan_interest.cap": 0, **{f"{d}overtime_income.cap.{f}": 0 for f in status},
              **{f"{d}itemized.charity.non_itemizers_amount.{f}": 0 for f in status}, f"{d}qbi.max.rate": 0, f"{d}qbi.max.reit_ptp_rate": 0, f"{d}qbi.deduction_floor.in_effect": False,
              "gov.contrib.congress.romney.family_security_act.remove_head_of_household": True}
     return {**one, "five": five, "every": every}  # five: the three above plus the standard deduction and the dependent care credit; every: those and eight more
