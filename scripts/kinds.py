@@ -1,26 +1,39 @@
 """Which kinds of result does moving tax-return income off dependents change (microcosm#2105)?
 
-    python -B kinds.py BUILD.h5 YEAR OUT_PREFIX [arm ...]     needs policyengine-us, and routes.py and tax_effect.py beside it
+    python -B kinds.py BUILD.h5 YEAR OUT_PREFIX [arm ...]     needs policyengine-us, and moves.py beside it
     python -B kinds.py --check                                 are the outputs and reform parameters in this model?
 
-Arms are tax_effect.py's: stored, first_row, filers_all, filers_all_wide. Each runs current law and three simple reforms, chosen because they
-touch parents' tax, credits and high incomes. A reform's cost is the change in household net income, both years' weights the
-same. Writes OUT_PREFIX.json (national, stamped) and OUT_PREFIX-states.csv (current law, by state).
-Social Security stays where it is, as in by_state.py. If the file carries aca_take_up_draw, every arm turns it off (-1, the
-model's own default), because the model reads an income change as a price change; an extra run, published, leaves it on.
-Read not_moved first: copies whose survey record isn't in the file move only in filers_all_wide, and only the kinds of income it lists, so a small effect in the other arms can mean a small move. National files have few records behind a state: use the state table for direction and rough size only.
+Arms: stored, the file as it is; moved, where each dependent on a copied record holds what they reported and the rest goes to the
+unit's head; and dropped, where the rest of the income leaves the file. moves.py says what leaves and what is given back.
+Neither arm is a rebuilt file, and a rebuilt file can fall outside both, so don't call them limits or write "between". What refitting is
+expected to do (inferred, not run): adjusted gross income is fitted without dependents, so filers' income and tax should go back near the
+stored file, which is the dropped arm. Totals fitted over everybody, such as partnership and S corporation income, should go back near the
+moved arm. The moved arm gives heads only the excess; the real fix also leaves filers what the dependents keep.
+Each arm runs current law and three simple reforms, chosen because they touch parents' tax, credits and high incomes. A reform's effect is
+the change in household net income, both runs' weights the same.
+Dependents' own tax (dependent_income_tax) is separate from filers' (income_tax): add the two for all federal income tax. Writes
+OUT_PREFIX.json (national, stamped) and OUT_PREFIX-states.csv (current law, by state). If the file carries aca_take_up_draw, every arm
+turns it off (-1, the model's own default), because the model reads an income change as a price change; an extra run, published, leaves it on.
+Limits to state beside any result: earlier years keep the old amounts (Medicare's income-related premium reads two years back); bank and stock
+assets, premiums and last year's self-employment stay as they are, so SNAP, SSI and Medicaid move only through income; a dependent's
+service business that goes to a head with their own business takes the head's flag. ACS and survey records are untouched.
+The Gini is of household net income by person, not adjusted for household size, so it isn't PolicyEngine's published one. peak_rss is KB on Linux.
+National files have few records behind a state: use the state table for direction and rough size only.
 What this is not: a rebuilt file. The prediction, the level pin and calibration aren't rerun.
 """
 import datetime, gc, hashlib, json, os, resource, sys, time
 import numpy as np, pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from routes import FLOORED, SIGNED
-from tax_effect import ARMS, COLUMNS, KEYS, moved, places, survey_of, widened
+from moves import AMOUNTS, FLAG_COLUMNS, KEYS, RAW, SOCIAL, UNTAXED, after, flags_after, number, people, plan
+
+ARMS = ("stored", "moved", "dropped")
 
 SUMS = ["household_net_income", "household_market_income", "household_benefits", "household_tax_before_refundable_credits", "household_refundable_tax_credits",
         "income_tax", "dependent_income_tax", "adjusted_gross_income", "taxable_income", "state_income_tax", "eitc", "ctc", "refundable_ctc", "snap", "ssi", "medicaid_cost", "qualified_business_income_deduction"]
 POOR = "spm_unit_is_in_spm_poverty"
-REFORMS = {"ctc_fully_refundable": {"gov.irs.credits.ctc.refundable.fully_refundable": True}, "top_rate_39_6": {"gov.irs.income.bracket.rates.7": 0.396}, "bottom_rate_plus_1": {"gov.irs.income.bracket.rates.1": 0.11}}
+REFORMS = {"ctc_fully_refundable": {"gov.irs.credits.ctc.refundable.fully_refundable": True}, "top_rate_39_6": {"gov.irs.income.bracket.rates.7": 0.396}, 
+           "every_rate_plus_1": {f"gov.irs.income.bracket.rates.{i}": x for i, x in enumerate((0.11, 0.13, 0.23, 0.25, 0.33, 0.36, 0.38), 1)}}
+REFORM_SUMS = ["household_net_income", "income_tax", "dependent_income_tax", "household_tax_before_refundable_credits", "household_refundable_tax_credits", "state_income_tax"]
 
 
 def reform(name, year):
@@ -30,7 +43,10 @@ def reform(name, year):
 
 def check():
     from policyengine_us import CountryTaxBenefitSystem
-    s = CountryTaxBenefitSystem(); print("missing outputs:", [v for v in SUMS + [POOR, "is_child", "aca_take_up_draw"] if v not in s.variables])
+    s = CountryTaxBenefitSystem(); print("missing outputs:", [v for v in SUMS + REFORM_SUMS + [POOR, "aca_take_up_draw"] if v not in s.variables])
+    print("inputs not in this model:", [c for c in AMOUNTS + FLAG_COLUMNS if c not in s.variables])
+    odd = [c for c in AMOUNTS + FLAG_COLUMNS if c in s.variables for v in [s.variables[c]] if v.entity.key != "person" or v.definition_period != "year" or c not in SOCIAL and (len(v.formulas) or getattr(v, "adds", None) or getattr(v, "subtracts", None))]
+    assert not odd, f"not plain yearly inputs on people: {odd}"; print("every other input is a plain yearly one on people; the Social Security parts have formulas, and a value set on one overrides them")
     for r in REFORMS.values():
         for path in r:
             node = s.parameters
@@ -38,52 +54,72 @@ def check():
             print(path, node("2026-01-01"))
 
 
-def main(path, year, out, arms):
-    from importlib.metadata import version
+def load(path, year, **kw):
+    """The model on the file, without the years after this one where the model allows it: they only take memory."""
     from policyengine_us import Microsimulation
+    try: return Microsimulation(dataset=path, dataset_end_year=year, **kw)
+    except TypeError: return Microsimulation(dataset=path, **kw)
+
+
+def main(path, year, out, arms):
+    assert not os.path.exists(out + ".json"), f"{out}.json is there already"
+    from importlib.metadata import version
     with pd.HDFStore(path, "r") as s:
         have = list(s.select("person", start=0, stop=1).columns); n = s.get_storer("person").nrows
-        listed = [c for c in COLUMNS if c in have and not c.startswith("social_security_")]; draw_in_file = "aca_take_up_draw" in s.select("tax_unit", start=0, stop=1).columns
-        p = pd.concat([s.select("person", columns=KEYS, start=a, stop=min(a + 100_000, n)) for a in range(0, n, 100_000)]); h = s.select("household", columns=["household_id", "household_source_id"]).set_index("household_id")
-    p = p.reset_index(drop=True); at = places(p, p.person_household_id.map(h.household_source_id)); sha = hashlib.sha256()
+        listed = [c for c in AMOUNTS if c in have]; flags = [f for f in FLAG_COLUMNS if f in have]; draw_in_file = "aca_take_up_draw" in s.select("tax_unit", start=0, stop=1).columns
+        p = pd.concat([s.select("person", columns=KEYS + RAW + [c for c in UNTAXED if c in have] + listed, start=a, stop=min(a + 100_000, n)) for a in range(0, n, 100_000)]).reset_index(drop=True)
+    who = people(p); share, back, checks = plan(p, who); held = {c: number(p[c]) for c in listed}; p = p[KEYS].copy(); print("share of survey-half holders whose column equals their own answer:", checks, flush=True); sha = hashlib.sha256()
     with open(path, "rb") as fh:
         for b in iter(lambda: fh.read(1 << 24), b""): sha.update(b)
     inputs, runs, states = None, [], []
-    def sim_for(arm, law):
-        sim = Microsimulation(dataset=path, **({} if law == "current_law" else {"reform": reform(law, year)}))
+    def wanted(arm):
+        """Every column the arm changes, as the model should hold it."""
+        if arm not in ("moved", "dropped"): return {}
+        new = {c: after(c, x, share, back, who, arm, factor[c]) for c, x in inputs.items()} | flags_after({**inputs, **marks}, share, who, arm)
+        return {c: y for c, y in new.items() if not np.array_equal(y, marks[c] if c in marks else inputs[c])}
+    def sim_for(arm, law, new):
+        sim = load(path, year, **({} if law == "current_law" else {"reform": reform(law, year)}))
         if draw_in_file and arm != "published" and "aca_take_up_draw" in known: sim.set_input("aca_take_up_draw", year, np.full(len(sim.calculate("tax_unit_id", year)), -1.0, np.float32))
-        if arm not in ("stored", "published"):
-            for c, x in inputs.items():
-                y = moved(x, at, arm, c in SIGNED, survey_of(c, inputs), c in wide)
-                if not np.array_equal(x, y): sim.set_input(c, year, y.astype(np.float32))
+        for c, y in new.items(): sim.set_input(c, year, y if y.dtype == bool else y.astype(np.float32))
         return sim
-    s0 = Microsimulation(dataset=path); known = s0.tax_benefit_system.variables; assert (np.asarray(s0.calculate("person_id", year).values) == p.person_id.to_numpy()).all(), "the model's rows are in another order"
-    inputs = {c: np.asarray(s0.calculate(c, year).values, float) for c in listed if c in known}; w0 = np.asarray(s0.calculate("person_weight", year).values, float); del s0; gc.collect()
-    wide = widened(inputs, at, w0); print("kinds that also move on unmatched copies in filers_all_wide:", wide, flush=True)
-    copy = at["clone"] > 0; hold = lambda m: round(float(sum((x * w0)[m].sum() for x in inputs.values()) / 1e9), 3)
-    not_moved = dict(copied_people=int(copy.sum()), copied_people_that_can_move=int(at["use"].sum()), share_by_weight=round(float(w0[at["use"]].sum() / w0[copy].sum()), 4),
-                     dependents_on_copies_hold_b=hold(copy & at["dep"]), of_which_cannot_move_b=hold(copy & at["dep"] & ~at["use"]), kinds_moved_on_unmatched_copies_in_filers_all_wide=wide); print("not_moved", json.dumps(not_moved), flush=True)
+    s0 = load(path, year); known = s0.tax_benefit_system.variables; assert (np.asarray(s0.calculate("person_id", year).values) == p.person_id.to_numpy()).all(), "the model's rows are in another order"
+    inputs = {c: np.asarray(s0.calculate(c, year).values, float) for c in listed if c in known}; marks = {f: np.asarray(s0.calculate(f, year).values, bool) for f in flags if f in known}; w0 = np.asarray(s0.calculate("person_weight", year).values, float); del s0; gc.collect()
+    factor = {c: (np.abs(x).sum() / np.abs(held[c]).sum() if held[c].any() else 1.0) for c, x in inputs.items()}
+    for c, x in inputs.items():  # the model restates a column's dollars for the year by one factor, and changes nothing else
+        assert np.allclose(x, held[c] * factor[c], rtol=1e-3, atol=1) and np.array_equal(x != 0, held[c] != 0), f"{c}: the model doesn't read the file's amounts"
+    b = lambda x, m: round(float((x * w0)[m].sum() / 1e9), 3); copies = who["dep"] & who["copy"]
+    size = {c: dict(copied_dependents_hold_b=b(x, copies), leaves_b=b(x * share[c], copies), given_back_b=b(back[c] * factor[c], copies), leaves_size_b=b(np.abs(x) * share[c], copies), records=int((x * share[c] != 0).sum()), year_factor=round(float(factor[c]), 5)) for c, x in inputs.items()}; print("leaves", json.dumps(size), flush=True)
     print("in the file but not in this model:", [c for c in listed if c not in known], "| outputs not in this model:", [v for v in SUMS if v not in known], flush=True)
     stamp = dict(model=f"policyengine-us {version('policyengine-us')}, policyengine-core {version('policyengine-core')}", dataset=os.path.basename(os.path.dirname(os.path.abspath(path))), dataset_sha256=sha.hexdigest(), year=year, reforms=REFORMS,
-                 weights="the build's own, not recalibrated", not_moved=not_moved, social_security="not moved", aca_take_up_draw_in_file=draw_in_file, script_sha256=hashlib.sha256(open(__file__, "rb").read()).hexdigest())
-    for arm in ([*arms, "published"] if draw_in_file and "stored" in arms else arms):
-        for law in ("current_law",) if arm == "published" else ("current_law", *REFORMS):
-            t0 = time.time(); sim = sim_for(arm, law); w = np.asarray(sim.calculate("person_weight", year).values, float); r = dict(arm=arm, law=law)
-            if law == "current_law":  # the move must have reached the model
-                for c, x in inputs.items():
-                    want = (moved(x, at, "stored" if arm == "published" else arm, c in SIGNED, survey_of(c, inputs), c in wide) * w).sum(); assert np.isclose((np.asarray(sim.calculate(c, year).values, float) * w).sum(), want, rtol=1e-4, atol=1e6), f"{c}: the move didn't take"
-            for v in SUMS if law == "current_law" else ["household_net_income", "income_tax"]:
-                if v in known: r[v + "_b"] = round(float(sim.calculate(v, year).sum() / 1e9), 3)
-            poor = np.asarray(sim.calculate(POOR, year, map_to="person").values, float) > 0; kid = np.asarray(sim.calculate("age", year).values, float) < 18
-            r["spm_poverty_pct"], r["child_spm_poverty_pct"] = round(100 * float((poor * w).sum() / w.sum()), 4), round(100 * float((poor * w)[kid].sum() / w[kid].sum()), 4)
-            net = sim.calculate("household_net_income", year, map_to="person"); r["gini_net_income"] = round(float(net.gini()), 5)
-            if law == "current_law":
-                hh = np.asarray(sim.calculate("household_id", year).values); pos = pd.Series(np.arange(len(hh)), index=hh); hw = np.asarray(sim.calculate("household_weight", year).values, float); st = np.asarray(sim.calculate("state_fips", year).values, int)
-                t = pd.DataFrame({v: np.asarray(sim.calculate(v, year, map_to="household").values, float) * hw / 1e9 for v in ("household_net_income", "income_tax", "dependent_income_tax", "taxable_income", "state_income_tax", "snap") if v in known}).groupby(st).sum()
-                ps = st[pos.reindex(p.person_household_id).to_numpy()]; t["child_spm_poverty_pct"] = 100 * pd.Series((poor * w * kid)).groupby(ps).sum() / pd.Series(w * kid).groupby(ps).sum(); t["households"] = pd.Series(hw).groupby(st).size()
-                states.append(t.assign(arm=arm)); pd.concat(states).rename_axis("state_fips").round(5).to_csv(out + "-states.csv")
-            r["seconds"], r["peak_rss"] = round(time.time() - t0), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; runs.append(r); print(json.dumps(r), flush=True); del sim; gc.collect()
-            json.dump(dict(stamp=dict(stamp, run_date=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")), runs=runs), open(out + ".json", "w"), indent=1)
+                 weights="the build's own, not recalibrated", share_of_survey_holders_equal_to_own_answer=checks, leaves=size, left_as_they_are="tuition, pension contributions, assets, premiums, last year's self-employment, ACS and survey records", aca_take_up_draw_in_file=draw_in_file, script_sha256={f: hashlib.sha256(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f), "rb").read()).hexdigest() for f in ("kinds.py", "moves.py")})
+    plans, failed = {arm: wanted(arm) for arm in arms}, []
+
+    def one(arm, law):
+        new = plans.get(arm, {}); t0 = time.time(); sim = sim_for(arm, law, new); w = np.asarray(sim.calculate("person_weight", year).values, float); r = dict(arm=arm, law=law)
+        for c, y in new.items():  # the change must have reached the model, person by person
+            got = np.asarray(sim.calculate(c, year).values); assert np.array_equal(got, y) if y.dtype == bool else np.allclose(got, y, rtol=1e-5, atol=0.01), f"{c}: the change didn't take"
+        if all(c in inputs for c in SOCIAL):  # and what the programs read is the sum of the parts as changed
+            assert np.allclose(np.asarray(sim.calculate("social_security", year).values, float), sum(new.get(c, inputs[c]) for c in SOCIAL), rtol=1e-4, atol=0.1), "social_security isn't the sum of its parts"
+        r["columns_changed"] = len(new)
+        for v in SUMS if law == "current_law" else REFORM_SUMS:
+            if v in known: r[v + "_b"] = round(float(sim.calculate(v, year).sum() / 1e9), 3)
+        poor = np.asarray(sim.calculate(POOR, year, map_to="person").values, float) > 0; kid = np.asarray(sim.calculate("age", year).values, float) < 18
+        r["spm_poverty_pct"], r["child_spm_poverty_pct"] = round(100 * float((poor * w).sum() / w.sum()), 4), round(100 * float((poor * w)[kid].sum() / w[kid].sum()), 4)
+        net = sim.calculate("household_net_income", year, map_to="person"); r["gini_net_income"] = round(float(net.gini()), 5)
+        if law == "current_law":
+            hh = np.asarray(sim.calculate("household_id", year).values); pos = pd.Series(np.arange(len(hh)), index=hh); hw = np.asarray(sim.calculate("household_weight", year).values, float); st = np.asarray(sim.calculate("state_fips", year).values, int)
+            t = pd.DataFrame({v: np.asarray(sim.calculate(v, year, map_to="household").values, float) * hw / 1e9 for v in ("household_net_income", "income_tax", "dependent_income_tax", "taxable_income", "state_income_tax", "snap") if v in known}).groupby(st).sum()
+            ps = st[pos.reindex(p.person_household_id).to_numpy()]; t["child_spm_poverty_pct"] = 100 * pd.Series(poor * w * kid).groupby(ps).sum() / pd.Series(w * kid).groupby(ps).sum(); t["households"] = pd.Series(hw).groupby(st).size()
+            states.append(t.assign(arm=arm)); pd.concat(states).rename_axis("state_fips").round(5).to_csv(out + "-states.csv")
+        r["seconds"], r["peak_rss"] = round(time.time() - t0), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; return r
+
+    todo = [(arm, law) for law in ("current_law", *REFORMS) for arm in arms] + ([("published", "current_law")] if draw_in_file and "stored" in arms else [])
+    for arm, law in todo:  # current law for every arm first; one failure doesn't lose the rest
+        try: r = one(arm, law); runs.append(r)
+        except Exception as e: r = dict(arm=arm, law=law, error=f"{type(e).__name__}: {e}"[:400]); failed.append(r)
+        print(json.dumps(r), flush=True); gc.collect()
+        json.dump(dict(stamp=dict(stamp, run_date=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")), runs=runs, failed=failed), open(out + ".json", "w"), indent=1)
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":
