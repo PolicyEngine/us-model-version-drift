@@ -1,0 +1,1302 @@
+diff --git a/changelog.d/859.fixed.md b/changelog.d/859.fixed.md
+index 067be5c0..c8e5f8e1 100644
+--- a/changelog.d/859.fixed.md
++++ b/changelog.d/859.fixed.md
+@@ -1 +1 @@
+-Fixed reforms that close a tax band, such as setting the UK basic rate limit to £0. The later rate now applies to taxable income from that threshold.
++Fixed reforms that close a tax band, such as setting the UK basic rate limit to £0. The next rate now applies from that threshold, and the scale keeps every bracket in its place.
+diff --git a/docs/usage/parameters.md b/docs/usage/parameters.md
+index 6ac13ec3..9ccacbbd 100644
+--- a/docs/usage/parameters.md
++++ b/docs/usage/parameters.md
+@@ -69,11 +69,21 @@ The same holds within one tree: a dated value written in dictionary form (`value
+ 
+ ## When two brackets start at the same amount
+ 
+-If two brackets in a parameter file have the same finite threshold and both have a value on a date, reading the scale for that date raises an error.
++A reform can close a band by moving one bracket's threshold onto another's. For example, setting the UK basic rate limit to £0 leaves no income in the 20% band. The 40% rate then applies from the first pound of taxable income. Thresholds that meet through uprating or rounding follow the same rules.
+ 
+-A reform can close a band by moving its threshold onto the next one, or vice versa. For example, setting the UK basic rate limit to £0 leaves no income in the 20% band. The later 40% rate applies from the first pound of taxable income.
++The bracket with the higher threshold in the file on that date applies. If the file gives both the same threshold, or the scale has no file, the one listed later applies. This holds for rates and for `single_amount`. Marginal amounts still add together. Average rates raise an error, because Core cannot interpolate between two rates at one threshold.
+ 
+-The last bracket also wins for `single_amount`. Marginal amounts still add together, and average rates still raise an error because Core cannot interpolate between rates at the same threshold. Scales built in code follow the same rules as reforms.
++A closed band has no width, but it keeps its place. Code that reads thresholds and rates by position still finds every bracket:
++
++```python
++scale = parameters("2026-01-01").gov.example.income_tax  # its second threshold is now 0
++scale.thresholds  # [0, 0, 125_140]
++scale.rates  # [0.2, 0.4, 0.45]
++```
++
++Thresholds of `-.inf` follow the same rules. Brackets at `.inf` are retired, so they need no order: Core merges them into one.
++
++If a parameter file itself repeats a threshold below `.inf`, and both brackets have a value on a date, reading the scale for that date raises an error.
+ 
+ ## Uprating
+ 
+diff --git a/policyengine_core/parameters/parameter_scale.py b/policyengine_core/parameters/parameter_scale.py
+index c9eea6fa..d8e08673 100644
+--- a/policyengine_core/parameters/parameter_scale.py
++++ b/policyengine_core/parameters/parameter_scale.py
+@@ -4,7 +4,7 @@ import os
+ import typing
+ import warnings
+ from collections.abc import Iterable
+-from itertools import pairwise
++from itertools import combinations
+ from math import inf
+ from typing import Any
+ 
+@@ -22,10 +22,11 @@ from policyengine_core.taxscales import (
+ from policyengine_core.warnings import ParameterBracketWarning
+ 
+ _VALUES = ("amount", "average_rate", "rate")
+-_Histories = dict[str, dict[str, float | None]]
+ 
+ 
+-def _histories(bracket: "parameters.ParameterScaleBracket") -> _Histories:
++def _values_by_date(
++    bracket: "parameters.ParameterScaleBracket",
++) -> dict[str, dict[str, float | None]]:
+     return {
+         key: {entry.instant_str: entry.value for entry in child.values_list}
+         for key, child in bracket.children.items()
+@@ -33,33 +34,34 @@ def _histories(bracket: "parameters.ParameterScaleBracket") -> _Histories:
+     }
+ 
+ 
+-def _file_duplicates(histories: list[_Histories]) -> Iterable:
+-    """Record every pair over half-open intervals before any updates."""
+-    dates = {d for row in histories for history in row.values() for d in history}
+-    rows: list[dict[str, float | None]] = [{} for _ in histories]
+-    for start, end in pairwise([*sorted(dates), None]):
+-        for row, changes in zip(rows, histories, strict=True):
+-            row.update((k, h[start]) for k, h in changes.items() if start in h)
+-        for left, right, _, _ in _collisions(rows):
+-            yield left, right, start, end
+-
+-
+-def _collisions(rows: list[dict]) -> Iterable:
+-    # Core builds the scale from the first component any bracket has.
+-    value = next((v for v in _VALUES if any(r.get(v) is not None for r in rows)), "")
+-    seen: dict[float, list[int]] = {}
+-    for i, row in enumerate(rows):
+-        t = row.get("threshold")
+-        if row.get(value) is None or not isinstance(t, int | float):
+-            continue
+-        if -inf < t < inf:
+-            previous = seen.setdefault(t, [])
+-            for j in previous:
+-                yield j, i, t, value
+-            previous.append(i)
+-
+-
+-def _bracket_issue(histories: _Histories) -> str | None:
++def _loaded_value(
++    bracket: "parameters.ParameterScaleBracket", component: str, instant: Instant
++) -> float | None:
++    """Return what a bracket had on a date when its scale was built.
++
++    The first value also stands for earlier dates, because country models copy it
++    back to them.
++    """
++    history = (bracket.loaded_values or {}).get(component)
++    if not history:
++        return None
++    started = [date for date in history if date <= str(instant)]
++    return history[max(started) if started else min(history)]
++
++
++def _place(
++    scale: SingleAmountTaxScale | MarginalAmountTaxScale | MarginalRateTaxScale,
++    threshold: float,
++    value: float,
++) -> None:
++    """Give a bracket its own place, but add up the retired ones at infinity."""
++    if threshold == inf:
++        scale.add_bracket(threshold, value)
++    else:
++        scale.insert_bracket(threshold, value)
++
++
++def _bracket_issue(histories: dict[str, dict[str, float | None]]) -> str | None:
+     """Explain why a bracket cannot contribute at any date."""
+     histories = histories.copy()
+     thresholds = histories.pop("threshold", {})
+@@ -86,7 +88,13 @@ def _bracket_issue(histories: _Histories) -> str | None:
+ 
+ 
+ class ParameterScale(AtInstantLike):
+-    """A scale that rejects duplicate finite thresholds in its source file."""
++    """A parameter scale.
++
++    A reform, uprating or rounding can move one bracket's threshold onto
++    another's. The scale at that date keeps both brackets, the one that applies
++    last. Reading a date on which the scale's own file repeats a threshold raises
++    ValueError. Retired brackets can share an infinite threshold.
++    """
+ 
+     # 'unit' and 'reference' are only listed here for backward compatibility
+     _allowed_keys = config.COMMON_KEYS.union({"brackets"})
+@@ -111,15 +119,14 @@ class ParameterScale(AtInstantLike):
+                 self.file_path,
+             )
+ 
+-        histories = []
+         brackets = []
+         for i, bracket_data in enumerate(data.get("brackets", [])):
+             bracket_name = helpers._compose_name(name, item_name=i)
+             bracket = parameters.ParameterScaleBracket(
+                 name=bracket_name, data=bracket_data, file_path=file_path
+             )
+-            histories.append(_histories(bracket))
+-            if issue := _bracket_issue(histories[-1]):
++            bracket.loaded_values = _values_by_date(bracket)
++            if issue := _bracket_issue(bracket.loaded_values):
+                 label = bracket_name or f"{file_path or 'scale'}[{i}]"
+                 source = f" in '{file_path}'" if name and file_path else ""
+                 warnings.warn(
+@@ -130,7 +137,6 @@ class ParameterScale(AtInstantLike):
+             bracket.parent = self
+             brackets.append(bracket)
+         self.brackets: list[parameters.ParameterScaleBracket] = brackets
+-        self._file_duplicates = tuple(_file_duplicates(histories)) if file_path else ()
+         self.propagate_uprating()
+         self.propagate_units()
+ 
+@@ -199,36 +205,69 @@ class ParameterScale(AtInstantLike):
+         clone.parent = None
+ 
+         clone.brackets = [bracket.clone() for bracket in self.brackets]
+-        for bracket in clone.brackets:
++        for bracket, original in zip(clone.brackets, self.brackets, strict=True):
+             bracket.parent = clone
++            bracket.loaded_values = original.loaded_values
+         # Own dict, shared values: see ParameterAtInstant.clone.
+         clone.metadata = copy.copy(self.metadata)
+ 
+         return clone
+ 
+-    def _validate_thresholds(self, rows: list[dict], instant: Instant) -> set[int]:
+-        empty = set()
+-        for left, right, threshold, value in _collisions(rows):
+-            if value == "average_rate" or any(
+-                (left, right) == (i, j)
+-                and start <= str(instant)
+-                and (end is None or str(instant) < end)
+-                for i, j, start, end in self._file_duplicates
+-            ):
+-                message = (
+-                    f"Scale '{self.name}' on {instant} has duplicate threshold "
+-                    f"{threshold} in brackets {left} and {right}."
+-                )
+-                raise ValueError(message)
+-            if value == "rate" or self.metadata.get("type") == "single_amount":
+-                empty.add(left)
+-        return empty
++    def _file_repeats(
++        self, left: int, right: int, value: str, instant: Instant
++    ) -> bool:
++        """Return whether the scale's file itself repeats a threshold on a date."""
++        pair = (self.brackets[left], self.brackets[right])
++        thresholds = {_loaded_value(b, "threshold", instant) for b in pair}
++        return (
++            bool(self.file_path)
++            and len(thresholds) == 1
++            and thresholds.isdisjoint({None, inf})
++            and all(_loaded_value(b, value, instant) is not None for b in pair)
++        )
++
++    def _order(self, rows: list[dict], instant: Instant) -> list[int]:
++        """Order the brackets, with the one that applies at a shared threshold last.
++
++        That is the one that had the higher threshold when the scale was built,
++        or the higher position if both had the same.
++
++        :raises ValueError: if the scale's own file repeats a threshold on this
++            date, or if brackets with average rates share one.
++        """
++        # Core builds the scale from the first component any bracket has.
++        value = next((v for v in _VALUES if any(v in row for row in rows)), "")
++        sharing: dict[float, list[int]] = {}
++        for i, row in enumerate(rows):
++            threshold = row.get("threshold")
++            # Core leaves out a bracket with no threshold or value on this date.
++            if value in row and isinstance(threshold, int | float) and threshold < inf:
++                sharing.setdefault(threshold, []).append(i)
++
++        order = list(range(len(rows)))
++        if all(len(indices) == 1 for indices in sharing.values()):
++            return order
++        for threshold, indices in sharing.items():
++            for left, right in combinations(indices, 2):
++                if value == "average_rate" or self._file_repeats(
++                    left, right, value, instant
++                ):
++                    message = (
++                        f"Scale '{self.name}' on {instant} has duplicate threshold "
++                        f"{threshold} in brackets {left} and {right}."
++                    )
++                    raise ValueError(message)
++
++        def loaded_threshold(i: int) -> float:
++            loaded = _loaded_value(self.brackets[i], "threshold", instant)
++            return rows[i].get("threshold", inf) if loaded is None else loaded
++
++        return sorted(order, key=loaded_threshold)
+ 
+     def _get_at_instant(self, instant: Instant) -> TaxScaleLike:
+         brackets = [bracket.get_at_instant(instant) for bracket in self.brackets]
+         rows = [b._children for b in brackets]
+-        if empty := self._validate_thresholds(rows, instant):
+-            brackets = [b for i, b in enumerate(brackets) if i not in empty]
++        brackets = [brackets[i] for i in self._order(rows, instant)]
+ 
+         if self.metadata.get("type") == "single_amount":
+             scale = SingleAmountTaxScale()
+@@ -236,7 +275,7 @@ class ParameterScale(AtInstantLike):
+                 if "amount" in bracket._children and "threshold" in bracket._children:
+                     amount = bracket.amount
+                     threshold = bracket.threshold
+-                    scale.add_bracket(threshold, amount)
++                    _place(scale, threshold, amount)
+             return scale
+         if any("amount" in row for row in rows):
+             scale = MarginalAmountTaxScale()
+@@ -244,7 +283,7 @@ class ParameterScale(AtInstantLike):
+                 if "amount" in bracket._children and "threshold" in bracket._children:
+                     amount = bracket.amount
+                     threshold = bracket.threshold
+-                    scale.add_bracket(threshold, amount)
++                    _place(scale, threshold, amount)
+             return scale
+         if any("average_rate" in bracket._children for bracket in brackets):
+             scale = LinearAverageRateTaxScale()
+@@ -272,5 +311,5 @@ class ParameterScale(AtInstantLike):
+             if "rate" in bracket._children and "threshold" in bracket._children:
+                 rate = bracket.rate
+                 threshold = bracket.threshold
+-                scale.add_bracket(threshold, rate * base)
++                _place(scale, threshold, rate * base)
+         return scale
+diff --git a/policyengine_core/parameters/parameter_scale_bracket.py b/policyengine_core/parameters/parameter_scale_bracket.py
+index fc3d1553..f81fde51 100644
+--- a/policyengine_core/parameters/parameter_scale_bracket.py
++++ b/policyengine_core/parameters/parameter_scale_bracket.py
+@@ -1,5 +1,5 @@
+ from collections.abc import Iterable
+-from typing import Optional
++from typing import Any, Optional
+ 
+ from policyengine_core.parameters import Parameter, ParameterNode
+ from policyengine_core.parameters.config import COMMON_KEYS
+@@ -23,6 +23,20 @@ class ParameterScaleBracket(ParameterNode):
+     _threshold_key = "threshold"
+     _value_keys = ("amount", "rate", "average_rate", "base")
+ 
++    # Each component's values by date, as given to the scale this bracket was
++    # built with, before any uprating or reform. None for a bracket that a reform
++    # builds or copies, and for one pickled before Core recorded this.
++    loaded_values: dict[str, dict[str, float | None]] | None = None
++
++    def clone(self) -> ParameterNode:
++        """Copy this bracket as a new one, which no scale was built with.
++
++        ``ParameterScale.clone`` gives its copies their loaded values back.
++        """
++        clone: Any = super().clone()
++        clone.loaded_values = None
++        return clone
++
+     @staticmethod
+     def allowed_unit_keys():
+         return [key + "_unit" for key in ParameterScaleBracket._component_keys]
+diff --git a/policyengine_core/taxscales/amount_tax_scale_like.py b/policyengine_core/taxscales/amount_tax_scale_like.py
+index cda21bb1..81f09995 100644
+--- a/policyengine_core/taxscales/amount_tax_scale_like.py
++++ b/policyengine_core/taxscales/amount_tax_scale_like.py
+@@ -35,11 +35,12 @@ class AmountTaxScaleLike(TaxScaleLike, abc.ABC):
+ 
+     def add_bracket(
+         self,
+-        threshold: int,
++        threshold: float,
+         amount: float,
+     ) -> None:
+         if threshold in self.thresholds:
+-            i = self.thresholds.index(threshold)
++            # The last bracket there: see insert_bracket.
++            i = self.thresholds.index(threshold) + self.thresholds.count(threshold) - 1
+             self.amounts[i] += amount
+ 
+         else:
+@@ -47,8 +48,20 @@ class AmountTaxScaleLike(TaxScaleLike, abc.ABC):
+             self.thresholds.insert(i, threshold)
+             self.amounts.insert(i, amount)
+ 
++    def insert_bracket(self, threshold: float, amount: float) -> None:
++        """Put a bracket after any others at its threshold.
++
++        Those others then end where they start. ``add_bracket`` adds the
++        amounts together instead.
++        """
++        i = bisect.bisect_right(self.thresholds, threshold)
++        self.thresholds.insert(i, threshold)
++        self.amounts.insert(i, amount)
++
+     def to_dict(self) -> dict:
+-        return {
+-            str(threshold): self.amounts[index]
++        # Where brackets share a threshold, the last one applies.
++        amounts = {
++            threshold: self.amounts[index]
+             for index, threshold in enumerate(self.thresholds)
+         }
++        return {str(threshold): amount for threshold, amount in amounts.items()}
+diff --git a/policyengine_core/taxscales/linear_average_rate_tax_scale.py b/policyengine_core/taxscales/linear_average_rate_tax_scale.py
+index 1a828fcf..10c5b33d 100644
+--- a/policyengine_core/taxscales/linear_average_rate_tax_scale.py
++++ b/policyengine_core/taxscales/linear_average_rate_tax_scale.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import itertools
+ import logging
+ import typing
+ 
+@@ -17,6 +18,15 @@ if typing.TYPE_CHECKING:
+ 
+ 
+ class LinearAverageRateTaxScale(RateTaxScaleLike):
++    def _check_thresholds_differ(self) -> None:
++        for low, high in itertools.pairwise(self.thresholds):
++            if low == high:
++                message = (
++                    f"{self.__class__.__name__} has two brackets at threshold "
++                    f"{low}, so it has no single average rate there."
++                )
++                raise ValueError(message)
++
+     def calc(
+         self,
+         tax_base: NumericalArray,
+@@ -46,6 +56,7 @@ class LinearAverageRateTaxScale(RateTaxScaleLike):
+         if len(self.rates) == 1:
+             return tax_base * self.rates[0]
+ 
++        self._check_thresholds_differ()
+         tiled_base = numpy.tile(tax_base, (len(self.thresholds) - 1, 1)).T
+         tiled_thresholds = numpy.tile(self.thresholds, (len(tax_base), 1))
+ 
+@@ -89,6 +100,7 @@ class LinearAverageRateTaxScale(RateTaxScaleLike):
+         if len(self.rates) == 0:
+             return marginal_tax_scale
+ 
++        self._check_thresholds_differ()
+         previous_i = 0
+         previous_threshold = 0
+         if len(self.thresholds) > 1 and self.thresholds[0] != 0 and self.rates[0] == 0:
+diff --git a/policyengine_core/taxscales/marginal_amount_tax_scale.py b/policyengine_core/taxscales/marginal_amount_tax_scale.py
+index 36d0ae20..1191949b 100644
+--- a/policyengine_core/taxscales/marginal_amount_tax_scale.py
++++ b/policyengine_core/taxscales/marginal_amount_tax_scale.py
+@@ -18,15 +18,17 @@ class MarginalAmountTaxScale(AmountTaxScaleLike):
+     ) -> numpy.float64:
+         """Matches the input amount to a set of brackets and returns the sum of
+         cell values from the lowest bracket to the one containing the input.
++        Brackets that share a threshold all count.
+         """
+         base1 = numpy.tile(tax_base, (len(self.thresholds), 1)).T
+ 
+-        thresholds1 = numpy.tile(
+-            numpy.hstack((self.thresholds, numpy.inf)), (len(tax_base), 1)
+-        )
++        thresholds1 = numpy.tile(self.thresholds, (len(tax_base), 1))
+ 
+-        a = numpy.maximum(
+-            numpy.minimum(base1, thresholds1[:, 1:]) - thresholds1[:, :-1], 0
+-        )
++        return numpy.dot(self.amounts, (base1 > thresholds1).T)
+ 
+-        return numpy.dot(self.amounts, a.T > 0)
++    def to_dict(self) -> dict:
++        """Map each threshold to its amount, or the sum if brackets share it."""
++        amounts: dict = {}
++        for index, threshold in enumerate(self.thresholds):
++            amounts[threshold] = amounts.get(threshold, 0) + self.amounts[index]
++        return {str(threshold): amount for threshold, amount in amounts.items()}
+diff --git a/policyengine_core/taxscales/marginal_rate_tax_scale.py b/policyengine_core/taxscales/marginal_rate_tax_scale.py
+index 824ba190..04c13341 100644
+--- a/policyengine_core/taxscales/marginal_rate_tax_scale.py
++++ b/policyengine_core/taxscales/marginal_rate_tax_scale.py
+@@ -30,6 +30,22 @@ class MarginalRateTaxScale(RateTaxScaleLike):
+                 tax_scale.thresholds[-1],
+             )
+ 
++    def _open_brackets(self) -> tuple[list, list]:
++        """Return the thresholds and rates of the brackets that cover some base.
++
++        Where brackets share a threshold, only the last one does: each of the
++        others ends where it starts.
++        """
++        thresholds, rates = self.thresholds, self.rates
++        if len(set(thresholds)) == len(thresholds):
++            return thresholds, rates
++        kept = [
++            i
++            for i, threshold in enumerate(thresholds)
++            if threshold not in thresholds[i + 1 : i + 2]
++        ]
++        return [thresholds[i] for i in kept], [rates[i] for i in kept]
++
+     def calc(
+         self,
+         tax_base: NumericalArray,
+@@ -54,7 +70,8 @@ class MarginalRateTaxScale(RateTaxScaleLike):
+         >>> tax_scale.calc(tax_base)
+         [0.0, 5.0]
+         """
+-        base1 = numpy.tile(tax_base, (len(self.thresholds), 1)).T
++        thresholds, rates = self._open_brackets()
++        base1 = numpy.tile(tax_base, (len(thresholds), 1)).T
+         factor = numpy.ones(len(tax_base)) * factor
+ 
+         # To avoid the creation of:
+@@ -66,7 +83,7 @@ class MarginalRateTaxScale(RateTaxScaleLike):
+         #   numpy.finfo(float_).eps
+         thresholds1 = numpy.outer(
+             factor + numpy.finfo(numpy.float64).eps,
+-            numpy.array(self.thresholds + [numpy.inf]),
++            numpy.array(thresholds + [numpy.inf]),
+         )
+ 
+         if round_base_decimals is not None:
+@@ -77,9 +94,9 @@ class MarginalRateTaxScale(RateTaxScaleLike):
+         )
+ 
+         if round_base_decimals is None:
+-            return numpy.dot(self.rates, a.T)
++            return numpy.dot(rates, a.T)
+ 
+-        r = numpy.tile(self.rates, (len(tax_base), 1))
++        r = numpy.tile(rates, (len(tax_base), 1))
+         b = numpy.round(a, round_base_decimals)
+         return numpy.round(r * b, round_base_decimals).sum(axis=1)
+ 
+@@ -89,27 +106,24 @@ class MarginalRateTaxScale(RateTaxScaleLike):
+         threshold_low: int = 0,
+         threshold_high: int | bool = False,
+     ) -> None:
++        # A limit of 0 is a limit, although 0 == False.
++        has_limit = threshold_high is not False
++
+         # Insert threshold_low and threshold_high without modifying rates
+         if threshold_low not in self.thresholds:
+             index = bisect.bisect_right(self.thresholds, threshold_low) - 1
+             self.add_bracket(threshold_low, self.rates[index])
+ 
+-        if threshold_high and threshold_high not in self.thresholds:
++        if has_limit and threshold_high not in self.thresholds:
+             index = bisect.bisect_right(self.thresholds, threshold_high) - 1
+             self.add_bracket(threshold_high, self.rates[index])
+ 
+-        # Use add_bracket to add rates where they belongs
++        # Add the rate to every bracket from threshold_low up to threshold_high
+         i = self.thresholds.index(threshold_low)
++        j = self.thresholds.index(threshold_high) if has_limit else len(self.thresholds)
+ 
+-        if threshold_high:
+-            j = self.thresholds.index(threshold_high) - 1
+-
+-        else:
+-            j = len(self.thresholds) - 1
+-
+-        while i <= j:
+-            self.add_bracket(self.thresholds[i], rate)
+-            i += 1
++        for k in range(i, j):
++            self.rates[k] += rate
+ 
+     def marginal_rates(
+         self,
+@@ -214,6 +228,8 @@ class MarginalRateTaxScale(RateTaxScaleLike):
+ 
+             If net = gross_revenue - tax_scale.calc(gross_revenue)
+             Then gross = tax_scale.inverse().calc(net)
++
++        The inverse leaves out brackets that end where they start.
+         """
+         # Threshold of net revenue.
+         net_threshold: int = 0
+@@ -233,7 +249,9 @@ class MarginalRateTaxScale(RateTaxScaleLike):
+             unit=self.unit,
+         )
+ 
+-        for threshold, rate in zip(self.thresholds, self.rates):
++        thresholds, rates = self._open_brackets()
++
++        for threshold, rate in zip(thresholds, rates):
+             if threshold == 0:
+                 previous_rate = 0
+                 theta = 0
+@@ -266,7 +284,8 @@ class MarginalRateTaxScale(RateTaxScaleLike):
+         same tax at every base. With two or more brackets,
+         ``LinearAverageRateTaxScale.calc`` keeps the average rate of the last
+         finite threshold above it. That matches this scale's tax only when
+-        the top rate is that average rate.
++        the top rate is that average rate. Brackets that end where they start
++        are left out.
+ 
+         :raises ValueError: if no average rate scale levies the tax at every
+             threshold or, for one bracket, at every base. This is so for one
+@@ -279,16 +298,18 @@ class MarginalRateTaxScale(RateTaxScaleLike):
+             unit=self.unit,
+         )
+ 
+-        if not self.thresholds:
++        thresholds, rates = self._open_brackets()
++
++        if not thresholds:
+             average_tax_scale.add_bracket(0, 0)
+             return average_tax_scale
+ 
+         # A first threshold of 0 stays the integer 0, as it has always been.
+-        first_threshold = self.thresholds[0] if self.thresholds[0] != 0 else 0
++        first_threshold = thresholds[0] if thresholds[0] != 0 else 0
+ 
+-        if len(self.thresholds) == 1:
++        if len(thresholds) == 1:
+             # As for longer scales, rates past the paired ones are ignored.
+-            rate = self.rates[0]
++            rate = rates[0]
+             if first_threshold != 0 and rate != 0:
+                 # The tax is rate * (base - threshold) from the threshold up,
+                 # so the average rate is rate * (1 - threshold / base). A
+@@ -311,10 +332,10 @@ class MarginalRateTaxScale(RateTaxScaleLike):
+ 
+         i = 0
+         previous_threshold = first_threshold
+-        previous_rate = self.rates[0]
++        previous_rate = rates[0]
+ 
+         for threshold, rate in itertools.islice(
+-            zip(self.thresholds, self.rates),
++            zip(thresholds, rates),
+             1,
+             None,
+         ):
+diff --git a/policyengine_core/taxscales/rate_tax_scale_like.py b/policyengine_core/taxscales/rate_tax_scale_like.py
+index a92b94a3..3cf84ab4 100644
+--- a/policyengine_core/taxscales/rate_tax_scale_like.py
++++ b/policyengine_core/taxscales/rate_tax_scale_like.py
+@@ -47,7 +47,8 @@ class RateTaxScaleLike(TaxScaleLike, abc.ABC):
+         rate: float,
+     ) -> None:
+         if threshold in self.thresholds:
+-            i = self.thresholds.index(threshold)
++            # The last bracket there: see insert_bracket.
++            i = self.thresholds.index(threshold) + self.thresholds.count(threshold) - 1
+             self.rates[i] += rate
+ 
+         else:
+@@ -55,6 +56,17 @@ class RateTaxScaleLike(TaxScaleLike, abc.ABC):
+             self.thresholds.insert(i, threshold)
+             self.rates.insert(i, rate)
+ 
++    def insert_bracket(self, threshold: float, rate: float) -> None:
++        """Put a bracket after any others at its threshold.
++
++        Those others then end where they start, so they cover no base and the
++        last one's rate applies alone. ``add_bracket`` adds the rates together
++        instead.
++        """
++        i = bisect.bisect_right(self.thresholds, threshold)
++        self.thresholds.insert(i, threshold)
++        self.rates.insert(i, rate)
++
+     def multiply_rates(
+         self,
+         factor: float,
+@@ -207,7 +219,9 @@ class RateTaxScaleLike(TaxScaleLike, abc.ABC):
+         return numpy.array(self.thresholds)[self.bracket_indices(tax_base)]
+ 
+     def to_dict(self) -> dict:
+-        return {
+-            str(threshold): self.rates[index]
++        # Where brackets share a threshold, the last one applies.
++        rates = {
++            threshold: self.rates[index]
+             for index, threshold in enumerate(self.thresholds)
+         }
++        return {str(threshold): rate for threshold, rate in rates.items()}
+diff --git a/tests/core/parameters/test_parameter_scale_empty_bands.py b/tests/core/parameters/test_parameter_scale_empty_bands.py
+index cbe683d5..ebba6f88 100644
+--- a/tests/core/parameters/test_parameter_scale_empty_bands.py
++++ b/tests/core/parameters/test_parameter_scale_empty_bands.py
+@@ -1,186 +1,308 @@
+-"""Empty bands created by reforms and code-built scales."""
++"""Brackets that a reform, uprating or rounding moves onto one threshold.
+ 
++The scale keeps every bracket in its place, and the one that applies there comes
++last: the one whose threshold was higher when the scale was built.
++"""
++
++import math
+ import pickle
++from itertools import permutations
+ from typing import Any
+ 
+ import numpy as np
+ import pytest
+ 
++# The smoke job collects tests without the dev dependencies.
+ pytest.importorskip("hypothesis")
+ from hypothesis import given
+ from hypothesis import strategies as st
+ 
+ from policyengine_core.country_template import Simulation
+-from policyengine_core.parameters import ParameterScale
++from policyengine_core.parameters import (
++    ParameterNode,
++    ParameterScale,
++    ParameterScaleBracket,
++    uprate_parameters,
++)
+ from policyengine_core.periods import Instant, Period
+ from policyengine_core.reforms import Reform
+ from tests.fixtures.simulation_copy import load_pickle
+ 
+ START = "2015-01-01"
+ DATE = "2026-01-01"
++IN_2010 = Instant((2010, 1, 1))
+ IN_2015 = Instant((2015, 1, 1))
+ IN_2026 = Instant((2026, 1, 1))
+ JANUARY_2026 = Period(("month", IN_2026, 1))
++KINDS = [("amount", "single_amount"), ("amount", "marginal_amount"), ("rate", None)]
++REPEATED = "duplicate threshold 0 in brackets {} and {}"
+ 
+ 
+-def table(*rows, component="rate", kind=None, path: Any = "tax.yaml"):
+-    brackets = [{"threshold": {START: t}, component: {START: v}} for t, v in rows]
+-    return ParameterScale(
+-        "tax", {"brackets": brackets, "metadata": {"type": kind}}, path
+-    )
++def history(value: Any) -> dict:
++    return value if isinstance(value, dict) else {START: value}
++
+ 
++def table(
++    *rows: tuple[Any, Any],
++    component: str = "rate",
++    kind: str | None = None,
++    path: Any = "tax.yaml",
++) -> Any:
++    """Build a scale from thresholds and values, each one number or a history."""
++    brackets = [{"threshold": history(t), component: history(v)} for t, v in rows]
++    data = {"brackets": brackets, "metadata": {"type": kind}}
++    return ParameterScale("tax", data, path)
+ 
+-def bracket(scale: ParameterScale, index: int) -> Any:
+-    return scale.brackets[index]
+ 
++def move(scale: Any, *moves: tuple[int, float]) -> Any:
++    """Give brackets new thresholds from 2026."""
++    for index, threshold in moves:
++        scale[index].threshold.update(start=DATE, value=threshold)
++    return scale
+ 
+-def tax(scale, income):
+-    return scale(IN_2026).calc(np.array([income]))[0]
++
++def rows_of(scale: Any, instant: Instant = IN_2026) -> list[tuple[float, float]]:
++    at_date = scale(instant)
++    values = at_date.rates if hasattr(at_date, "rates") else at_date.amounts
++    return list(zip(at_date.thresholds, values, strict=True))
++
++
++def tax(scale: Any, base: float) -> float:
++    return scale(IN_2026).calc(np.array([base]))[0]
+ 
+ 
+ def test_zero_basic_rate_limit():
+-    scale = table((0, 0.2), (37_700, 0.4))
+-    bracket(scale, 1).threshold.update(start=DATE, value=0)
++    scale = table((0, 0.2), (37_700, 0.4), (125_140, 0.45))
++    move(scale, (1, 0))
++    # Code that reads the second threshold or the third rate still finds it there.
++    assert rows_of(scale) == [(0, 0.2), (0, 0.4), (125_140, 0.45)]
+     assert tax(scale, 37_430) == pytest.approx(14_972)  # 40% of 37,430
++    assert rows_of(scale, IN_2015) == [(0, 0.2), (37_700, 0.4), (125_140, 0.45)]
+ 
+ 
+ def test_no_stamp_duty_nil_rate_band():
+-    scale = table((0, 0), (125_000, 0.02), (250_000, 0.05))
+-    bracket(scale, 1).threshold.update(start=DATE, value=0)
++    scale = move(table((0, 0), (125_000, 0.02), (250_000, 0.05)), (1, 0))
+     assert tax(scale, 300_000) == pytest.approx(7_500)  # 2% of 250,000 + 5% of 50,000
+ 
+ 
+-def test_code_built_table():
+-    scale = table((0, 0.2), (0, 0.4), path=None)
+-    assert tax(scale, 100) == pytest.approx(40)  # 40% of 100
++@pytest.mark.parametrize("target", [0, 50, 80])
++@pytest.mark.parametrize("listed", list(permutations([0, 50, 80])))
++def test_three_brackets_meet_in_any_file_order(listed, target):
++    rate = {0: 0.2, 50: 0.4, 80: 0.5}
++    scale = table(*[(threshold, rate[threshold]) for threshold in listed])
++    move(scale, *[(i, target) for i in range(3)])
++    assert rows_of(scale) == [(target, 0.2), (target, 0.4), (target, 0.5)]
++    assert tax(scale, target + 100) == pytest.approx(50)  # 50% of 100
+ 
+ 
+-@pytest.mark.parametrize(("moving", "target"), [(0, 50), (1, 0)])
+-def test_either_direction(moving, target):
+-    scale = table((0, 0.2), (50, 0.4))
+-    bracket(scale, moving).threshold.update(start=DATE, value=target)
+-    # The next 100 above the shared threshold all face 40%.
+-    assert tax(scale, target + 100) == pytest.approx(40)
++def test_file_that_lists_its_highest_bracket_first():
++    # A credit of 200% for five stars, 150% for four and 100% for three.
++    scale = table(
++        (5, 2.0), (4, 1.5), (3, 1.0), component="amount", kind="single_amount"
++    )
++    assert tax(move(scale, (0, 4)), 4) == pytest.approx(2)
+ 
+ 
+-def test_three_brackets():
+-    scale = table((0, 0.2), (50, 0.4), (80, 0.5))
+-    for i in (1, 2):
+-        bracket(scale, i).threshold.update(start=DATE, value=0)
+-    assert tax(scale, 100) == pytest.approx(50)  # 50% of 100
++def test_order_comes_from_the_file_on_that_date():
++    # The file swaps the two brackets' order in 2026.
++    scale = table(({START: 0, DATE: 90}, 0.2), (50, 0.4))
++    assert rows_of(move(scale, (0, 50))) == [(50, 0.4), (50, 0.2)]
+ 
+ 
+-def test_last_base():
+-    scale = ParameterScale(
+-        "tax",
+-        {
+-            "brackets": [
+-                {"threshold": {START: 0}, "rate": {START: 0.2}, "base": {START: 2}},
+-                {"threshold": {START: 50}, "rate": {START: 0.4}, "base": {START: 0.5}},
+-            ]
+-        },
+-        "tax.yaml",
+-    )
+-    bracket(scale, 1).threshold.update(start=DATE, value=0)
+-    assert tax(scale, 100) == pytest.approx(20)  # 40% of half of 100
++def test_first_loaded_threshold_orders_earlier_dates():
++    scale = table((80, 0.4), (0, 0.2))
++    for index in range(2):
++        for parameter in (scale[index].threshold, scale[index].rate):
++            parameter.update(period="year:2010:5", value=parameter(IN_2015))
++    scale[0].threshold.update(period="2010", value=0)
++    assert rows_of(scale, IN_2010) == [(0, 0.2), (0, 0.4)]
++
++
++def test_scale_built_in_code():
++    assert rows_of(table((0, 0.2), (0, 0.4), path=None)) == [(0, 0.2), (0, 0.4)]
++    scale = move(table((80, 0.4), (0, 0.2), path=None), (0, 0))
++    assert rows_of(scale) == [(0, 0.2), (0, 0.4)]
++
+ 
++def test_each_rate_keeps_its_base():
++    brackets = [
++        {"threshold": {START: 0}, "rate": {START: 0.2}, "base": {START: 2}},
++        {"threshold": {START: 50}, "rate": {START: 0.4}, "base": {START: 0.5}},
++    ]
++    scale = move(ParameterScale("tax", {"brackets": brackets}, "tax.yaml"), (1, 0))
++    assert rows_of(scale) == [(0, 0.4), (0, 0.2)]  # 20% of twice, 40% of half.
+ 
++
++@pytest.mark.parametrize("threshold", [0, -math.inf])
++@pytest.mark.parametrize("lowest_first", [True, False])
+ @pytest.mark.parametrize(
+-    ("kind", "expected"),
+-    [
+-        ("single_amount", 7),  # Only the later payment of 7.
+-        ("marginal_amount", 10),  # Both payments, 3 + 7.
+-    ],
++    ("kind", "paid"), [("single_amount", 7), ("marginal_amount", 10)]
+ )
+-def test_amounts(kind, expected):
+-    scale = table((0, 3), (50, 7), component="amount", kind=kind)
+-    bracket(scale, 1).threshold.update(start=DATE, value=0)
+-    assert tax(scale, 100) == expected
++def test_amounts(kind, paid, lowest_first, threshold):
++    rows = [(threshold, 3), (50, 7)] if lowest_first else [(50, 7), (threshold, 3)]
++    scale = table(*rows, component="amount", kind=kind)
++    move(scale, (rows.index((50, 7)), threshold))
++    assert rows_of(scale) == [(threshold, 3), (threshold, 7)]
++    assert tax(scale, 100) == paid  # Marginal amounts add up: 3 + 7.
++
++
++def test_rates_from_minus_infinity():
++    scale = move(table((-math.inf, 0.2), (50, 0.4)), (1, -math.inf))
++    assert list(scale(IN_2026).marginal_rates(np.array([0.0]))) == [0.4]
++
+ 
++def test_brackets_retired_at_infinity_add_up():
++    scale = table((0, 3), (50, 7), (math.inf, 9), component="amount")
++    assert rows_of(move(scale, (1, math.inf))) == [(0, 3), (math.inf, 16)]
+ 
+-def test_average_rates():
+-    scale = table((0, 0.2), (50, 0.4), component="average_rate")
+-    bracket(scale, 1).threshold.update(start=DATE, value=0)
+-    with pytest.raises(ValueError, match="duplicate threshold 0 in brackets 0 and 1"):
++
++def test_average_rates_cannot_share_a_threshold():
++    scale = move(table((0, 0.2), (50, 0.4), component="average_rate"), (1, 0))
++    with pytest.raises(ValueError, match=REPEATED.format(0, 1)):
+         scale(IN_2026)
+ 
+ 
+-def test_file_error_survives_updates():
++def test_closed_band_can_open_again():
++    scale = move(table((0, 0.2), (50, 0.4)), (1, 0))
++    assert rows_of(scale) == [(0, 0.2), (0, 0.4)]
++    assert rows_of(move(scale, (1, 60))) == [(0, 0.2), (60, 0.4)]
++
++
++@pytest.mark.parametrize("change", ["none", "unrelated", "same values"])
++def test_file_that_repeats_a_threshold(change):
+     scale = table((0, 0.2), (0, 0.4), (80, 0.5))
+-    for stage in ("original", "unrelated", "rewrite"):
+-        if stage == "unrelated":
+-            bracket(scale, 2).rate.update(start=DATE, value=0.6)
+-        if stage == "rewrite":
+-            for i in range(3):
+-                for parameter in (bracket(scale, i).threshold, bracket(scale, i).rate):
+-                    parameter.update(start=DATE, value=parameter(IN_2026))
+-        with pytest.raises(
+-            ValueError, match="duplicate threshold 0 in brackets 0 and 1"
+-        ):
+-            scale(IN_2026)
+-
+-
+-def test_all_file_pairs_recorded():
++    if change == "unrelated":
++        scale[2].rate.update(start=DATE, value=0.6)
++    if change == "same values":
++        for bracket in scale.brackets:
++            for parameter in (bracket.threshold, bracket.rate):
++                parameter.update(start=DATE, value=parameter(IN_2026))
++    with pytest.raises(ValueError, match=REPEATED.format(0, 1)):
++        scale(IN_2026)
++
++
++@pytest.mark.parametrize("kept", [(0, 1), (0, 2), (1, 2)])
++def test_any_two_of_three_equal_thresholds_in_a_file(kept):
+     scale = table((0, 0.2), (0, 0.4), (0, 0.5))
+-    bracket(scale, 0).threshold.update(start=DATE, value=-1)
+-    with pytest.raises(ValueError, match="duplicate threshold 0 in brackets 1 and 2"):
++    (other,) = {0, 1, 2} - set(kept)
++    move(scale, (other, 90))
++    with pytest.raises(ValueError, match=REPEATED.format(*kept)):
+         scale(IN_2026)
+ 
+ 
+-def test_pair_and_start_date():
+-    scale = ParameterScale(
+-        "tax",
+-        {
+-            "brackets": [
+-                {"threshold": {START: 0}, "rate": {START: 0.2}},
+-                {"threshold": {START: 50}, "rate": {START: 0.4}},
+-                {"threshold": {START: 80, DATE: 50}, "rate": {START: 0.5}},
+-            ]
+-        },
+-        "tax.yaml",
+-    )
+-    bracket(scale, 2).threshold.update(period="2015", value=50)
+-    assert scale(IN_2015).rates == [
+-        0.2,
+-        0.5,
+-    ]  # The middle band is empty before the file error.
+-    bracket(scale, 2).threshold.update(start=DATE, value=80)
+-    bracket(scale, 1).threshold.update(start=DATE, value=0)
+-    assert tax(scale, 100) == pytest.approx(42)  # 40% of 80 + 50% of 20
+-
+-
+-def test_file_error_only_in_2015():
+-    scale = ParameterScale(
+-        "tax",
+-        {
+-            "brackets": [
+-                {"threshold": {START: 0}, "rate": {START: 0.2}},
+-                {"threshold": {START: 0, "2016-01-01": 50}, "rate": {START: 0.4}},
+-            ]
+-        },
+-        "tax.yaml",
+-    )
+-    bracket(scale, 1).threshold.update(start=DATE, value=0)
+-    for copy in (scale, scale.clone(), load_pickle(pickle.dumps(scale))):
+-        with pytest.raises(ValueError, match="duplicate threshold"):
+-            copy(Instant((2015, 12, 31)))
+-        assert tax(copy, 100) == pytest.approx(40)  # 40% of 100
++def test_reform_moves_a_bracket_between_two_that_the_file_repeats():
++    scale = move(table((0, 0.2), (50, 0.4), (0, 0.5)), (1, 0))
++    with pytest.raises(ValueError, match=REPEATED.format(0, 2)):
++        scale(IN_2026)
++
++
++def test_file_that_repeats_minus_infinity():
++    scale = table((-math.inf, 0.2), (-math.inf, 0.4))
++    with pytest.raises(
++        ValueError, match="duplicate threshold -inf in brackets 0 and 1"
++    ):
++        scale(IN_2026)
++
++
++def test_file_that_repeats_a_threshold_copied_to_earlier_dates():
++    scale = table((0, 0.2), (0, 0.4))
++    for bracket in scale.brackets:
++        for parameter in (bracket.threshold, bracket.rate):
++            parameter.update(period="year:2010:5", value=parameter(IN_2015))
++    with pytest.raises(ValueError, match=REPEATED.format(0, 1)):
++        scale(IN_2010)
++
++
++def test_file_repeats_a_threshold_only_until_2016():
++    scale = move(table((0, 0.2), ({START: 0, "2016-01-01": 50}, 0.4)), (1, 0))
++    for copied in (scale, scale.clone(), load_pickle(pickle.dumps(scale))):
++        with pytest.raises(ValueError, match=REPEATED.format(0, 1)):
++            copied(Instant((2015, 12, 31)))
++        assert rows_of(copied) == [(0, 0.2), (0, 0.4)]
++
++
++def test_file_gives_no_rate_where_thresholds_repeat():
++    scale = table((0, 0.2), (0, {START: 0.4, DATE: None}))
++    assert rows_of(scale) == [(0, 0.2)]
++    scale[1].rate.update(start=DATE, value=0.4)
++    assert rows_of(scale) == [(0, 0.2), (0, 0.4)]
++
++
++@pytest.mark.parametrize("retired", [math.inf, None])
++def test_file_retires_both_brackets_that_a_reform_brings_back(retired):
++    threshold = {START: 90, "2016-01-01": retired}
++    scale = table((0, 0.2), (threshold, 0.4), (threshold, 0.5))
++    move(scale, (1, 50), (2, 50))
++    assert rows_of(scale) == [(0, 0.2), (50, 0.4), (50, 0.5)]
++
++
++def new_bracket(threshold: float, rate: float) -> ParameterScaleBracket:
++    data = {"threshold": {START: threshold}, "rate": {START: rate}}
++    return ParameterScaleBracket("new", data=data)
++
++
++def test_file_repeat_stays_with_its_brackets_when_one_is_inserted():
++    scale = table((0, 0.2), (0, 0.4), (80, 0.5))
++    scale.brackets.insert(0, new_bracket(-1, 0.1))
++    with pytest.raises(ValueError, match=REPEATED.format(1, 2)):
++        scale(IN_2026)
++
++
++def test_file_repeat_goes_when_one_of_its_brackets_is_deleted():
++    scale = table((0, 0.2), (0, 0.4), (80, 0.5))
++    del scale.brackets[1]
++    assert rows_of(move(scale, (1, 0))) == [(0, 0.2), (0, 0.5)]
++
++
++def test_new_bracket_at_a_threshold_the_file_has():
++    scale = table((0, 0.2), (50, 0.4))
++    scale.brackets.append(new_bracket(50, 0.6))
++    assert rows_of(scale) == [(0, 0.2), (50, 0.4), (50, 0.6)]
++    # Moving the file's bracket down onto a new one leaves the file's on top.
++    scale = table((0, 0.2), (50, 0.4))
++    scale.brackets.append(new_bracket(30, 0.6))
++    assert rows_of(move(scale, (1, 30))) == [(0, 0.2), (30, 0.6), (30, 0.4)]
++
++
++def test_copy_of_a_bracket_is_a_new_bracket():
++    scale = table((0, 0.2), (50, 0.4))
++    copied = scale[0].clone()
++    copied.threshold.update(start=DATE, value=50)
++    copied.rate.update(start=DATE, value=0.6)
++    scale.brackets.append(copied)
++    assert rows_of(scale) == [(0, 0.2), (50, 0.4), (50, 0.6)]
++    move(scale, (2, 0))
++    assert rows_of(scale) == [(0, 0.2), (0, 0.6), (50, 0.4)]
+ 
+ 
+-def test_explicit_null_ends_overlap():
+-    scale = ParameterScale(
+-        "tax",
++def test_scale_pickled_by_an_older_core():
++    scale = table((0, 0.2), (50, 0.4), (80, 0.5))
++    for bracket in scale.brackets:
++        del bracket.loaded_values  # Older versions of Core did not record these.
++    old = load_pickle(pickle.dumps(scale))
++    assert rows_of(old) == [(0, 0.2), (50, 0.4), (80, 0.5)]
++    assert rows_of(move(old, (1, 0))) == [(0, 0.2), (0, 0.4), (80, 0.5)]
++    assert rows_of(old.clone()) == [(0, 0.2), (0, 0.4), (80, 0.5)]
++
++
++def test_thresholds_that_meet_through_uprating_and_rounding():
++    rounded = {"parameter": "index", "rounding": {"type": "nearest", "interval": 50}}
++    brackets = [
+         {
+-            "brackets": [
+-                {"threshold": {START: 0}, "rate": {START: 0.2}},
+-                {"threshold": {START: 0}, "rate": {START: 0.4, DATE: None}},
+-            ]
++            "threshold": {"values": {START: t}, "metadata": {"uprating": rounded}},
++            "rate": {START: r},
++        }
++        for t, r in ((110, 0.4), (100, 0.2))
++    ]
++    root = ParameterNode(
++        data={
++            "index": {"values": {START: 100, DATE: 100.5}},
++            "tax": {"brackets": brackets},
+         },
+-        "tax.yaml",
++        file_path="tax.yaml",
+     )
+-    assert tax(scale, 100) == pytest.approx(20)  # Only the 20% rate remains on 100.
+-    bracket(scale, 1).rate.update(start=DATE, value=0.4)
+-    assert tax(scale, 100) == pytest.approx(40)  # Reform restores 40% on all 100.
++    scale: Any = uprate_parameters(root).children["tax"]
++    assert rows_of(scale) == [(100, 0.2), (100, 0.4)]
+ 
+ 
+ def test_template_simulation():
+@@ -199,30 +321,23 @@ def test_template_simulation():
+     assert paid[0] == pytest.approx(60)
+ 
+ 
+-@given(
+-    rates=st.lists(st.integers(0, 100), min_size=2, max_size=8),
+-    data=st.data(),
+-    extra=st.integers(1, 100_000),
+-    up=st.booleans(),
+-)
+-def test_limit_of_one_cent_band(rates, data, extra, up):
+-    thresholds = sorted(
+-        data.draw(
+-            st.lists(
+-                st.integers(0, 10000),
+-                min_size=len(rates),
+-                max_size=len(rates),
+-                unique=True,
+-            )
+-        )
++@given(data=st.data(), kind=st.sampled_from(KINDS))
++def test_closed_bands_give_what_hair_wide_bands_give(data, kind):
++    thresholds = data.draw(
++        st.lists(st.integers(-1_000, 1_000), min_size=2, max_size=6, unique=True)
+     )
+-    scale = table(*[(t, r / 100) for t, r in zip(thresholds, rates, strict=True)])
+-    left = data.draw(st.integers(0, len(rates) - 2))
+-    target = thresholds[left + int(up)]
+-    moving = bracket(scale, left + int(not up)).threshold
+-    income = target + extra
+-    moving.update(start=DATE, value=target + (-0.01 if up else 0.01))
+-    near = tax(scale, income)
+-    moving.update(start=DATE, value=target)
+-    # At rates between 0 and 100%, one cent of income changes tax by at most one cent.
+-    assert tax(scale, income) == pytest.approx(near, abs=0.0100001)
++    size = len(thresholds)
++    values = data.draw(st.lists(st.integers(0, 9), min_size=size, max_size=size))
++    target = data.draw(st.sampled_from(thresholds))
++    others = data.draw(st.sets(st.sampled_from(range(size)), min_size=1))
++    meeting = sorted({*others, thresholds.index(target)}, key=thresholds.__getitem__)
++
++    def moved(width: float) -> Any:
++        rows = zip(thresholds, values, strict=True)
++        scale = table(*rows, component=kind[0], kind=kind[1])
++        return move(scale, *[(i, target + n * width) for n, i in enumerate(meeting)])
++
++    closed, open_by_a_hair = moved(0), moved(1e-9)
++    assert len(closed(IN_2026).thresholds) == size
++    for base in (-2_000.5, target - 0.5, target + 0.5, 2_000.5):
++        assert tax(closed, base) == pytest.approx(tax(open_by_a_hair, base), abs=1e-6)
+diff --git a/tests/core/tax_scales/test_shared_thresholds.py b/tests/core/tax_scales/test_shared_thresholds.py
+new file mode 100644
+index 00000000..7e8978c8
+--- /dev/null
++++ b/tests/core/tax_scales/test_shared_thresholds.py
+@@ -0,0 +1,181 @@
++"""Brackets that share a threshold keep their places, and the last one applies.
++
++Each test compares a scale that has such brackets with the same scale without
++the ones that end where they start.
++"""
++
++from typing import Any
++
++import numpy as np
++import pytest
++
++from policyengine_core.taxscales import (
++    LinearAverageRateTaxScale,
++    MarginalAmountTaxScale,
++    MarginalRateTaxScale,
++    SingleAmountTaxScale,
++)
++
++BASES = [-5.0, 0.0, 1.0, 40.0, 50.0, 50.5, 80.0, 1_000.0]
++
++
++def scale(kind: Any, *rows: tuple[float, float]) -> Any:
++    result = kind()
++    for threshold, value in rows:
++        result.insert_bracket(threshold, value)
++    return result
++
++
++def rates(*rows: tuple[float, float]) -> Any:
++    return scale(MarginalRateTaxScale, *rows)
++
++
++def calc(tax_scale: Any, **options: Any) -> list[float]:
++    return list(tax_scale.calc(np.array(BASES), **options))
++
++
++# A scale with brackets that end where they start, and the same scale without.
++AT_THE_BOTTOM = [(0, 0.2), (0, 0.4), (80, 0.5)], [(0, 0.4), (80, 0.5)]
++IN_THE_MIDDLE = [(0, 0.1), (50, 0.2), (50, 0.4)], [(0, 0.1), (50, 0.4)]
++THREE_AT_ONE = [(0, 0.1), (50, 0.2), (50, 0.3), (50, 0.4)], [(0, 0.1), (50, 0.4)]
++ALL_AT_ONE = [(0, 0.2), (0, 0.4)], [(0, 0.4)]
++SCALES = pytest.mark.parametrize(
++    ("rows", "applying"), [AT_THE_BOTTOM, IN_THE_MIDDLE, THREE_AT_ONE, ALL_AT_ONE]
++)
++
++
++def test_insert_bracket_keeps_every_bracket_in_place():
++    result = rates((125_140, 0.45), (0, 0.2), (0, 0.4))
++    assert result.thresholds == [0, 0, 125_140]
++    assert result.rates == [0.2, 0.4, 0.45]
++
++
++@SCALES
++def test_rate_scales_apply_the_last_rate(rows, applying):
++    both, last = rates(*rows), rates(*applying)
++    bases = np.array(BASES[1:])
++    assert calc(both) == calc(last)
++    assert calc(both, factor=2) == calc(last, factor=2)
++    assert calc(both, round_base_decimals=1) == calc(last, round_base_decimals=1)
++    for method in ("marginal_rates", "rate_from_tax_base", "threshold_from_tax_base"):
++        assert list(getattr(both, method)(bases)) == list(getattr(last, method)(bases))
++
++
++def test_bracket_indices_count_every_bracket():
++    result = rates((0, 0.2), (0, 0.4), (80, 0.5))
++    indices = result.bracket_indices(np.array([10.0, 100.0]))
++    assert list(indices) == [1, 2]
++    assert list(result.rate_from_bracket_indice(indices)) == [0.4, 0.5]
++
++
++def test_rates_from_minus_infinity():
++    both = rates((-np.inf, 0.2), (-np.inf, 0.4), (50, 0.5))
++    # A rate above 0 from minus infinity taxes an endless base.
++    assert calc(both) == [np.inf] * len(BASES)
++    assert list(both.marginal_rates(np.array([0.0, 60.0]))) == [0.4, 0.5]
++
++
++@SCALES
++def test_inverse(rows, applying):
++    inverse = rates(*rows).inverse()
++    assert inverse.thresholds == rates(*applying).inverse().thresholds
++    assert inverse.rates == rates(*applying).inverse().rates
++
++
++@SCALES
++def test_to_average_and_back(rows, applying):
++    average = rates(*rows).to_average()
++    assert calc(average) == calc(rates(*applying).to_average())
++    assert average.to_marginal().thresholds == [t for t, _ in applying]
++    assert average.to_marginal().rates == pytest.approx([r for _, r in applying])
++
++
++@SCALES
++def test_adding_scales(rows, applying):
++    # The scale with shared thresholds is added to another, then has one added.
++    added = rates((0, 0.01), (60, 0.02))
++    added.add_tax_scale(rates(*rows))
++    changed = rates(*rows)
++    changed.add_tax_scale(rates((0, 0.01), (60, 0.02)))
++    expected = rates((0, 0.01), (60, 0.02))
++    expected.add_tax_scale(rates(*applying))
++    assert calc(added) == pytest.approx(calc(expected))
++    assert calc(changed) == pytest.approx(calc(expected))
++
++
++def test_combine_bracket_with_a_limit_of_0():
++    result = rates((0, 0.1), (50, 0.2))
++    result.combine_bracket(0.4, 0, 0)  # From 0 to 0 there is nothing to add to.
++    assert result.rates == [0.1, 0.2]
++    result.combine_bracket(0.4, 0)  # With no limit, the rate goes on every bracket.
++    assert result.rates == [0.5, pytest.approx(0.6)]
++
++
++@SCALES
++def test_changing_rates_and_thresholds(rows, applying):
++    for change in (
++        lambda s: s.multiply_rates(2, inplace=False),
++        lambda s: s.multiply_rates(2),
++        lambda s: s.multiply_thresholds(1.5, inplace=False),
++        lambda s: s.multiply_thresholds(1.26, decimals=0),
++        lambda s: s.scale_tax_scales(3),
++        lambda s: s.copy(),
++    ):
++        both, last = change(rates(*rows)), change(rates(*applying))
++        assert len(both.thresholds) == len(both.rates) == len(rows)
++        assert calc(both) == calc(last)
++
++
++@pytest.mark.parametrize(
++    ("kind", "attribute"),
++    [
++        (MarginalRateTaxScale, "rates"),
++        (SingleAmountTaxScale, "amounts"),
++        (MarginalAmountTaxScale, "amounts"),
++    ],
++)
++def test_add_bracket_adds_to_the_bracket_that_applies(kind, attribute):
++    result = scale(kind, (0, 1), (0, 3), (50, 5))
++    result.add_bracket(0, 10)
++    assert result.thresholds == [0, 0, 50]
++    assert getattr(result, attribute) == [1, 13, 5]
++
++
++def test_text_and_dictionary_forms():
++    result = rates((0, 0.2), (0.0, 0.4), (80, 0.5))
++    assert [line.strip() for line in repr(result).splitlines()] == [
++        "- threshold: 0",
++        "rate: 0.2",
++        "- threshold: 0.0",
++        "rate: 0.4",
++        "- threshold: 80",
++        "rate: 0.5",
++    ]
++    # A dictionary holds one value for each threshold: the one that applies.
++    assert result.to_dict() == {"0": 0.4, "80": 0.5}
++    rows = [(0, 3), (0, 7), (80, 9)]
++    assert scale(SingleAmountTaxScale, *rows).to_dict() == {"0": 7, "80": 9}
++    assert scale(MarginalAmountTaxScale, *rows).to_dict() == {"0": 10, "80": 9}
++
++
++@pytest.mark.parametrize("threshold", [-np.inf, 0, 50])
++def test_single_amounts_pay_the_last_amount(threshold):
++    both = scale(SingleAmountTaxScale, (threshold, 3), (threshold, 7), (80, 9))
++    last = scale(SingleAmountTaxScale, (threshold, 7), (80, 9))
++    for right in (False, True):
++        assert calc(both, right=right) == calc(last, right=right)
++
++
++@pytest.mark.parametrize("threshold", [-np.inf, 0, 50])
++def test_marginal_amounts_pay_every_amount(threshold):
++    both = scale(MarginalAmountTaxScale, (threshold, 3), (threshold, 7), (80, 9))
++    merged = scale(MarginalAmountTaxScale, (threshold, 10), (80, 9))
++    assert calc(both) == calc(merged)
++
++
++def test_average_rates_cannot_share_a_threshold():
++    result = scale(LinearAverageRateTaxScale, (0, 0), (50, 0.1), (50, 0.2))
++    with pytest.raises(ValueError, match="two brackets at threshold 50"):
++        calc(result)
++    with pytest.raises(ValueError, match="two brackets at threshold 50"):
++        result.to_marginal()
