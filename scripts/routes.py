@@ -19,7 +19,7 @@ import numpy as np, pandas as pd
 
 SIGNED = ["short_term_capital_gains", "non_sch_d_capital_gains", "rental_income", "estate_income", "farm_income", "farm_operations_income",
           "farm_rent_income", "miscellaneous_income", "partnership_income", "s_corp_income"]
-FLOORED = ["employment_income_before_lsr", "self_employment_income_before_lsr", "taxable_interest_income", "qualified_dividend_income",
+FLOORED = ["employment_income_before_lsr", "self_employment_income_before_lsr", "sstb_self_employment_income_before_lsr", "taxable_interest_income", "qualified_dividend_income",
            "non_qualified_dividend_income", "long_term_capital_gains_before_response", "long_term_capital_gains_on_collectibles",
            "taxable_private_pension_income", "taxable_public_pension_income", "taxable_ira_distributions", "alimony_income", "salt_refund_income",
            "social_security_retirement", "social_security_disability", "social_security_survivors", "social_security_dependents"]
