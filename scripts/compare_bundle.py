@@ -112,8 +112,10 @@ def compare(root: Path) -> dict:
 
 
 def amount(value: float, kind: str, signed: bool = False) -> str:
-    sign = "−" if value < 0 else "+" if signed else ""
     size = abs(value)
+    # A sum of dollars that cancel can miss zero by a fraction of a cent.
+    zero = size < 0.5 and kind != "rate"
+    sign = "" if zero else "−" if value < 0 else "+" if signed else ""
     if kind == "rate":
         return f"{sign}{size * 100:.2f}{' pp' if signed else '%'}"
     unit, scale = next(((u, s) for u, s in (("bn", 1e9), ("m", 1e6)) if size >= s), ("", 1))

@@ -228,6 +228,24 @@ python scripts/provenance.py record replay --run <run id>
 python scripts/replay.py --render results/replay
 ```
 
+## Compare two bundles
+
+Each `policyengine` release pins one policyengine-us version, one policyengine-core version and one data build. The `Measure bundle` workflow shows what moves nationally between two releases, for someone deciding whether to move the app from one to the other. Start it with two exact versions from PyPI:
+
+```bash
+gh workflow run measure-bundle.yml -f before=<version> -f after=<version>
+```
+
+Each side installs `policyengine[us]` at its version on its own runner and builds the release's managed simulation (`pe.us.managed_microsimulation()`). The run writes one table to its summary page, and uploads the table with a JSON file that holds every figure (the `comparison` artifact). The report covers:
+
+- Taxes, credits and programs in 2026, in dollars, with the number of people or units that receive the main ones, and household net income with and without health benefits. SPM poverty covers 2024 and 2026. A row one release does not define reads "not in this release".
+- The terms behind the change in household net income. Each release declares what it adds and subtracts, so the script reads the terms from the release, opens market income, benefits, refundable credits and taxes into their parts, and names a term only one release has. The terms and a remainder add up to the total.
+- Yes/no inputs that default to true and that the data file does not store, so the later release treats them as true for everyone. It marks those that are new since the earlier release.
+
+The report sets no limit on how far a figure may move. A run fails if a figure both releases define raises an error, or if the data file a simulation loaded does not match the hash the release certifies. It withholds any figure that rests on fewer than 30 records. The two installs take whatever versions of other packages PyPI offers that day, and the JSON file lists them.
+
+This workflow replaced one that compared two fixed bundles and checked policyengine-us#11129 once. Git keeps that version (`scripts/measure_bundle.py` at commit `422e639`), and [run 50493158860](https://github.com/PolicyEngine/us-model-version-drift/actions/runs/50493158860) keeps its results.
+
 ## Run one environment yourself
 
 ```bash
