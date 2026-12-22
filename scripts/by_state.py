@@ -9,7 +9,8 @@ Two kinds of record, counted apart (Social Security is left out of both):
   acs      Census records in a local file. predicted = every listed amount a dependent holds except wages and
            self-employment, which the Census asks. Some of it can be right, so this is not a measure of error
 A family is touched when one of its dependents is off by more than $1,000 either way (copies), or holds more than $1,000 of
-predicted income (acs). Few records stand behind a state in a national build: read the record counts first.
+predicted income (acs). Few records stand behind a state in a national build: read the record counts first. Copies whose survey record isn't in the
+file are left out of the excess and counted in their own columns.
 """
 import os, sys
 import numpy as np, pandas as pd
@@ -39,7 +40,7 @@ def tables(f):
     survey = cps[cps.clone == 0].set_index(["hs", "sid"]); assert survey.index.is_unique, "a survey person appears twice"
     q = cps[cps.clone > 0].reset_index(drop=True); twin = survey[cols].reindex(pd.MultiIndex.from_frame(q[["hs", "sid"]])).to_numpy(float); found = ~np.isnan(twin).any(1)
     whole = pd.Series(found).groupby(q.unit).transform("all").to_numpy(); print(f"copied people {len(q)}, matched to their survey record {whole.mean() if len(q) else 0:.4f}")
-    q["held"], q["reported"] = q[cols].sum(axis=1), np.nan_to_num(twin).sum(1); q["gap"] = np.abs(q[cols].to_numpy(float) - np.nan_to_num(twin)).max(1); q = q[whole]
+    q["held"], q["reported"] = q[cols].sum(axis=1), np.nan_to_num(twin).sum(1); q["gap"] = np.abs(q[cols].to_numpy(float) - np.nan_to_num(twin)).max(1); lost = q[~whole]; every = q; q = q[whole]
     survey_side = cps[cps.clone == 0].assign(held=lambda t: t[cols].sum(axis=1))
     everyone = lambda t: t.assign(b=t.held * t.w / 1e9).groupby("state").b.sum()
     out = pd.DataFrame(index=sorted(h.state_fips.astype(int).unique())); out.index.name = "state_fips"
@@ -52,6 +53,7 @@ def tables(f):
         if name == "copies": r = (dep.reported * dep.w / 1e9).groupby(dep.state).sum(); put("copies_same_people_reported_b", r); out["copies_excess_b"] = out.copies_dependents_hold_b - out.copies_same_people_reported_b
         else: put("acs_under_15_hold_b", everyone(dep[dep.age < 15]))
         put(name + "_children_m", (k.w / 1e6).groupby(k.state).sum()); put(name + "_children_in_touched_families_m", (k.w[k.touched] / 1e6).groupby(k.state).sum())
+    if len(every): put("copies_people", every.groupby("state").size()); put("copies_people_without_survey_record", lost.groupby("state").size()); put("copies_dependents_without_survey_record_hold_b", everyone(lost[lost.dep]))  # not in the counts above
     put("survey_dependents_hold_b", everyone(survey_side[survey_side.dep]))
     return out
 
@@ -69,7 +71,7 @@ def selftest():
         ak, tx = o.loc[2], o.loc[48]
         assert np.isclose(ak.copies_dependents_hold_b, 176) and np.isclose(ak.copies_same_people_reported_b, 6) and np.isclose(ak.copies_excess_b, 170) and np.isclose(ak.copies_children_in_touched_families_m, 2)
         assert np.isclose(ak.acs_dependents_hold_b, 60) and np.isclose(ak.acs_under_15_hold_b, 60) and np.isclose(ak.acs_children_in_touched_families_m, 1) and ak.acs_dependent_records_touched == 1
-        assert np.isclose(tx.survey_dependents_hold_b, 3) and tx.copies_excess_b == 0
+        assert np.isclose(tx.survey_dependents_hold_b, 3) and tx.copies_excess_b == 0 and ak.copies_people == 2 and ak.copies_people_without_survey_record == 0
     print("selftest ok")
 
 
