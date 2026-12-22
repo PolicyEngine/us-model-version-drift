@@ -1,0 +1,746 @@
+diff --git a/changelog.d/other-limited-misc-deductions.added.md b/changelog.d/other-limited-misc-deductions.added.md
+new file mode 100644
+index 00000000000..b71ae730b83
+--- /dev/null
++++ b/changelog.d/other-limited-misc-deductions.added.md
+@@ -0,0 +1 @@
++Add an input for investment fees and other costs of producing income that count as miscellaneous itemized deductions above 2% of income.
+diff --git a/changelog.d/other-limited-misc-deductions.fixed.md b/changelog.d/other-limited-misc-deductions.fixed.md
+new file mode 100644
+index 00000000000..2bc38106a96
+--- /dev/null
++++ b/changelog.d/other-limited-misc-deductions.fixed.md
+@@ -0,0 +1 @@
++Give the second spouse the remainder when Arkansas spouses filing separately on one return split their itemized deductions, so the shares always add to 100%.
+diff --git a/policyengine_us/parameters/gov/irs/deductions/itemized/misc/sources.yaml b/policyengine_us/parameters/gov/irs/deductions/itemized/misc/sources.yaml
+index 1a04b0c1206..70576d291ed 100644
+--- a/policyengine_us/parameters/gov/irs/deductions/itemized/misc/sources.yaml
++++ b/policyengine_us/parameters/gov/irs/deductions/itemized/misc/sources.yaml
+@@ -3,6 +3,7 @@ values:
+   2013-01-01:
+     - unreimbursed_business_employee_expenses
+     - tax_preparation_fees
++    - other_limited_miscellaneous_deductions
+ metadata:
+   period: year
+   unit: list
+diff --git a/policyengine_us/parameters/gov/states/al/tax/income/deductions/itemized/misc_sources.yaml b/policyengine_us/parameters/gov/states/al/tax/income/deductions/itemized/misc_sources.yaml
+index b334c572882..f32553151f4 100644
+--- a/policyengine_us/parameters/gov/states/al/tax/income/deductions/itemized/misc_sources.yaml
++++ b/policyengine_us/parameters/gov/states/al/tax/income/deductions/itemized/misc_sources.yaml
+@@ -3,8 +3,11 @@ values:
+   2017-01-01:
+     # Section (a)(1): unreimbursed employee business expenses.
+     - unreimbursed_business_employee_expenses
+-    # Section (a)(14): expenses in connection with the determination, collection, or refund of any tax (26 U.S.C. 212(3)).
++    # Section (a)(14): the 26 U.S.C. 212 deduction for expenses in connection with the determination, collection, or refund of any tax.
+     - tax_preparation_fees
++    # Section (a)(14) also allows section 212 expenses to produce or collect income and to manage, conserve, or maintain property held for it.
++    # Schedule A line 21 gives safe deposit box rent, custodial fees, and certain legal and accounting fees as examples.
++    - other_limited_miscellaneous_deductions
+ metadata:
+   unit: list
+   period: year
+diff --git a/policyengine_us/tests/core/test_al_agi_dependent_invariants.py b/policyengine_us/tests/core/test_al_agi_dependent_invariants.py
+index 79200c9f564..bf455fdb2e7 100644
+--- a/policyengine_us/tests/core/test_al_agi_dependent_invariants.py
++++ b/policyengine_us/tests/core/test_al_agi_dependent_invariants.py
+@@ -63,6 +63,7 @@ DEPENDENT_INPUTS = [
+     # Alabama miscellaneous itemized deduction sources.
+     "unreimbursed_business_employee_expenses",
+     "tax_preparation_fees",
++    "other_limited_miscellaneous_deductions",
+ ]
+ UNIT_OUTPUTS = [
+     "al_agi",
+@@ -120,6 +121,7 @@ def person_amounts(draw):
+         "taxable_public_pension_income": public_pension,
+         "unreimbursed_business_employee_expenses": draw(small),
+         "tax_preparation_fees": draw(st.integers(0, 1_000).map(float)),
++        "other_limited_miscellaneous_deductions": draw(small),
+     }
+ 
+ 
+@@ -168,6 +170,7 @@ def _seeded_amounts(rng):
+         "taxable_public_pension_income": public_pension,
+         "unreimbursed_business_employee_expenses": some(1, 5_000, 0.3),
+         "tax_preparation_fees": some(1, 1_000, 0.3),
++        "other_limited_miscellaneous_deductions": some(1, 5_000, 0.3),
+     }
+ 
+ 
+diff --git a/policyengine_us/tests/core/test_dependent_investment_fees_invariants.py b/policyengine_us/tests/core/test_dependent_investment_fees_invariants.py
+new file mode 100644
+index 00000000000..a390223ef08
+--- /dev/null
++++ b/policyengine_us/tests/core/test_dependent_investment_fees_invariants.py
+@@ -0,0 +1,71 @@
++"""A dependent's investment fees never change the parents' return.
++
++A dependent deducts their own section 212 expenses on their own return. Each
++case below is a formula that reads other_limited_miscellaneous_deductions, in
++a year when it has an effect. The same couple with a child appears three
++times: nobody pays fees, the spouse pays them, or the child pays them. The
++spouse's fees must change the result, which shows the formula reads the
++input. The child's must leave it exactly as it was.
++"""
++
++import numpy as np
++import pytest
++
++from policyengine_us import Simulation
++
++FEES = 20_000
++READERS = [
++    ("TX", 2017, "misc_deduction"),
++    ("AL", 2026, "al_misc_deduction"),
++    ("AR", 2026, "ar_misc_deduction_joint"),
++    ("AR", 2026, "ar_misc_deduction_indiv"),
++    ("CA", 2026, "ca_misc_deduction"),
++    ("HI", 2025, "hi_misc_deduction"),
++    ("IA", 2018, "ia_itemized_deductions_pre_limitation"),
++    ("MT", 2017, "mt_misc_deductions_subject_to_floor_joint"),
++    ("MT", 2017, "mt_misc_deductions_subject_to_floor_indiv"),
++    ("NC", 2017, "nc_claim_of_right_deduction"),
++    ("NY", 2026, "ny_misc_deduction"),
++    ("WI", 2026, "wi_itemized_deduction_credit_section_68_reduction"),
++]
++
++
++def _situation(state, year):
++    situation = {"people": {}, "tax_units": {}, "households": {}}
++    for payer in ("nobody", "spouse", "child"):
++        family = {
++            "head": {
++                "age": 45,
++                "is_tax_unit_head": True,
++                # High enough for Wisconsin's limit; 2% of it is below FEES.
++                "employment_income": 500_000,
++                "charitable_cash_donations": 10_000,
++                # North Carolina reads the fees only beside a repayment.
++                "claim_of_right_repayment": 2_500,
++            },
++            "spouse": {"age": 45, "is_tax_unit_spouse": True},
++            "child": {"age": 16, "is_tax_unit_dependent": True},
++        }
++        if payer != "nobody":
++            family[payer]["other_limited_miscellaneous_deductions"] = FEES
++        members = []
++        for role, values in family.items():
++            name = f"{role}_{payer}"
++            members.append(name)
++            situation["people"][name] = {k: {year: v} for k, v in values.items()}
++        situation["tax_units"][payer] = {"members": members}
++        situation["households"][payer] = {
++            "members": members,
++            "state_code": {year: state},
++        }
++    return situation
++
++
++@pytest.mark.parametrize("state, year, variable", READERS)
++def test_only_the_couples_fees_count(state, year, variable):
++    sim = Simulation(situation=_situation(state, year))
++    nobody, spouse, child = np.asarray(
++        sim.calculate(variable, year, map_to="tax_unit"), dtype=float
++    )
++    assert spouse != nobody
++    assert child == nobody
+diff --git a/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/deductions/itemizing/misc_deduction.yaml b/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/deductions/itemizing/misc_deduction.yaml
+index c017604aa63..bb561a6448a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/deductions/itemizing/misc_deduction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/deductions/itemizing/misc_deduction.yaml
+@@ -14,3 +14,43 @@
+     adjusted_gross_income: 0
+   output: 
+     misc_deduction: 0
++
++- name: 2017, employee expenses, tax preparation fees and other expenses share one 2% floor
++  period: 2017
++  input:
++    unreimbursed_business_employee_expenses: 1_000
++    tax_preparation_fees: 300
++    other_limited_miscellaneous_deductions: 700
++    adjusted_gross_income: 50_000
++  output:
++    # 2017 Schedule A lines 21 to 24: 1,000 + 300 + 700.
++    total_misc_deductions: 2_000
++    # Lines 26 and 27: 2,000 - 2% * 50,000.
++    misc_deduction: 1_000
++
++- name: 2017, a dependent's investment fees stay off the parents' return
++  period: 2017
++  input:
++    people:
++      head:
++        age: 45
++        other_limited_miscellaneous_deductions: 1_500
++      spouse:
++        age: 45
++        other_limited_miscellaneous_deductions: 700
++      child:
++        age: 16
++        is_tax_unit_dependent: true
++        other_limited_miscellaneous_deductions: 2_500
++    tax_units:
++      tax_unit:
++        members: [head, spouse, child]
++        adjusted_gross_income: 50_000
++    households:
++      household:
++        members: [head, spouse, child]
++  output:
++    # The couple's fees only: 1,500 + 700.
++    total_misc_deductions: 2_200
++    # 2,200 - 2% * 50,000.
++    misc_deduction: 1_200
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/al/tax/income/deductions/itemized/al_misc_deduction.yaml b/policyengine_us/tests/policy/baseline/gov/states/al/tax/income/deductions/itemized/al_misc_deduction.yaml
+index dd94d1e9f53..1e40050b86a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/al/tax/income/deductions/itemized/al_misc_deduction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/al/tax/income/deductions/itemized/al_misc_deduction.yaml
+@@ -136,3 +136,16 @@
+     misc_deduction: 4_200
+     # Alabama: 5,000 - 0.02 * 50,000
+     al_misc_deduction: 4_000
++
++- name: Case 11, 2026 Alabama counts other section 212 expenses with the rest.
++  period: 2026
++  input:
++    unreimbursed_business_employee_expenses: 1_000
++    tax_preparation_fees: 300
++    other_limited_miscellaneous_deductions: 700
++    al_agi: 50_000
++    state_code: AL
++  output:
++    misc_deduction: 0
++    # 1,000 + 300 + 700 - 0.02 * 50,000
++    al_misc_deduction: 1_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_itemized_deductions_indiv.yaml b/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_itemized_deductions_indiv.yaml
+index c6ab315cfd8..5329cfdad2a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_itemized_deductions_indiv.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_itemized_deductions_indiv.yaml
+@@ -262,3 +262,28 @@
+     # Itemized deductions: 10,000 gift + 0 other deductions.
+     ar_itemized_deductions_indiv: 10_000
+     ar_itemized_deductions_joint: 10_000
++
++- name: 2026, the second spouse gets the remainder, so the shares add to 100%
++  # Shared deduction: 2,000 + 10,000 - 2% * 100,000 = 10,000.
++  # AR3 line 33: 54,500 / 100,000 rounds to 55%. Line 35: 10,000 - 5,500.
++  period: 2026
++  input:
++    people:
++      person1:
++        is_tax_unit_head: true
++        ar_agi_indiv: 54_500
++        unreimbursed_business_employee_expenses: 2_000
++      person2:
++        is_tax_unit_spouse: true
++        ar_agi_indiv: 45_500
++        other_limited_miscellaneous_deductions: 10_000
++    tax_units:
++      tax_unit:
++        members: [person1, person2]
++    households:
++      household:
++        members: [person1, person2]
++        state_code: AR
++  output:
++    ar_misc_deduction_indiv: 10_000
++    ar_itemized_deductions_indiv: [5_500, 4_500]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_misc_deduction_indiv.yaml b/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_misc_deduction_indiv.yaml
+index 0709000c0ec..5cdf530b303 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_misc_deduction_indiv.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_misc_deduction_indiv.yaml
+@@ -63,3 +63,15 @@
+         state_code: AR
+   output:
+     ar_misc_deduction_indiv: 5_500
++
++- name: 2026, other expenses such as investment fees
++  # Form AR3 line 21. 1,000 + 500 + 2,000 - 2% * 50,000 = 2,500
++  period: 2026
++  input:
++    unreimbursed_business_employee_expenses: 1_000
++    tax_preparation_fees: 500
++    other_limited_miscellaneous_deductions: 2_000
++    ar_agi_indiv: 50_000
++    state_code: AR
++  output:
++    ar_misc_deduction_indiv: 2_500
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_misc_deduction_joint.yaml b/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_misc_deduction_joint.yaml
+index 9054f751b53..1bac0a900ac 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_misc_deduction_joint.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ar/tax/income/deductions/itemized/ar_misc_deduction_joint.yaml
+@@ -84,3 +84,15 @@
+     # Joint AGI 5,000 - 10,000 = -5,000, floored at 0:
+     # 1,000 - 2% * 0 = 1,000 (an unfloored AGI would give 1,000 + 100).
+     ar_misc_deduction_joint: 1_000
++
++- name: 2026, other expenses such as investment fees
++  # Form AR3 line 21. 1,000 + 500 + 2,000 - 2% * 50,000 = 2,500
++  period: 2026
++  input:
++    unreimbursed_business_employee_expenses: 1_000
++    tax_preparation_fees: 500
++    other_limited_miscellaneous_deductions: 2_000
++    ar_agi_joint: 50_000
++    state_code: AR
++  output:
++    ar_misc_deduction_joint: 2_500
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/csd/liheap/income/ca_liheap_countable_earned_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/csd/liheap/income/ca_liheap_countable_earned_income.yaml
+index 309ca38eee7..17818d4a73f 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/csd/liheap/income/ca_liheap_countable_earned_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/csd/liheap/income/ca_liheap_countable_earned_income.yaml
+@@ -163,3 +163,16 @@
+   output:
+     ca_liheap_countable_earned_income: [45_000, 30_000, 0]
+     ca_liheap_utility_heating: [0, 381]
++
++- name: Case 4, other miscellaneous deductions are not job expenses.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    state_code: CA
++    age: 35
++    employment_income: 40_500
++    unreimbursed_business_employee_expenses: 1_000
++    other_limited_miscellaneous_deductions: 2_000
++  output:
++    # 40,500 - 1,000
++    ca_liheap_countable_earned_income: 39_500
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/tax/income/deductions/itemized/ca_itemized_deductions_pre_limitation.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/tax/income/deductions/itemized/ca_itemized_deductions_pre_limitation.yaml
+index e888eba007a..f893f79eba8 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/tax/income/deductions/itemized/ca_itemized_deductions_pre_limitation.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/tax/income/deductions/itemized/ca_itemized_deductions_pre_limitation.yaml
+@@ -490,3 +490,19 @@
+     deductible_mortgage_insurance_premiums: 1_800
+     interest_deduction: 11_800
+     ca_itemized_deductions_pre_limitation: 10_000
++
++- name: California counts other limited expenses above two percent of federal AGI.
++  period: 2026
++  input:
++    state_code: CA
++    age: 40
++    employment_income: 100_000
++    unreimbursed_business_employee_expenses: 900
++    tax_preparation_fees: 100
++    other_limited_miscellaneous_deductions: 1_600
++    real_estate_taxes: 10_000
++  output:
++    misc_deduction: 0
++    # Schedule CA Part II lines 19 to 25: 900 + 100 + 1,600 - 2% * 100,000.
++    ca_misc_deduction: 600
++    ca_itemized_deductions_pre_limitation: 10_600
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/hi/tax/income/deductions/itemized/hi_misc_deduction.yaml b/policyengine_us/tests/policy/baseline/gov/states/hi/tax/income/deductions/itemized/hi_misc_deduction.yaml
+index e768252ce00..9c33ee6cddc 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/hi/tax/income/deductions/itemized/hi_misc_deduction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/hi/tax/income/deductions/itemized/hi_misc_deduction.yaml
+@@ -133,3 +133,16 @@
+   output:
+     # 5,500 - 2% * 50,000 = 4,500.
+     hi_misc_deduction: 4_500
++
++- name: Case 11, other limited expenses count in 2025.
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    state_code: HI
++    unreimbursed_business_employee_expenses: 500
++    tax_preparation_fees: 200
++    other_limited_miscellaneous_deductions: 1_300
++    hi_agi: 50_000
++  output:
++    # Worksheet A-6 lines 23 to 29: 500 + 200 + 1,300 - 2% * 50,000.
++    hi_misc_deduction: 1_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ia/tax/income/ia_itemized_deductions_unit.yaml b/policyengine_us/tests/policy/baseline/gov/states/ia/tax/income/ia_itemized_deductions_unit.yaml
+index ccf3b010c3c..52920c86ad2 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ia/tax/income/ia_itemized_deductions_unit.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ia/tax/income/ia_itemized_deductions_unit.yaml
+@@ -148,3 +148,18 @@
+     # The federal deduction still applies in 2017: 3,500 - 2% * 50,000.
+     misc_deduction: 2_500
+     ia_itemized_deductions_unit: 4_500
++
++- name: 2018 Iowa counts other limited expenses above 2% of federal AGI
++  period: 2018
++  input:
++    unreimbursed_business_employee_expenses: 1_000
++    tax_preparation_fees: 500
++    other_limited_miscellaneous_deductions: 1_500
++    adjusted_gross_income: 50_000
++    real_estate_taxes: 2_000
++    state_code: IA
++  output:
++    misc_deduction: 0
++    # 2018 IA Schedule A lines 19 to 24: 3,000 - 2% * 50,000 = 2,000,
++    # plus 2,000 of real estate taxes.
++    ia_itemized_deductions_unit: 4_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mn/tax/income/mn_amt_taxable_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/mn/tax/income/mn_amt_taxable_income.yaml
+index fa753df03dd..d3948c24892 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mn/tax/income/mn_amt_taxable_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mn/tax/income/mn_amt_taxable_income.yaml
+@@ -297,3 +297,19 @@
+     # threshold: 30,000 - 12,500 = 17,500.
+     mn_public_pension_subtraction: 12_500
+     mn_amt_taxable_income: 17_500
++
++# 2017 Schedule M1MT, lines 9-13, has no line for miscellaneous deductions.
++# https://web.archive.org/web/20180417091248/http://www.revenue.state.mn.us/Forms_and_Instructions/m1mt_17.pdf#page=1
++- name: Minnesota AMT income does not subtract investment fees in 2017
++  period: 2017
++  input:
++    adjusted_gross_income: 100_000
++    charitable_cash_donations: 20_000
++    other_limited_miscellaneous_deductions: 4_500
++    mn_itemizing: true
++    state_code: MN
++  output:
++    # Federal deduction: 4,500 - 2% * 100,000.
++    misc_deduction: 2_500
++    # Only the gift comes off: 100,000 - 20,000.
++    mn_amt_taxable_income: 80_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/deductions/itemized/mt_claim_of_right_deduction.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/deductions/itemized/mt_claim_of_right_deduction.yaml
+index 2d1a19330f8..f21983c0eb5 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/deductions/itemized/mt_claim_of_right_deduction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/deductions/itemized/mt_claim_of_right_deduction.yaml
+@@ -249,10 +249,12 @@
+       spouse:
+         unreimbursed_business_employee_expenses: 1_500
+         tax_preparation_fees: 300
++        other_limited_miscellaneous_deductions: 1_000
+       dependent:
+         is_tax_unit_dependent: true
+         claim_of_right_repayment: 2_000
+         unreimbursed_business_employee_expenses: 9_000
++        other_limited_miscellaneous_deductions: 2_500
+     tax_units:
+       unit:
+         members: [head, spouse, dependent]
+@@ -262,7 +264,9 @@
+         members: [head, spouse, dependent]
+         state_code: MT
+   output:
+-    mt_misc_deductions_subject_to_floor_joint: 1_800
++    # 2017 Form 2 Schedule III lines 21 to 26, the couple only:
++    # 1,000 + 200 + 1,500 + 300 + 1,000 - 2% * 60,000.
++    mt_misc_deductions_subject_to_floor_joint: 2_800
+ 
+ - name: The 2017 miscellaneous floor cannot produce a negative deduction.
+   period: 2017
+@@ -676,3 +680,26 @@
+     taxable_income_deductions: 16_500
+     taxable_income: 0
+     mt_taxable_income_joint: [0]
++
++- name: The 2017 floor pool includes each spouse's own other limited expenses on separate returns.
++  period: 2017
++  input:
++    people:
++      head:
++        other_limited_miscellaneous_deductions: 1_500
++        mt_agi_indiv: 40_000
++        mt_married_filing_separately_on_same_return_eligible: true
++      spouse:
++        other_limited_miscellaneous_deductions: 500
++        mt_agi_indiv: 20_000
++        mt_married_filing_separately_on_same_return_eligible: true
++    tax_units:
++      unit:
++        members: [head, spouse]
++    households:
++      household:
++        members: [head, spouse]
++        state_code: MT
++  output:
++    # 1,500 - 2% * 40,000 and 500 - 2% * 20,000.
++    mt_misc_deductions_subject_to_floor_indiv: [700, 100]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/nc/tax/income/deductions/itemized/nc_claim_of_right_deduction.yaml b/policyengine_us/tests/policy/baseline/gov/states/nc/tax/income/deductions/itemized/nc_claim_of_right_deduction.yaml
+index be27fe7f192..befc8af5584 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/nc/tax/income/deductions/itemized/nc_claim_of_right_deduction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/nc/tax/income/deductions/itemized/nc_claim_of_right_deduction.yaml
+@@ -518,3 +518,25 @@
+     claim_of_right_section_1341_eligible: false
+     # No other miscellaneous expenses absorb the 2% floor: 2,500 - 1,000.
+     nc_claim_of_right_deduction: 1_500
++
++- name: Before 2018 other limited expenses absorb the floor too.
++  period: 2017
++  input:
++    people:
++      head:
++        age: 40
++        claim_of_right_repayment: 2_500
++        unreimbursed_business_employee_expenses: 200
++        other_limited_miscellaneous_deductions: 400
++    tax_units:
++      tax_unit:
++        members: [head]
++        adjusted_gross_income: 50_000
++    households:
++      household:
++        members: [head]
++        state_code: NC
++  output:
++    # The 2% floor is 1,000. The other expenses, 200 + 400, absorb 600 of it,
++    # so 400 comes off the repayment: 2,500 - 400.
++    nc_claim_of_right_deduction: 2_100
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ny/tax/income/taxable_income/deductions/itemized/ny_pre_tcja_deductions.yaml b/policyengine_us/tests/policy/baseline/gov/states/ny/tax/income/taxable_income/deductions/itemized/ny_pre_tcja_deductions.yaml
+index c37afdd3437..80b489eb073 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ny/tax/income/taxable_income/deductions/itemized/ny_pre_tcja_deductions.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ny/tax/income/taxable_income/deductions/itemized/ny_pre_tcja_deductions.yaml
+@@ -85,3 +85,16 @@
+     # NY Casualty: 15,000 - (100,000 * 0.10) = 5,000
+     # Total: 5,000 + 0 + 12,000 + 2,000 + 5,000 = 24,000
+     ny_itemized_deductions_max: 24_000
++
++- name: NY counts other limited expenses with employee expenses and tax preparation fees
++  period: 2026
++  input:
++    state_code: NY
++    employment_income: 100_000
++    unreimbursed_business_employee_expenses: 1_000
++    tax_preparation_fees: 500
++    other_limited_miscellaneous_deductions: 1_500
++  output:
++    misc_deduction: 0
++    # Form IT-196 lines 21 to 28: 1,000 + 500 + 1,500 - 2% * 100,000.
++    ny_misc_deduction: 1_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/pa/tax/income/taxable_income/pa_unreimbursed_employee_business_expenses.yaml b/policyengine_us/tests/policy/baseline/gov/states/pa/tax/income/taxable_income/pa_unreimbursed_employee_business_expenses.yaml
+index f9d8b6c49b4..7908b217d83 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/pa/tax/income/taxable_income/pa_unreimbursed_employee_business_expenses.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/pa/tax/income/taxable_income/pa_unreimbursed_employee_business_expenses.yaml
+@@ -414,3 +414,19 @@
+     pa_tax_forgiveness_amount: 0
+     # 3,000 x 3.07% = 92.10
+     pa_income_tax_after_forgiveness: 92.10
++
++- name: Other miscellaneous deductions are not employee expenses, so Pennsylvania does not subtract them.
++  absolute_error_margin: 0.01
++  period: 2026
++  input:
++    state_code: PA
++    age: 45
++    employment_income: 40_000
++    unreimbursed_business_employee_expenses: 500
++    other_limited_miscellaneous_deductions: 1_000
++  output:
++    pa_unreimbursed_employee_business_expenses: 500
++    # 40,000 - 500
++    pa_total_taxable_income: 39_500
++    # 39,500 x 3.07%
++    pa_income_tax_before_forgiveness: 1_212.65
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_itemized_deduction_credit_section_68.yaml b/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_itemized_deduction_credit_section_68.yaml
+index 756d5341433..9f5eecb4dd1 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_itemized_deduction_credit_section_68.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_itemized_deduction_credit_section_68.yaml
+@@ -112,3 +112,22 @@
+     # 3% of AGI over the threshold, so the share kept is 0.2.
+     # (45,000 + 10,000) x 0.2 x 5% = 550.
+     wi_itemized_deduction_credit_potential: 550
++
++- name: Wisconsin section 68 counts other limited expenses above the 2% floor
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    state_code: WI
++    age: 40
++    employment_income: 439_850
++    charitable_cash_donations: 10_000
++    other_limited_miscellaneous_deductions: 13_797
++    state_and_local_sales_or_income_tax: 0
++  output:
++    # Miscellaneous deductions: 13,797 - 2% x 439,850 = 5,000.
++    # Deductions subject to the limit: 10,000 + 5,000 = 15,000.
++    # 3% x (439,850 - 339,850) = 3,000, so the share kept is 0.8.
++    # The credit counts the gift only: 10,000 x (1 - 0.8) = 2,000 is lost.
++    wi_itemized_deduction_credit_section_68_reduction: 2_000
++    # (10,000 - 2,000) x 5% = 400.
++    wi_itemized_deduction_credit_potential: 400
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/deductions/itemizing/total_misc_deductions.py b/policyengine_us/variables/gov/irs/income/taxable_income/deductions/itemizing/total_misc_deductions.py
+index cf6ed57e03b..6c8c2b2e006 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/deductions/itemizing/total_misc_deductions.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/deductions/itemizing/total_misc_deductions.py
+@@ -9,4 +9,16 @@ class total_misc_deductions(Variable):
+     definition_period = YEAR
+     reference = "https://www.law.cornell.edu/uscode/text/26/67#b"
+ 
+-    adds = "gov.irs.deductions.itemized.misc.sources"
++    def formula(tax_unit, period, parameters):
++        p = parameters(period).gov.irs.deductions.itemized.misc
++        # A dependent's investment fees belong on the dependent's own return.
++        # The other two sources count every member's amount.
++        return tax_unit_non_dep_add(
++            tax_unit,
++            period,
++            p.sources,
++            include_dependents=[
++                "unreimbursed_business_employee_expenses",
++                "tax_preparation_fees",
++            ],
++        )
+diff --git a/policyengine_us/variables/gov/states/ar/tax/income/deductions/itemized/ar_itemized_deductions_indiv.py b/policyengine_us/variables/gov/states/ar/tax/income/deductions/itemized/ar_itemized_deductions_indiv.py
+index 3184ebcbaf9..9f9a9e820df 100644
+--- a/policyengine_us/variables/gov/states/ar/tax/income/deductions/itemized/ar_itemized_deductions_indiv.py
++++ b/policyengine_us/variables/gov/states/ar/tax/income/deductions/itemized/ar_itemized_deductions_indiv.py
+@@ -10,6 +10,8 @@ class ar_itemized_deductions_indiv(Variable):
+     reference = (
+         "https://www.dfa.arkansas.gov/wp-content/uploads/2022_AR3_ItemizedDeduction.pdf",
+         "https://www.dfa.arkansas.gov/wp-content/uploads/2021_AR1000F_and_AR1000NR_Instructions.pdf#page=20",
++        # 2025 Form AR3, lines 31-35
++        "https://www.dfa.arkansas.gov/wp-content/uploads/2025_AR3_ItemizedDeduction.pdf#page=1",
+     )
+     defined_for = StateCode.AR
+ 
+@@ -31,8 +33,14 @@ class ar_itemized_deductions_indiv(Variable):
+         mask = total_agi > 0
+         prorate[mask] = person_agi[mask] / total_agi[mask]
+ 
+-        # Round prorate to the nearest percent and then divide by 100
+-        prorate = np.round(prorate * 100) / 100
++        # Form AR3 line 33 rounds the primary filer's share to the nearest
++        # percent. Line 35 gives the spouse the rest, so the shares always add
++        # to 100%.
++        is_head = person("is_tax_unit_head", period)
++        is_spouse = person("is_tax_unit_spouse", period)
++        head_percent = person.tax_unit.sum(is_head * np.round(prorate * 100))
++        spouse_percent = where(mask, 100 - head_percent, 0)
++        prorate = (is_head * head_percent + is_spouse * spouse_percent) / 100
+ 
+         # Dependents should always return 0 as ar_agi_indiv puts their
+         # income on a spouse's column
+diff --git a/policyengine_us/variables/gov/states/mn/tax/income/amt/mn_amt_taxable_income.py b/policyengine_us/variables/gov/states/mn/tax/income/amt/mn_amt_taxable_income.py
+index c055c99d57f..0a4265ecabb 100644
+--- a/policyengine_us/variables/gov/states/mn/tax/income/amt/mn_amt_taxable_income.py
++++ b/policyengine_us/variables/gov/states/mn/tax/income/amt/mn_amt_taxable_income.py
+@@ -12,6 +12,8 @@ class mn_amt_taxable_income(Variable):
+         # 2026 Schedule M1MT, lines 1-20, and its line 4 and 18 instructions
+         # PDF pages 1-2
+         "https://www.revenue.state.mn.us/sites/default/files/2026-12/m1mt-26.pdf#page=1",
++        # 2017 Schedule M1MT, lines 9-13
++        "https://web.archive.org/web/20180417091248/http://www.revenue.state.mn.us/Forms_and_Instructions/m1mt_17.pdf#page=1",
+         "https://www.revenue.state.mn.us/sites/default/files/2023-02/m1mt_21.pdf",
+         "https://www.revenue.state.mn.us/sites/default/files/2023-01/m1mt_22.pdf",
+         # 2024 Schedule M1MT, line 12
+@@ -56,7 +58,19 @@ class mn_amt_taxable_income(Variable):
+             # Line 13 (impairment-related work expenses) has no input here.
+             "misc_deduction",
+         ]
+-        some_itm_deds = itemizing * add(tax_unit, period, SOME_DEDUCTIONS)
++        # Minnesota's minimum tax never deducts investment fees and similar
++        # expenses: the 2017 M1MT has no line for them (lines 9-13), and line
++        # 14 of later years takes employee expenses only. Take them out of the
++        # federal misc_deduction, which counts them above its 2% floor.
++        investment_fees = min_(
++            tax_unit("misc_deduction", period),
++            tax_unit_non_dep_sum(
++                "other_limited_miscellaneous_deductions", tax_unit, period
++            ),
++        )
++        some_itm_deds = itemizing * (
++            add(tax_unit, period, SOME_DEDUCTIONS) - investment_fees
++        )
+         # 290.091, subd. 2(a)(6) and M1MT line 4. The 290.091 definition
+         # starts from federal alternative minimum taxable income under the
+         # Internal Revenue Code as amended through May 1, 2026 (290.01,
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/general/mt_misc_deductions_subject_to_floor_indiv.py b/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/general/mt_misc_deductions_subject_to_floor_indiv.py
+index 4aff660675e..859939a2cd9 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/general/mt_misc_deductions_subject_to_floor_indiv.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/general/mt_misc_deductions_subject_to_floor_indiv.py
+@@ -21,6 +21,7 @@ class mt_misc_deductions_subject_to_floor_indiv(Variable):
+                 "mt_misc_claim_of_right_repayment",
+                 "unreimbursed_business_employee_expenses",
+                 "tax_preparation_fees",
++                "other_limited_miscellaneous_deductions",
+             ],
+         )
+         agi = person("mt_agi_indiv", period)
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/general/mt_misc_deductions_subject_to_floor_joint.py b/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/general/mt_misc_deductions_subject_to_floor_joint.py
+index eda9797fe89..82143d2249f 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/general/mt_misc_deductions_subject_to_floor_joint.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/general/mt_misc_deductions_subject_to_floor_joint.py
+@@ -25,6 +25,7 @@ class mt_misc_deductions_subject_to_floor_joint(Variable):
+                 "mt_misc_claim_of_right_repayment",
+                 "unreimbursed_business_employee_expenses",
+                 "tax_preparation_fees",
++                "other_limited_miscellaneous_deductions",
+             ],
+         )
+         expenses = tax_unit.sum(pool * on_return)
+diff --git a/policyengine_us/variables/gov/states/ny/tax/income/taxable_income/deductions/itemized/pre_tcja/ny_misc_deduction.py b/policyengine_us/variables/gov/states/ny/tax/income/taxable_income/deductions/itemized/pre_tcja/ny_misc_deduction.py
+index 8ac01079e92..4d74b52d818 100644
+--- a/policyengine_us/variables/gov/states/ny/tax/income/taxable_income/deductions/itemized/pre_tcja/ny_misc_deduction.py
++++ b/policyengine_us/variables/gov/states/ny/tax/income/taxable_income/deductions/itemized/pre_tcja/ny_misc_deduction.py
+@@ -16,7 +16,8 @@ class ny_misc_deduction(Variable):
+     NY Tax Law § 615 requires itemized deductions to be computed using
+     pre-TCJA federal rules. Unlike federal rules post-2017, NY still
+     allows miscellaneous itemized deductions subject to the 2% AGI floor.
+-    These include unreimbursed employee expenses and tax preparation fees.
++    These include unreimbursed employee expenses, tax preparation fees and
++    other expenses, such as investment fees (Form IT-196 line 24).
+     """
+ 
+     def formula(tax_unit, period, parameters):
+diff --git a/policyengine_us/variables/household/expense/person/investment_expense.py b/policyengine_us/variables/household/expense/person/investment_expense.py
+index 86d0ee64123..22bafb14298 100644
+--- a/policyengine_us/variables/household/expense/person/investment_expense.py
++++ b/policyengine_us/variables/household/expense/person/investment_expense.py
+@@ -6,4 +6,15 @@ class investment_expenses(Variable):
+     entity = Person
+     label = "Investment expenses"
+     unit = USD
++    documentation = (
++        "Costs of producing investment income, other than interest, that limit "
++        "California's investment interest deduction (Form FTB 3526 line 5), "
++        "such as depreciation on property held for investment. Only "
++        "California's investment interest formulas read this input, and "
++        "nothing deducts it. To deduct investment fees, use "
++        "other_limited_miscellaneous_deductions. Entering the same fee in both "
++        "counts it twice in California: as a miscellaneous deduction and "
++        "against investment interest."
++    )
+     definition_period = YEAR
++    reference = "https://www.ftb.ca.gov/forms/2025/2025-3526.pdf"
+diff --git a/policyengine_us/variables/household/expense/person/other_limited_miscellaneous_deductions.py b/policyengine_us/variables/household/expense/person/other_limited_miscellaneous_deductions.py
+new file mode 100644
+index 00000000000..18705177037
+--- /dev/null
++++ b/policyengine_us/variables/household/expense/person/other_limited_miscellaneous_deductions.py
+@@ -0,0 +1,36 @@
++from policyengine_us.model_api import *
++
++
++class other_limited_miscellaneous_deductions(Variable):
++    value_type = float
++    entity = Person
++    label = "Investment fees and other costs of producing income, before the 2% floor"
++    unit = USD
++    documentation = (
++        "Costs of producing or collecting income, or of managing property held "
++        "to produce income, that a filer deducts under 26 U.S.C. 212(1) or (2) "
++        "on the federal miscellaneous lines (2017 Schedule A line 23). Examples "
++        "are investment advice fees, custodial fees and safe deposit box rent. "
++        "Enter the cost before the 2% floor. Only the head's and spouse's "
++        "amounts count. Leaves out employee expenses "
++        "(unreimbursed_business_employee_expenses), tax preparation fees "
++        "(tax_preparation_fees), repayments of income held under a claim of "
++        "right (claim_of_right_repayment), casualty, theft and bank deposit "
++        "losses, card fees for paying tax, and investment interest. Also "
++        "leaves out three costs that Arkansas does not allow, so that one "
++        "amount fits every state: fees to collect interest and dividends, "
++        "service charges on dividend reinvestment plans, and expenses passed "
++        "through from an entity. To deduct a fee, use this input and not "
++        "investment_expenses, which only limits California's investment "
++        "interest deduction. Entering the same fee in both counts it twice in "
++        "California."
++    )
++    definition_period = YEAR
++    reference = (
++        "https://www.law.cornell.edu/uscode/text/26/67#b",
++        "https://www.law.cornell.edu/uscode/text/26/212",
++        # 2017 Schedule A instructions, line 23
++        "https://www.irs.gov/pub/irs-prior/i1040sca--2017.pdf#page=12",
++        # 2025 Arkansas instructions, Form AR3 line 21: "Items not deductible"
++        "https://www.dfa.arkansas.gov/wp-content/uploads/2025_AR1000F_and_AR1000NR_Instructions.pdf#page=21",
++    )
