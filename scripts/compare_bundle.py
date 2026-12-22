@@ -118,7 +118,7 @@ def compare(root: Path) -> dict:
 def nothing(value: float, kind: str) -> bool:
     """Whether a figure is too small to show. Two sums of the same records can
     differ in the last digits, and dollars that cancel can miss zero."""
-    return abs(value) < 5e-7 if kind == "rate" else abs(value) <= 0.5
+    return abs(value) <= 5e-7 if kind == "rate" else abs(value) <= 0.5
 
 
 def amount(value: float, kind: str, signed: bool = False) -> str:
@@ -136,7 +136,7 @@ def table_row(label: str, entry: dict, kind: str, percent: bool = True) -> str:
     change, relative = entry["change"], entry["relative_change"]
     moved = change is not None and not nothing(change, kind)
     cells.append(amount(change, kind, signed=True) if moved else "" if change is None else "none")
-    cells.append(f"{relative:+.2%}".replace("-", "−") if percent and moved and relative is not None else "")
+    cells.append(f"{relative:+.2%}".replace("-", "−") if percent and moved and relative is not None and not nothing(entry["before"], kind) else "")
     records = [entry.get(f"{side}_records") for side in ("before", "after")]
     cells.append(" to ".join("–" if count is None else f"{count:,}" for count in records) if any(count is not None for count in records) else "")
     return f"| {label} | " + " | ".join(cells) + " |"

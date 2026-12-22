@@ -58,7 +58,7 @@ POVERTY = (
 ROWS = {
     2026: (
         ("Net income", "Household net income", "household_net_income", "usd"),
-        ("Net income", "Household net income with health benefits (not Medicare, except Part D Extra Help)",
+        ("Net income", "Household net income with health benefits (not Medicare, except Part D Extra Help where the release counts it)",
          "household_net_income_including_health_benefits", "usd"),
         ("Taxes", "Federal income tax, net of refundable credits", "income_tax", "usd"),
         ("Taxes", "Federal income tax on dependents' own returns", "dependent_income_tax", "usd"),

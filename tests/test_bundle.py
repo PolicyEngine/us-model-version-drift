@@ -243,6 +243,12 @@ def test_one_missing_or_infinite_value_is_an_error(kind, hole):
     assert mb.measured(sim, "snap", kind, 2026) == {"value": None, "note": "error: not a finite number"}
 
 
+@pytest.mark.parametrize("kind", ["usd", "count"])
+def test_one_missing_weight_is_an_error(kind, monkeypatch):
+    monkeypatch.setitem(globals(), "WEIGHTS", np.where(np.arange(100) == 7, float("nan"), 1e6))
+    assert mb.measured(release({"snap": 0.5}), "snap", kind, 2026) == {"value": None, "note": "error: not a finite number"}
+
+
 def test_a_result_without_weights_is_an_error():
     sim = SimpleNamespace(
         tax_benefit_system=SimpleNamespace(variables={"snap": None}), calculate=lambda name, period: np.ones(100)
@@ -327,6 +333,8 @@ def test_a_term_that_moves_exactly_50m_gets_its_own_line():
     (0.0, 0.5, "usd", "$0 | $0 | none |  | 0 to 0"),
     (0.0, 999_999_600.0, "usd", "$0 | $1.00bn | +$1.00bn |  | 0 to 0"),
     (0.0, 999_999.6, "count", "0 | 1.00m | +1.00m |  | 0 to 0"),
+    (0.3, 1e9, "usd", "$0 | $1.00bn | +$1.00bn |  | 0 to 0"),
+    (0.0, 5e-7, "rate", "0.00% | 0.00% | none |  | 0 to 0"),
 ])
 def test_how_a_figure_is_shown(old, new, kind, cells):
     sides = [{"value": value, "note": None, "records": 0} for value in (old, new)]
