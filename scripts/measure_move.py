@@ -176,6 +176,82 @@ def halves(sim, period: int, source: Path) -> dict:
     dependent, age = person("is_tax_unit_dependent") > 0, person("age")
     agi = person("dependent_adjusted_gross_income")
     tax = person("dependent_income_tax") if "dependent_income_tax" in variables else None
+    # The model's own list: every source its dependent AGI reads, netted as it nets them.
+    from policyengine_us.variables.gov.irs.income.dependent_gross_income import (
+        DEPENDENT_GROSS_INCOME_SOURCE_OVERRIDES as OVERRIDES)
+    from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.social_security.dependent_taxable_ss_magi import (
+        BUSINESS_LOSS_SOURCES)
+    income, skipped = {}, []
+    for source_name in sim.tax_benefit_system.parameters(f"{period}-01-01").gov.irs.gross_income.sources:
+        for name in OVERRIDES.get(source_name, [source_name]):
+            if name not in variables or variables[name].entity.key != "person":
+                skipped.append(name)
+                continue
+            value = person(name)
+            # Losses count for business income and capital gains, and nowhere else.
+            income[name] = value if name in BUSINESS_LOSS_SOURCES else np.maximum(value, 0)
+    if "capital_gains" in variables:
+        income["capital_gains"] = person("capital_gains")
+    income["dependent_taxable_social_security"] = person("dependent_taxable_social_security")
+
+    def cell(mask):
+        n = int(mask.sum())
+        if n < 30:
+            return {"records": "under 30"}
+        return {"records": n, "people": float(weight[mask].sum()),
+                "agi": float((agi * weight)[mask].sum()), "wages": float((wages * weight)[mask].sum()),
+                "tax": float((tax * weight)[mask].sum())}
+
+    ages = [(0, 14), (14, 19), (19, 24), (24, 35), (35, 50), (50, 65), (65, 200)]
+    incomes = [(-1e12, 1), (1, 6e3), (6e3, 2e4), (2e4, 5e4), (5e4, 1e5), (1e5, 2.5e5), (2.5e5, 1e12)]
+    tables = {
+        "all_dependents": cell(dependent), "paying": cell(dependent & (tax > 0)),
+        "over_the_relative_income_test": cell(dependent & over_limit),
+        "over_the_relative_income_test_paying": cell(dependent & over_limit & (tax > 0)),
+        "by_age": {f"{a}-{b - 1}": cell(dependent & (age >= a) & (age < b)) for a, b in ages},
+        "by_own_agi": {f"{a:g} to {b:g}": cell(dependent & (agi >= a) & (agi < b)) for a, b in incomes},
+        "own_agi_above_claimants": cell(dependent & (agi > own_unit_agi) & (agi > 6_000)),
+    }
+    print(json.dumps(tables, indent=2), flush=True)
+    return tables
+
+
+INCOMES = ("employment_income", "self_employment_income", "partnership_income",
+           "partnership_s_corp_income", "long_term_capital_gains", "short_term_capital_gains",
+           "qualified_dividend_income", "non_qualified_dividend_income", "taxable_interest_income",
+           "rental_income", "taxable_private_pension_income", "social_security",
+           "unemployment_compensation", "farm_income", "estate_income")
+
+
+def halves(sim, period: int, source: Path) -> dict:
+    """Dependents' income and tax by the file's support clone (0 survey, 1 tax detail).
+
+    Grouped totals only. The ten largest payers are reported as one share.
+    """
+    import numpy as np
+    import pandas as pd
+
+    table = pd.read_hdf(source, key="person")
+    clones = [c for c in table.columns if c.endswith("support_clone_index")]
+    if "person_support_clone_index" not in table.columns:
+        raise SystemExit(f"no person clone marker; found {clones}")
+    marker = pd.Series(table["person_support_clone_index"].to_numpy(), index=table["person_id"].to_numpy())
+    if marker.index.has_duplicates:
+        raise SystemExit("person ids repeat")
+    ids = np.asarray(sim.populations["person"].ids)
+    clone = marker.reindex(ids).to_numpy()
+    if pd.isna(clone).any():
+        raise SystemExit("a person in the simulation is not in the file")
+
+    variables = sim.tax_benefit_system.variables
+    weight = np.asarray(sim.calculate("is_tax_unit_dependent", period).weights, dtype=float)
+
+    def person(name):
+        return np.asarray(sim.calculate(name, period).values, dtype=float)
+
+    dependent, age = person("is_tax_unit_dependent") > 0, person("age")
+    agi = person("dependent_adjusted_gross_income")
+    tax = person("dependent_income_tax") if "dependent_income_tax" in variables else None
     income = {name: person(name) for name in INCOMES
               if name in variables and variables[name].entity.key == "person"}
 
@@ -185,6 +261,8 @@ def halves(sim, period: int, source: Path) -> dict:
             return {"records": "under 30"}
         out = {"records": n, "people": float(weight[mask].sum()), "agi": float((agi * weight)[mask].sum()),
                "income": {k: float((v * weight)[mask].sum()) for k, v in income.items()}}
+        out["listed_income"] = sum(out["income"].values())
+        out["agi_not_explained"] = out["agi"] - out["listed_income"]
         if tax is not None:
             t = (tax * weight)[mask]
             paying = mask & (tax > 0)
@@ -203,6 +281,7 @@ def halves(sim, period: int, source: Path) -> dict:
         groups[f"clone {value:g}, 24 and over"] = half & (age >= 24)
         groups[f"clone {value:g}, own AGI over $100,000"] = half & (agi > 1e5)
     out = {name: cell(mask) for name, mask in groups.items()}
+    out["sources_not_read"] = skipped
     print(json.dumps(out, indent=2), flush=True)
     return out
 
