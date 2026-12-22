@@ -3,7 +3,7 @@
     python -B repeals.py --check                            made-up families: each repeal reaches the model, in the right direction
     python -B repeals.py BUILD.h5 YEAR OUT ARM [law ...]    ARM is stored or later_level; needs sep.py, kinds.py and moves.py beside it
 
-Repeals of the child tax credit, the EITC and itemized deductions, one at a time. Shares: households ranked by adjusted gross income under current
+Repeals of the child tax credit, the EITC and itemized deductions, one at a time, then two packages (five, every). Shares: households ranked by adjusted gross income under current
 law of the same arm, each counted by its weight; a group's share is its part of the total rise in federal income tax. Older model versions held
 dependents' own tax inside income_tax, so both are given: income_tax, and income_tax plus dependent_income_tax.
 The cut to the withdrawals is sep.py's: every copied record's amount times one fraction, in every year, weights fixed. No behavior changes.
@@ -19,9 +19,15 @@ TOPS = {"top 0.1%": .001, "top 1%": .01, "top 5%": .05, "top 10%": .10, "top 20%
 def laws(year):
     from policyengine_us import CountryTaxBenefitSystem
     keep = [x for x in CountryTaxBenefitSystem().parameters.gov.irs.deductions.deductions_if_itemizing(f"{year}-01-01") if x != "itemized_taxable_income_deductions"]
-    return {"ctc": {"gov.irs.credits.ctc.amount.base[0].amount": 0, "gov.irs.credits.ctc.amount.adult_dependent": 0, "gov.irs.credits.ctc.refundable.individual_max": 0},
+    one = {"ctc": {"gov.irs.credits.ctc.amount.base[0].amount": 0, "gov.irs.credits.ctc.amount.adult_dependent": 0, "gov.irs.credits.ctc.refundable.individual_max": 0},
             "eitc": {f"gov.irs.credits.eitc.{p}[{n}].amount": 0 for p in ("max", "phase_in_rate") for n in range(4)},
             "itemized": {"gov.irs.deductions.deductions_if_itemizing": keep}}
+    status = ("SINGLE", "JOINT", "SEPARATE", "HEAD_OF_HOUSEHOLD", "SURVIVING_SPOUSE"); d = "gov.irs.deductions."
+    five = {**one["ctc"], **one["eitc"], **one["itemized"], "gov.irs.credits.cdcc.max": 0, **{f"{d}standard.{k}.{f}": 0 for k in ("amount", "aged_or_blind.amount") for f in status}}
+    every = {**five, "gov.irs.ald.deductions": ["alimony_expense"], f"{d}senior_deduction.amount": 0, f"{d}tip_income.cap": 0, f"{d}auto_loan_interest.cap": 0, **{f"{d}overtime_income.cap.{f}": 0 for f in status},
+             **{f"{d}itemized.charity.non_itemizers_amount.{f}": 0 for f in status}, f"{d}qbi.max.rate": 0, f"{d}qbi.max.reit_ptp_rate": 0, f"{d}qbi.deduction_floor.in_effect": False,
+             "gov.contrib.congress.romney.family_security_act.remove_head_of_household": True}
+    return {**one, "five": five, "every": every}  # five: the three above plus the standard deduction and the dependent care credit; every: those and eight more
 
 
 def reform(changes, year):
@@ -39,9 +45,10 @@ def check(year=2026):
     from policyengine_us import Simulation
     y = str(year); a = {"age": {y: 40}}
     def home(pay, kids, **more): return {"people": {"p": {**a, "employment_income": {y: pay}, **{k: {y: v} for k, v in more.items()}}, **{f"k{i}": {"age": {y: 6}} for i in range(kids)}}, "households": {"h": {"members": ["p"] + [f"k{i}" for i in range(kids)], "state_name": {y: "TX"}}}}
-    cases = {"ctc": home(60_000, 2), "eitc": home(20_000, 2), "itemized": home(400_000, 0, charitable_cash_donations=90_000)}
+    cases = {"ctc": home(60_000, 2), "eitc": home(20_000, 2), "itemized": home(400_000, 0, charitable_cash_donations=90_000), "five": home(60_000, 2), "every": home(60_000, 2)}
     for name, changes in laws(year).items():
         tax = [float(Simulation(situation=cases[name], **k).calculate("income_tax", year).sum()) for k in ({}, {"reform": reform(changes, year)})]; print(name, "federal income tax before and after repeal:", [round(t) for t in tax], flush=True); assert tax[1] > tax[0] + 500, name
+        if name in ("five", "every"): continue  # the packages reach both families
         other = next(c for n, c in cases.items() if n == ("itemized" if name != "itemized" else "ctc")); t = [float(Simulation(situation=other, **k).calculate("income_tax", year).sum()) for k in ({}, {"reform": reform(changes, year)})]; assert abs(t[1] - t[0]) < 1, f"{name} moved a family it shouldn't: {t}"
     r = np.random.default_rng(1); agi, w = np.arange(1000.) , np.ones(1000); assert shares(agi, w, np.ones(1000))["top 1%"] == 1.0 and shares(agi, w, np.where(agi >= 990, 1., 0.))["top 1%"] == 100.0; print("share formula ok")
 
@@ -74,7 +81,7 @@ def main(path, year, out, arm, names):
     print("current law, federal income tax", round((base["tax"] * w).sum() / b, 3), "dependents' own", round((base["own"] * w).sum() / b, 3), "AGI", round((base["agi"] * w).sum() / b, 3), flush=True)
     stamp = dict(model=f"policyengine-us {version('policyengine-us')}, policyengine-core {version('policyengine-core')}", dataset=os.path.basename(os.path.dirname(os.path.abspath(path))), dataset_sha256=sha.hexdigest(), year=year, arm=arm, column=sep.COLUMN, copies_multiplied_by=k if arm == "later_level" else 1.0, level_bn=sep.LEVEL_BN, label="a size, not a correction", current_law_bn={v: round(float((base[v] * w).sum() / b), 3) for v in ("tax", "own", "agi")}, script_sha256={f: hashlib.sha256(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f), "rb").read()).hexdigest() for f in ("repeals.py", "sep.py", "kinds.py")})
     for name in names:
-        x = run(name); assert np.array_equal(x["id"], base["id"]) and np.allclose(x["w"], w) and np.allclose(x["agi"], base["agi"], atol=1), "the repeal moved ids, weights or gross income"
+        x = run(name); assert np.array_equal(x["id"], base["id"]) and np.allclose(x["w"], w) and (name == "every" or np.allclose(x["agi"], base["agi"], atol=1)), "the repeal moved ids, weights or gross income"
         d, e = x["tax"] - base["tax"], x["tax"] + x["own"] - base["tax"] - base["own"]
         rows.append(dict(arm=arm, repeal=name, raises_bn=round(float((d * w).sum() / b), 3), raises_with_dependents_bn=round(float((e * w).sum() / b), 3), shares_pct=shares(base["agi"], w, d), shares_with_dependents_pct=shares(base["agi"], w, e), seconds=round(time.time() - t0), peak_rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)); print(json.dumps(rows[-1]), flush=True)
         json.dump(dict(stamp=dict(stamp, run_date=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")), complete=len(rows) == len(names), runs=rows), open(out + ".json", "w"), indent=1)
