@@ -22,7 +22,9 @@ def convert(path, out, step=100_000):
                 if not pick: continue
                 node = group[f"block{i}_values"]; assert group.attrs["ndim"] == 2
                 if node.dtype == object:
-                    whole = t.get_node(f"/{name}/block{i}_values")[0]; whole = whole if whole.shape[0] == n else whole.T
+                    whole = np.asarray(t.get_node(f"/{name}/block{i}_values")[0], dtype=object)
+                    whole = whole[:, None] if whole.ndim == 1 else whole if whole.shape[0] == n else whole.T
+                    assert whole.shape == (n, len(items)), (whole.shape, n, len(items))
                     for c in pick: cols[c] = np.array(["" if v is None else str(v) for v in whole[:, items.index(c)]]).astype("S")
                 else:
                     assert node.shape == (n, len(items)), (node.shape, n, len(items)); where = [items.index(c) for c in pick]; parts = [node[a:min(a + step, n)][:, where] for a in range(0, n, step)]
