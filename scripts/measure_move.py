@@ -30,7 +30,9 @@ from rules import file_hashes, run_identity  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA256 = "23f749c812fca2c4674a51ec82d9e03c223816d26f72f3617f3856d602647f08"
-EXPECTED = {"move-prev": "2.145.3", "move-next": "2.230.2"}
+EXPECTED = {"move-prev": "2.145.3", "move-next": "2.230.2", "bundle-api": "2.2.3"}
+#: The bundle the app runs today is certified on the September data.
+DATA = {"bundle-api": "6496cc4393d4d3c6574f76eca231de5898c803b9067645591fd5c4d3e65aee84"}
 #: policyengine.py's check reads these five and asks only that each is finite and positive.
 CHECK_ROWS = ("household_net_income", "income_tax", "snap", "ssi", "social_security")
 ROWS = CHECK_ROWS + (
@@ -326,7 +328,7 @@ def main() -> None:
                     "revision": bundle["runtime_dataset_revision"], "sha256": measure.sha256_of(source)},
         "sample": selected, "run": run_identity(os.environ), "code_sha256": file_hashes(ROOT, CODE),
     }
-    if stamp["dataset"]["sha256"] != SHA256 or stamp["packages"]["policyengine-us"] != EXPECTED[args.label]:
+    if stamp["dataset"]["sha256"] != DATA.get(args.label, SHA256) or stamp["packages"]["policyengine-us"] != EXPECTED[args.label]:
         raise SystemExit("wrong data or model for this label")
     print(json.dumps(stamp, indent=2), flush=True)
     system = sim.tax_benefit_system
