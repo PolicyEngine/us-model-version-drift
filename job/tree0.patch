@@ -1,0 +1,336 @@
+diff --git a/policyengine_us/system.py b/policyengine_us/system.py
+index 52f40281bdf..858620e9587 100644
+--- a/policyengine_us/system.py
++++ b/policyengine_us/system.py
+@@ -7595,11 +7595,16 @@ class Microsimulation(
+         _after_ltss_set_input(self, super().set_input, variable_name, period)
+ 
+ 
++# Lookups that hold positions in one simulation's list of people, and what to
++# supply instead. A saved position names someone else once the list changes.
++_ROW_LOOKUPS = {
++    "co_resident_parent_1_index": "parent_1_id",
++    "co_resident_parent_2_index": "parent_2_id",
++    "ssi_co_resident_spouse_index": "marital units and tax roles",
++}
+ # Person-level lookups that many formulas read in place of a helper function.
+ _SHARED_PERSON_LOOKUPS = (
+-    "co_resident_parent_1_index",
+-    "co_resident_parent_2_index",
+-    "ssi_co_resident_spouse_index",
++    *_ROW_LOOKUPS,
+     "is_ssi_married",
+     "is_ssi_married_and_co_resident",
+     "ssi_student_earned_income",
+@@ -7608,16 +7613,9 @@ _SHARED_PERSON_LOOKUPS = (
+ 
+ 
+ def _drop_shared_person_lookups(simulation):
+-    """Make the main simulation work out the shared lookups again.
+-
+-    Called when an input is set or deleted. Core then drops the calculated
+-    values that may depend on it, but only on a branch. A lookup stored by one
+-    calculation, such as adjusted gross income, would otherwise give the next
+-    one, such as SSI, the parents from before the change. Supplied values stay.
+-    """
+-    if getattr(simulation, "parent_branch", None) is not None:
+-        return
+-    holders = getattr(simulation.populations.get("person"), "_holders", {})
++    """Make a simulation work out the shared lookups again. Supplied values stay."""
++    populations = getattr(simulation, "populations", None) or {}
++    holders = getattr(populations.get("person"), "_holders", {})
+     used = [name for name in _SHARED_PERSON_LOOKUPS if name in holders]
+     for name in used:
+         holders[name]._drop_computed()
+@@ -7626,6 +7624,51 @@ def _drop_shared_person_lookups(simulation):
+             del simulation._fast_cache[key]
+ 
+ 
++def _install_shared_person_lookup_hooks():
++    """Refresh the shared lookups when a stored value is set or deleted.
++
++    A lookup stored by one calculation, such as adjusted gross income, would
++    otherwise give the next one, such as SSI, the parents from before the
++    change. Core drops the calculated values that may depend on a change only
++    when an input is set on a branch. ``Simulation.set_input`` and
++    ``Simulation.delete_arrays`` go through these holder methods too.
++    """
++    from policyengine_core.holders import Holder
++
++    original_set_input = Holder.set_input
++    if getattr(original_set_input, "_refreshes_shared_person_lookups", False):
++        return
++    original_delete_arrays = Holder.delete_arrays
++
++    @wraps(original_set_input)
++    def set_input(self, *args, **kwargs):
++        name = self.variable.name
++        if name in _ROW_LOOKUPS:
++            raise ValueError(
++                f"{name} can't be supplied: it holds positions in one "
++                f"simulation's list of people. Supply {_ROW_LOOKUPS[name]} instead."
++            )
++        result = original_set_input(self, *args, **kwargs)
++        simulation = self.simulation
++        # On a branch, Core has done this and more.
++        if getattr(simulation, "parent_branch", None) is None:
++            _drop_shared_person_lookups(simulation)
++        return result
++
++    @wraps(original_delete_arrays)
++    def delete_arrays(self, *args, **kwargs):
++        result = original_delete_arrays(self, *args, **kwargs)
++        _drop_shared_person_lookups(self.simulation)
++        return result
++
++    set_input._refreshes_shared_person_lookups = True
++    Holder.set_input = set_input
++    Holder.delete_arrays = delete_arrays
++
++
++_install_shared_person_lookup_hooks()
++
++
+ def _install_ltss_core_delete_hook():
+     from functools import wraps
+     from policyengine_core.holders import Holder
+@@ -7732,7 +7775,6 @@ def _install_ltss_core_delete_hook():
+                         if mask is not None:
+                             saved_masks[check_p] = np.array(mask, copy=True)
+             result = orig_set(self, variable_name, period, value)
+-            _drop_shared_person_lookups(self)
+             if not _is_ignored and not _is_noop:
+                 _sync_ltss_marital_separation_set_input(
+                     self, variable_name, period, value, raw_set_input=orig_set
+@@ -7750,7 +7792,6 @@ def _install_ltss_core_delete_hook():
+         @wraps(orig_del)
+         def _delete_arrays_with_ltss_sync(self, variable, period=None):
+             result = orig_del(self, variable, period)
+-            _drop_shared_person_lookups(self)
+             _sync_ltss_marital_separation_delete_arrays(self, variable, period)
+             return result
+ 
+diff --git a/policyengine_us/tests/core/test_ssi_deeming_calculation_counts.py b/policyengine_us/tests/core/test_ssi_deeming_calculation_counts.py
+index 09f13a415ae..58ab4182456 100644
+--- a/policyengine_us/tests/core/test_ssi_deeming_calculation_counts.py
++++ b/policyengine_us/tests/core/test_ssi_deeming_calculation_counts.py
+@@ -6,14 +6,19 @@ timing anything.
+ 
+ import cProfile
+ import pstats
++import re
+ from collections import Counter
++from pathlib import Path
+ 
+ import numpy as np
++import pandas as pd
+ import pytest
++from policyengine_core.data import Dataset
+ from policyengine_core.periods import period
+ from policyengine_core.simulations import Simulation as CoreSimulation
+ 
+-from policyengine_us import Simulation
++import policyengine_us
++from policyengine_us import Microsimulation, Simulation
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_ineligible_parent._ssi_parental_child_allocation_scope import (
+     ssi_parental_child_allocation_total,
+ )
+@@ -185,6 +190,37 @@ def test_formulas_share_the_relationship_rows():
+     assert 12 <= calls["ineligible_spouse_income_after_support"] <= 60
+ 
+ 
++def test_only_the_shared_variables_call_the_helpers():
++    """The counts above can't see a state they don't calculate. This can."""
++    callers = {
++        "_parent_indices": {
++            "co_resident_parent_1_index.py",
++            "co_resident_parent_2_index.py",
++            # Rows in the tax unit or the marital unit, not in the household.
++            "_parent_links.py",
++            "_spouses.py",
++            "_ssi_spouses.py",
++        },
++        "_ssi_established_spouse_indices": {"ssi_co_resident_spouse_index.py"},
++        "_ssi_established_marriage": {
++            "is_ssi_married.py",
++            "is_ssi_married_and_co_resident.py",
++        },
++        "ssi_student_earnings": {
++            "ssi_student_earned_income.py",
++            # A parent's earnings under a state's own rule.
++            "_ssi_parental_deemed_income.py",
++        },
++    }
++    found = {name: set() for name in callers}
++    calls = re.compile(rf"(?<!def )\b({'|'.join(callers)})\(")
++    for path in Path(policyengine_us.__file__).parent.rglob("*.py"):
++        if "tests" not in path.parts:
++            for name in calls.findall(path.read_text("utf-8")):
++                found[name].add(path.name)
++    assert found == callers
++
++
+ def test_virginia_shares_a_student_parents_earnings():
+     """Virginia's Medicaid adds up a parent's student earnings in its own way."""
+     calls = count_calls(("VA", student_parent()))
+@@ -232,8 +268,12 @@ def test_a_changed_relationship_input_is_resolved_again(people, name, changed):
+         np.testing.assert_array_equal(after[row], expected[row], err_msg=row)
+ 
+ 
++@pytest.mark.parametrize("on_branch", [False, True], ids=["main", "branch"])
++@pytest.mark.parametrize("through", ["simulation", "holder"])
+ @pytest.mark.parametrize("change", ["set", "deleted"])
+-def test_ssi_uses_parent_ids_changed_after_a_tax_calculation(change):
++def test_ssi_uses_parent_ids_changed_after_a_tax_calculation(
++    change, through, on_branch
++):
+     """Adjusted gross income stores the parents' rows, which SSI reads too."""
+     people = family()
+     people["mother"]["employment_income"] = 60_000
+@@ -243,11 +283,16 @@ def test_ssi_uses_parent_ids_changed_after_a_tax_calculation(change):
+         simulation = Simulation(situation=people)
+         if first:
+             simulation.calculate(first, YEAR)
++        if on_branch:
++            simulation = simulation.get_branch("changed")
+         for name in ("parent_1_id", "parent_2_id"):
++            target, where = simulation, (name, YEAR)
++            if through == "holder":
++                target, where = simulation.get_holder(name), (YEAR,)
+             if change == "set":
+-                simulation.set_input(name, YEAR, np.zeros(4))
++                target.set_input(*where, np.zeros(4))
+             elif change == "deleted":
+-                simulation.delete_arrays(name, YEAR)
++                target.delete_arrays(*where)
+         return simulation.calculate("ssi", YEAR)[2]
+ 
+     # Income is deemed to the child from the parents the ids name.
+@@ -255,6 +300,61 @@ def test_ssi_uses_parent_ids_changed_after_a_tax_calculation(change):
+     assert child_ssi("adjusted_gross_income", change) == child_ssi(change=change)
+ 
+ 
++@pytest.mark.parametrize("name", ROWS[:3])
++def test_rows_are_refused_as_inputs(name):
++    people = situation(("TX", family()))
++    people["people"]["child_0"][name] = {YEAR: 0}
++    with pytest.raises(ValueError, match=f"{name} can't be supplied"):
++        Simulation(situation=people)
++    with pytest.raises(ValueError, match=f"{name} can't be supplied"):
++        Microsimulation(dataset=dataset(two_households().assign(**{name: 0})))
++
++
++def two_households():
++    """One row per person: a couple alone, then a couple with two children."""
++    unit = [1, 1, 2, 2, 2, 2]
++    groups = ("tax_unit", "spm_unit", "family", "household")
++    return pd.DataFrame(
++        {
++            "person_id": [11, 12, 21, 22, 23, 24],
++            **{f"{group}_id": unit for group in groups},
++            "marital_unit_id": [1, 1, 2, 2, 3, 4],
++            "age": [50, 51, 40, 41, 10, 8],
++            "parent_1_id": [0, 0, 0, 0, 21, 21],
++            "parent_2_id": [0, 0, 0, 0, 22, 22],
++        }
++    )
++
++
++def dataset(people):
++    """A stored dataset of these people, in this order."""
++    ids = [name for name in people if name.endswith("_id") and "parent" not in name]
++    values = people.drop(columns=ids).assign(person_id=people.person_id)
++    values["state_fips"], values["household_weight"] = 48, 1
++    frame = pd.concat([people[ids], values.add_suffix(f"__{YEAR}")], axis=1)
++    return Dataset.from_dataframe(frame, time_period=YEAR)
++
++
++@pytest.mark.parametrize(
++    "order", [[0, 1, 2, 3, 4, 5], [5, 2, 0, 4, 1, 3], [2, 3, 4, 5]]
++)
++def test_rows_follow_the_people_a_dataset_keeps(order):
++    """Reordered or selected people name the same parents and spouses."""
++    everyone = two_households()
++    kept = everyone.iloc[order].reset_index(drop=True)
++    simulation = Microsimulation(dataset=dataset(kept))
++
++    def named(row):
++        rows = np.asarray(simulation.calculate(row, YEAR, use_weights=False))
++        ids = kept.person_id.to_numpy()
++        return dict(zip(ids, np.where(rows >= 0, ids[rows], 0)))
++
++    assert named(ROWS[0]) == dict(zip(kept.person_id, kept.parent_1_id))
++    assert named(ROWS[1]) == dict(zip(kept.person_id, kept.parent_2_id))
++    spouses = {11: 12, 12: 11, 21: 22, 22: 21, 23: 0, 24: 0}
++    assert named(ROWS[2]) == {person: spouses[person] for person in kept.person_id}
++
++
+ def test_supplied_student_earnings_survive_a_later_input():
+     people = situation(("TX", student_couple()))
+     supplied = {f"{YEAR}-01": 123}
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/ssi_co_resident_spouse_index.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/ssi_co_resident_spouse_index.py
+index 2352f305564..f49ee7cc3ac 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/ssi_co_resident_spouse_index.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/ssi_co_resident_spouse_index.py
+@@ -16,9 +16,9 @@ class ssi_co_resident_spouse_index(Variable):
+     documentation = (
+         "The position, in this simulation's list of people, of the co-resident "
+         "spouse whose income and resources SSI considers, or -1 without one. "
+-        "Formulas share this lookup so each simulation finds spouses once. "
+-        "Positions change with the people in the simulation: supply marital "
+-        "units and tax roles, not this variable."
++        "Formulas share this lookup, so a simulation works it out once a year. "
++        "Positions change with the people in the simulation, so it can't be an "
++        "input: supply marital units and tax roles."
+     )
+     reference = (
+         "https://www.ecfr.gov/current/title-20/section-416.1202",
+diff --git a/policyengine_us/variables/household/demographic/person/_parent_links.py b/policyengine_us/variables/household/demographic/person/_parent_links.py
+index 4d136ce0c4b..2f990380c6d 100644
+--- a/policyengine_us/variables/household/demographic/person/_parent_links.py
++++ b/policyengine_us/variables/household/demographic/person/_parent_links.py
+@@ -107,8 +107,8 @@ def _parent_indices(person, period, group):
+ def co_resident_parent_indices(person, period):
+     """Rows of the parents each person's ids name within their household.
+ 
+-    The rows are person-level variables, so a simulation resolves them once
+-    a year however many formulas ask.
++    The rows are person-level variables, so a simulation works each one out
++    once a year however many formulas ask.
+     """
+     year = period.this_year
+     return (
+diff --git a/policyengine_us/variables/household/demographic/person/co_resident_parent_1_index.py b/policyengine_us/variables/household/demographic/person/co_resident_parent_1_index.py
+index 416aba7abd3..3e410e4ecc5 100644
+--- a/policyengine_us/variables/household/demographic/person/co_resident_parent_1_index.py
++++ b/policyengine_us/variables/household/demographic/person/co_resident_parent_1_index.py
+@@ -13,9 +13,9 @@ class co_resident_parent_1_index(Variable):
+     documentation = (
+         "The position, in this simulation's list of people, of the household "
+         "member parent_1_id names, or -1 when it names none. Formulas share "
+-        "this lookup so each simulation resolves the ids once. Positions "
+-        "change with the people in the simulation: supply parent_1_id, not "
+-        "this variable."
++        "this lookup, so a simulation works it out once a year. Positions "
++        "change with the people in the simulation, so it can't be an input: "
++        "supply parent_1_id."
+     )
+ 
+     def formula(person, period, parameters):
+diff --git a/policyengine_us/variables/household/demographic/person/co_resident_parent_2_index.py b/policyengine_us/variables/household/demographic/person/co_resident_parent_2_index.py
+index e36a788484e..01ae1b03572 100644
+--- a/policyengine_us/variables/household/demographic/person/co_resident_parent_2_index.py
++++ b/policyengine_us/variables/household/demographic/person/co_resident_parent_2_index.py
+@@ -13,9 +13,9 @@ class co_resident_parent_2_index(Variable):
+     documentation = (
+         "The position, in this simulation's list of people, of the household "
+         "member parent_2_id names, or -1 when it names none or repeats the "
+-        "first parent. Formulas share this lookup so each simulation resolves "
+-        "the ids once. Positions change with the people in the simulation: "
+-        "supply parent_2_id, not this variable."
++        "first parent. Formulas share this lookup, so a simulation works it "
++        "out once a year. Positions change with the people in the simulation, "
++        "so it can't be an input: supply parent_2_id."
+     )
+ 
+     def formula(person, period, parameters):
