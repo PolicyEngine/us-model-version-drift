@@ -1,0 +1,169 @@
+diff --git a/policyengine_core/parameters/parameter_node.py b/policyengine_core/parameters/parameter_node.py
+index b17bbee7..2a2939ce 100644
+--- a/policyengine_core/parameters/parameter_node.py
++++ b/policyengine_core/parameters/parameter_node.py
+@@ -146,6 +146,39 @@ class _AtInstantCache(dict):
+         return copied
+ 
+ 
++def deepcopy_without_reads(parameters: "ParameterNode") -> "ParameterNode":
++    """A deep copy of a parameter tree, without the nodes at instant it has cached.
++
++    ``copy.deepcopy`` also copies every cached node at instant, so its time and
++    memory grow with the number of dates read from the tree. A caller that
++    changes the copy has no use for them: the copy resolves the parameters it
++    holds when they are next read. ``parameters`` keeps its own cache.
++
++    :param parameters: The top node of the tree to copy.
++    """
++    memo: dict = {}
++    # ``memo`` knows a cache only by its id, so hold each one until the copy is
++    # made: a read in another thread can replace a node's cache.
++    caches = []
++    pending = [parameters]
++    seen = set()
++    while pending:
++        node = pending.pop()
++        if id(node) in seen or not isinstance(node, ParameterNode):
++            continue
++        seen.add(id(node))
++        cache = node.__dict__.get("_at_instant_cache")
++        if cache is not None:
++            caches.append(cache)
++            # A deep copy looks each object up in ``memo`` before copying it.
++            memo[id(cache)] = _AtInstantCache()
++        pending.extend(node.children.values())
++        # A shallow copy of a top node shares children whose parent is the
++        # original, so a deep copy reaches the original, and its cache, too.
++        pending.append(node.parent)
++    return copy.deepcopy(parameters, memo)
++
++
+ def _is_parameter_directory(directory_name: str) -> bool:
+     """Whether a subdirectory of a parameter directory can hold parameters.
+ 
+diff --git a/policyengine_core/reforms/reform.py b/policyengine_core/reforms/reform.py
+index 93cdc487..1a89fbd6 100644
+--- a/policyengine_core/reforms/reform.py
++++ b/policyengine_core/reforms/reform.py
+@@ -1,6 +1,5 @@
+ from __future__ import annotations
+ 
+-import copy
+ from typing import TYPE_CHECKING, Union
+ 
+ from policyengine_core._step_timings import (
+@@ -10,6 +9,7 @@ from policyengine_core._step_timings import (
+     _timed_step,
+ )
+ from policyengine_core.parameters import Parameter, ParameterAtInstant, ParameterNode
++from policyengine_core.parameters.parameter_node import deepcopy_without_reads
+ from policyengine_core.taxbenefitsystems import TaxBenefitSystem
+ 
+ if TYPE_CHECKING:
+@@ -221,7 +221,7 @@ class Reform(TaxBenefitSystem):
+         baseline_parameters = self.baseline.parameters
+         baseline_parameters_copy = _call_step(
+             "copy.deepcopy",
+-            lambda: copy.deepcopy(baseline_parameters),
++            lambda: deepcopy_without_reads(baseline_parameters),
+             _returned_tree,
+         )
+         reform_parameters = None
+diff --git a/tests/core/test_reform_parameter_isolation.py b/tests/core/test_reform_parameter_isolation.py
+index 58b2dd38..5979ce4f 100644
+--- a/tests/core/test_reform_parameter_isolation.py
++++ b/tests/core/test_reform_parameter_isolation.py
+@@ -9,6 +9,7 @@ baseline's pre-reform view.
+ 
+ from __future__ import annotations
+ 
++import copy
+ from typing import TYPE_CHECKING
+ 
+ import pytest
+@@ -17,12 +18,12 @@ from policyengine_core.country_template.reforms.modify_social_security_taxation
+     modify_social_security_taxation,
+ )
+ from policyengine_core.model_api import Reform
+-from policyengine_core.parameters import ParameterNodeAtInstant
++from policyengine_core.parameters import ParameterNode, ParameterNodeAtInstant
++from policyengine_core.parameters.parameter_node import deepcopy_without_reads
+ from policyengine_core.periods import Instant
+ from policyengine_core.taxscales import MarginalRateTaxScale
+ 
+ if TYPE_CHECKING:
+-    from policyengine_core.parameters import ParameterNode
+     from policyengine_core.taxbenefitsystems import TaxBenefitSystem
+ 
+ 
+@@ -88,6 +89,69 @@ def test_failed_modifier_refreshes_a_tree_with_a_cycle(
+     assert _social_security_scale(system).thresholds == [6000, 12400, 40000]
+ 
+ 
++def _cached_dates(parameters: ParameterNode) -> list[tuple[str, int]]:
++    """How many dates each parameter node of a tree holds a node at instant for."""
++    cached = [(parameters.name, len(parameters._at_instant_cache))]
++    for child in parameters.children.values():
++        if isinstance(child, ParameterNode):
++            cached.extend(_cached_dates(child))
++    return cached
++
++
++def test_modify_parameters_does_not_copy_the_dates_already_read(
++    isolated_tax_benefit_system: TaxBenefitSystem,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    baseline = isolated_tax_benefit_system
++    for year in range(2010, 2030):
++        _social_security_scale(baseline, year)
++    read_before = _cached_dates(baseline.parameters)
++    assert ("taxes", 20) in read_before
++    received = []
++
++    def raise_income_tax(parameters: ParameterNode) -> ParameterNode:
++        received.extend(_cached_dates(parameters))
++        # The copy still resolves its own parameters while it is being changed.
++        assert parameters("2017-01-01").taxes.income_tax_rate == pytest.approx(0.15)
++        parameters.taxes.income_tax_rate.update(period="year:2017:1", value=0.3)
++        return parameters
++
++    class HigherIncomeTax(Reform):
++        def apply(self) -> None:
++            self.modify_parameters(raise_income_tax)
++
++    def refuse(node: ParameterNodeAtInstant, memo: dict) -> None:
++        message = f"copied {node._name}"
++        raise AssertionError(message)
++
++    monkeypatch.setattr(ParameterNodeAtInstant, "__deepcopy__", refuse, raising=False)
++    reform = HigherIncomeTax(baseline)
++
++    assert received == [(name, 0) for name, _ in read_before]
++    assert _cached_dates(baseline.parameters) == read_before
++    assert baseline.parameters("2017-01-01").taxes.income_tax_rate == pytest.approx(
++        0.15
++    )
++    assert reform.parameters("2017-01-01").taxes.income_tax_rate == pytest.approx(0.3)
++
++
++def test_modify_parameters_skips_the_dates_a_shallow_copy_shares(
++    isolated_tax_benefit_system: TaxBenefitSystem,
++) -> None:
++    """A top node's shallow copy shares children whose parent is the original."""
++    original = isolated_tax_benefit_system.parameters
++    original("2017-01-01")
++    shared = copy.copy(original)
++    shared._at_instant_cache = {}
++    assert shared.taxes.parent is original
++
++    copied = deepcopy_without_reads(shared)
++
++    assert copied.taxes.parent is not original
++    assert not copied.taxes.parent._at_instant_cache
++    assert original._at_instant_cache
++
++
+ def test_reform_direct_parameter_mutation_does_not_leak_to_baseline(
+     tax_benefit_system,
+ ):
