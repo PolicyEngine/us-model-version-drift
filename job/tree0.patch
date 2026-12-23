@@ -1,0 +1,452 @@
+diff --git a/policyengine_us/parameters/gov/irs/credits/ctc/refundable/social_security/add.yaml b/policyengine_us/parameters/gov/irs/credits/ctc/refundable/social_security/add.yaml
+index 6271b60b648..31843952658 100644
+--- a/policyengine_us/parameters/gov/irs/credits/ctc/refundable/social_security/add.yaml
++++ b/policyengine_us/parameters/gov/irs/credits/ctc/refundable/social_security/add.yaml
+@@ -3,14 +3,14 @@ values:
+   2017-01-01:
+     - employee_social_security_tax
+     - employee_medicare_tax
+-    - self_employment_tax_ald_person
++    - refundable_ctc_self_employment_tax
+     - unreported_payroll_tax
+     - additional_medicare_tax
+   2018-01-01:
+     # Person (summed over the head and spouse only):
+     - employee_social_security_tax
+     - employee_medicare_tax
+-    - self_employment_tax_ald_person
++    - refundable_ctc_self_employment_tax
+     # Tax Unit (describes the head's and spouse's own return):
+     - unreported_payroll_tax
+     - additional_medicare_tax
+diff --git a/policyengine_us/parameters/gov/irs/credits/ctc/refundable/social_security/self_employment_tax_share.yaml b/policyengine_us/parameters/gov/irs/credits/ctc/refundable/social_security/self_employment_tax_share.yaml
+new file mode 100644
+index 00000000000..8fc843301bf
+--- /dev/null
++++ b/policyengine_us/parameters/gov/irs/credits/ctc/refundable/social_security/self_employment_tax_share.yaml
+@@ -0,0 +1,14 @@
++description: The IRS includes this share of self-employment tax in the refundable Child Tax Credit payroll tax calculation.
++values:
++  2001-01-01: 0.5
++metadata:
++  unit: /1
++  label: Self-employment tax share for the refundable Child Tax Credit
++  reference:
++    # "50 percent of the taxes imposed by section 1401": half of the tax itself,
++    # whether or not section 164(f) allows a deduction for it.
++    - title: 26 U.S. Code § 24(d)(2)(A)(ii)
++      href: https://uscode.house.gov/us/usc/t26/s24/#d-2-A-ii
++    # Line 22 takes the same amount from the deduction's line, Schedule 1 line 15.
++    - title: 2024 Schedule 8812 (Form 1040), Part II-B, line 22
++      href: https://www.irs.gov/pub/irs-prior/f1040s8--2024.pdf#page=2
+diff --git a/policyengine_us/reforms/congress/watca/working_americans_tax_cut_act.py b/policyengine_us/reforms/congress/watca/working_americans_tax_cut_act.py
+index 7ba787aa0f5..549c01711eb 100644
+--- a/policyengine_us/reforms/congress/watca/working_americans_tax_cut_act.py
++++ b/policyengine_us/reforms/congress/watca/working_americans_tax_cut_act.py
+@@ -19,13 +19,22 @@ def create_watca() -> Reform:
+         reference = WATCA_REFERENCES
+         documentation = "Section 1A(d): AGI + foreign income exclusions (sec 911, 931, 933) + non-taxable Social Security."
+ 
+-        adds = [
+-            "adjusted_gross_income",
+-            "foreign_earned_income_exclusion",
+-            "specified_possession_income",
+-            "puerto_rico_income",
+-            "tax_exempt_social_security",
+-        ]
++        def formula(tax_unit, period, parameters):
++            exclusions = above_the_line(
++                parameters,
++                period,
++                ["specified_possession_income", "puerto_rico_income"],
++            )
++            return add(
++                tax_unit,
++                period,
++                [
++                    "adjusted_gross_income",
++                    "foreign_earned_income_exclusion",
++                    *exclusions,
++                    "tax_exempt_social_security",
++                ],
++            )
+ 
+     class watca_surtax_magi(Variable):
+         value_type = float
+diff --git a/policyengine_us/reforms/crfb/agi_surtax.py b/policyengine_us/reforms/crfb/agi_surtax.py
+index 5d0ef3e62fc..5ab51bd93b8 100644
+--- a/policyengine_us/reforms/crfb/agi_surtax.py
++++ b/policyengine_us/reforms/crfb/agi_surtax.py
+@@ -21,8 +21,17 @@ def agi_surtax_reform() -> Reform:
+                 # dependent's income and deductions are on the dependent's
+                 # own return. The plan does not address dependents, so this
+                 # attribution is inferred.
++                # A repealed HSA deduction is already in AGI.
++                hsa = "health_savings_account_ald"
++                repealed = not above_the_line(parameters, period, [hsa])
+                 additional_sources = tax_unit_non_dep_add(
+-                    tax_unit, period, p.increased_base.sources
++                    tax_unit,
++                    period,
++                    [
++                        source
++                        for source in p.increased_base.sources
++                        if not (repealed and source == hsa)
++                    ],
+                 )
+                 agi = agi + additional_sources
+             filing_status = tax_unit("filing_status", period)
+diff --git a/policyengine_us/reforms/ssa/owners_draw.py b/policyengine_us/reforms/ssa/owners_draw.py
+index dafddefdb1b..3ff8dad07b0 100644
+--- a/policyengine_us/reforms/ssa/owners_draw.py
++++ b/policyengine_us/reforms/ssa/owners_draw.py
+@@ -243,6 +243,8 @@ def create_owners_draw():
+         def formula(person, period, parameters):
+             if not _enabled(period, parameters):
+                 return baseline_se_deduction.formula(person, period, parameters)
++            if not above_the_line(parameters, period, ["self_employment_tax_ald"]):
++                return 0
+             p = parameters(period).gov
+             deductible_tax = person("self_employment_tax", period)
+             if not p.contrib.ssa.owners_draw.half_seca_deduction:
+diff --git a/policyengine_us/tests/core/test_dependent_payroll_taxes_ctc_and_surtax_invariants.py b/policyengine_us/tests/core/test_dependent_payroll_taxes_ctc_and_surtax_invariants.py
+index 6b96c5fabf6..44e5be9febb 100644
+--- a/policyengine_us/tests/core/test_dependent_payroll_taxes_ctc_and_surtax_invariants.py
++++ b/policyengine_us/tests/core/test_dependent_payroll_taxes_ctc_and_surtax_invariants.py
+@@ -83,7 +83,7 @@ OTHER_INPUTS = [
+ PERSON_PAYROLL_TAXES = [
+     "employee_social_security_tax",
+     "employee_medicare_tax",
+-    "self_employment_tax_ald_person",
++    "refundable_ctc_self_employment_tax",
+ ]
+ PERSON_SURTAX_SOURCES = [
+     "traditional_ira_contributions",
+diff --git a/policyengine_us/tests/policy/baseline/gov/irs/credits/ctc/refundable/ctc_social_security_tax.yaml b/policyengine_us/tests/policy/baseline/gov/irs/credits/ctc/refundable/ctc_social_security_tax.yaml
+index dca34b57447..67fca18620c 100644
+--- a/policyengine_us/tests/policy/baseline/gov/irs/credits/ctc/refundable/ctc_social_security_tax.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/irs/credits/ctc/refundable/ctc_social_security_tax.yaml
+@@ -5,7 +5,7 @@
+     employee_social_security_tax: 0
+     employee_medicare_tax: 0
+     unreported_payroll_tax: 0
+-    self_employment_tax_ald_person: 0
++    refundable_ctc_self_employment_tax: 0
+     additional_medicare_tax: 0
+     excess_payroll_tax_withheld: 0
+   output:
+@@ -18,7 +18,7 @@
+     employee_social_security_tax: 100
+     employee_medicare_tax: 100
+     unreported_payroll_tax: 0
+-    self_employment_tax_ald_person: 50
++    refundable_ctc_self_employment_tax: 50
+     additional_medicare_tax: 25
+     excess_payroll_tax_withheld: 200
+   output:
+@@ -32,7 +32,7 @@
+     employee_social_security_tax: 100
+     employee_medicare_tax: 100
+     unreported_payroll_tax: 0
+-    self_employment_tax_ald_person: 50
++    refundable_ctc_self_employment_tax: 50
+     additional_medicare_tax: 25
+     excess_payroll_tax_withheld: 450
+   output:
+@@ -47,17 +47,17 @@
+         age: 40
+         employee_social_security_tax: 300
+         employee_medicare_tax: 70
+-        self_employment_tax_ald_person: 0
++        refundable_ctc_self_employment_tax: 0
+       spouse:
+         age: 40
+         employee_social_security_tax: 100
+         employee_medicare_tax: 30
+-        self_employment_tax_ald_person: 50
++        refundable_ctc_self_employment_tax: 50
+       dependent:
+         age: 16
+         employee_social_security_tax: 400
+         employee_medicare_tax: 90
+-        self_employment_tax_ald_person: 25
++        refundable_ctc_self_employment_tax: 25
+     tax_units:
+       tax_unit:
+         members: [head, spouse, dependent]
+@@ -83,19 +83,19 @@
+         is_tax_unit_head: true
+         employee_social_security_tax: 300
+         employee_medicare_tax: 70
+-        self_employment_tax_ald_person: 0
++        refundable_ctc_self_employment_tax: 0
+       person2:
+         age: 40
+         is_tax_unit_spouse: true
+         employee_social_security_tax: 100
+         employee_medicare_tax: 30
+-        self_employment_tax_ald_person: 50
++        refundable_ctc_self_employment_tax: 50
+       person3:
+         age: 16
+         is_tax_unit_dependent: true
+         employee_social_security_tax: 400
+         employee_medicare_tax: 90
+-        self_employment_tax_ald_person: 25
++        refundable_ctc_self_employment_tax: 25
+     tax_units:
+       tax_unit:
+         members: [person1, person2, person3]
+diff --git a/policyengine_us/tests/reforms/test_owners_draw.py b/policyengine_us/tests/reforms/test_owners_draw.py
+index 99dfd59bee5..d336b597012 100644
+--- a/policyengine_us/tests/reforms/test_owners_draw.py
++++ b/policyengine_us/tests/reforms/test_owners_draw.py
+@@ -151,6 +151,7 @@ def _parameters(
+                     net_earnings_exemption=400,
+                 ),
+                 ald=SimpleNamespace(
++                    deductions=["self_employment_tax_ald"],
+                     misc=SimpleNamespace(employer_share=employer_share),
+                     self_employment_tax=SimpleNamespace(
+                         percent_deductible=deductible_share
+diff --git a/policyengine_us/tests/test_ira_formula_differential.py b/policyengine_us/tests/test_ira_formula_differential.py
+index 250d0535d79..92fb454f8d0 100644
+--- a/policyengine_us/tests/test_ira_formula_differential.py
++++ b/policyengine_us/tests/test_ira_formula_differential.py
+@@ -106,6 +106,8 @@ def formula(path, variable):
+         "add": lambda person, period, names: sum(
+             person(name, period) for name in names
+         ),
++        # No reform repeals a deduction here.
++        "above_the_line": lambda parameters, period, deductions: deductions,
+         # These stubs carry desired contributions only, so no actual
+         # contribution is supplied as an input.
+         "supplied_ira_contributions": lambda person, period: {
+diff --git a/policyengine_us/tools/general.py b/policyengine_us/tools/general.py
+index fcb44a03ca6..ebb6b38a2a9 100644
+--- a/policyengine_us/tools/general.py
++++ b/policyengine_us/tools/general.py
+@@ -339,6 +339,20 @@ def tax_unit_non_dep_sum(var, tax_unit, period):
+     )
+ 
+ 
++def above_the_line(parameters, period, deductions):
++    """
++    Those of `deductions` that federal adjusted gross income now subtracts.
++
++    A reform repeals an above-the-line deduction by taking it off
++    gov.irs.ald.deductions. The deduction's own formula is then zero, so every
++    formula that reads it follows. Some amounts are inputs with no formula, so
++    a formula that adds one back to adjusted gross income reads only what is
++    still on the list: an amount nobody deducted is already in that income.
++    """
++    current = parameters(period).gov.irs.ald.deductions
++    return [deduction for deduction in deductions if deduction in current]
++
++
+ def tax_unit_non_dep_add(tax_unit, period, variables, include_dependents=()):
+     """
+     Add variables over a tax unit's head and spouse, leaving out dependents.
+diff --git a/policyengine_us/variables/gov/hhs/medicare/eligibility/medicare_irmaa_tax_year_magi.py b/policyengine_us/variables/gov/hhs/medicare/eligibility/medicare_irmaa_tax_year_magi.py
+index e62de892518..49f6dd44cc2 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/eligibility/medicare_irmaa_tax_year_magi.py
++++ b/policyengine_us/variables/gov/hhs/medicare/eligibility/medicare_irmaa_tax_year_magi.py
+@@ -19,6 +19,13 @@ TAX_UNIT_ADDITIONS = [
+ # on a dependent is the filer's exclusion for the dependent's tuition, which
+ # adjusted gross income deducts and this adds back.
+ PERSON_ADDITIONS = ["tax_exempt_interest_income", "us_bonds_for_higher_ed"]
++# The additions that are above-the-line deductions here. One a reform has
++# repealed is already in adjusted gross income.
++EXCLUSIONS = {
++    "us_bonds_for_higher_ed",
++    "specified_possession_income",
++    "puerto_rico_income",
++}
+ 
+ 
+ class medicare_irmaa_tax_year_magi(Variable):
+@@ -45,13 +52,17 @@ class medicare_irmaa_tax_year_magi(Variable):
+         filer_amounts = parameters(
+             period
+         ).gov.irs.ald.filer_amounts_recorded_on_dependents
++        repealed = EXCLUSIONS - set(above_the_line(parameters, period, EXCLUSIONS))
+         return add(
+             tax_unit,
+             period,
+-            ["adjusted_gross_income", *TAX_UNIT_ADDITIONS],
++            [
++                "adjusted_gross_income",
++                *(v for v in TAX_UNIT_ADDITIONS if v not in repealed),
++            ],
+         ) + tax_unit_non_dep_add(
+             tax_unit,
+             period,
+-            PERSON_ADDITIONS,
++            [v for v in PERSON_ADDITIONS if v not in repealed],
+             include_dependents=filer_amounts,
+         )
+diff --git a/policyengine_us/variables/gov/irs/credits/ctc/refundable/refundable_ctc_self_employment_tax.py b/policyengine_us/variables/gov/irs/credits/ctc/refundable/refundable_ctc_self_employment_tax.py
+new file mode 100644
+index 00000000000..c19f1bf7f74
+--- /dev/null
++++ b/policyengine_us/variables/gov/irs/credits/ctc/refundable/refundable_ctc_self_employment_tax.py
+@@ -0,0 +1,24 @@
++from policyengine_us.model_api import *
++
++
++class refundable_ctc_self_employment_tax(Variable):
++    value_type = float
++    entity = Person
++    label = "Self-employment tax counted by the refundable Child Tax Credit"
++    unit = USD
++    documentation = (
++        "Half of each person's self-employment tax. Section 24(d)(2)(A)(ii) "
++        'counts "50 percent of the taxes imposed by section 1401", which is '
++        "part of the tax and not the section 164(f) deduction for it, so a "
++        "repeal of the deduction leaves this amount unchanged. Additional "
++        "Medicare Tax is counted separately, in ctc_social_security_tax."
++    )
++    definition_period = YEAR
++    reference = (
++        "https://uscode.house.gov/us/usc/t26/s24/#d-2-A-ii",
++        "https://www.irs.gov/pub/irs-prior/f1040s8--2024.pdf#page=2",
++    )
++
++    def formula(person, period, parameters):
++        p = parameters(period).gov.irs.credits.ctc.refundable.social_security
++        return person("self_employment_tax", period) * p.self_employment_tax_share
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/alimony_expense_ald_person.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/alimony_expense_ald_person.py
+index 4d16942c2de..372fb5dacc6 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/alimony_expense_ald_person.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/alimony_expense_ald_person.py
+@@ -19,6 +19,8 @@ class alimony_expense_ald_person(Variable):
+     )
+ 
+     def formula(person, period, parameters):
++        if not above_the_line(parameters, period, ["alimony_expense_ald"]):
++            return 0
+         p = parameters(period).gov.irs.ald.alimony_expense
+         eligible = p.divorce_year_threshold.calc(person("divorce_year", period))
+         return person("alimony_expense", period) * eligible
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/educator_expense_ald_person.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/educator_expense_ald_person.py
+index 6570155914f..f311af9e9d4 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/educator_expense_ald_person.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/educator_expense_ald_person.py
+@@ -21,6 +21,8 @@ class educator_expense_ald_person(Variable):
+     )
+ 
+     def formula(person, period, parameters):
++        if not above_the_line(parameters, period, ["educator_expense_ald"]):
++            return 0
+         expenses = max_(0, person("educator_expense", period))
+         cap = parameters(period).gov.irs.ald.educator_expense.cap
+         return min_(expenses, cap)
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/traditional_ira_deduction.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/traditional_ira_deduction.py
+index e4e3d28d740..f090afe11fc 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/traditional_ira_deduction.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/traditional_ira_deduction.py
+@@ -22,6 +22,8 @@ class traditional_ira_deduction(Variable):
+     )
+ 
+     def formula(person, period, parameters):
++        if not above_the_line(parameters, period, ["traditional_ira_deduction"]):
++            return 0
+         compensation = person("ira_compensation", period)
+         filer = person("is_tax_unit_head_or_spouse", period)
+         joint = person.tax_unit("tax_unit_is_joint", period)
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employed_health_insurance_ald_person.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employed_health_insurance_ald_person.py
+index 166ea120079..55b63938031 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employed_health_insurance_ald_person.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employed_health_insurance_ald_person.py
+@@ -22,6 +22,10 @@ class self_employed_health_insurance_ald_person(Variable):
+     )
+ 
+     def formula(person, period, parameters):
++        if not above_the_line(
++            parameters, period, ["self_employed_health_insurance_ald"]
++        ):
++            return 0
+         # Line 3: health insurance premiums (line 1) plus eligible long-term
+         # care premiums (line 2).
+         premiums = add(
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employed_pension_contribution_ald_person.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employed_pension_contribution_ald_person.py
+index acfc115e9a0..96145c1737a 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employed_pension_contribution_ald_person.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employed_pension_contribution_ald_person.py
+@@ -19,6 +19,10 @@ class self_employed_pension_contribution_ald_person(Variable):
+     )
+ 
+     def formula(person, period, parameters):
++        if not above_the_line(
++            parameters, period, ["self_employed_pension_contribution_ald"]
++        ):
++            return 0
+         contributions = person("self_employed_pension_contributions", period)
+         # The limit applies again here so the deduction stays within it when
+         # contributions are supplied directly rather than from desired
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employment_tax_ald_person.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employment_tax_ald_person.py
+index 09ab88751e4..e98d592976b 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employment_tax_ald_person.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/self_employment_tax_ald_person.py
+@@ -11,6 +11,8 @@ class self_employment_tax_ald_person(Variable):
+     reference = "https://www.law.cornell.edu/uscode/text/26/164#f"
+ 
+     def formula(person, period, parameters):
++        if not above_the_line(parameters, period, ["self_employment_tax_ald"]):
++            return 0
+         self_employment_tax = person("self_employment_tax", period)
+         percent_deductible = parameters(
+             period
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/student_loan_interest/student_loan_interest_ald.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/student_loan_interest/student_loan_interest_ald.py
+index e4132135d8b..fc3d754d58b 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/student_loan_interest/student_loan_interest_ald.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/student_loan_interest/student_loan_interest_ald.py
+@@ -12,6 +12,8 @@ class student_loan_interest_ald(Variable):
+     defined_for = "student_loan_interest_ald_eligible"
+ 
+     def formula(person, period, parameters):
++        if not above_the_line(parameters, period, ["student_loan_interest_ald"]):
++            return 0
+         interest = person("student_loan_interest", period)
+         p = parameters(period).gov.irs.ald.student_loan_interest
+         filing_status = person.tax_unit("filing_status", period)
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/agi_plus_section_911_931_933_exclusions.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/agi_plus_section_911_931_933_exclusions.py
+index b94f0b4c7cc..4b5ec074e7b 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/agi_plus_section_911_931_933_exclusions.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/agi_plus_section_911_931_933_exclusions.py
+@@ -33,9 +33,13 @@ class agi_plus_section_911_931_933_exclusions(Variable):
+         "https://uscode.house.gov/us/usc/t26/s224/#b-2-B",
+         "https://uscode.house.gov/us/usc/t26/s225/#b-2-B",
+     )
+-    adds = [
+-        "adjusted_gross_income",
+-        "section_911_excluded_income",
+-        "specified_possession_income",
+-        "puerto_rico_income",
+-    ]
++
++    def formula(tax_unit, period, parameters):
++        exclusions = above_the_line(
++            parameters, period, ["specified_possession_income", "puerto_rico_income"]
++        )
++        return add(
++            tax_unit,
++            period,
++            ["adjusted_gross_income", "section_911_excluded_income", *exclusions],
++        )
+diff --git a/policyengine_us/variables/gov/ssa/ss/social_security_cola_means_test_magi.py b/policyengine_us/variables/gov/ssa/ss/social_security_cola_means_test_magi.py
+index 47101a45ad6..374e67de534 100644
+--- a/policyengine_us/variables/gov/ssa/ss/social_security_cola_means_test_magi.py
++++ b/policyengine_us/variables/gov/ssa/ss/social_security_cola_means_test_magi.py
+@@ -38,7 +38,10 @@ class social_security_cola_means_test_magi(Variable):
+         other_addbacks = tax_unit_non_dep_add(
+             tax_unit,
+             period,
+-            ["tax_exempt_interest_income", "us_bonds_for_higher_ed"],
++            [
++                "tax_exempt_interest_income",
++                *above_the_line(parameters, period, ["us_bonds_for_higher_ed"]),
++            ],
+             include_dependents=p.filer_amounts_recorded_on_dependents,
+         )
+         taxable_social_security = tax_unit("tax_unit_taxable_social_security", period)
