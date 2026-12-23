@@ -25,6 +25,6 @@ else:
         if k.any(): x["mean_december_income_of_group"] = round(float((w * b["group_income"])[k].sum() / w[k].sum()), 2)
         return x
     up, down = d > 0.5, d < -0.5
-    out.update(all=row(np.ones(len(w), bool)), gain=row(up), lose=row(down), gain_from_zero=row(up & (a["snap"] <= 0)), lose_all=row(down & (b["snap"] <= 0)),
+    out.update(snap_before_usd=round(float((w * a["snap"]).sum())), snap_after_usd=round(float((w * b["snap"]).sum())), all=row(np.ones(len(w), bool)), gain=row(up), lose=row(down), gain_from_zero=row(up & (a["snap"] <= 0)), lose_all=row(down & (b["snap"] <= 0)),
                has_group_member=row(b["n_group"] > 0), has_group_member_and_snap=row((b["n_group"] > 0) & ((a["snap"] > 0) | (b["snap"] > 0))), has_group_member_no_income=row((b["n_group"] > 0) & (b["group_income"] <= 0)))
     json.dump(out, open(sys.argv[4], "w"), indent=1); print(json.dumps(out, indent=1))
