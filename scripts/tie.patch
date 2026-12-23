@@ -1,0 +1,475 @@
+diff --git a/policyengine_us/parameters/gov/household/cbo_federal_tax_subtractions.yaml b/policyengine_us/parameters/gov/household/cbo_federal_tax_subtractions.yaml
+index 5f143329704..728d675e6ba 100644
+--- a/policyengine_us/parameters/gov/household/cbo_federal_tax_subtractions.yaml
++++ b/policyengine_us/parameters/gov/household/cbo_federal_tax_subtractions.yaml
+@@ -1,4 +1,4 @@
+-description: Refundable credits that CBO household federal taxes subtract beyond those in income_tax.
++description: Refundable credits and repaid advance credit payments that CBO household federal taxes subtract beyond the credits in income_tax.
+ values:
+   0000-01-01:
+     # CBO's individual income taxes include the premium tax credit, which
+@@ -7,6 +7,9 @@ values:
+     # coverage family (26 CFR 1.36B-3(d)(1)), so a credit larger than the
+     # premium is not subtracted in full.
+     - used_aca_ptc
++    # Advance payments above that credit. income_tax includes their repayment
++    # (26 U.S.C. 36B(f)(2)), so the receipt comes off here and the two cancel.
++    - repaid_advance_ptc_in_force
+ 
+ metadata:
+   unit: list
+@@ -17,3 +20,5 @@ metadata:
+       href: https://www.cbo.gov/system/files/2024-09/60341-income.pdf#page=42
+     - title: 26 CFR 1.36B-3(d)(1) - Premium assistance amount
+       href: https://www.law.cornell.edu/cfr/text/26/1.36B-3#d_1
++    - title: 26 U.S.C. 36B(f)(2) - Excess advance payments
++      href: https://www.law.cornell.edu/uscode/text/26/36B#f_2
+diff --git a/policyengine_us/reforms/congress/watca/working_americans_tax_cut_act.py b/policyengine_us/reforms/congress/watca/working_americans_tax_cut_act.py
+index 549c01711eb..8ae6a577dbd 100644
+--- a/policyengine_us/reforms/congress/watca/working_americans_tax_cut_act.py
++++ b/policyengine_us/reforms/congress/watca/working_americans_tax_cut_act.py
+@@ -155,7 +155,11 @@ def create_watca() -> Reform:
+             # be treated as tax for purposes of credits or AMT. Adding it
+             # here (before credits) means credits could offset it.
+             # Fixing this requires restructuring the tax computation chain.
+-            return tax_after_cap + surtax
++            # Section 1A caps the tax imposed under section 1. The repayment
++            # of excess advance premium tax credit is imposed by section
++            # 36B(f)(2), so the cap leaves it in place.
++            ptc_repayment = tax_unit("excess_advance_ptc_repayment", period)
++            return tax_after_cap + surtax + ptc_repayment
+ 
+     class reform(Reform):
+         def apply(self):
+diff --git a/policyengine_us/reforms/crfb/agi_surtax.py b/policyengine_us/reforms/crfb/agi_surtax.py
+index 5ab51bd93b8..d91d7af5808 100644
+--- a/policyengine_us/reforms/crfb/agi_surtax.py
++++ b/policyengine_us/reforms/crfb/agi_surtax.py
+@@ -45,7 +45,11 @@ def agi_surtax_reform() -> Reform:
+         definition_period = YEAR
+         unit = USD
+ 
+-        adds = ["income_tax_before_surtax", "agi_surtax"]
++        adds = [
++            "income_tax_before_surtax",
++            "excess_advance_ptc_repayment",
++            "agi_surtax",
++        ]
+ 
+     class reform(Reform):
+         def apply(self):
+diff --git a/policyengine_us/variables/gov/aca/ptc/excess_advance_ptc_repayment.py b/policyengine_us/variables/gov/aca/ptc/excess_advance_ptc_repayment.py
+new file mode 100644
+index 00000000000..3b68a1d575b
+--- /dev/null
++++ b/policyengine_us/variables/gov/aca/ptc/excess_advance_ptc_repayment.py
+@@ -0,0 +1,30 @@
++from policyengine_us.model_api import *
++
++
++class excess_advance_ptc_repayment(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "Excess advance premium tax credit repayment"
++    unit = USD
++    definition_period = YEAR
++    default_value = 0
++    documentation = (
++        "The part of the advance premium tax credit payments that the federal "
++        "return takes back because they exceeded the credit allowed: Form 8962 "
++        "line 29, after any repayment limitation on line 28, which Schedule 2 "
++        "(Form 1040) adds to the tax (line 1a from 2024, line 2 for 2019 to "
++        "2023, line 46 for 2018; Form 1040 line 46 before that). Enter the "
++        "amount from the return; the model doesn't compute it, because it "
++        "depends on the advance payments made during the year. The model "
++        "doesn't add it to health insurance premiums. IRS Publication 502 "
++        "counts repaid advance payments as premiums paid in the medical "
++        "expense deduction; here they count only if the premium inputs "
++        "include them."
++    )
++    reference = (
++        "https://www.law.cornell.edu/uscode/text/26/36B#f_2",
++        "https://www.law.cornell.edu/cfr/text/26/1.36B-4#a_1_i",
++        "https://www.irs.gov/pub/irs-prior/f8962--2025.pdf#page=1",
++        "https://www.irs.gov/pub/irs-prior/f1040s2--2025.pdf#page=1",
++        "https://www.irs.gov/pub/irs-prior/p502--2025.pdf#page=12",
++    )
+diff --git a/policyengine_us/variables/gov/aca/ptc/marketplace_net_premium.py b/policyengine_us/variables/gov/aca/ptc/marketplace_net_premium.py
+index b6f64016920..0c6c5d23d59 100644
+--- a/policyengine_us/variables/gov/aca/ptc/marketplace_net_premium.py
++++ b/policyengine_us/variables/gov/aca/ptc/marketplace_net_premium.py
+@@ -10,7 +10,9 @@ class marketplace_net_premium(Variable):
+     documentation = (
+         "Annual net premium paid by a tax unit for its selected Marketplace "
+         "plan, after the advance premium tax credit is applied. Equal to "
+-        "the plan premium proxy minus the PTC actually used. Zero for "
++        "the plan premium proxy minus the PTC actually used and minus any "
++        "excess advance payments, which also lowered the premium and which "
++        "the federal return takes back through the income tax. Zero for "
+         "households not taking up Marketplace coverage."
+     )
+     reference = "https://uscode.house.gov/us/usc/t26/s36B/"
+@@ -18,4 +20,5 @@ class marketplace_net_premium(Variable):
+     def formula(tax_unit, period, parameters):
+         plan_cost = tax_unit("selected_marketplace_plan_premium_proxy", period)
+         used_ptc = tax_unit("used_aca_ptc", period)
+-        return max_(plan_cost - used_ptc, 0)
++        repaid_advance = tax_unit("excess_advance_ptc_repayment", period)
++        return max_(plan_cost - used_ptc - repaid_advance, 0)
+diff --git a/policyengine_us/variables/gov/irs/credits/cdcc/capped_cdcc.py b/policyengine_us/variables/gov/irs/credits/cdcc/capped_cdcc.py
+index 02cd67fdc13..0d37809d6a7 100644
+--- a/policyengine_us/variables/gov/irs/credits/cdcc/capped_cdcc.py
++++ b/policyengine_us/variables/gov/irs/credits/cdcc/capped_cdcc.py
+@@ -20,7 +20,7 @@ class capped_cdcc(Variable):
+             return cdcc
+         # follow Credit Limit Worksheet in 2022 Form 2441 instructions:
+         itaxbc = tax_unit("income_tax_before_credits", period)  # WS Line1
+-        # Excess Advance PTC Repayment (Form 8962) assumed zero in above line
++        # The line above includes any Excess Advance PTC Repayment (Form 8962)
+         offset = tax_unit("foreign_tax_credit", period)
+         # Partner Additional Reporting Year Tax (Form 8978) assumed zero above
+         cap = max_(itaxbc - offset, 0)  # WS Line 2
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/deductions/tax_unit_itemizes.py b/policyengine_us/variables/gov/irs/income/taxable_income/deductions/tax_unit_itemizes.py
+index 3fa61e44a14..2e4cc2f9707 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/deductions/tax_unit_itemizes.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/deductions/tax_unit_itemizes.py
+@@ -112,9 +112,13 @@ class tax_unit_itemizes(Variable):
+ 
+                 itemizing_tax = itemizing_tax + where(maryland, maryland_tax(True), 0)
+                 standard_tax = standard_tax + where(maryland, maryland_tax(False), 0)
+-            # Use a small tolerance for floating-point comparison due to floating point imprecision
+-            TOLERANCE = 0.01
+-            tax_is_tied = np.abs(itemizing_tax - standard_tax) <= TOLERANCE
++            # Two taxes that should be equal can differ by a few rounding steps.
++            # Taxes are stored in 32 bits, where one step is more than a cent
++            # from $131,072 up, so the tolerance grows with the tax.
++            CENT = 0.01
++            larger_tax = max_(np.abs(itemizing_tax), np.abs(standard_tax))
++            rounding = 4 * np.spacing(larger_tax.astype(np.float32))
++            tax_is_tied = np.abs(itemizing_tax - standard_tax) <= max_(CENT, rounding)
+             # When tax liabilities tie (typical at low/moderate income where
+             # refundable credits absorb the tax), fall back to the federal-level
+             # deduction comparison. This matches the non-branching path below and
+diff --git a/policyengine_us/variables/gov/irs/tax/federal_income/alternative_minimum_tax/alternative_minimum_tax.py b/policyengine_us/variables/gov/irs/tax/federal_income/alternative_minimum_tax/alternative_minimum_tax.py
+index a53e7d4c84f..693235f6922 100644
+--- a/policyengine_us/variables/gov/irs/tax/federal_income/alternative_minimum_tax/alternative_minimum_tax.py
++++ b/policyengine_us/variables/gov/irs/tax/federal_income/alternative_minimum_tax/alternative_minimum_tax.py
+@@ -8,6 +8,10 @@ class alternative_minimum_tax(Variable):
+     label = "Alternative Minimum Tax"
+     unit = USD
+     documentation = "Alternative Minimum Tax (AMT) liability"
++    reference = (
++        "https://www.law.cornell.edu/uscode/text/26/55#c_1",
++        "https://www.irs.gov/pub/irs-prior/f6251--2025.pdf#page=1",
++    )
+ 
+     def formula(tax_unit, period, parameters):
+         # Line 7 consists of 3 parts:
+@@ -53,13 +57,20 @@ class alternative_minimum_tax(Variable):
+         foreign_tax_credit = tax_unit("foreign_tax_credit_potential", period)
+         # Line 9
+         reduced_tax = total_amt_tax - foreign_tax_credit
+-        # Line 10: Form 1040 line 16 less any tax from Form 4972, less the
+-        # foreign tax credit. Line 16 is the regular tax including the
+-        # capital gains tax, the same amount income_tax_before_credits adds.
++        # Line 10: Form 1040 line 16 less any tax from Form 4972, plus the
++        # repayment of excess advance premium tax credit, less the foreign
++        # tax credit. Line 16 is the regular tax including the capital gains
++        # tax, the same amount income_tax_before_credits adds. The repayment
++        # is part of the regular tax liability in 26 U.S.C. 26(b), which
++        # 26 U.S.C. 55(c)(1) compares with the tentative minimum tax.
+         regular_tax_before_credits = tax_unit("regular_tax_before_credits", period)
++        ptc_repayment = tax_unit("excess_advance_ptc_repayment", period)
+         lump_sum_distributions = tax_unit("form_4972_lumpsum_distributions", period)
+         reduced_tax_before_credits = max_(
+             0,
+-            regular_tax_before_credits - foreign_tax_credit - lump_sum_distributions,
++            regular_tax_before_credits
++            + ptc_repayment
++            - foreign_tax_credit
++            - lump_sum_distributions,
+         )
+         return max_(0, reduced_tax - reduced_tax_before_credits)
+diff --git a/policyengine_us/variables/gov/irs/tax/federal_income/before_credits/income_tax_before_credits.py b/policyengine_us/variables/gov/irs/tax/federal_income/before_credits/income_tax_before_credits.py
+index b53bc345cfc..ba24f470e46 100644
+--- a/policyengine_us/variables/gov/irs/tax/federal_income/before_credits/income_tax_before_credits.py
++++ b/policyengine_us/variables/gov/irs/tax/federal_income/before_credits/income_tax_before_credits.py
+@@ -8,8 +8,17 @@ class income_tax_before_credits(Variable):
+     label = "income tax before credits"
+     unit = USD
+     documentation = (
+-        "Total (regular + AMT) income tax liability before credits: "
+-        "income_tax_before_surtax, to which contributed surtax reforms add."
++        "Income tax liability before credits, Form 1040 line 18: the regular "
++        "tax and AMT (income_tax_before_surtax) and the repayment of excess "
++        "advance premium tax credit. The section 26(a) limits on "
++        "nonrefundable credits start from it. Contributed surtax reforms add "
++        "to it."
++    )
++    reference = (
++        "https://www.law.cornell.edu/uscode/text/26/26",
++        "https://www.law.cornell.edu/uscode/text/26/36B#f_2",
++        "https://www.irs.gov/pub/irs-prior/f1040--2025.pdf#page=2",
++        "https://www.irs.gov/pub/irs-prior/f1040s2--2025.pdf#page=1",
+     )
+ 
+-    adds = ["income_tax_before_surtax"]
++    adds = ["income_tax_before_surtax", "excess_advance_ptc_repayment"]
+diff --git a/policyengine_us/variables/gov/irs/tax/federal_income/income_tax_excluding_ptc.py b/policyengine_us/variables/gov/irs/tax/federal_income/income_tax_excluding_ptc.py
+index 59a4b521309..f4097521615 100644
+--- a/policyengine_us/variables/gov/irs/tax/federal_income/income_tax_excluding_ptc.py
++++ b/policyengine_us/variables/gov/irs/tax/federal_income/income_tax_excluding_ptc.py
+@@ -8,4 +8,6 @@ class income_tax_excluding_ptc(Variable):
+     unit = USD
+     definition_period = YEAR
+     adds = ["income_tax"]
+-    subtracts = ["assigned_aca_ptc"]
++    # income_tax includes the repayment of excess advance payments; the extra
++    # payments received offset it, as in household net income.
++    subtracts = ["assigned_aca_ptc", "repaid_advance_ptc_in_force"]
+diff --git a/policyengine_us/variables/gov/local/ca/scc/ga/income/ca_scc_general_assistance_earned_income_deductions.py b/policyengine_us/variables/gov/local/ca/scc/ga/income/ca_scc_general_assistance_earned_income_deductions.py
+index c980aae6e32..2efff962332 100644
+--- a/policyengine_us/variables/gov/local/ca/scc/ga/income/ca_scc_general_assistance_earned_income_deductions.py
++++ b/policyengine_us/variables/gov/local/ca/scc/ga/income/ca_scc_general_assistance_earned_income_deductions.py
+@@ -26,9 +26,12 @@ class ca_scc_general_assistance_earned_income_deductions(Variable):
+         person_earned = np.asarray(add(person, period, p.earned_sources))
+         tax_unit_earned = np.asarray(person.tax_unit("tax_unit_earned_income", period))
+         share = where(tax_unit_earned > 0, person_earned / tax_unit_earned, 0)
++        # The repayment of excess advance premium tax credit is paid with the
++        # return, not withheld from pay.
+         federal_tax = (
+-            np.asarray(person.tax_unit("income_tax_before_credits", period)) * share
+-        )
++            np.asarray(person.tax_unit("income_tax_before_credits", period))
++            - np.asarray(person.tax_unit("excess_advance_ptc_repayment", period))
++        ) * share
+         state_tax = (
+             np.asarray(person.tax_unit("state_withheld_income_tax", period)) * share
+         )
+diff --git a/policyengine_us/variables/gov/states/ca/tax/income/credits/child_dependent_care/ca_federal_capped_cdcc.py b/policyengine_us/variables/gov/states/ca/tax/income/credits/child_dependent_care/ca_federal_capped_cdcc.py
+index 5d4d2637d86..3e1009ab76b 100644
+--- a/policyengine_us/variables/gov/states/ca/tax/income/credits/child_dependent_care/ca_federal_capped_cdcc.py
++++ b/policyengine_us/variables/gov/states/ca/tax/income/credits/child_dependent_care/ca_federal_capped_cdcc.py
+@@ -15,7 +15,7 @@ class ca_federal_capped_cdcc(Variable):
+         p = parameters(period).gov.irs.credits
+         # follow Credit Limit Worksheet in 2022 Form 2441 instructions:
+         itaxbc = tax_unit("income_tax_before_credits", period)  # WS Line1
+-        # Excess Advance PTC Repayment (Form 8962) assumed zero in above line
++        # The line above includes any Excess Advance PTC Repayment (Form 8962)
+         offset = tax_unit("foreign_tax_credit", period)
+         # Partner Additional Reporting Year Tax (Form 8978) assumed zero above
+         cap = max_(itaxbc - offset, 0)  # WS Line 2
+diff --git a/policyengine_us/variables/gov/states/ia/tax/income/including_married_filing_separately/deductions/ia_fedtax_deduction.py b/policyengine_us/variables/gov/states/ia/tax/income/including_married_filing_separately/deductions/ia_fedtax_deduction.py
+index 142704c2bd8..4714d77c89a 100644
+--- a/policyengine_us/variables/gov/states/ia/tax/income/including_married_filing_separately/deductions/ia_fedtax_deduction.py
++++ b/policyengine_us/variables/gov/states/ia/tax/income/including_married_filing_separately/deductions/ia_fedtax_deduction.py
+@@ -20,7 +20,8 @@ class ia_fedtax_deduction(Variable):
+     def formula(person, period, parameters):
+         # Iowa deducts the federal tax paid (IA 1040 line 31) and adds back
+         # on line 28 the federal 1040 Schedule 2 taxes those payments also
+-        # covered, among them self-employment tax (line 4), additional Social
++        # covered, among them the excess advance premium tax credit repayment
++        # (line 2), self-employment tax (line 4), additional Social
+         # Security and Medicare tax (line 7), additional tax on IRAs and other
+         # tax-favored accounts (line 8), Additional Medicare tax (line 11) and
+         # other additional taxes (line 18); the net investment income tax
+@@ -36,6 +37,7 @@ class ia_fedtax_deduction(Variable):
+             person.tax_unit,
+             period,
+             [
++                "excess_advance_ptc_repayment",
+                 "unreported_payroll_tax",
+                 "qualified_retirement_penalty",
+                 "recapture_of_investment_credit",
+diff --git a/policyengine_us/variables/gov/states/la/tax/income/deductions/la_federal_tax_deduction.py b/policyengine_us/variables/gov/states/la/tax/income/deductions/la_federal_tax_deduction.py
+index 8baf9dd5b6a..92fe6d47c1a 100644
+--- a/policyengine_us/variables/gov/states/la/tax/income/deductions/la_federal_tax_deduction.py
++++ b/policyengine_us/variables/gov/states/la/tax/income/deductions/la_federal_tax_deduction.py
+@@ -11,6 +11,8 @@ class la_federal_tax_deduction(Variable):
+         "https://dam.ldr.la.gov/taxforms/IT540iWEB(2022)D1.pdf#page=2",  # 2022 repealed
+         "https://dam.ldr.la.gov/taxforms/IT540i(2021)%20Instructions.pdf#page=3",  # 2021 line 9
+         "https://law.justia.com/codes/louisiana/2021/revised-statutes/title-47/rs-298/",  # (3)
++        # R.S. 47:293(4) as in force in May 2021.
++        "https://web.archive.org/web/20210512150116/https://www.legis.la.gov/Legis/Law.aspx?d=101760",
+     ]
+     defined_for = StateCode.LA
+ 
+@@ -18,8 +20,12 @@ class la_federal_tax_deduction(Variable):
+         tax_before_refundable_credits = tax_unit(
+             "income_tax_before_refundable_credits", period
+         )
+-        # The deduction is also reduced by the ACA PTC repayment amount.
+-        # We do not model this as it depends on the advance PTC received throughout the year.
++        # R.S. 47:293(4) defined federal income tax liability as "the total
++        # amount of tax due to the United States" on the individual return,
++        # with a closed list of exceptions. The repayment of excess advance
++        # premium tax credit is part of that tax (26 U.S.C. 36B(f)(2)) and is
++        # not on the list, so it stays in, though line 4b of the 2021 Federal
++        # Income Tax Deduction Worksheet subtracts it.
+         reductions = add(
+             tax_unit,
+             period,
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/federal_tax/mt_federal_income_tax_deduction_indiv.py b/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/federal_tax/mt_federal_income_tax_deduction_indiv.py
+index f84c008f403..ce7c7540983 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/federal_tax/mt_federal_income_tax_deduction_indiv.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/federal_tax/mt_federal_income_tax_deduction_indiv.py
+@@ -11,6 +11,8 @@ class mt_federal_income_tax_deduction_indiv(Variable):
+         # MT Code § 15-30-2131 (2021) (1)(b)
+         # 2022 Form 2 instructions, Itemized Deductions Schedule, line 4
+         "https://revenue.mt.gov/files/forms/Montana-Individual-Income-Tax-Return-Form-2-Instructions/2022_Montana_Individual_Income_Tax_Return_Form_2_Instructions.pdf#page=33",
++        # List of federal income taxes (PDF page 23)
++        "https://revenue.mt.gov/files/forms/Montana-Individual-Income-Tax-Return-Form-2-Instructions/2022_Montana_Individual_Income_Tax_Return_Form_2_Instructions.pdf#page=23",
+     )
+     unit = USD
+     defined_for = "mt_married_filing_separately_on_same_return_eligible"
+@@ -26,8 +28,12 @@ class mt_federal_income_tax_deduction_indiv(Variable):
+         # deduction cannot be arbitrarily allocated. Without each spouse's
+         # federal withholding, attribute the couple's federal income tax by
+         # each spouse's share of federal adjusted gross income, then cap it.
++        # The repayment of excess advance premium tax credit comes out: it is
++        # not on Montana's list of federal income taxes.
+         federal_income_tax = max_(
+-            person.tax_unit("income_tax_before_refundable_credits", period), 0
++            person.tax_unit("income_tax_before_refundable_credits", period)
++            - person.tax_unit("excess_advance_ptc_repayment", period),
++            0,
+         )
+         share = person("mt_federal_income_tax_deduction_share", period)
+         filing_status = person.tax_unit(
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/federal_tax/mt_federal_income_tax_deduction_unit.py b/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/federal_tax/mt_federal_income_tax_deduction_unit.py
+index 7b4b048bb49..0e720bf0396 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/federal_tax/mt_federal_income_tax_deduction_unit.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/deductions/itemized/federal_tax/mt_federal_income_tax_deduction_unit.py
+@@ -7,8 +7,10 @@ class mt_federal_income_tax_deduction_unit(Variable):
+     definition_period = YEAR
+     label = "Montana federal income tax deduction for the entire tax unit"
+     reference = (
+-        "https://law.justia.com/codes/montana/2021/title-15/chapter-30/part-21/section-15-30-2131/"
++        "https://law.justia.com/codes/montana/2021/title-15/chapter-30/part-21/section-15-30-2131/",
+         # MT Code § 15-30-2131 (2021) (1)(b)
++        # List of federal income taxes (PDF page 23)
++        "https://revenue.mt.gov/files/forms/Montana-Individual-Income-Tax-Return-Form-2-Instructions/2022_Montana_Individual_Income_Tax_Return_Form_2_Instructions.pdf#page=23",
+     )
+     unit = USD
+     defined_for = StateCode.MT
+@@ -23,7 +25,13 @@ class mt_federal_income_tax_deduction_unit(Variable):
+         filing_status = tax_unit("filing_status", period)
+         federal_income_tax_limit = p.cap[filing_status]
+ 
+-        federal_income_tax = tax_unit("income_tax_before_refundable_credits", period)
++        # The repayment of excess advance premium tax credit comes out: it is
++        # not on Montana's list of federal income taxes.
++        federal_income_tax = max_(
++            tax_unit("income_tax_before_refundable_credits", period)
++            - tax_unit("excess_advance_ptc_repayment", period),
++            0,
++        )
+         # The federal income tax deduction is attributed to the head in any case
+         # as we currently do not have a way to determine individual federal income tax before credits.
+         return min_(federal_income_tax, federal_income_tax_limit)
+diff --git a/policyengine_us/variables/gov/states/or/tax/income/subtractions/or_federal_tax_liability_subtraction.py b/policyengine_us/variables/gov/states/or/tax/income/subtractions/or_federal_tax_liability_subtraction.py
+index 4b8090adb10..f4f724936cc 100644
+--- a/policyengine_us/variables/gov/states/or/tax/income/subtractions/or_federal_tax_liability_subtraction.py
++++ b/policyengine_us/variables/gov/states/or/tax/income/subtractions/or_federal_tax_liability_subtraction.py
+@@ -16,8 +16,9 @@ class or_federal_tax_liability_subtraction(Variable):
+         # under Subtitle A.
+         "https://www.law.cornell.edu/uscode/text/26/1411#a_1",
+         # Publication OR-17, federal tax worksheet, Part A, the premium tax
+-        # credit line (line 7, from 2025 line 8; 2021 line 11) and the 2021
+-        # credit lines 2 and 8 to 13.
++        # credit line (line 7, from 2025 line 8; 2021 line 11), the 2021
++        # credit lines 2 and 8 to 13, and the excess advance premium tax
++        # credit repayment lines 2 and 3 (2021 lines 4 and 5).
+         "https://www.oregon.gov/dor/forms/FormsPubs/publication-or-17_101-431_2017.pdf#page=63",
+         "https://www.oregon.gov/dor/forms/FormsPubs/publication-or-17_101-431_2018.pdf#page=68",
+         "https://www.oregon.gov/dor/forms/FormsPubs/publication-or-17_101-431_2019.pdf#page=63",
+@@ -25,7 +26,8 @@ class or_federal_tax_liability_subtraction(Variable):
+         "https://www.oregon.gov/dor/forms/FormsPubs/publication-or-17_101-431_2020.pdf#page=65",
+         # PDF pages 72-73
+         "https://www.oregon.gov/dor/forms/FormsPubs/publication-or-17_101-431_2021.pdf#page=72",
+-        "https://www.oregon.gov/dor/forms/FormsPubs/publication-or-17_101-431_2022.pdf#page=73",
++        # PDF pages 72-73
++        "https://www.oregon.gov/dor/forms/FormsPubs/publication-or-17_101-431_2022.pdf#page=72",
+         "https://www.oregon.gov/dor/forms/FormsPubs/publication-or-17_101-431_2023.pdf#page=73",
+         "https://www.oregon.gov/dor/forms/FormsPubs/publication-or-17_101-431_2024.pdf#page=71",
+         # PDF pages 71-72
+@@ -45,9 +47,25 @@ class or_federal_tax_liability_subtraction(Variable):
+         # ORS 316.685(3) does not exclude it. The employee Social Security and
+         # Medicare tax on unreported tips and wages comes out (ORS
+         # 316.685(3)(a)).
+-        federal_tax = tax_unit(
+-            "income_tax_before_refundable_credits", period
+-        ) - tax_unit("unreported_payroll_tax", period)
++        # The repayment of excess advance premium tax credit comes out too,
++        # up to the federal tax left after nonrefundable credits (federal tax
++        # worksheet, Part A, lines 1 to 3). ORS 316.685(3) does not exclude it,
++        # but the worksheet pairs this line with the premium tax credit line
++        # below, which subtracts the credit allowed for the year rather than
++        # the credit less the advance payments. Together they leave the tax
++        # less the allowed credit.
++        tax_after_nonrefundable_credits = tax_unit(
++            "income_tax_before_credits", period
++        ) - tax_unit("income_tax_capped_non_refundable_credits", period)
++        ptc_repayment = min_(
++            tax_unit("excess_advance_ptc_repayment", period),
++            tax_after_nonrefundable_credits,
++        )
++        federal_tax = (
++            tax_unit("income_tax_before_refundable_credits", period)
++            - tax_unit("unreported_payroll_tax", period)
++            - ptc_repayment
++        )
+         # Every federal refundable credit except the earned income credit
+         # reduces the liability (ORS 316.685(1)(b)), and so does the premium
+         # tax credit (Form 8962, line 24), which the federal list omits. Read
+diff --git a/policyengine_us/variables/household/income/household/household_refundable_tax_credits.py b/policyengine_us/variables/household/income/household/household_refundable_tax_credits.py
+index b7587568790..923f1227928 100644
+--- a/policyengine_us/variables/household/income/household/household_refundable_tax_credits.py
++++ b/policyengine_us/variables/household/income/household/household_refundable_tax_credits.py
+@@ -14,6 +14,9 @@ class household_refundable_tax_credits(Variable):
+         # the difference. It counts here rather than in income_tax, which
+         # stays what the return shows and what SPM resources net.
+         "premium_tax_credit_in_force",
++        # Advance payments above the credit, which the return takes back
++        # through the income tax (26 U.S.C. 36B(f)(2)).
++        "repaid_advance_ptc_in_force",
+         "household_refundable_state_tax_credits",
+         "household_refundable_local_tax_credits",
+     ]
+diff --git a/policyengine_us/variables/household/income/spm_unit/spm_unit_paycheck_withholdings.py b/policyengine_us/variables/household/income/spm_unit/spm_unit_paycheck_withholdings.py
+index 8ddb97058f1..945ffb2c599 100644
+--- a/policyengine_us/variables/household/income/spm_unit/spm_unit_paycheck_withholdings.py
++++ b/policyengine_us/variables/household/income/spm_unit/spm_unit_paycheck_withholdings.py
+@@ -13,3 +13,5 @@ class spm_unit_paycheck_withholdings(Variable):
+         "state_withheld_income_tax",
+         "income_tax_before_credits",
+     ]
++    # Paid with the return, not withheld from pay.
++    subtracts = ["excess_advance_ptc_repayment"]
+diff --git a/policyengine_us/variables/household/income/tax_unit/repaid_advance_ptc_in_force.py b/policyengine_us/variables/household/income/tax_unit/repaid_advance_ptc_in_force.py
+new file mode 100644
+index 00000000000..38a4fa94542
+--- /dev/null
++++ b/policyengine_us/variables/household/income/tax_unit/repaid_advance_ptc_in_force.py
+@@ -0,0 +1,21 @@
++from policyengine_us.model_api import *
++
++
++class repaid_advance_ptc_in_force(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "repaid advance premium tax credit counted in household net income"
++    documentation = (
++        "The excess advance premium tax credit payments that the tax unit "
++        "received during the year and repays on its federal return. "
++        "premium_tax_credit_in_force counts only the credit allowed, and the "
++        "federal income tax includes the repayment, so household net income "
++        "counts the receipt here and the two cancel. CBO household federal "
++        "taxes subtract it for the same reason. Like the credit, it is zero "
++        "in a year the federal income tax is abolished."
++    )
++    definition_period = YEAR
++    unit = USD
++    reference = "https://www.law.cornell.edu/uscode/text/26/36B#f_2"
++    defined_for = "federal_income_tax_in_force"
++    adds = ["excess_advance_ptc_repayment"]
