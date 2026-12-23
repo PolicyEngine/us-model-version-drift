@@ -1,0 +1,170 @@
+diff --git a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/_part_d_lis_deeming.py b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/_part_d_lis_deeming.py
+index 50217344942..2560dc4fe00 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/_part_d_lis_deeming.py
++++ b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/_part_d_lis_deeming.py
+@@ -71,16 +71,53 @@ def dated_ssi_receipt(person, period):
+     return receives_ssi
+ 
+ 
+-def reported_msp_participation(person, period, *, require_monthly_report=False):
+-    """Find reported MSP payments, using dated evidence where timing matters."""
++def msp_eligible_in_month(person, month):
++    """MSP eligibility in a month: modeled from 2015, supplied before then."""
++    if month.start.year >= FIRST_MODELED_YEAR:
++        return person("msp_eligible", month)
++    # Modeled MSP eligibility needs federal Medicaid screening parameters.
++    supplied = monthly_input(person, month, "msp_eligible")
++    return person.filled_array(False) if supplied is None else supplied
++
++
++def msp_eligibility_proxy(person, period):
++    """Find MSP eligibility in any month, to stand in for participation."""
++    eligible = person.filled_array(False)
++    for month in period.get_subperiods(MONTH):
++        eligible |= msp_eligible_in_month(person, month)
++    return eligible
++
++
++def reported_msp_participation(person, period, *, require_dates=False):
++    """Find reported MSP payments, using dated evidence where timing matters.
++
++    An annual total confirms participation without its months. Where timing
++    matters, a month's share of the total counts only if the person is also
++    eligible for the program in that month.
++    """
+     participates = person.filled_array(False)
+     for month in period.get_subperiods(MONTH):
+         payment = monthly_input(person, month, "msp")
+         if payment is not None:
+             received_payment = payment > 0
+-            if require_monthly_report and received_payment.any():
++            if require_dates and received_payment.any():
+                 allocated = payment_allocation(person, month, "msp")
+                 if allocated is not None:
+-                    received_payment &= ~allocated
++                    eligible = msp_eligible_in_month(person, month)
++                    received_payment &= ~allocated | eligible
+             participates |= received_payment
+     return participates
++
++
++def msp_amount_supplied(person, year):
++    """Whether the simulation holds an msp input for any month of the year.
++
++    A zero counts. Core stores one array for everyone, so an amount given for
++    one person reads as zero for the rest, in this household and in others.
++    """
++    # Check every month, so Core records each one the caller depends on.
++    supplied = [
++        monthly_input(person, month, "msp") is not None
++        for month in year.get_subperiods(MONTH)
++    ]
++    return any(supplied)
+diff --git a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_eligible.py b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_eligible.py
+index 25e87530b4c..399dff5640a 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_eligible.py
++++ b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_eligible.py
+@@ -1,10 +1,7 @@
+ from policyengine_us.model_api import *
+-from policyengine_us.tools.parameters import FIRST_MODELED_YEAR
+ from policyengine_us.variables.gov.hhs.medicare.part_d.low_income_subsidy._part_d_lis_deeming import (
+     lis_residence_eligible,
+-)
+-from policyengine_us.variables.gov.ssa.ssi.eligibility.income._monthly_input import (
+-    monthly_input,
++    msp_eligibility_proxy,
+ )
+ 
+ 
+@@ -16,9 +13,10 @@ class part_d_lis_deemed_eligible(Variable):
+         "Treated as eligible for the full subsidy without an income or "
+         "resource test: full-benefit dual eligibles (Title XIX Medicaid enrollees), "
+         "Supplemental Security Income recipients, and participants in a "
+-        "Medicare Savings Program (QMB, SLMB or QI). Current MSP eligibility "
+-        "serves as a proxy when participation is unconfirmed; this route uses "
+-        "the separate Extra Help take-up input. Before 2015, this proxy uses "
++        "Medicare Savings Program (QMB, SLMB or QI). MSP eligibility in any "
++        "month of the year serves as a proxy when participation is "
++        "unconfirmed; this route uses the separate Extra Help take-up input. "
++        "Deeming lasts at least through December. Before 2015, this proxy uses "
+         "supplied MSP eligibility because the modeled screening parameters "
+         "are unavailable. Deeming from July through December also applies in "
+         "the following year. This annual flag cannot show the first month "
+@@ -42,14 +40,6 @@ class part_d_lis_deemed_eligible(Variable):
+         if not (in_jurisdiction & ~known).any():
+             return in_jurisdiction & known
+ 
+-        if period.start.year < FIRST_MODELED_YEAR:
+-            # Modeled MSP eligibility needs federal Medicaid screening parameters.
+-            msp = person.filled_array(False)
+-            for month in period.get_subperiods(MONTH):
+-                reported = monthly_input(person, month, "msp_eligible")
+-                if reported is not None:
+-                    msp |= reported
+-        else:
+-            # 42 CFR 423.773(c)(2): one deemed month lasts at least until 31 December.
+-            msp = any_month(person, period, ["msp_eligible"])
++        # 42 CFR 423.773(c)(2): one deemed month lasts at least until 31 December.
++        msp = msp_eligibility_proxy(person, period)
+         return in_jurisdiction & (known | msp)
+diff --git a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_in_second_half.py b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_in_second_half.py
+index d0d448689c5..7a44f10c881 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_in_second_half.py
++++ b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_in_second_half.py
+@@ -4,6 +4,8 @@ from policyengine_us.variables.gov.hhs.medicare.part_d.low_income_subsidy._part_
+     dated_ssi_receipt,
+     full_benefit_medicaid_enrolled,
+     lis_residence_eligible,
++    msp_amount_supplied,
++    msp_eligibility_proxy,
+     reported_msp_participation,
+ )
+ 
+@@ -17,7 +19,13 @@ class part_d_lis_deemed_in_second_half(Variable):
+         "Supply the determination if it is known. The default uses annual "
+         "Medicare and full-benefit Medicaid enrollment and July through "
+         "December SSI or reported Medicare Savings Program payments. "
+-        "Annual SSI and MSP totals leave payment dates unknown."
++        "Annual SSI and MSP totals leave payment dates unknown. An annual "
++        "msp total counts if the person is also eligible for the program in "
++        "a month from July through December. If the simulation holds no msp "
++        "amount for the year, that eligibility stands in for participation "
++        "for people whose Extra Help take-up input is true that year. An "
++        "msp amount supplied for anyone, including zero, turns this proxy "
++        "off for everyone in the simulation."
+     )
+     definition_period = YEAR
+     reference = (
+@@ -38,7 +46,14 @@ class part_d_lis_deemed_in_second_half(Variable):
+         second_half = period.start.offset(6, MONTH).period(MONTH, 6)
+         medicaid = full_benefit_medicaid_enrolled(person, period)
+         ssi = dated_ssi_receipt(person, second_half)
+-        msp = reported_msp_participation(
+-            person, second_half, require_monthly_report=True
++        msp = reported_msp_participation(person, second_half, require_dates=True)
++        known = medicare & (medicaid | ssi | msp)
++        if msp_amount_supplied(person, period) or not (medicare & ~known).any():
++            return known
++
++        # As in part_d_lis_enrolled, the proxy deems only people who take up
++        # the subsidy.
++        takes_up = person("takes_up_part_d_lis_if_eligible", period)
++        return known | (
++            medicare & takes_up & msp_eligibility_proxy(person, second_half)
+         )
+-        return medicare & (medicaid | ssi | msp)
+diff --git a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/takes_up_part_d_lis_if_eligible.py b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/takes_up_part_d_lis_if_eligible.py
+index 96bc60b9c8d..ab3f1828bb4 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/takes_up_part_d_lis_if_eligible.py
++++ b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/takes_up_part_d_lis_if_eligible.py
+@@ -12,7 +12,9 @@ class takes_up_part_d_lis_if_eligible(Variable):
+         "Medicare Savings Program eligibility proxy takes up the subsidy. "
+         "Reported Medicare Savings Program participation, full-benefit "
+         "Medicaid enrollment, Supplemental Security Income receipt, and "
+-        "prior-year deeming carryover qualify automatically. Payment requires "
++        "prior-year deeming carryover qualify automatically. The proxy "
++        "carries into the next year only if this flag is true in the year "
++        "of the July through December eligibility. Payment requires "
+         "enrollment in a Part D plan (medicare_part_d_enrolled). "
+         "part_d_lis_enrolled describes when CMS enrolls subsidy-eligible "
+         "people who don't choose a plan and the exception for qualifying "
