@@ -1,0 +1,159 @@
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/credits/rent/vt_renter_credit.yaml b/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/credits/rent/vt_renter_credit.yaml
+index 9205cc0266f..c545fed0e40 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/credits/rent/vt_renter_credit.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/credits/rent/vt_renter_credit.yaml
+@@ -1369,3 +1369,52 @@
+     vt_renter_credit_months_rented: -1
+     vt_renter_credit_domicile_status: UNREPORTED
+     vt_renter_credit: 1_324
++
++- name: Case 14, the year's credit is rounded before the months are applied.
++  period: 2025
++  input:
++    state_code: VT
++    county: ADDISON_COUNTY_VT
++    age: 30
++    employment_income: 25_100
++    rent: 6_000
++    housing_assistance: 0
++    rent_is_shared_with_another_tax_unit: false
++    vt_renter_credit_months_rented: 9
++    vt_renter_credit_domicile_status: FULL_YEAR
++  output:
++    # $1,324 x ($52,850 - $25,100) / ($52,850 - $24,400) = $1,291.42, which the
++    # department's calculator rounds to $1,291. $1,291 x 9/12 = $968.25.
++    vt_renter_credit: 968
++
++- name: Case 15, the same renter's full year is the same with and without the months.
++  period: 2025
++  input:
++    people:
++      reports_twelve_months:
++        age: 30
++        employment_income: 25_100
++        rent: 6_000
++      reports_nothing:
++        age: 30
++        employment_income: 25_100
++        rent: 6_000
++    tax_units:
++      first:
++        members: [reports_twelve_months]
++        vt_renter_credit_months_rented: 12
++        vt_renter_credit_domicile_status: FULL_YEAR
++      second:
++        members: [reports_nothing]
++    households:
++      first_home:
++        members: [reports_twelve_months]
++        state_code: VT
++        county: ADDISON_COUNTY_VT
++      second_home:
++        members: [reports_nothing]
++        state_code: VT
++        county: ADDISON_COUNTY_VT
++  output:
++    # $1,291.42 for the year, rounded.
++    vt_renter_credit: [1_291, 1_291]
+diff --git a/policyengine_us/variables/gov/states/vt/tax/income/credits/renter/vt_renter_credit.py b/policyengine_us/variables/gov/states/vt/tax/income/credits/renter/vt_renter_credit.py
+index f656a9bce9f..aed1ebd207d 100644
+--- a/policyengine_us/variables/gov/states/vt/tax/income/credits/renter/vt_renter_credit.py
++++ b/policyengine_us/variables/gov/states/vt/tax/income/credits/renter/vt_renter_credit.py
+@@ -48,20 +48,20 @@ class vt_renter_credit(Variable):
+         ]
+         fmr = p.fair_market_rent[exemptions][safe_county]
+         has_housing_assistance = tax_unit.spm_unit("housing_assistance", period) > 0
+-        proration_numerator = 1
+-        proration_denominator = 1
++        prorate = np.zeros(tax_unit.count, dtype=bool)
++        share_of_year = 1
+         reported_period = p.reported_rental_period
+         if reported_period.in_effect:
+             months_rented = tax_unit("vt_renter_credit_months_rented", period)
+             prorate = (months_rented >= 0) & ~has_housing_assistance
+-            proration_numerator = where(prorate, months_rented, 1)
+-            proration_denominator = where(prorate, MONTHS_IN_YEAR, 1)
++            share_of_year = where(prorate, months_rented / MONTHS_IN_YEAR, 1)
+             # 6066(b)(1) says the credit itself may not exceed the maximum, so
+             # the months and the income phase-out apply to HUD's rent before the
+             # cap. The shared-home reduction below still follows the cap, as it
+-            # does for claims that don't report the months. fair_market_rent holds Chittenden's three- and
+-            # four-bedroom rents at the amount where 10% reaches the cap, so
+-            # use HUD's own. The lookup uses four bedrooms for larger tax units.
++            # does for claims that don't report the months. fair_market_rent
++            # holds Chittenden's three- and four-bedroom rents at the amount
++            # where 10% reaches the cap, so use HUD's own. The lookup uses four
++            # bedrooms for larger tax units.
+             chittenden_fmr = reported_period.chittenden_fair_market_rent[
+                 clip(exemptions, 3, 4)
+             ]
+@@ -74,8 +74,7 @@ class vt_renter_credit(Variable):
+         # before applying the income phase-out: its 2021 calculator computes
+         # ROUND(FMR * 12 * 10%, 0), and its published tables are whole dollars.
+         base_credit_amount = np.floor(fmr * MONTHS_IN_YEAR * p.fmr_rate + 0.5)
+-        fmr_credit_numerator = base_credit_amount * proration_numerator
+-        full_credit_unsubsidized = fmr_credit_numerator / proration_denominator
++        full_credit_unsubsidized = base_credit_amount * share_of_year
+ 
+         # Compute what the spreadsheet calls the "percent rebate claimable"
+         vt_renter_credit_income = tax_unit("vt_renter_credit_income", period)
+@@ -84,10 +83,11 @@ class vt_renter_credit(Variable):
+         percent_rebate_claimable = income_diff / income_threshold_diff
+         # Multiply before dividing so whole-dollar inputs preserve exact
+         # half-dollar credits instead of floating-point values just below them.
+-        partial_credit_unsubsidized = (
+-            income_diff
+-            * fmr_credit_numerator
+-            / (income_threshold_diff * proration_denominator)
++        annual_partial_credit = income_diff * base_credit_amount / income_threshold_diff
++        # The 2025 calculator (Calculator!G17) rounds the year's credit to whole
++        # dollars before it multiplies by the months over 12.
++        partial_credit_unsubsidized = share_of_year * where(
++            prorate, np.floor(annual_partial_credit + 0.5), annual_partial_credit
+         )
+         # If shared residence, reduce by a given fraction.
+         shared_rent = tax_unit("rent_is_shared_with_another_tax_unit", period)
+diff --git a/policyengine_us/variables/gov/states/vt/tax/income/credits/renter/vt_renter_credit_months_rented.py b/policyengine_us/variables/gov/states/vt/tax/income/credits/renter/vt_renter_credit_months_rented.py
+index 3c0dca07cbd..a4e66bebf05 100644
+--- a/policyengine_us/variables/gov/states/vt/tax/income/credits/renter/vt_renter_credit_months_rented.py
++++ b/policyengine_us/variables/gov/states/vt/tax/income/credits/renter/vt_renter_credit_months_rented.py
+@@ -10,7 +10,8 @@ class vt_renter_credit_months_rented(Variable):
+     defined_for = StateCode.VT
+     documentation = (
+         "Calendar months of the year in which the claimant rented a home in "
+-        "Vermont (Form RCC-146, line 7), from 0 to 12. The default, -1, means "
++        "Vermont (Form RCC-146, line 7), a whole number from 0 to 12. A "
++        "fraction is cut down to the whole number below it. The default, -1, means "
+         "not reported: anyone who paid rent then gets the Department of "
+         "Taxes' full-year amount. Only tax year 2025 uses this."
+     )
+diff --git a/source_conflicts/candidates.yaml b/source_conflicts/candidates.yaml
+index 5c121f1b3c7..6668b6bda76 100644
+--- a/source_conflicts/candidates.yaml
++++ b/source_conflicts/candidates.yaml
+@@ -35790,7 +35790,7 @@ candidates:
+   readings:
+     statute: The maximum limits the credit, so apply the rental-month fraction and the income phase-out to the fair market rent amount first.
+     other: The Department's workbook starts from its table of annual amounts, already capped at $2,500, and applies the phase-out and the rental-month fraction to that.
+-  example: An otherwise eligible unsubsidized Chittenden household with four exemptions and six rental months has a $1,540.20 prorated amount before dollar rounding. Prorating the capped annual $2,500 amount instead gives $1,250. With twelve months, eight people, four exemptions and $82,780 of income, midway through the phase-out, the amounts are $1,540 and $1,250.
++  example: An otherwise eligible unsubsidized Chittenden household with four exemptions and six rental months has a $1,540 prorated amount. Prorating the capped annual $2,500 amount instead gives $1,250. With twelve months, eight people, four exemptions and $82,780 of income, midway through the phase-out, the amounts are $1,540 and $1,250.
+   pe_us:
+     follows: statute
+     code:
+@@ -35799,4 +35799,4 @@ candidates:
+     prs:
+     - https://github.com/PolicyEngine/policyengine-us/pull/11095
+   state: unreviewed
+-  note: Applies to unsubsidized claims for 2025 that report the rental months. Only Chittenden County returns with three or more exemptions have a fair market rent amount above the maximum. Claims that don't report the months, and other years, still follow the Department's capped table. For a home shared with another tax unit the model halves the credit after the cap, as it did before this entry. The workbook also rounds before it applies the months and the model rounds after, a difference of about $1 at most. The workbook's cell G17 multiplies a subsidized claim by the months too, and the model does not; the capture lacks cell G10, which would show whether the workbook's rent is annualized. source_conflicts/sources/us-vt/2025-renter-credit-calculator-cells.json holds the workbook's formulas.
++  note: Applies to unsubsidized claims for 2025 that report the rental months. Only Chittenden County returns with three or more exemptions have a fair market rent amount above the maximum. Claims that don't report the months, and other years, still follow the Department's capped table. For a home shared with another tax unit the model halves the credit after the cap, as it did before this entry. Like the workbook, the model rounds the year's credit to whole dollars before it applies the months. The workbook's cell G17 multiplies a subsidized claim by the months too, and the model does not; the capture lacks cell G10, which would show whether the workbook's rent is annualized. source_conflicts/sources/us-vt/2025-renter-credit-calculator-cells.json holds the workbook's formulas.
+diff --git a/source_conflicts/sources/us-vt/2025-renter-credit-calculator-cells.json b/source_conflicts/sources/us-vt/2025-renter-credit-calculator-cells.json
+index 42d0faebf61..f88d06efaf9 100644
+--- a/source_conflicts/sources/us-vt/2025-renter-credit-calculator-cells.json
++++ b/source_conflicts/sources/us-vt/2025-renter-credit-calculator-cells.json
+@@ -1,5 +1,6 @@
+ {
+   "url": "https://tax.vermont.gov/sites/tax/files/documents/2025%20Renter%20Credit%20Website%20Calculator.xlsx",
++  "addedToRepository": "2026-11-17",
+   "sha256": "2614623c6d6b4c8199ed0771cab02b493377e9c18c40cae3227e09d8be7b2862",
+   "sheet": "Calculator",
+   "modelYear": 2025,
