@@ -1,0 +1,165 @@
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/md/tax/income/deductions/md_itemized_deductions.yaml b/policyengine_us/tests/policy/baseline/gov/states/md/tax/income/deductions/md_itemized_deductions.yaml
+index e90926fb901..6ceec8ca678 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/md/tax/income/deductions/md_itemized_deductions.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/md/tax/income/deductions/md_itemized_deductions.yaml
+@@ -324,3 +324,81 @@
+     # Section 68 takes 2/37 of 111,000. Maryland takes 7.5% of 800,000.
+     itemized_taxable_income_deductions_reduction: 6_000
+     md_itemized_deductions: 45_000
++
++- name: Maryland keeps property tax in full when the federal limit to taxable income binds
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      alice:
++        real_estate_taxes: 14_000
++      bob:
++        real_estate_taxes: 14_000
++    tax_units:
++      claims_income_tax:
++        members: [alice]
++        filing_status: SINGLE
++        adjusted_gross_income: 6_000
++        itemized_deductions_less_salt: 10_000
++        state_withheld_income_tax: 1_000
++        state_and_local_sales_tax: 600
++      claims_sales_tax:
++        members: [bob]
++        filing_status: SINGLE
++        adjusted_gross_income: 6_000
++        itemized_deductions_less_salt: 10_000
++        state_withheld_income_tax: 1_000
++        state_and_local_sales_tax: 1_200
++    households:
++      first:
++        members: [alice]
++        state_code: MD
++      second:
++        members: [bob]
++        state_code: MD
++  output:
++    # The model limits the federal deduction to income of 6,000. Schedule A has
++    # no such limit: 10,000 + 14,000 + 1,000 - 1,000 = 24,000, and
++    # 10,000 + 14,000 + 1,200 = 25,200.
++    salt_deduction: [6_000, 6_000]
++    md_itemized_deductions: [24_000, 25_200]
++
++- name: Another household's taxes don't change how Maryland reads entered totals
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      alice:
++        age: 40
++      bob:
++        real_estate_taxes: 4_000
++    tax_units:
++      totals:
++        members: [alice]
++        filing_status: SINGLE
++        adjusted_gross_income: 150_000
++        total_itemized_taxable_income_deductions: 40_000
++        itemized_deductions_less_salt: 30_000
++        itemized_taxable_income_deductions_reduction: 0
++        salt_deduction: 10_000
++        capped_property_taxes: 4_000
++      other:
++        members: [bob]
++        filing_status: SINGLE
++        adjusted_gross_income: 150_000
++        total_itemized_taxable_income_deductions: 0
++        itemized_deductions_less_salt: 0
++        itemized_taxable_income_deductions_reduction: 0
++        salt_deduction: 7_000
++        capped_property_taxes: 4_000
++    households:
++      first:
++        members: [alice]
++        state_code: MD
++      second:
++        members: [bob]
++        state_code: MD
++  output:
++    # First: 30,000 + 4,000 of property tax; the other 6,000 reads as income
++    # tax. Second: 4,000 of property tax; the other 3,000 reads the same way.
++    md_itemized_deductions: [34_000, 4_000]
+diff --git a/policyengine_us/variables/gov/states/md/tax/income/deductions/md_itemized_deductions.py b/policyengine_us/variables/gov/states/md/tax/income/deductions/md_itemized_deductions.py
+index 25a5bc8b7d9..95f2a64a468 100644
+--- a/policyengine_us/variables/gov/states/md/tax/income/deductions/md_itemized_deductions.py
++++ b/policyengine_us/variables/gov/states/md/tax/income/deductions/md_itemized_deductions.py
+@@ -24,45 +24,41 @@ class md_itemized_deductions(Variable):
+ 
+     def formula(tax_unit, period, parameters):
+         # Tax-General 10-218(b)(3) removes only income tax claimed on Schedule A.
+-        property_tax = tax_unit("capped_property_taxes", period)
++        cap = tax_unit("salt_cap", period)
++        capped_property_tax = tax_unit("capped_property_taxes", period)
++        real_estate_tax = add(tax_unit, period, ["real_estate_taxes"])
++        property_tax = real_estate_tax + tax_unit(
++            "personal_property_tax_deduction", period
++        )
+         income_tax = add(
+             tax_unit, period, ["state_withheld_income_tax", "local_income_tax"]
+         )
+         sales_tax = tax_unit("state_and_local_sales_tax", period)
+-        salt = tax_unit("salt_deduction", period)
+-        salt_if_sales = min_(
+-            tax_unit("salt_cap", period),
+-            property_tax
+-            + tax_unit("personal_property_tax_deduction", period)
+-            + sales_tax,
+-        )
++        salt_with_income_tax = min_(cap, property_tax + income_tax)
++        salt_with_sales_tax = min_(cap, property_tax + sales_tax)
+         # Elect sales tax on a federal tie, including a tie at the cap.
+-        claims_income_tax = (income_tax > sales_tax) & (salt > salt_if_sales)
+-
+-        # With only SALT or property totals supplied, assume any excess is
+-        # income tax. The optional sales tax table alone proves no election.
+-        simulation = tax_unit.simulation
++        claims_sales_tax = salt_with_sales_tax >= salt_with_income_tax
+ 
+-        def supplied(name):
+-            return period in simulation.get_holder(name).get_input_periods(
+-                simulation.branch_name
+-            )
+-
+-        if (
+-            supplied("salt_deduction") or supplied("capped_property_taxes")
+-        ) and not any(
+-            supplied(name)
+-            for name in (
+-                "state_and_local_sales_tax",
+-                "actual_state_and_local_sales_tax",
+-                "state_withheld_income_tax",
+-                "local_income_tax",
+-                "real_estate_taxes",
+-            )
+-        ):
+-            allowed_salt = property_tax
+-        else:
+-            allowed_salt = where(claims_income_tax, property_tax, salt)
++        # A household can enter its deduction or its capped property tax as a
++        # total. The total then differs from the taxes behind it, and nothing
++        # shows which tax was claimed, so read the excess as income tax.
++        federal_salt = max_(salt_with_income_tax, salt_with_sales_tax)
++        if parameters(
++            period
++        ).gov.simulation.limit_itemized_deductions_to_taxable_income:
++            agi = tax_unit("adjusted_gross_income", period)
++            exemptions = tax_unit("exemptions", period)
++            federal_salt = min_(federal_salt, max_(0, agi - exemptions))
++        taxes_match_totals = np.isclose(
++            tax_unit("salt_deduction", period), federal_salt, rtol=0, atol=0.05
++        ) & np.isclose(
++            capped_property_tax, min_(real_estate_tax, cap), rtol=0, atol=0.05
++        )
++        allowed_salt = where(
++            claims_sales_tax & taxes_match_totals,
++            salt_with_sales_tax,
++            capped_property_tax,
++        )
+         base_itemized = tax_unit("itemized_deductions_less_salt", period) + allowed_salt
+         if parameters(period).gov.irs.deductions.itemized.limitation.obbb.applies:
+             # Tax-General 10-218(b)(1) starts from federal itemized deductions
