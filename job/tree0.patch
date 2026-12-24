@@ -1,0 +1,863 @@
+diff --git a/changelog.d/spm-child-care-cap.fixed.md b/changelog.d/spm-child-care-cap.fixed.md
+new file mode 100644
+index 00000000000..ad3b7c9feca
+--- /dev/null
++++ b/changelog.d/spm-child-care-cap.fixed.md
+@@ -0,0 +1 @@
++Cap only child care, not work expenses, in the Supplemental Poverty Measure's combined work and child care expense, as Census does: `spm_unit_capped_work_childcare_expenses` keeps every work expense and adds child care up to the smaller amount that the reference person and their spouse or partner have left of their pay after each one's own work expense, so a couple with one earner no longer loses the work expense. `spm_unit_head_spouse_earned_cap` now holds that child care cap, and it no longer takes the parents of a reference person who is their dependent for a spouse.
+diff --git a/policyengine_us/tests/microsimulation/test_spm_child_care_reported_expense.py b/policyengine_us/tests/microsimulation/test_spm_child_care_reported_expense.py
+index ffc25706156..2960f6c4fc8 100644
+--- a/policyengine_us/tests/microsimulation/test_spm_child_care_reported_expense.py
++++ b/policyengine_us/tests/microsimulation/test_spm_child_care_reported_expense.py
+@@ -48,7 +48,7 @@ def test_baseline_expense_is_the_reported_amount_over_the_whole_population():
+ 
+     # The identity would hold trivially if nobody reported paying.
+     assert (reported > 0).sum() > 1_000
+-    assert (expense == np.minimum(work + reported, cap)).all()
++    assert (expense == work + np.minimum(reported, cap)).all()
+ 
+ 
+ def test_reform_moves_the_reported_expense_by_the_change_in_subsidy():
+@@ -84,15 +84,14 @@ def test_reform_moves_the_reported_expense_by_the_change_in_subsidy():
+     reported = baseline["spm_unit_pre_subsidy_childcare_expenses"]
+     assert (reformed["child_care_subsidies"] == FLAT_SUBSIDY).all()
+     # Include units with both a reported payment and a modeled subsidy.
+-    # The previous SPM rule added the full reported payment to work expenses
+-    # before applying the earnings cap.
++    # At baseline the full reported payment counts, up to the child care cap.
+     paid = (baseline["child_care_subsidies"] > 0) & (reported > 0)
+     assert paid.any()
+     np.testing.assert_allclose(
+         baseline["spm_unit_capped_work_childcare_expenses"][paid],
+-        np.minimum(
+-            baseline["spm_unit_work_expenses"] + reported,
+-            baseline["spm_unit_head_spouse_earned_cap"],
++        (
++            baseline["spm_unit_work_expenses"]
++            + np.minimum(reported, baseline["spm_unit_head_spouse_earned_cap"])
+         )[paid],
+         atol=TOLERANCE,
+     )
+@@ -101,8 +100,8 @@ def test_reform_moves_the_reported_expense_by_the_change_in_subsidy():
+     assert (reported > FLAT_SUBSIDY).any()
+ 
+     change = FLAT_SUBSIDY - baseline["child_care_subsidies"]
+-    expected = np.minimum(
+-        reformed["spm_unit_work_expenses"] + np.maximum(reported - change, 0),
++    expected = reformed["spm_unit_work_expenses"] + np.minimum(
++        np.maximum(reported - change, 0),
+         reformed["spm_unit_head_spouse_earned_cap"],
+     )
+     np.testing.assert_allclose(
+diff --git a/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_child_care_subsidies_integration.yaml b/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_child_care_subsidies_integration.yaml
+index 7567695bdb7..2cd9c81eba6 100644
+--- a/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_child_care_subsidies_integration.yaml
++++ b/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_child_care_subsidies_integration.yaml
+@@ -163,7 +163,7 @@
+       2026-12: 987
+     # 11 * 786 + 987 = 9,633.
+     child_care_subsidies: 9_633
+-    # min(0 + (14,000 - 9,633), 30,000) = 4,367.
++    # 0 + min(14,000 - 9,633, 30,000) = 4,367.
+     # https://www2.census.gov/programs-surveys/supplemental-poverty-measure/datasets/spm/spm_techdoc.pdf#page=17
+     spm_unit_capped_work_childcare_expenses: 4_367
+ 
+@@ -545,5 +545,5 @@
+     snap_dependent_care_deduction:
+       2026-01: 0
+     hud_adjusted_income: 24_000
+-    # The SPM keeps min(0 + 5,000, 24,000) from the reported payment.
++    # The SPM keeps 0 + min(5,000, 24,000) from the reported payment.
+     spm_unit_capped_work_childcare_expenses: 5_000
+diff --git a/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_unit_capped_work_childcare_expenses.yaml b/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_unit_capped_work_childcare_expenses.yaml
+index 7f1539d7fe0..a7502c6ac53 100644
+--- a/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_unit_capped_work_childcare_expenses.yaml
++++ b/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_unit_capped_work_childcare_expenses.yaml
+@@ -1,6 +1,9 @@
+ # Census SPM technical documentation, PDF p. 17.
+ # https://www2.census.gov/programs-surveys/supplemental-poverty-measure/datasets/spm/spm_techdoc.pdf#page=17
+-- name: Combined work and childcare expenses are capped at the lower earner
++# The public CPS ASEC files show how the cap works. SPM_CAPWKCCXPNS keeps every
++# work expense and adds child care up to the lower earner's pay less that
++# person's own work expense. The 2024 work expense is $34.9945 a week.
++- name: Child care is capped at the lower earner's pay less their own work expense
+   period: 2024
+   absolute_error_margin: 0.001
+   input:
+@@ -26,9 +29,14 @@
+         members: [head, spouse, child]
+         spm_unit_pre_subsidy_childcare_expenses: 2_000
+   output:
+-    spm_unit_capped_work_childcare_expenses: 2_000
++    # Work: (10 + 20) * 34.9945 = 1,049.835.
++    spm_unit_work_expenses: 1_049.835
++    # Spouse: 2,000 - 20 * 34.9945 = 1,300.11.
++    spm_unit_head_spouse_earned_cap: 1_300.11
++    # 1,049.835 + min(2,000, 1,300.11) = 2,349.945.
++    spm_unit_capped_work_childcare_expenses: 2_349.945
+ 
+-- name: Combined expenses are capped when work expenses already exceed the earnings cap
++- name: A single parent whose pay is below their work expense keeps the work expense and no child care
+   period: 2024
+   absolute_error_margin: 0.001
+   input:
+@@ -49,9 +57,11 @@
+         members: [head, child]
+         spm_unit_pre_subsidy_childcare_expenses: 3_000
+   output:
+-    spm_unit_capped_work_childcare_expenses: 1_500
++    # Work: 52 * 34.9945 = 1,819.714, more than the 1,500 of pay, so the cap is 0.
++    # 1,819.714 + min(3,000, 0) = 1,819.714.
++    spm_unit_capped_work_childcare_expenses: 1_819.714
+ 
+-- name: Childcare is capped by the remaining lower-earner earnings after work expenses
++- name: Two full-year earners keep both work expenses when the child care cap binds
+   period: 2024
+   absolute_error_margin: 0.001
+   input:
+@@ -75,7 +85,10 @@
+         members: [head, spouse]
+         spm_unit_pre_subsidy_childcare_expenses: 21_580
+   output:
+-    spm_unit_capped_work_childcare_expenses: 9_098.57
++    # Work: 104 * 34.9945 = 3,639.428.
++    # Cap: 9,098.57 - 52 * 34.9945 = 7,278.856.
++    # 3,639.428 + min(21,580, 7,278.856) = 10,918.284.
++    spm_unit_capped_work_childcare_expenses: 10_918.284
+ 
+ - name: Unmarried partner counts toward the reference person's remaining childcare cap
+   period: 2024
+@@ -106,7 +119,183 @@
+         members: [head, partner, child]
+         spm_unit_pre_subsidy_childcare_expenses: 2_000
+   output:
+-    spm_unit_capped_work_childcare_expenses: 2_000
++    # The same amounts as the married couple in the first case.
++    spm_unit_capped_work_childcare_expenses: 2_349.945
++
++- name: A one-earner couple keeps the work expense and no child care
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      head: &full_year_earner
++        age: 35
++        weeks_worked: 52
++        employment_income: 60_000
++        is_household_head: true
++        is_tax_unit_head: true
++      spouse: &unpaid_spouse
++        age: 33
++        is_tax_unit_spouse: true
++      child: &young_child
++        age: 3
++        is_tax_unit_dependent: true
++    tax_units:
++      tax_unit:
++        members: [head, spouse, child]
++    spm_units:
++      spm_unit:
++        members: [head, spouse, child]
++        spm_unit_pre_subsidy_childcare_expenses: 3_000
++  output:
++    # Work: 52 * 34.9945 = 1,819.714. The spouse has no pay, so the cap is 0.
++    # 1,819.714 + min(3,000, 0) = 1,819.714.
++    spm_unit_capped_work_childcare_expenses: 1_819.714
++
++- name: A one-earner couple with no child care keeps the work expense
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      head: *full_year_earner
++      spouse: *unpaid_spouse
++    tax_units:
++      tax_unit:
++        members: [head, spouse]
++    spm_units:
++      spm_unit:
++        members: [head, spouse]
++        spm_unit_pre_subsidy_childcare_expenses: 0
++  output:
++    # 1,819.714 + min(0, 0) = 1,819.714.
++    spm_unit_capped_work_childcare_expenses: 1_819.714
++
++- name: A spouse paid less than their own work expense leaves both work expenses and no child care
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      head: *full_year_earner
++      spouse:
++        age: 33
++        weeks_worked: 20
++        employment_income: 500
++        is_tax_unit_spouse: true
++      child: *young_child
++    tax_units:
++      tax_unit:
++        members: [head, spouse, child]
++    spm_units:
++      spm_unit:
++        members: [head, spouse, child]
++        spm_unit_pre_subsidy_childcare_expenses: 3_000
++  output:
++    # Work: (52 + 20) * 34.9945 = 2,519.604.
++    # The spouse's 500 is below 20 * 34.9945 = 699.89, so the cap is 0.
++    spm_unit_capped_work_childcare_expenses: 2_519.604
++
++- name: A single parent's cap leaves out another worker's work expense
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      parent:
++        age: 30
++        weeks_worked: 52
++        employment_income: 10_000
++        is_household_head: true
++        is_tax_unit_head: true
++      grandparent: &working_grandparent
++        age: 60
++        weeks_worked: 52
++        employment_income: 30_000
++        is_tax_unit_head: true
++      child: *young_child
++    tax_units:
++      parent_unit:
++        members: [parent, child]
++      grandparent_unit:
++        members: [grandparent]
++    spm_units:
++      spm_unit:
++        members: [parent, grandparent, child]
++        spm_unit_pre_subsidy_childcare_expenses: 12_000
++        child_care_subsidies: 0
++  output:
++    # Work: 104 * 34.9945 = 3,639.428.
++    # Cap: 10,000 - 52 * 34.9945 = 8,180.286.
++    # 3,639.428 + min(12,000, 8,180.286) = 11,819.714.
++    spm_unit_capped_work_childcare_expenses: 11_819.714
++
++- name: A single parent who is the only worker subtracts at most their pay
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      parent:
++        age: 30
++        weeks_worked: 52
++        employment_income: 10_000
++        is_household_head: true
++        is_tax_unit_head: true
++      child: *young_child
++    tax_units:
++      tax_unit:
++        members: [parent, child]
++    spm_units:
++      spm_unit:
++        members: [parent, child]
++        spm_unit_pre_subsidy_childcare_expenses: 12_000
++        child_care_subsidies: 0
++  output:
++    # 1,819.714 + min(12,000, 10,000 - 1,819.714) = 10,000.
++    spm_unit_capped_work_childcare_expenses: 10_000
++
++- name: A couple with no pay keeps another worker's work expense and no child care
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      head:
++        age: 35
++        is_household_head: true
++        is_tax_unit_head: true
++      spouse: *unpaid_spouse
++      grandparent: *working_grandparent
++      child: *young_child
++    tax_units:
++      couple_unit:
++        members: [head, spouse, child]
++      grandparent_unit:
++        members: [grandparent]
++    spm_units:
++      spm_unit:
++        members: [head, spouse, grandparent, child]
++        spm_unit_pre_subsidy_childcare_expenses: 2_000
++  output:
++    # The grandparent's 52 * 34.9945 = 1,819.714, plus min(2,000, 0).
++    spm_unit_capped_work_childcare_expenses: 1_819.714
++
++- name: A couple with no pay and no other worker subtracts nothing
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      head:
++        age: 35
++        is_household_head: true
++        is_tax_unit_head: true
++      spouse: *unpaid_spouse
++      child: *young_child
++    tax_units:
++      tax_unit:
++        members: [head, spouse, child]
++    spm_units:
++      spm_unit:
++        members: [head, spouse, child]
++        spm_unit_pre_subsidy_childcare_expenses: 2_000
++  output:
++    # 0 + min(2,000, 0) = 0.
++    spm_unit_capped_work_childcare_expenses: 0
+ 
+ - name: A child care subsidy lowers the out-of-pocket expense
+   period: 2026
+@@ -142,9 +331,9 @@
+     spm_unit_pre_subsidy_childcare_expenses: 14_000
+     child_care_subsidies: 2_000
+   output:
+-    # 1,000 + 12,000 exceeds the cap, so the subsidy leaves the expense at
+-    # the cap.
+-    spm_unit_capped_work_childcare_expenses: 5_000
++    # 12,000 of child care exceeds the cap, so the subsidy leaves the expense
++    # at 1,000 + 5,000.
++    spm_unit_capped_work_childcare_expenses: 6_000
+ 
+ - name: A subsidy can bring the expense below the earnings cap
+   period: 2026
+@@ -249,7 +438,7 @@
+         spm_unit_pre_subsidy_childcare_expenses: 14_000
+         child_care_subsidies: 10_000
+   output:
+-    # min(0 + max(14,000 + 3,000 - 10,000, 0), 30,000) = 7,000.
++    # 0 + min(max(14,000 + 3,000 - 10,000, 0), 30,000) = 7,000.
+     spm_unit_capped_work_childcare_expenses: 7_000
+ 
+ - name: Colorado SPM deducts the parent-paid share of separately entered after-school care
+@@ -279,7 +468,7 @@
+     # January fee: floor(253 * 0.55) = 139. The fixture holds this fee
+     # constant for 12 months, so its annual aid is 3,000 - 12 * 139 = 1,332.
+     child_care_subsidies: 1_332
+-    # min(0 + max(3,000 - 1,332, 0), 40,000) = 1,668.
++    # 0 + min(max(3,000 - 1,332, 0), 40,000) = 1,668.
+     spm_unit_capped_work_childcare_expenses: 1_668
+ 
+ - name: Colorado SPM deducts the full separate after-school bill when aid is zero
+@@ -296,7 +485,7 @@
+   output:
+     # The only subsidy is set to $0.
+     child_care_subsidies: 0
+-    # min(0 + max(3,000 - 0, 0), 40,000) = 3,000.
++    # 0 + min(max(3,000 - 0, 0), 40,000) = 3,000.
+     spm_unit_capped_work_childcare_expenses: 3_000
+ 
+ - name: Colorado SPM uses each unit's own regular and after-school gross bills
+@@ -328,8 +517,8 @@
+         members: [second_parent, second_child]
+         state_code: CO
+   output:
+-    # First: min(0 + max(6,000 + 0 - 0, 0), 40,000) = 6,000.
+-    # Second: min(0 + max(0 + 3,000 - 1,332, 0), 40,000) = 1,668.
++    # First: 0 + min(max(6,000 + 0 - 0, 0), 40,000) = 6,000.
++    # Second: 0 + min(max(0 + 3,000 - 1,332, 0), 40,000) = 1,668.
+     spm_unit_capped_work_childcare_expenses: [6_000, 1_668]
+ 
+ - name: The SPM uses both units' regular gross bills when one supplies childcare_expenses
+@@ -362,8 +551,8 @@
+   output:
+     # Core fills the second unit's missing row with the default of 0.
+     childcare_expenses: [6_000, 0]
+-    # First: min(0 + max(6,000 + 0 - 1,332, 0), 40,000) = 4,668.
+-    # Second: min(0 + max(3,000 + 0 - 0, 0), 40,000) = 3,000.
++    # First: 0 + min(max(6,000 + 0 - 1,332, 0), 40,000) = 4,668.
++    # Second: 0 + min(max(3,000 + 0 - 0, 0), 40,000) = 3,000.
+     spm_unit_capped_work_childcare_expenses: [4_668, 3_000]
+ 
+ - name: SPM uses the annual gross bill when a registration reimbursement is entered in January
+@@ -389,7 +578,7 @@
+     # The annual gross bill includes the $50 provider fee. The fixed annual
+     # subsidy includes the $50 reimbursement under Minn. Stat. 142E.17 subd. 1(j)-(k).
+     # https://www.revisor.mn.gov/statutes/cite/142E.17#stat.142E.17.1
+-    # min(0 + max(14,400 + 50 - 10,658, 0), 18,000) = 3,792.
++    # 0 + min(max(14,400 + 50 - 10,658, 0), 18,000) = 3,792.
+     spm_unit_capped_work_childcare_expenses: 3_792
+ 
+ - name: SPM uses the actual registration fee in the annual gross bill when reimbursement is partial
+@@ -409,7 +598,7 @@
+     # The provider bills $75 in December. The $50 reimbursement is part of
+     # the fixed $10,658 annual subsidy under Minn. Stat. 142E.17 subd. 1(j)-(k).
+     # https://www.revisor.mn.gov/statutes/cite/142E.17#stat.142E.17.1
+-    # min(0 + max(14,400 + 75 - 10,658, 0), 18,000) = 3,817.
++    # 0 + min(max(14,400 + 75 - 10,658, 0), 18,000) = 3,817.
+     spm_unit_capped_work_childcare_expenses: 3_817
+ 
+ - name: A directly supplied capped SPM expense overrides the calculated amount
+@@ -438,7 +627,7 @@
+         spm_unit_head_spouse_earned_cap: 30_000
+         spm_unit_capped_work_childcare_expenses: 6_000
+   output:
+-    # Calculated expense: min(0 + max(6,000 + 3,000 - 1,332, 0), 30,000) = 7,668.
++    # Calculated expense: 0 + min(max(6,000 + 3,000 - 1,332, 0), 30,000) = 7,668.
+     # A directly supplied capped expense sets it to 6,000.
+     spm_unit_capped_work_childcare_expenses: 6_000
+ 
+@@ -463,7 +652,7 @@
+         child_care_subsidies: 1_500
+         childcare_expenses: 6_000
+   output:
+-    # min(0 + max(4,000 - 1,500, 0), 9,000) = 2,500.
++    # 0 + min(max(4,000 - 1,500, 0), 9,000) = 2,500.
+     spm_unit_capped_work_childcare_expenses: 2_500
+ 
+ - name: The SPM uses the unit's regular bill, not a member's
+@@ -493,7 +682,7 @@
+         child_care_subsidies: 0
+   output:
+     # The SPM reads the unit's 10,000 bill, not the child's 6,000.
+-    # min(1,000 + max(10,000 - 0, 0), 20,000) = 11,000.
++    # 1,000 + min(max(10,000 - 0, 0), 20,000) = 11,000.
+     spm_unit_capped_work_childcare_expenses: 11_000
+ 
+ - name: A pre-subsidy amount given for one of two children changes childcare_expenses but not the SPM
+@@ -527,7 +716,7 @@
+     # Core fills the parent and second child's missing person-level inputs
+     # with zero, so childcare_expenses is 0 + 6,000 + 0 = 6,000.
+     # The SPM reads the unit's 10,000 bill:
+-    # min(1,000 + max(10,000 - 0, 0), 20,000) = 11,000.
++    # 1,000 + min(max(10,000 - 0, 0), 20,000) = 11,000.
+     pre_subsidy_childcare_expenses: [0, 6_000, 0]
+     childcare_expenses: 6_000
+     spm_unit_capped_work_childcare_expenses: 11_000
+@@ -563,8 +752,8 @@
+   output:
+     # Core fills the other three people's person-level rows with zero.
+     pre_subsidy_childcare_expenses: [0, 6_000, 0, 0]
+-    # First: min(0 + max(6,000 - 0, 0), 40,000) = 6,000.
+-    # Second: min(0 + max(3,000 - 0, 0), 40,000) = 3,000.
++    # First: 0 + min(max(6,000 - 0, 0), 40,000) = 6,000.
++    # Second: 0 + min(max(3,000 - 0, 0), 40,000) = 3,000.
+     spm_unit_capped_work_childcare_expenses: [6_000, 3_000]
+ 
+ - name: A subsidy lowers the expense in 2024, the formula's first year
+@@ -608,7 +797,7 @@
+     spm_unit_work_expenses: 1_000
+     spm_unit_head_spouse_earned_cap: 20_000
+   output:
+-    # min(1,000 + max(-500, 0), 20,000) = 1,000.
++    # 1,000 + min(max(-500, 0), 20,000) = 1,000.
+     spm_unit_capped_work_childcare_expenses: 1_000
+ 
+ - name: A negative gross childcare bill cannot offset work expenses
+@@ -625,5 +814,5 @@
+         spm_unit_work_expenses: 1_000
+         spm_unit_head_spouse_earned_cap: 20_000
+   output:
+-    # min(1,000 + max(-500, 0), 20,000) = 1,000.
++    # 1,000 + min(max(-500, 0), 20,000) = 1,000.
+     spm_unit_capped_work_childcare_expenses: 1_000
+diff --git a/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_unit_head_spouse_earned_cap.yaml b/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_unit_head_spouse_earned_cap.yaml
+index 042de215453..f6b634ea6a2 100644
+--- a/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_unit_head_spouse_earned_cap.yaml
++++ b/policyengine_us/tests/policy/baseline/household/expense/childcare/spm_unit_head_spouse_earned_cap.yaml
+@@ -1,3 +1,7 @@
++# Census SPM technical documentation, PDF p. 17.
++# https://www2.census.gov/programs-surveys/supplemental-poverty-measure/datasets/spm/spm_techdoc.pdf#page=17
++# People with no weeks_worked have no work expense, so the cap is all of the
++# lower earner's pay. The 2024 work expense is $34.9945 a week.
+ - name: Household head and spouse determine the SPM childcare earnings cap
+   period: 2024
+   absolute_error_margin: 0.001
+@@ -227,3 +231,177 @@
+         members: [second_reference_person, second_spouse]
+   output:
+     spm_unit_head_spouse_earned_cap: [3_000, 7_000]
++
++- name: The cap is the pay left after the lower earner's own work expense
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      reference_person: &full_year_reference_person
++        age: 35
++        weeks_worked: 52
++        employment_income: 40_000
++        is_household_head: true
++        is_tax_unit_head: true
++      spouse:
++        age: 33
++        weeks_worked: 20
++        employment_income: 2_000
++        is_tax_unit_spouse: true
++    tax_units:
++      tax_unit:
++        members: [reference_person, spouse]
++    spm_units:
++      spm_unit:
++        members: [reference_person, spouse]
++  output:
++    # Spouse: 2,000 - 20 * 34.9945 = 1,300.11.
++    # Reference person: 40,000 - 52 * 34.9945 = 38,180.286.
++    spm_unit_head_spouse_earned_cap: 1_300.11
++
++- name: A lower earner paid less than their own work expense leaves a cap of zero
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      reference_person: *full_year_reference_person
++      spouse:
++        age: 33
++        weeks_worked: 20
++        employment_income: 500
++        is_tax_unit_spouse: true
++    tax_units:
++      tax_unit:
++        members: [reference_person, spouse]
++    spm_units:
++      spm_unit:
++        members: [reference_person, spouse]
++  output:
++    # 500 is less than 20 * 34.9945 = 699.89.
++    spm_unit_head_spouse_earned_cap: 0
++
++- name: A spouse's self-employment loss leaves a cap of zero
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      reference_person: *full_year_reference_person
++      spouse:
++        age: 33
++        weeks_worked: 52
++        self_employment_income: -5_000
++        is_tax_unit_spouse: true
++    tax_units:
++      tax_unit:
++        members: [reference_person, spouse]
++    spm_units:
++      spm_unit:
++        members: [reference_person, spouse]
++  output:
++    spm_unit_head_spouse_earned_cap: 0
++
++- name: A reference person under 18 has their weekly work expense taken off the cap
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      reference_person:
++        age: 17
++        weeks_worked: 12
++        employment_income: 3_600
++        is_household_head: true
++        is_tax_unit_head: true
++    tax_units:
++      tax_unit:
++        members: [reference_person]
++    spm_units:
++      spm_unit:
++        members: [reference_person]
++  output:
++    # 3,600 - 12 * 34.9945 = 3,180.066. The unit's work expense counts only
++    # adults, but Census takes this off the cap with no age test.
++    spm_unit_head_spouse_earned_cap: 3_180.066
++
++- name: A parent who claims the reference person as a dependent is not their spouse
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      reference_person:
++        age: 21
++        weeks_worked: 10
++        employment_income: 9_000
++        is_household_head: true
++        is_tax_unit_dependent: true
++      parent:
++        age: 45
++        is_tax_unit_head: true
++    tax_units:
++      tax_unit:
++        members: [reference_person, parent]
++    spm_units:
++      spm_unit:
++        members: [reference_person, parent]
++  output:
++    # 9,000 - 10 * 34.9945 = 8,650.055. The parent has no pay, which would
++    # make the cap 0 if the parent counted as the spouse.
++    spm_unit_head_spouse_earned_cap: 8_650.055
++
++- name: The lowest earner sets the cap when a unit without the reference person has three filers
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      head:
++        age: 35
++        employment_income: 40_000
++        is_tax_unit_head: true
++      spouse:
++        age: 33
++        employment_income: 4_000
++        is_tax_unit_spouse: true
++      grandparent:
++        age: 60
++        employment_income: 30_000
++        is_tax_unit_head: true
++    tax_units:
++      couple_unit:
++        members: [head, spouse]
++      grandparent_unit:
++        members: [grandparent]
++    spm_units:
++      spm_unit:
++        members: [head, spouse, grandparent]
++  output:
++    # The lowest of 40,000, 4,000 and 30,000.
++    spm_unit_head_spouse_earned_cap: 4_000
++
++# Work expenses come off first. The spouse earns more, but has less left:
++# 5,000 - 10 * 34.9945 = 4,650.055 and 5,500 - 52 * 34.9945 = 3,680.286.
++- name: The cap is the smaller pay left after work expenses, not the lower pay less its work expense
++  period: 2024
++  absolute_error_margin: 0.001
++  input:
++    people:
++      reference_person:
++        age: 35
++        weeks_worked: 10
++        employment_income: 5_000
++        is_household_head: true
++        is_tax_unit_head: true
++      spouse:
++        age: 35
++        weeks_worked: 52
++        employment_income: 5_500
++        is_tax_unit_spouse: true
++    tax_units:
++      tax_unit:
++        members: [reference_person, spouse]
++    spm_units:
++      spm_unit:
++        members: [reference_person, spouse]
++        spm_unit_pre_subsidy_childcare_expenses: 6_000
++  output:
++    spm_unit_head_spouse_earned_cap: 3_680.286
++    # Work: 62 * 34.9945 = 2,169.659. 2,169.659 + min(6,000, 3,680.286).
++    spm_unit_capped_work_childcare_expenses: 5_849.945
+diff --git a/policyengine_us/tests/test_spm_child_care_subsidy_invariants.py b/policyengine_us/tests/test_spm_child_care_subsidy_invariants.py
+index c7f9a785336..3b42024cfb1 100644
+--- a/policyengine_us/tests/test_spm_child_care_subsidy_invariants.py
++++ b/policyengine_us/tests/test_spm_child_care_subsidy_invariants.py
+@@ -4,16 +4,18 @@ The Census Bureau's SPM technical documentation (last updated 2026-09-15):
+ 
+ - Page 17 subtracts what parents paid for child care, combined with other work
+   expenses and capped at the earnings of the lower earner among the reference
+-  person and spouse or partner.
++  person and spouse or partner. The public CPS ASEC files show the cap falling
++  on child care alone: SPM_CAPWKCCXPNS keeps every work expense and adds child
++  care up to the lower earner's pay less that person's own work expense.
+ - Section 4.3.1 lists the noncash benefits the SPM adds to resources: SNAP,
+   school lunch, WIC, energy assistance, internet assistance and housing
+   assistance. Child care is not among them.
+ 
+ So a subsidy reaches the SPM once, as a lower expense. With E the combined
+ regular and after-school bills before subsidies, S the subsidy, W work
+-expenses and C the earnings cap:
++expenses and C the cap on child care:
+ 
+-    expense(S) = min(W + max(E - S, 0), C)
++    expense(S) = W + min(max(E - S, 0), C)
+ 
+ A program's rules can also bar the provider from collecting part of the bill.
+ Colorado pays each eligible child's care up to the county rate, and the
+@@ -41,9 +43,8 @@ For every SPM unit:
+    subsidy leaves spm_unit_benefits unchanged and raises spm_unit_net_income
+    by exactly expense(0) - expense(S). So this direct effect is never negative
+    and never exceeds the subsidy.
+-4. A subsidy of zero leaves the expense at min(W + max(E, 0), C) in every
+-   state. With no separate after-school bill, that is the formula before this
+-   rule.
++4. A subsidy of zero leaves the expense at W + min(max(E, 0), C) in every
++   state.
+ 5. No program is counted twice. From 2024, the shared spm_unit_benefits
+    formula excludes every child care subsidy, and all of them reach
+    child_care_subsidies. household_state_benefits counts them only through
+@@ -60,7 +61,7 @@ For every SPM unit:
+ Intended violation of "a subsidy never lowers SPM resources". Property 3 holds
+ taxes and other benefits fixed, and it has to. SNAP, TANF and tax credits read
+ out-of-pocket expenses, so a subsidy can cut them by more than the SPM expense
+-falls. A unit that stays at the earnings cap shows this most plainly, because
++falls. A unit that stays at the child care cap shows this most plainly, because
+ its expense does not move at all, and a benefit cliff can do it below the cap.
+ Household net income loses the same benefits but also counts the subsidy, so it
+ can rise while SPM income falls. test_subsidy_at_the_cap_can_lower_spm_income
+@@ -73,13 +74,13 @@ and these properties read that amount as what parents paid after any subsidy.
+ So over a dataset, with E the reported amount, S0 the subsidy baseline policy
+ pays and S1 the subsidy the simulated policy pays:
+ 
+-    expense(S1) = min(W + max(E - (S1 - S0), 0), C)
++    expense(S1) = W + min(max(E - (S1 - S0), 0), C)
+ 
+ As above, S0 and S1 include the charges each policy bars the provider from
+ collecting, so a lower county rate that moves a payment cut onto the provider
+ leaves the expense where it was.
+ 
+-7. Baseline policy over a dataset leaves the expense at min(W + E, C), the
++7. Baseline policy over a dataset leaves the expense at W + min(E, C), the
+    amount Census subtracts, whatever subsidy the model pays.
+ 8. Under any policy over a dataset, the expense equals that reference, with or
+    without a child in the unit, and W and C come from the policy simulated. A
+@@ -123,7 +124,7 @@ ABSORBED = "child_care_charges_providers_absorb"
+ 
+ 
+ def reference_expense(pre_subsidy, subsidy, work, cap):
+-    return min(work + max(pre_subsidy - subsidy, 0), cap)
++    return work + min(max(pre_subsidy - subsidy, 0), cap)
+ 
+ 
+ def build_units(units):
+@@ -220,7 +221,7 @@ def test_expense_nets_subsidies_exactly_once(units):
+         assert results["child_care_subsidies"][i] == pytest.approx(
+             unit["subsidy"], abs=TOLERANCE
+         )
+-        # 4. Without a subsidy the old formula still holds, in every state.
++        # 4. Without a subsidy the reference still holds, in every state.
+         assert expense[n + i] == pytest.approx(no_subsidy, abs=TOLERANCE)
+         # 2. The fall is at least zero and at most the subsidy, and a larger
+         # subsidy never raises the expense.
+@@ -432,9 +433,10 @@ def subsidy_counted_by_household_measure(simulation, state):
+ @example("WA", 30_000, 14_000)
+ @example("WV", 30_000, 14_000)
+ @example("CO", 30_000, 14_000)
+-# Colorado at the earnings cap: the $132 fee leaves the provider $2,497.60
++# Colorado at the child care cap: the $132 fee leaves the provider $2,497.60
+ # above the county rate and the county $11,370.40, and without the program the
+-# $14,000 bill and $1,906.10 of work expenses reach the $14,000 cap.
++# $14,000 bill is over the $12,093.90 cap, $14,000 of pay less $1,906.10 of work
++# expenses.
+ @example("CO", 14_000, 14_000)
+ def test_spm_and_household_measures_agree(state, earnings, expenses):
+     on, change = with_and_without_subsidies(family(state, earnings, expenses))
+@@ -471,7 +473,7 @@ def test_new_york_subsidy_raises_both_measures_by_the_same_amount():
+ 
+ 
+ def test_subsidy_at_the_cap_can_lower_spm_income():
+-    # Intended: this unit stays at the earnings cap, so the SPM expense does
++    # Intended: this unit stays at the child care cap, so the SPM expense does
+     # not move, while the fall in out-of-pocket expenses cuts SNAP. See the
+     # module docstring.
+     on, change = with_and_without_subsidies(family("CA", 8_000, 25_000))
+@@ -544,7 +546,7 @@ def test_baseline_policy_over_a_dataset_keeps_the_reported_amount(units):
+     for baseline in (plain, simulation.baseline):
+         for unit, expense in zip(units, capped_expense(baseline)):
+             assert expense == pytest.approx(
+-                min(unit["work"] + unit["expenses"], unit["cap"]), abs=TOLERANCE
++                unit["work"] + min(unit["expenses"], unit["cap"]), abs=TOLERANCE
+             )
+     # 8. A policy that pays the same subsidy leaves the expense identical, with
+     # no rounding error from netting.
+@@ -570,7 +572,7 @@ def test_baseline_policy_over_a_dataset_keeps_the_reported_amount(units):
+     ]
+ )
+ @example(
+-    # A repeal that takes a unit with no child to the earnings cap.
++    # A repeal that takes a unit with no child to the child care cap.
+     [
+         {
+             "state": "TX",
+@@ -587,8 +589,8 @@ def test_baseline_policy_over_a_dataset_keeps_the_reported_amount(units):
+ )
+ @example(
+     # A policy that pays the same subsidy but moves work expenses and the cap:
+-    # 3,500 reads both from the policy, 3,100 would read W and 3,900 would read
+-    # C from baseline policy.
++    # 900 + 2,500 = 3,400 reads both from the policy. 2,600 would read W and
++    # 3,900 would read C from baseline policy.
+     [
+         {
+             "state": "NY",
+@@ -598,7 +600,7 @@ def test_baseline_policy_over_a_dataset_keeps_the_reported_amount(units):
+             "work": 100,
+             "cap": 60_000,
+             "policy_work": 900,
+-            "policy_cap": 3_500,
++            "policy_cap": 2_500,
+             "has_child": True,
+         }
+     ]
+diff --git a/policyengine_us/variables/household/expense/childcare/spm_unit_capped_work_childcare_expenses.py b/policyengine_us/variables/household/expense/childcare/spm_unit_capped_work_childcare_expenses.py
+index fefd0baaa4b..21866935ba8 100644
+--- a/policyengine_us/variables/household/expense/childcare/spm_unit_capped_work_childcare_expenses.py
++++ b/policyengine_us/variables/household/expense/childcare/spm_unit_capped_work_childcare_expenses.py
+@@ -49,8 +49,8 @@ class spm_unit_capped_work_childcare_expenses(Variable):
+         "person-level input "
+         "for one person fills every person's row in the simulation, so reading "
+         "it would set other units' regular bills to zero. Child care expenses "
+-        "are floored at zero before adding work expenses and applying the "
+-        "earnings cap."
++        "are floored at zero and capped by spm_unit_head_spouse_earned_cap "
++        "before adding work expenses, which are not capped."
+     )
+     reference = "https://www2.census.gov/programs-surveys/supplemental-poverty-measure/datasets/spm/spm_techdoc.pdf#page=17"
+ 
+@@ -82,5 +82,5 @@ class spm_unit_capped_work_childcare_expenses(Variable):
+             out_of_pocket_expenses = (
+                 regular_expenses + after_school_expenses - subsidies - absorbed
+             )
+-        earned_cap = spm_unit("spm_unit_head_spouse_earned_cap", period)
+-        return min_(work_expenses + max_(out_of_pocket_expenses, 0), earned_cap)
++        childcare_cap = spm_unit("spm_unit_head_spouse_earned_cap", period)
++        return work_expenses + min_(max_(out_of_pocket_expenses, 0), childcare_cap)
+diff --git a/policyengine_us/variables/household/expense/childcare/spm_unit_head_spouse_earned_cap.py b/policyengine_us/variables/household/expense/childcare/spm_unit_head_spouse_earned_cap.py
+index 9722d901c2b..33b6078f836 100644
+--- a/policyengine_us/variables/household/expense/childcare/spm_unit_head_spouse_earned_cap.py
++++ b/policyengine_us/variables/household/expense/childcare/spm_unit_head_spouse_earned_cap.py
+@@ -4,17 +4,29 @@ from policyengine_us.model_api import *
+ class spm_unit_head_spouse_earned_cap(Variable):
+     value_type = float
+     entity = SPMUnit
+-    label = "SPM unit lower-earner cap for the reference person and spouse/partner"
++    label = "SPM unit cap on child care expenses from the head's and spouse's pay"
+     definition_period = YEAR
+     unit = USD
++    documentation = (
++        "The most child care the SPM subtracts. Take the work expense for each "
++        "person's own weeks of work off the earnings of the reference person "
++        "and of their spouse or partner. The cap is the smaller amount left, "
++        "and at least zero. The Census Bureau's technical document caps child "
++        "care combined with other work-related expenses at the lowest earner's "
++        "pay. The public CPS ASEC files take each person's own work expense "
++        "off first, with no age test."
++    )
++    reference = "https://www2.census.gov/programs-surveys/supplemental-poverty-measure/datasets/spm/spm_techdoc.pdf#page=17"
+ 
+     def formula(spm_unit, period, parameters):
+         person = spm_unit.members
+         is_reference_person = person("is_household_head", period)
+         has_reference_person = spm_unit.any(is_reference_person)
+         is_head_or_spouse = person("is_tax_unit_head_or_spouse", period)
++        # A reference person claimed as a dependent shares a tax unit with their
++        # parents, who are not their spouse or partner.
+         is_reference_person_spouse = (
+-            person.tax_unit.any(is_reference_person)
++            person.tax_unit.any(is_reference_person & is_head_or_spouse)
+             & is_head_or_spouse
+             & ~is_reference_person
+         )
+@@ -35,10 +47,8 @@ class spm_unit_head_spouse_earned_cap(Variable):
+             is_head_or_spouse,
+         )
+         earned_income = person("spm_work_childcare_earnings", period)
+-        eligible_earnings = eligible_people * np.maximum(earned_income, 0)
+-
+-        count_head_or_spouse = spm_unit.sum(eligible_people)
+-        total_earned = spm_unit.sum(eligible_earnings)
+-        max_earned = spm_unit.max(eligible_earnings)
+-
+-        return where(count_head_or_spouse > 1, total_earned - max_earned, total_earned)
++        weeks_worked = np.clip(person("weeks_worked", period), 0, 52)
++        weekly_amount = parameters(period).gov.census.spm.work_expense.weekly_amount
++        remaining_earnings = max_(earned_income - weeks_worked * weekly_amount, 0)
++        lowest = spm_unit.min(where(eligible_people, remaining_earnings, np.inf))
++        return where(spm_unit.any(eligible_people), lowest, 0)
