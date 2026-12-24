@@ -1,0 +1,197 @@
+diff --git a/policyengine_us/tests/core/test_ok_ssp_tanf_input_cache.py b/policyengine_us/tests/core/test_ok_ssp_tanf_input_cache.py
+new file mode 100644
+index 00000000000..baf0f6d9228
+--- /dev/null
++++ b/policyengine_us/tests/core/test_ok_ssp_tanf_input_cache.py
+@@ -0,0 +1,105 @@
++"""A branch's first Oklahoma TANF input must reach SSP amounts already cached.
++
++OAC 317:35-5-42(m)(2)(B) gives no allocation for a child who receives public
++income-maintenance payments. A reported July grant therefore changes July
++only. YAML loads inputs before it calculates, so this needs the Python API.
++This belongs to Rest/core.
++"""
++
++import numpy as np
++import pytest
++
++from policyengine_us import Simulation
++
++YEAR = "2026"
++JULY, AUGUST = "2026-07", "2026-08"
++
++
++def situation(claimant, adult):
++    """An SSI claimant, an ineligible adult and a child in a separate unit."""
++    people = {"claimant": claimant, "adult": adult}
++    people["child"] = {
++        "age": {YEAR: 17},
++        "person_id": {YEAR: 3},
++        "parent_1_id": {YEAR: 2},
++    }
++    married = claimant["age"][YEAR] >= 18
++    couple = (
++        {"couple": {"members": ["claimant", "adult"]}}
++        if married
++        else {"one": {"members": ["claimant"]}, "two": {"members": ["adult"]}}
++    )
++    return {
++        "people": people,
++        "marital_units": {**couple, "child": {"members": ["child"]}},
++        "families": {"family": {"members": list(people)}},
++        "tax_units": {"filers": {"members": list(people)}},
++        "spm_units": {
++            "applicants": {"members": ["claimant", "adult"]},
++            "child_only": {"members": ["child"]},
++        },
++        "households": {
++            "home": {"members": list(people), "state_code": {YEAR: "OK"}},
++        },
++    }
++
++
++SPOUSE = situation(
++    {
++        "age": {YEAR: 45},
++        "person_id": {YEAR: 1},
++        "meets_ssi_disability_criteria": {YEAR: True},
++    },
++    {
++        "age": {YEAR: 43},
++        "person_id": {YEAR: 2},
++        "employment_income": {YEAR: 12_000},
++    },
++)
++PARENT = situation(
++    {
++        "age": {YEAR: 9},
++        "person_id": {YEAR: 1},
++        "parent_1_id": {YEAR: 2},
++        "meets_ssi_disability_criteria": {YEAR: True},
++    },
++    {
++        "age": {YEAR: 40},
++        "person_id": {YEAR: 2},
++        "employment_income": {YEAR: 31_200},
++    },
++)
++
++
++@pytest.mark.parametrize(
++    "household, name, without_grant, with_grant",
++    [
++        # Appendix C-1, Schedule VIII.C allocates 498 for the child.
++        (SPOUSE, "ok_ssp_spouse_child_allocation", [498] * 3, [0] * 3),
++        # (2_600 - 498 - 85) / 2 - 994 = 14.50 and (2_600 - 85) / 2 - 994 = 263.50.
++        (
++            PARENT,
++            "ok_ssp_unearned_income_deemed_from_ineligible_parent",
++            [14.5, 0, 0],
++            [263.5, 0, 0],
++        ),
++    ],
++)
++def test_first_grant_on_a_branch_changes_only_its_month(
++    household, name, without_grant, with_grant
++):
++    simulation = Simulation(situation=household)
++
++    def check(sim, july, august):
++        np.testing.assert_allclose(sim.calculate(name, JULY), july, atol=0.01)
++        np.testing.assert_allclose(sim.calculate(name, AUGUST), august, atol=0.01)
++
++    check(simulation, without_grant, without_grant)
++    branch = simulation.get_branch("july_grant")
++    sibling = simulation.get_branch("no_grant")
++    branch.set_input("ok_tanf", JULY, np.array([0, 100]))
++    check(branch, with_grant, without_grant)
++    check(simulation, without_grant, without_grant)
++    check(sibling, without_grant, without_grant)
++    branch.set_input("ok_tanf", JULY, np.array([0, 0]))
++    check(branch, without_grant, without_grant)
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ok/dhs/ssp/ok_ssp_parental_wages_and_tanf.yaml b/policyengine_us/tests/policy/baseline/gov/states/ok/dhs/ssp/ok_ssp_parental_wages_and_tanf.yaml
+new file mode 100644
+index 00000000000..6ce918d66e4
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ok/dhs/ssp/ok_ssp_parental_wages_and_tanf.yaml
+@@ -0,0 +1,67 @@
++- name: Round each parent's monthly wages before adding them together
++  period: 2026-07
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent_1:
++        age: {"2026": 40}
++        person_id: {"2026": 1}
++        employment_income: {"2026": 24_006}
++      parent_2:
++        age: {"2026": 41}
++        person_id: {"2026": 2}
++        employment_income: {"2026": 24_006}
++      claimant:
++        age: {"2026": 9}
++        person_id: {"2026": 3}
++        parent_1_id: {"2026": 1}
++        parent_2_id: {"2026": 2}
++        meets_ssi_disability_criteria: {"2026": true}
++    marital_units:
++      parents: {members: [parent_1, parent_2]}
++      child: {members: [claimant]}
++    families:
++      family: {members: [parent_1, parent_2, claimant]}
++    households:
++      home: {members: [parent_1, parent_2, claimant], state_code: {"2026": OK}}
++  output:
++    # OAC 317:35-5-42(i) rounds each income source, 50 cents upward.
++    # Each parent: 24_006 / 12 = 2_000.50, which rounds to 2_001.
++    # (2 * 2_001 - 85) / 2 - 1_491 = 467.50. Rounding the pooled 4_001
++    # would deem 467.
++    ok_ssp_unearned_income_deemed_from_ineligible_parent: [0, 0, 467.50]
++    # Federal SSI deems (4_001 - 85) / 2 - 1_491 = 467 and pays
++    # 994 - (467 - 20) = 547.
++    ssi: [0, 0, 547]
++    # 1_034 - (467.50 - 20 + 547) = 39.50, below the 40 maximum.
++    ok_ssp: [0, 0, 39.50]
++
++- name: Lower the payment when the only child receives TANF
++  period: 2026-07
++  absolute_error_margin: 0.01
++  input:
++    people:
++      claimant:
++        age: {"2026": 45}
++        meets_ssi_disability_criteria: {"2026": true}
++      spouse:
++        age: {"2026": 43}
++        employment_income: {"2026": 37_068}
++      child:
++        age: {"2026": 10}
++        ssi_receives_public_income_maintenance: {"2026": true}
++    marital_units:
++      couple: {members: [claimant, spouse]}
++      child_unit: {members: [child]}
++    families:
++      family: {members: [claimant, spouse, child]}
++    households:
++      home: {members: [claimant, spouse, child], state_code: {"2026": OK}}
++  output:
++    # OAC 317:35-5-42(m)(2)(B) gives no allocation for a child who receives
++    # public income-maintenance payments.
++    # (37_068 / 12 - 85) / 2 = 1_502 exceeds the 1_491 couple rate: no SSI.
++    ssi: [0, 0, 0]
++    # 1_532 - 1_502 = 30. A 498 allocation would leave
++    # 1_532 - (3_089 - 498 - 85) / 2 = 279, capped at 40.
++    ok_ssp: [30, 0, 0]
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_monthly_input.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_monthly_input.py
+index 3ab9a7db70c..d22c51dffbd 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_monthly_input.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_monthly_input.py
+@@ -17,7 +17,7 @@ def monthly_input(person, period, name):
+     holder = simulation.get_holder(name)
+     # Core records dependencies by store order. It has no public method for
+     # this record, so the adapter calls the holder's private one.
+-    holder._record_store(period, next_sequence_number())
++    pass
+ 
+     abolished = simulation.tax_benefit_system.parameters(period).gov.abolitions[name]
+     if (
