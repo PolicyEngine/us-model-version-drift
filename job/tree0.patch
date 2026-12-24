@@ -1,0 +1,150 @@
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/tanf/non_cash/meets_tanf_non_cash_asset_test.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/tanf/non_cash/meets_tanf_non_cash_asset_test.yaml
+index d9a34771f57..3cc1e40be39 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/tanf/non_cash/meets_tanf_non_cash_asset_test.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/tanf/non_cash/meets_tanf_non_cash_asset_test.yaml
+@@ -344,6 +344,77 @@
+   output:
+     meets_tanf_non_cash_asset_test: true
+ 
++- name: Nebraska passes a household total that adds up two members' uneven amounts.
++  # $25,000 + $41,000.24 + $10,000.03 = $76,000.27. Adding the stored 32-bit
++  # amounts first gives $76,000.265, which would look like a cent of cash.
++  period: 2026-01
++  input:
++    people:
++      person1: {age: 60, bank_account_assets: 25_000, stock_assets: 41_000.24, ssi: 0}
++      person2: {age: 60, stock_assets: 10_000.03, ssi: 0}
++    spm_units:
++      spm_unit:
++        members: [person1, person2]
++        snap_assets: 76_000.27
++    households:
++      household:
++        members: [person1, person2]
++        state_code: NE
++  output:
++    meets_tanf_non_cash_asset_test: true
++
++- name: Nebraska counts one cent of cash beside deposits and stocks.
++  period: 2026-01
++  input:
++    people:
++      # One cent more than $25,000 + $41,000.
++      person1: {age: 60, bank_account_assets: 25_000, stock_assets: 41_000, ssi: 0}
++      # One cent more than $25,000 + $106,070.99, just under $131,072.
++      person2: {age: 60, bank_account_assets: 25_000, stock_assets: 106_070.99, ssi: 0}
++      # One cent more than $25,000 + $106,072.99, just over $131,072.
++      person3: {age: 60, bank_account_assets: 25_000, stock_assets: 106_072.99, ssi: 0}
++      # No more than $25,000 + $106,073.
++      person4: {age: 60, bank_account_assets: 25_000, stock_assets: 106_073, ssi: 0}
++    spm_units:
++      spm_unit1:
++        members: [person1]
++        snap_assets: 66_000.01
++      spm_unit2:
++        members: [person2]
++        snap_assets: 131_071
++      spm_unit3:
++        members: [person3]
++        snap_assets: 131_073
++      spm_unit4:
++        members: [person4]
++        snap_assets: 131_073
++    households:
++      household1: {members: [person1], state_code: NE}
++      household2: {members: [person2], state_code: NE}
++      household3: {members: [person3], state_code: NE}
++      household4: {members: [person4], state_code: NE}
++  output:
++    meets_tanf_non_cash_asset_test: [false, false, false, true]
++
++- name: Nebraska allows for cents that a member's own large balance has lost.
++  # $25,000 + $200,000.13 + $200,000.13 = $425,000.26. Neither the balances nor
++  # the total can be stored to the cent.
++  period: 2026-01
++  input:
++    people:
++      person1: {age: 60, bank_account_assets: 25_000, stock_assets: 200_000.13, ssi: 0}
++      person2: {age: 60, bond_assets: 200_000.13, ssi: 0}
++    spm_units:
++      spm_unit:
++        members: [person1, person2]
++        snap_assets: 425_000.26
++    households:
++      household:
++        members: [person1, person2]
++        state_code: NE
++  output:
++    meets_tanf_non_cash_asset_test: true
++
+ - name: One Nebraska household's total doesn't hide another's deposits.
+   period: 2026-01
+   input:
+diff --git a/policyengine_us/variables/gov/hhs/tanf/non_cash/meets_tanf_non_cash_asset_test.py b/policyengine_us/variables/gov/hhs/tanf/non_cash/meets_tanf_non_cash_asset_test.py
+index ec97d58a38d..500e66f8cc3 100644
+--- a/policyengine_us/variables/gov/hhs/tanf/non_cash/meets_tanf_non_cash_asset_test.py
++++ b/policyengine_us/variables/gov/hhs/tanf/non_cash/meets_tanf_non_cash_asset_test.py
+@@ -1,6 +1,19 @@
+ from policyengine_us.model_api import *
+ 
+ 
++def storage_error(amount):
++    """How far a stored amount can be from the one entered. A 32-bit number holds
++    every cent up to $131,072. Above that it is off by up to half a step."""
++    step = np.spacing(np.abs(amount).astype(np.float32)).astype(np.float64)
++    return np.where(step < 0.01, 0, step / 2)
++
++
++def exact_amount(amount):
++    """The amount to the cent, or the stored number where cents are lost."""
++    stored = amount.astype(np.float64)
++    return np.where(storage_error(amount) == 0, np.round(stored, 2), stored)
++
++
+ class meets_tanf_non_cash_asset_test(Variable):
+     value_type = bool
+     entity = SPMUnit
+@@ -31,27 +44,30 @@ class meets_tanf_non_cash_asset_test(Variable):
+         assets = assets + where(state == "TX", tx_vehicle_value, 0)
+         # Nebraska's limit covers cash and deposit accounts only. Adding those up
+         # keeps the cents that subtracting stocks from the total would lose.
+-        # Balances are stored as 32-bit numbers, so add them in 64 bits and round
+-        # the sum to the cent.
+         person = spm_unit.members
+         excluded = person("is_snap_resource_excluded_person", period)
+-        counted = add(person, period.this_year, limits.ne.countable_resources)
+-        ne_assets = spm_unit.sum(where(excluded, 0, counted.astype(np.float64)))
++
++        def amounts(sources):
++            return [person(source, period.this_year) for source in sources]
++
++        counted = sum(exact_amount(x) for x in amounts(limits.ne.countable_resources))
++        ne_assets = spm_unit.sum(where(excluded, 0, counted))
+         if has_input_for_period(spm_unit.simulation, "snap_assets", period.this_year):
+             # A household total entered directly can't be split by type, so any
+             # part that the members' own assets don't explain counts in full.
+             # Core gives households without an entry a zero, so zero is a blank.
+             total = spm_unit("snap_assets", period.this_year)
+-            sources = parameters(period).gov.usda.snap.asset_test.sources
+-            explained = spm_unit.sum(
+-                add(person, period.this_year, sources).astype(np.float64)
++            owned = amounts(parameters(period).gov.usda.snap.asset_test.sources)
++            explained = spm_unit.sum(sum(exact_amount(x) for x in owned))
++            # The members explain the whole total if storing their sum would give
++            # the number that is stored for the total. A member's amount above
++            # $131,072 can itself be off by half a step, so allow for that.
++            slack = spm_unit.sum(sum(storage_error(x) for x in owned))
++            matches = (np.round(explained - slack, 7).astype(np.float32) <= total) & (
++                total <= np.round(explained + slack, 7).astype(np.float32)
+             )
+-            unexplained = total.astype(np.float64) - explained
+-            # Storage blurs a large total by up to one step of a 32-bit number,
+-            # which passes a cent above $131,072.
+-            storage_step = max_(np.spacing(np.abs(total).astype(np.float32)), 0.005)
+-            is_noise = np.abs(unexplained) <= storage_step
+-            ne_assets = ne_assets + where((total == 0) | is_noise, 0, unexplained)
++            unexplained = exact_amount(total) - explained
++            ne_assets = ne_assets + where((total == 0) | matches, 0, unexplained)
+         ne_assets = np.round(max_(ne_assets, 0), 2)
+         ne_assets = where(spm_unit.all(excluded), 0, ne_assets)
+         assets = where(state == "NE", ne_assets, assets)
