@@ -1,0 +1,277 @@
+diff --git a/changelog.d/early-work-requirement-state-supplements.fixed.md b/changelog.d/early-work-requirement-state-supplements.fixed.md
+new file mode 100644
+index 00000000000..b0f02766f0e
+--- /dev/null
++++ b/changelog.d/early-work-requirement-state-supplements.fixed.md
+@@ -0,0 +1 @@
++Simulations that hold both a 2026 Medicaid application or renewal under Nebraska's, Montana's or Iowa's early work rules and a household with a Colorado, Indiana, Kansas, Ohio or Utah state supplement no longer stop with a circular definition error.
+diff --git a/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py b/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
+index fa01e4fbe31..e677402122f 100644
+--- a/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
++++ b/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
+@@ -455,3 +455,81 @@ def test_future_poverty_in_all_states(year):
+     assert poor.dtype == np.dtype(bool)
+     assert poor.size == len(groups)
+     assert np.isfinite(simulation.calculate("spm_unit_benefits", year)).all()
++
++
++def side_by_side(*situations):
++    """The households of several situations in one simulation."""
++    merged = {}
++    for number, data in enumerate(situations):
++        name = f"{number}_{{}}".format
++        for entity, members in data.items():
++            for key, values in members.items():
++                values = dict(values)
++                if "members" in values:
++                    values["members"] = [name(person) for person in values["members"]]
++                merged.setdefault(entity, {})[name(key)] = values
++    return merged
++
++
++def one_adult(year, state, **inputs):
++    unit = {"unit": {"members": ["adult"]}}
++    return {
++        "people": {"adult": {name: {year: value} for name, value in inputs.items()}},
++        **{entity: unit for entity in ("tax_units", "marital_units", "families")},
++        "spm_units": unit,
++        "households": {"unit": {"members": ["adult"], "state_code": {year: state}}},
++    }
++
++
++# Nebraska, Montana and Iowa apply the community engagement requirement to some
++# 2026 applications and renewals, before the nationwide start.
++EARLY_REVIEWS = [
++    one_adult(
++        2026,
++        state,
++        age=40,
++        employment_income=5_000,
++        is_snap_workfare_participant=True,
++        medicaid_community_engagement_review=review,
++    )
++    for state, review in (
++        ("NE", "RENEWAL"),
++        ("MT", "APPLICATION"),
++        ("IA", "APPLICATION"),
++    )
++]
++
++
++@pytest.mark.parametrize(
++    "benefit,household",
++    [
++        ("co_state_supplement", co_couple(2026, snap_input=False)),
++        ("co_oap", co_oap_couple(2026)),
++        ("in_ssp", situation(2026, "IN")),
++        ("ks_sspp", situation(2026, "KS")),
++        ("ut_dhhs_ssp", situation(2026, "UT")),
++        ("oh_rss", one_adult(2026, "OH", age=65, oh_rss_certified=True)),
++    ],
++)
++def test_early_work_requirement_keeps_other_households_as_they_are_alone(
++    benefit, household
++):
++    """One application or renewal under the early rules makes Medicaid read
++    SNAP for everyone in the simulation. Each household still gets what it gets
++    alone, in either order. YAML cannot express either comparison."""
++    variables = (benefit, "snap", "medicaid_enrolled")
++    alone = [Simulation(situation=data) for data in (*EARLY_REVIEWS, household)]
++    expected = {
++        name: np.concatenate([single.calculate(name, 2026) for single in alone])
++        for name in variables
++    }
++    assert expected[benefit].sum() > 0
++    for order in (variables, variables[::-1]):
++        together = Simulation(situation=side_by_side(*EARLY_REVIEWS, household))
++        for name in order:
++            np.testing.assert_allclose(
++                together.calculate(name, 2026), expected[name], atol=0.01
++            )
++        in_effect = together.calculate("is_medicaid_work_requirement_in_effect", 2026)
++        assert in_effect.tolist() == [True] * 3 + [False] * len(household["people"])
++        assert not any("_medicaid_" in name for name in together.branches)
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.yaml
+new file mode 100644
+index 00000000000..9cea8d66796
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.yaml
+@@ -0,0 +1,102 @@
++# Nebraska, Montana and Iowa apply Medicaid's community engagement requirement
++# to some applications and renewals in 2026, before the nationwide start on
++# January 1, 2027. The requirement reads SNAP, and SNAP counts these state
++# supplements as income. Each case puts a Nebraska adult whose renewal falls
++# under the early rules in the same simulation as a household that gets a
++# supplement in another state. Each household gets what it gets alone.
++
++- name: Case 1, Indiana SAPN beside a Nebraska renewal under the early rules.
++  period: 2026-08
++  absolute_error_margin: 0.01
++  input:
++    people:
++      nebraska_adult:
++        <<: &nebraska_adult
++          age: 40
++          employment_income: {2026: 5_000}
++          is_snap_workfare_participant: {2026: true}
++          medicaid_community_engagement_review: {2026-07: RENEWAL}
++      resident:
++        <<: &resident
++          age: 45
++          meets_ssi_disability_criteria: {2026: true}
++          ssi_lives_in_medical_treatment_facility: {2026: true}
++          ssi_medicaid_pays_majority_of_care: {2026: true}
++    tax_units: &units
++      first: {members: [nebraska_adult]}
++      second: {members: [resident]}
++    spm_units: *units
++    families: *units
++    marital_units: *units
++    households:
++      first: {members: [nebraska_adult], state_code: NE}
++      second: {members: [resident], state_code: IN}
++  output:
++    is_medicaid_work_requirement_in_effect: {2026: [true, false]}
++    medicaid_enrolled: {2026: [true, true]}
++    # 52 personal needs allowance - 30 SSI in a medical facility = 22.
++    in_ssp: [0, 22]
++
++- name: Case 2, Kansas SSPP beside a Nebraska renewal under the early rules.
++  period: 2026-08
++  absolute_error_margin: 0.01
++  input:
++    people:
++      nebraska_adult:
++        <<: *nebraska_adult
++      resident:
++        <<: *resident
++    tax_units: *units
++    spm_units: *units
++    families: *units
++    marital_units: *units
++    households:
++      first: {members: [nebraska_adult], state_code: NE}
++      second: {members: [resident], state_code: KS}
++  output:
++    medicaid_enrolled: {2026: [true, true]}
++    # The $32 state supplement to the $30 SSI payment.
++    ks_sspp: [0, 32]
++
++- name: Case 3, Utah's supplement beside a Nebraska renewal under the early rules.
++  period: 2026-08
++  absolute_error_margin: 0.01
++  input:
++    people:
++      nebraska_adult:
++        <<: *nebraska_adult
++      resident:
++        <<: *resident
++    tax_units: *units
++    spm_units: *units
++    families: *units
++    marital_units: *units
++    households:
++      first: {members: [nebraska_adult], state_code: NE}
++      second: {members: [resident], state_code: UT}
++  output:
++    medicaid_enrolled: {2026: [true, true]}
++    # Utah's $15 supplement to the $30 SSI payment.
++    ut_dhhs_ssp: [0, 15]
++
++- name: Case 4, Ohio RSS beside a Nebraska renewal under the early rules.
++  period: 2026-08
++  absolute_error_margin: 0.01
++  input:
++    people:
++      nebraska_adult:
++        <<: *nebraska_adult
++      resident:
++        age: 65
++        oh_rss_certified: true
++    tax_units: *units
++    spm_units: *units
++    families: *units
++    marital_units: *units
++    households:
++      first: {members: [nebraska_adult], state_code: NE}
++      second: {members: [resident], state_code: OH}
++  output:
++    medicaid_enrolled: {2026: [true, true]}
++    # 1,600 fee + 200 allowance - 994 SSI = 806.
++    oh_rss: [0, 806]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml b/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml
+new file mode 100644
+index 00000000000..31b19e5c4a2
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml
+@@ -0,0 +1,34 @@
++- name: Case 1, Colorado Old Age Pension beside a Nebraska renewal under the early rules.
++  # Nebraska applies Medicaid's community engagement requirement to renewals
++  # from July 2026, before the nationwide start on January 1, 2027. The
++  # requirement reads SNAP, and SNAP counts the Old Age Pension as income. The
++  # Colorado couple gets what it gets alone.
++  period: 2026-08
++  absolute_error_margin: 0.01
++  input:
++    people:
++      nebraska_adult:
++        age: 40
++        employment_income: {2026: 5_000}
++        is_snap_workfare_participant: {2026: true}
++        medicaid_community_engagement_review: {2026-07: RENEWAL}
++      client:
++        age: 62
++      spouse:
++        age: 40
++        employment_income: {2026: 5_000}
++    tax_units: &units
++      first: {members: [nebraska_adult]}
++      second: {members: [client, spouse]}
++    spm_units: *units
++    families: *units
++    marital_units: *units
++    households:
++      first: {members: [nebraska_adult], state_code: NE}
++      second: {members: [client, spouse], state_code: CO}
++  output:
++    is_medicaid_work_requirement_in_effect: {2026: [true, false, false]}
++    co_adult_financial_medicaid_enrolled: {2026: [true, true, true]}
++    # 9 CCR 2503-5 3.534(C): nothing is deemed from a spouse on Medicaid, so
++    # the client gets the full 1,032 grant standard.
++    co_oap: [0, 1_032, 0]
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py b/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
+index e0b63a40405..ced1f773dfa 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
+@@ -24,8 +24,11 @@ class medicaid_enrolled_for_ssi_state_supplement(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        p = parameters(period).gov.hhs.medicaid.eligibility.work_requirements
+-        if not p.applies:
++        # Nebraska, Montana and Iowa apply the community engagement requirement
++        # to some applications and renewals in 2026, before the nationwide
++        # start. is_medicaid_eligible then reads the requirement, and with it
++        # SNAP, for everyone in the simulation, in every state.
++        if not person("is_medicaid_work_requirement_in_effect", period).any():
+             return person("medicaid_enrolled", period)
+ 
+         simulation = person.simulation
+diff --git a/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py b/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py
+index 9bc8ea7d005..437c3ef17b2 100644
+--- a/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py
++++ b/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py
+@@ -27,8 +27,11 @@ class co_adult_financial_medicaid_enrolled(Variable):
+         # Reported current coverage counts as "receiving ... Medicaid"
+         # (3.534(C), 3.549(F)) whatever projected eligibility and take-up say.
+         reported = person("receives_medicaid", period)
+-        p = parameters(period).gov.hhs.medicaid.eligibility.work_requirements
+-        if not p.applies:
++        # Nebraska, Montana and Iowa apply the community engagement requirement
++        # to some applications and renewals in 2026, before the nationwide
++        # start. is_medicaid_eligible then reads the requirement, and with it
++        # SNAP, for everyone in the simulation, in every state.
++        if not person("is_medicaid_work_requirement_in_effect", period).any():
+             return person("medicaid_enrolled", period) | reported
+ 
+         # SNAP counts OAP and AND-CS as income, and Medicaid's SNAP
