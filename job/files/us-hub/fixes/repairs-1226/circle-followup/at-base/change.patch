@@ -1,0 +1,167 @@
+diff --git a/policyengine_us/tests/core/test_probe_circle.py b/policyengine_us/tests/core/test_probe_circle.py
+new file mode 100644
+index 00000000000..d8a9ddd041d
+--- /dev/null
++++ b/policyengine_us/tests/core/test_probe_circle.py
+@@ -0,0 +1,161 @@
++"""Prints what each situation gives at this commit. Not part of any pull request."""
++import itertools
++
++import numpy as np
++
++from policyengine_us import Simulation
++
++START = "gov.hhs.medicaid.eligibility.work_requirements.early_enforcement_start_month.application."
++
++
++def early(*states):
++    return {START + s: {"2026-01-01.2026-12-31": 7} for s in states}
++
++
++def one(state, person, unit=None, year=2026):
++    return {
++        "people": {"p": {k: v if isinstance(v, dict) else {year: v} for k, v in person.items()}},
++        **{e: {"u": {"members": ["p"]}} for e in ("tax_units", "marital_units", "families")},
++        "spm_units": {"u": {"members": ["p"], **{k: v if isinstance(v, dict) else {year: v} for k, v in (unit or {}).items()}}},
++        "households": {"u": {"members": ["p"], "state_code": {year: state}}},
++    }
++
++
++def beside(*situations):
++    merged = {}
++    for n, data in enumerate(situations):
++        for entity, members in data.items():
++            for key, values in members.items():
++                values = dict(values)
++                if "members" in values:
++                    values["members"] = [f"{n}_{m}" for m in values["members"]]
++                merged.setdefault(entity, {})[f"{n}_{key}"] = values
++    return merged
++
++
++TANF = dict(receives_tanf=True, meets_tanf_work_requirements=True)
++
++
++def resident(state="IN", snap=None, tanf=True, review="APPLICATION", year=2026, **extra):
++    person = dict(
++        age=40, receives_ssi=True, ssi=360, is_ssi_recipient_for_medicaid=False,
++        ssi_lives_in_medical_treatment_facility=True, ssi_medicaid_pays_majority_of_care=True,
++    )
++    if review:
++        person["medicaid_community_engagement_review"] = {f"{year}-07": review}
++    unit = {**(TANF if tanf else {}), **extra}
++    if snap is not None:
++        unit["snap"] = snap
++    return one(state, person, unit, year)
++
++
++JAN0 = {"2026-01": 0}
++
++
++def nebraska(snap=None, state="NE", review="RENEWAL", month=12):
++    return one(state, dict(age=40, employment_income=5_000, is_snap_workfare_participant=True,
++                           medicaid_community_engagement_review={f"2026-{month}": review}),
++               {} if snap is None else {"snap": snap})
++
++
++def couple(snap=None, tanf=False, review=False, decline=False, age=62):
++    unit = {"u": {"members": ["c", "s"]}}
++    spouse = {"age": {2026: 40}, "employment_income": {2026: 5_000}, "is_snap_workfare_participant": {2026: True}}
++    if review:
++        spouse["medicaid_community_engagement_review"] = {"2026-07": "APPLICATION"}
++    if decline:
++        spouse["takes_up_medicaid_if_eligible"] = {2026: False}
++    client = {"age": {2026: age}}
++    if age < 60:
++        client |= {"is_disabled": {2026: True}, "meets_ssi_disability_criteria": {2026: True}}
++    spm = {"members": ["c", "s"], **({k: {2026: v} for k, v in TANF.items()} if tanf else {})}
++    if snap is not None:
++        spm["snap"] = snap
++    return {"people": {"c": client, "s": spouse}, "tax_units": unit, "marital_units": unit, "families": unit,
++            "spm_units": {"u": spm}, "households": {"u": {"members": ["c", "s"], "state_code": {2026: "CO"}}}}
++
++
++def facility(state, snap=None):
++    return one(state, dict(age=45, meets_ssi_disability_criteria=True, ssi_lives_in_medical_treatment_facility=True,
++                           ssi_medicaid_pays_majority_of_care=True), {} if snap is None else {"snap": snap})
++
++
++def ohio(snap=None):
++    return one("OH", dict(age=65, oh_rss_certified=True), {} if snap is None else {"snap": snap})
++
++
++def values(data, names, year=2026, reform=None, later=None):
++    try:
++        sim = Simulation(situation=data, **({"reform": reform} if reform else {}))
++        if later:
++            sim.set_input(*later)
++        out = {n: np.round(sim.calculate(n, p).astype(float), 2).tolist() for n, p in names}
++        left = [b for b in sim.branches if "_medicaid_" in b]
++        return {**out, **({"BRANCH LEFT": left} if left else {})}
++    except Exception as e:
++        return f"{type(e).__name__}: {str(e).splitlines()[0][:90]}"
++
++
++def test_probe_reform(capsys):
++    say = lambda *a: print("PROBE", *a, flush=True)
++    A = lambda b, y=2026: [(b, f"{y}-01"), (b, f"{y}-08"), ("medicaid_enrolled_for_ssi_state_supplement", y), ("medicaid_enrolled", y), ("is_medicaid_work_requirement_in_effect", y)]
++    cases = {
++        "1 IN, January SNAP entered 0, TANF": (resident(snap=JAN0), "in_ssp", early("IN")),
++        "2 IN, SNAP entered 0 for the year, TANF": (resident(snap=0), "in_ssp", early("IN")),
++        "3 IN, SNAP not entered, TANF": (resident(), "in_ssp", early("IN")),
++        "4 IN, January SNAP entered 100, no TANF": (resident(snap={"2026-01": 100}, tanf=False), "in_ssp", early("IN")),
++        "5 IN, SNAP not entered, take-up false, TANF": (resident(takes_up_snap_if_eligible=False), "in_ssp", early("IN")),
++        "6 IN entered + IN not entered, both TANF": (beside(resident(snap=JAN0), resident()), "in_ssp", early("IN")),
++        "7 IN not entered + IN entered, both TANF": (beside(resident(), resident(snap=JAN0)), "in_ssp", early("IN")),
++        "8 IN entered no TANF + IN not entered TANF": (beside(resident(snap=JAN0, tanf=False), resident()), "in_ssp", early("IN")),
++        "9 IN entered + NE renewal, SNAP not entered": (beside(resident(snap=JAN0), nebraska()), "in_ssp", early("IN")),
++        "10 IN entered + NE renewal, SNAP entered 100": (beside(resident(snap=JAN0), nebraska({"2026-01": 100})), "in_ssp", early("IN")),
++        "11 IN not entered + NE renewal, SNAP entered 100": (beside(resident(), nebraska({"2026-01": 100})), "in_ssp", early("IN")),
++        "12 IN entered, no application": (resident(snap=JAN0, review=None), "in_ssp", early("IN")),
++        "13 UT, January SNAP entered 0, TANF": (resident("UT", snap=JAN0), "ut_dhhs_ssp", early("UT")),
++        "14 UT entered + UT not entered, both TANF": (beside(resident("UT", snap=JAN0), resident("UT")), "ut_dhhs_ssp", early("UT")),
++        "15 CO couple, January SNAP entered 0, TANF": (couple(JAN0, True, True), "co_oap", early("CO")),
++        "16 CO couple, SNAP not entered, TANF": (couple(None, True, True), "co_oap", early("CO")),
++        "17 CO entered + CO not entered, both TANF": (beside(couple(JAN0, True, True), couple(None, True, True)), "co_oap", early("CO")),
++        "18 IN no reform, no application, SNAP entered, TANF": (resident(snap=JAN0, review=None), "in_ssp", None),
++    }
++    with capsys.disabled():
++        print()
++        for name, (data, benefit, reform) in cases.items():
++            for order in (A(benefit), A(benefit)[::-1]):
++                say(name, "|", values(data, order, reform=reform))
++        two = beside(resident(), resident())
++        say("19 two IN, set_input January zeros for both |", values(two, A("in_ssp"), reform=early("IN"), later=("snap", "2026-01", np.zeros(2))))
++        say("20 IN 2027, today's law, January SNAP entered 0, TANF |", values(resident(snap={"2027-01": 0}, review=None, year=2027), A("in_ssp", 2027)))
++
++
++def test_probe_pairs(capsys):
++    """Today's law: an early review beside each supplement, SNAP entered for one."""
++    first = {"NE": lambda s=None: nebraska(s), "MT": lambda s=None: nebraska(s, "MT", "APPLICATION"), "IA": lambda s=None: nebraska(s, "IA", "APPLICATION")}
++    second = {"IN": (lambda s=None: facility("IN", s), "in_ssp"), "KS": (lambda s=None: facility("KS", s), "ks_sspp"),
++              "UT": (lambda s=None: facility("UT", s), "ut_dhhs_ssp"), "OH": (ohio, "oh_rss"),
++              "CO OAP": (lambda s=None: couple(s), "co_oap"), "CO AND-CS": (lambda s=None: couple(s, age=45), "co_state_supplement"),
++              "CO OAP declines": (lambda s=None: couple(s, decline=True), "co_oap")}
++    count = {"same": 0, "other amount": 0, "stopped": 0}
++    with capsys.disabled():
++        print()
++        for name, (make, benefit) in second.items():
++            for entered in ({"2026-01": 0}, {"2026-01": 100}):
++                alone = {who: values(make(entered if who == "supplement" else None), [(benefit, 2026)]) for who in ("supplement", "review")}
++                print("PROBE alone", name, entered, alone, flush=True)
++                for (state, early_review), who in itertools.product(first.items(), alone):
++                    a, b = early_review(entered if who == "review" else None), make(entered if who == "supplement" else None)
++                    for flip in (False, True):
++                        data = beside(b, a) if flip else beside(a, b)
++                        names = [(benefit, 2026), ("snap", 2026), ("medicaid_enrolled", 2026), ("is_medicaid_work_requirement_in_effect", 2026)]
++                        for order in (names, names[::-1]):
++                            got = values(data, order)
++                            if isinstance(got, str):
++                                kind = "stopped"
++                            else:
++                                mine = got[benefit][:-1] if flip else got[benefit][1:]
++                                kind = "same" if isinstance(alone[who], dict) and mine == alone[who][benefit] and sum(got["is_medicaid_work_requirement_in_effect"]) == 1 else "other amount"
++                            count[kind] += 1
++                            if kind != "same":
++                                print("PROBE", kind, state, name, "entered for", who, entered, "flip", flip, "first", order[0][0], got, flush=True)
++        print("PROBE PAIRS", count, flush=True)
