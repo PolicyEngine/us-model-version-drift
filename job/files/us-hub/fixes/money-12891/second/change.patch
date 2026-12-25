@@ -1,0 +1,891 @@
+diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
+index 0d6fd12d90f..f3e5f7a6ac9 100644
+--- a/CONTRIBUTING.md
++++ b/CONTRIBUTING.md
+@@ -97,6 +97,41 @@ Conventions:
+ 
+ See [CLAUDE.md](./CLAUDE.md) for variable/parameter/period/testing patterns in depth, plus skill references for code style, parameter patterns, and entity structures.
+ 
++## Comparing amounts of money
++
++Model amounts are stored as float32. Dividing annual income by 12 can turn
++$833.35 into $833.35004. Use the money helpers exported by `model_api`
++when testing a dollar limit. Match the wording of the rule.
++
++- Use `at_most(amount, limit)` for “does not exceed” and `at_least` for “at least”.
++- Use `below` for “less than” and `above` for “more than”. Both exclude equality.
++- These tests treat amounts within half a cent or two float32 steps at the
++  larger magnitude, whichever is greater, as equal. The margin is $0.005
++  below $32,768, about $0.008 up to $65,536, $0.016 up to $131,072 and
++  $0.03 up to $262,144. It reaches $0.125 at $1 million and $2 at $10 million.
++  Even for exact inputs, `at_most(100000.01, 100000.00)` is true.
++  Comparisons with NaN fail.
++- Avoid all four comparisons when a limit includes a fraction of a cent.
++  Compare annual amounts before dividing by 12, or compare cents directly.
++  Keep verified integer cents when every cent matters at high incomes.
++- Use `to_cents` for float64 dollars rounded to cents, with ties away from zero.
++- For whole dollars, `truncate_to_dollar` truncates toward zero, `round_up_to_dollar`
++  takes the ceiling, and `round_half_up_to_dollar` rounds to the nearest
++  dollar with ties away from zero. Use these only where the rule works in
++  cents. Each rounds to cents first, discarding real fractions of a cent.
++  For example, 30% of $1,234.99 is $370.497. Rounding to $370.50 first
++  means `round_half_up_to_dollar` returns $371.
++- Follow any specific rounding instructions in the source. Test equality
++  and a cent on either side when the stored amounts can distinguish them.
++
++Give optional inputs a distinct “not reported” default such as `-1` when
++valid amounts are nonnegative. Check that value person by person.
++`has_input_for_period` answers for the whole array, so one household's
++entry can change the result for everyone.
++
++A monthly input without a formula carries forward into later months.
++Use a formula or a yearly input for an amount that occurs only once.
++
+ ## Program registry
+ 
+ `policyengine_us/programs.yaml` is the single source of truth for program coverage metadata and drives the `/us/metadata` API. When adding a new program, add an entry with `id`, `name`, `full_name`, `category`, `agency`, `status`, `coverage`, `variable`, `parameter_prefix`. When extending year coverage, bump the entry's year field — most entries use `verified_start_year`; a few use a `verified_years` range (e.g. `"2022-2026"`) — after verifying parameters and tests cover the new year. When adding a state implementation of a federal program, add it to `state_implementations` under the parent federal entry.
+diff --git a/changelog.d/money-helper.fixed.md b/changelog.d/money-helper.fixed.md
+new file mode 100644
+index 00000000000..66c95cef8f3
+--- /dev/null
++++ b/changelog.d/money-helper.fixed.md
+@@ -0,0 +1 @@
++Fixed income tests at exact dollar limits for Hawaii and Montana child care assistance and South Carolina TANF. Added shared helpers for comparing and rounding money.
+diff --git a/policyengine_us/model_api.py b/policyengine_us/model_api.py
+index e158c3445cb..de85a9d44f7 100644
+--- a/policyengine_us/model_api.py
++++ b/policyengine_us/model_api.py
+@@ -5,6 +5,7 @@ from functools import reduce
+ from policyengine_core.model_api import *
+ from policyengine_us.entities import *
+ from policyengine_us.tools.general import *
++from policyengine_us.tools.money import *
+ from policyengine_us.tools.parameters import (
+     STRUCTURAL_REFORM_CHECK_YEARS,
+     reform_is_active,
+diff --git a/policyengine_us/tests/core/test_money.py b/policyengine_us/tests/core/test_money.py
+new file mode 100644
+index 00000000000..2ddbe949f0f
+--- /dev/null
++++ b/policyengine_us/tests/core/test_money.py
+@@ -0,0 +1,115 @@
++"""Exercise NumPy storage and precision without constructing the US model."""
++
++import importlib.util
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++spec = importlib.util.spec_from_file_location(
++    "money", Path(__file__).parents[2] / "tools" / "money.py"
++)
++money = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(money)
++
++
++@pytest.mark.parametrize("dtype", [np.float32, np.float64])
++def test_cent_neighbors(dtype):
++    limit = np.array([100, 1_000, 10_000, 50_000], dtype=dtype)
++    for offset in (-0.01, 0, 0.01):
++        amount = (limit.astype(np.float64) + offset).astype(np.float32)
++        assert np.all(money.at_most(amount, limit) == (offset <= 0))
++        assert np.all(money.below(amount, limit) == (offset < 0))
++        assert np.all(money.at_least(amount, limit) == (offset >= 0))
++        assert np.all(money.above(amount, limit) == (offset > 0))
++
++
++def test_monthly_income():
++    assert money.at_most(np.float32(10_000.20) / np.float32(12), 833.35)
++    assert money.at_least(np.float32(15_649.20) / np.float32(12), 1_304.10)
++    parts = np.array([3_200, 200, 200], dtype=np.float32) / 12
++    assert money.truncate_to_dollar(parts.sum()) == 300
++    assert money.round_up_to_dollar(300.00003) == 300
++
++
++def test_every_monthly_cent_through_5000():
++    cents = np.arange(1, 500_001)
++    monthly = ((cents * 12) / 100).astype(np.float32) / 12
++    exact = cents / 100
++    np.testing.assert_array_equal(money.to_cents(monthly), exact)
++    for delta in (-1, 0, 1):
++        limit = (cents + delta) / 100
++        assert np.all(money.at_most(monthly, limit) == (delta >= 0))
++        assert np.all(money.at_least(monthly, limit) == (delta <= 0))
++        assert np.all(money.below(monthly, limit) == (delta > 0))
++        assert np.all(money.above(monthly, limit) == (delta < 0))
++
++
++@pytest.mark.parametrize("dtype", [np.float32, np.float64])
++def test_rounding(dtype):
++    values = np.array([-2.495, -1.005, 0, 1.004, 1.005, 2.495], dtype=dtype)
++    original = values.copy()
++    rounded = money.to_cents(values)
++    assert rounded.dtype == np.float64
++    np.testing.assert_array_equal(rounded, [-2.5, -1.01, 0, 1, 1.01, 2.5])
++    np.testing.assert_array_equal(
++        money.truncate_to_dollar(values), [-2, -1, 0, 1, 1, 2]
++    )
++    np.testing.assert_array_equal(
++        money.round_up_to_dollar(values), [-2, -1, 0, 1, 2, 3]
++    )
++    np.testing.assert_array_equal(
++        money.round_half_up_to_dollar(values), [-3, -1, 0, 1, 1, 3]
++    )
++    np.testing.assert_array_equal(values, original)
++
++
++def test_margin_includes_two_steps_at_larger_magnitude():
++    for limit in (150_000, 1_000_000):
++        step = float(np.spacing(np.float32(limit)))
++        for sign in (1, -1):
++            value = sign * limit
++            assert money.at_most(value + 2 * step, value)
++            assert money.at_least(value - 2 * step, value)
++            assert money.above(value + 3 * step, value)
++            assert money.below(value - 3 * step, value)
++    assert money.at_most(131_072, 131_071.97)
++    assert money.at_least(-0.005, 0)
++    assert not money.above(0.005, 0)
++
++
++def test_distinguishable_cents_at_high_asset_limit():
++    # The two-step margin exceeds one cent here, but a stored cent is visible.
++    assert money.to_cents(np.float32(130_000.01)) == 130_000.01
++    assert money.to_cents(np.float32(130_000.02)) == 130_000.02
++
++
++def test_nonfinite():
++    assert money.below(0, np.inf)
++    assert money.above(0, -np.inf)
++    assert money.at_most(np.inf, np.inf)
++    assert not money.at_least(0, np.inf)
++    for compare in (money.at_most, money.at_least, money.below, money.above):
++        assert not compare(np.nan, 0)
++        assert not compare(0, np.nan)
++    assert np.isnan(money.to_cents(np.nan))
++
++
++@pytest.mark.parametrize("direction", [-1, 1])
++def test_one_step_from_whole_dollar(direction):
++    dollar = np.float32(40_000)
++    amount = np.nextafter(dollar, dollar + np.float32(direction))
++    assert money.to_cents(amount) == 40_000
++    assert money.round_up_to_dollar(amount) == 40_000
++
++
++def test_whole_dollar_sum():
++    total = np.array([18_050.22, 16_443.91, 5_302.87], dtype=np.float32).sum()
++    assert money.to_cents(total) == 39_797
++    assert money.round_up_to_dollar(total) == 39_797
++
++
++def test_every_stored_cent_through_70000():
++    for start in range(0, 7_000_000, 100_000):
++        exact = np.arange(start + 1, start + 100_001) / 100
++        np.testing.assert_array_equal(money.to_cents(exact.astype(np.float32)), exact)
+diff --git a/policyengine_us/tests/policy/baseline/gov/irs/credits/claim_of_right/claim_of_right_credit_applies.yaml b/policyengine_us/tests/policy/baseline/gov/irs/credits/claim_of_right/claim_of_right_credit_applies.yaml
+index d380d895243..ad03f220d61 100644
+--- a/policyengine_us/tests/policy/baseline/gov/irs/credits/claim_of_right/claim_of_right_credit_applies.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/irs/credits/claim_of_right/claim_of_right_credit_applies.yaml
+@@ -126,3 +126,13 @@
+     claim_of_right_credit_applies: true
+     claim_of_right_credit: 2_200
+     income_tax: 471.5
++
++- name: A one-step float32 difference at $40,000 keeps the deduction.
++  period: 2025
++  input:
++    claim_of_right_section_1341_eligible: true
++    income_tax_if_claiming_claim_of_right_credit: 40_000
++    # One float32 step here is $0.00390625.
++    income_tax_if_claiming_claim_of_right_deduction: 40_000.00390625
++  output:
++    claim_of_right_credit_applies: false
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/hi/bessd/ccap/eligibility/hi_ccap_income_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/hi/bessd/ccap/eligibility/hi_ccap_income_eligible.yaml
+index 822ec799ad0..b5fce3baf51 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/hi/bessd/ccap/eligibility/hi_ccap_income_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/hi/bessd/ccap/eligibility/hi_ccap_income_eligible.yaml
+@@ -289,3 +289,36 @@
+         state_code: HI
+   output:
+     hi_ccap_income_eligible: false
++
++- name: A family of four at exactly 85% of Hawaii SMI passes.
++  period: 2025-01
++  input:
++    state_code: HI
++    spm_unit_size: 4
++    hi_ccap_countable_income: 9_145.15
++  output:
++    # HAR 17-798.2-9(b)(1) says "must not exceed" 85% of SMI.
++    # $129,108 x 0.85 / 12 = $9,145.15.
++    hi_ccap_income_eligible: true
++
++- name: Hawaii family of three earning $7,681.93 per month.
++  period: 2025-01
++  input:
++    state_code: HI
++    spm_unit_size: 3
++    hi_ccap_countable_income: 7_681.93
++  output:
++    # $129,108 x 0.84 x 0.85 = $92,183.112, or $7,681.926 monthly.
++    # $7,681.93 x 12 = $92,183.16.
++    hi_ccap_income_eligible: false
++
++- name: Hawaii family of three earning $7,681.92 per month.
++  period: 2025-01
++  input:
++    state_code: HI
++    spm_unit_size: 3
++    hi_ccap_countable_income: 7_681.92
++  output:
++    # $129,108 x 0.84 x 0.85 = $92,183.112, or $7,681.926 monthly.
++    # $7,681.92 x 12 = $92,183.04.
++    hi_ccap_income_eligible: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/dphhs/ccap/mt_ccap_income_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/dphhs/ccap/mt_ccap_income_eligible.yaml
+index f05b7859733..bfecbbe1659 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/dphhs/ccap/mt_ccap_income_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/dphhs/ccap/mt_ccap_income_eligible.yaml
+@@ -145,12 +145,7 @@
+ 
+ # Tight boundary coverage around the exact-cent FPG limits (size 3, 2026):
+ #   150% FPG = 40,980/yr (3,415.00/mo); 185% FPG = 50,542/yr (4,211.83/mo).
+-# The formula uses an exclusive `<`, so the threshold is tested $1 on either
+-# side. NOTE: the exact-cent limit (e.g. income == 40,980) is float32-precision
+-# sensitive — monthly countable income and monthly FPG are each derived by
+-# dividing annual figures by 12, and the round-trip can leave the two within a
+-# float ULP of each other. These $1-offset cases pin the intended behavior
+-# without depending on that ambiguous exact-boundary rounding.
++# The $1 offsets complement the exact-limit case below.
+ - name: Case 6a, applicant one dollar below the 150% FPG limit is eligible.
+   period: 2026-01
+   # 40,979/yr -> 3,414.92/mo, just under the 3,415.00/mo (150% FPG) initial limit.
+@@ -401,3 +396,39 @@
+         state_code: MT
+   output:
+     mt_ccap_income_eligible: true
++
++- name: A new three-person applicant at exactly 150% FPG fails the income test.
++  period: 2026-01
++  input:
++    state_code: MT
++    spm_unit_size: 3
++    employment_income: 40_980
++    is_tanf_enrolled: false
++  output:
++    # ARM 37.80.202(1) requires income "below" 150% FPG.
++    # $40,980 / 12 = $3,415 = ($27,320 / 12) x 1.5.
++    mt_ccap_income_eligible: false
++
++- name: Montana renewal for three people, $4,211.83 x 12 = $50,541.96.
++  period: 2026-01
++  input:
++    state_code: MT
++    spm_unit_size: 3
++    mt_ccap_enrolled: true
++    is_tanf_enrolled: false
++    mt_ccap_countable_income: 4_211.83
++  output:
++    # $27,320 x 1.85 = $50,542, or $4,211.8333... per month.
++    mt_ccap_income_eligible: true
++
++- name: Montana renewal for three people, $50,542 equals the exclusive annual limit.
++  period: 2026-01
++  input:
++    state_code: MT
++    spm_unit_size: 3
++    mt_ccap_enrolled: true
++    is_tanf_enrolled: false
++    employment_income: 50_542
++  output:
++    # $27,320 x 1.85 = $50,542, or $4,211.8333... per month.
++    mt_ccap_income_eligible: false
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/sc/tanf/sc_tanf_gross_income_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/sc/tanf/sc_tanf_gross_income_eligible.yaml
+index 9adce5475ec..ed19e4a876b 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/sc/tanf/sc_tanf_gross_income_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/sc/tanf/sc_tanf_gross_income_eligible.yaml
+@@ -253,3 +253,15 @@
+   output:
+     # Need standard 2,256; limit 2,256 x 1.85 = 4,173.60.
+     sc_tanf_gross_income_eligible: false
++
++- name: A two-person group with two income sources at 185% of need passes.
++  period: 2025-01
++  input:
++    state_code: SC
++    sc_tanf_benefit_group_size: 2
++    employment_income_before_lsr: 10_001
++    child_support_received: 8_891.20
++  output:
++    # 114-1150(A) says gross income "must not exceed 185 percent of the need
++    # standard by family size". ($10,001 + $8,891.20) / 12 = $851 x 1.85 = $1,574.35.
++    sc_tanf_gross_income_eligible: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/sd/dss/ssp/sd_ssp.yaml b/policyengine_us/tests/policy/baseline/gov/states/sd/dss/ssp/sd_ssp.yaml
+index 54e4ce831b9..43a7cc21389 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/sd/dss/ssp/sd_ssp.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/sd/dss/ssp/sd_ssp.yaml
+@@ -816,3 +816,21 @@
+     sd_ssp:
+       2025-01: 1_359.55
+       2025-07: 1_359.55
++
++- name: Partial-month foster care with income just above the prorated limit.
++  period: 2026-01
++  input:
++    state_code:
++      2026: SD
++    age:
++      2026: 65
++    sd_ssp_care_certified: true
++    sd_ssp_care_setting: ADULT_FOSTER_CARE
++    sd_ssp_approved_care_cost: 100.01
++    sd_ssp_care_partial_month_days: 3
++    ssi_gross_unearned_income:
++      2026: 12_401.28  # $1,033.44 per month.
++    ssi: 0
++  output:
++    # $100.01 x 31 / 3 = $1,033.43666..., less than $1,033.44.
++    sd_ssp_care: 0
+diff --git a/policyengine_us/tools/money.py b/policyengine_us/tools/money.py
+new file mode 100644
+index 00000000000..f227461e78e
+--- /dev/null
++++ b/policyengine_us/tools/money.py
+@@ -0,0 +1,97 @@
++"""Compare and round dollar amounts after float32 storage.
++
++The four comparisons treat differences within half a cent or two float32
++steps at the larger magnitude, whichever is greater, as ties. The margin
++is $0.005 below $32,768, about $0.008 up to $65,536, $0.016 up to $131,072
++and $0.03 up to $262,144. It reaches $0.125 at $1 million and $2 at
++$10 million. Even with exact inputs, at_most(100000.01, 100000.00) is true.
++For limits with a fraction of a cent, compare annual amounts or compare
++cents directly. Comparisons with NaN are false. Rounding preserves NaN.
++
++Use the whole-dollar helpers only for rules that work in cents. Rounding
++to cents first discards real fractions of a cent. For example, 30% of
++$1,234.99 is $370.497, so round_half_up_to_dollar returns $371.
++"""
++
++import numpy as np
++
++__all__ = [
++    "to_cents",
++    "at_most",
++    "below",
++    "at_least",
++    "above",
++    "truncate_to_dollar",
++    "round_up_to_dollar",
++    "round_half_up_to_dollar",
++]
++
++
++def to_cents(amount):
++    """Return float64 dollars rounded to cents, ties away from zero.
++
++    Below $16,384, recover decimal ties such as float32(1.005) by storing
++    the half-cent boundary at the same precision. At higher magnitudes
++    this can mistake addition error for a tie. At $40,000 the stored
++    midpoint is just one float32 step above a whole dollar. From $16,384
++    onward, round the stored amount to the nearest cent in float64.
++    """
++    raw = np.asarray(amount)
++    magnitude = np.abs(raw.astype(np.float64))
++    cents = np.floor(magnitude * 100)
++    midpoint = (cents + 0.5) / 100
++    if raw.dtype == np.float32:
++        midpoint = np.where(magnitude < 16_384, midpoint.astype(np.float32), midpoint)
++    rounded = cents + (magnitude >= midpoint)
++    return np.copysign(rounded / 100, raw)
++
++
++def _bounds(amount, limit):
++    amount = np.asarray(amount, dtype=np.float64)
++    limit = np.asarray(limit, dtype=np.float64)
++    magnitude = np.maximum(np.abs(amount), np.abs(limit))
++    # frexp gives an exponent one above the leading bit. A float32 has
++    # 24 significant bits. Keep infinite limits unchanged.
++    exponent = np.frexp(magnitude)[1]
++    margin = np.maximum(0.005, np.ldexp(1.0, exponent - 23))
++    return amount, limit - margin, limit + margin
++
++
++def at_most(amount, limit):
++    """Accept amounts below or within the margin of the limit."""
++    value, _, upper = _bounds(amount, limit)
++    return value <= upper
++
++
++def below(amount, limit):
++    """Require an amount strictly below the margin."""
++    value, lower, _ = _bounds(amount, limit)
++    return value < lower
++
++
++def at_least(amount, limit):
++    """Accept amounts above or within the margin of the limit."""
++    value, lower, _ = _bounds(amount, limit)
++    return value >= lower
++
++
++def above(amount, limit):
++    """Require an amount strictly above the margin."""
++    value, _, upper = _bounds(amount, limit)
++    return value > upper
++
++
++def truncate_to_dollar(amount):
++    """Truncate to whole dollars toward zero after rounding to cents."""
++    return np.trunc(to_cents(amount))
++
++
++def round_up_to_dollar(amount):
++    """Round toward positive infinity after rounding to cents."""
++    return np.ceil(to_cents(amount))
++
++
++def round_half_up_to_dollar(amount):
++    """Round to the nearest dollar after cents, ties away from zero."""
++    value = to_cents(amount)
++    return np.copysign(np.floor(np.abs(value) + 0.5), value)
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/is_optional_senior_or_disabled_asset_eligible.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/is_optional_senior_or_disabled_asset_eligible.py
+index 5b299786c9a..0e84697aa75 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/is_optional_senior_or_disabled_asset_eligible.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/is_optional_senior_or_disabled_asset_eligible.py
+@@ -95,9 +95,10 @@ class is_optional_senior_or_disabled_asset_eligible(Variable):
+                 0,
+             ),
+         )
+-        # Inputs are stored as float32, so compare whole cents with the limit.
+-        assets = np.round(
+-            _ssi_couple_total(person, period, personal_assets) + deemed_resources, 2
++        # A cent over California's $130,000 limit must still fail. Round
++        # the stored assets to cents before applying the savings exclusion.
++        assets = to_cents(
++            _ssi_couple_total(person, period, personal_assets) + deemed_resources
+         )
+ 
+         # Maine excludes savings up to a set amount (22 M.R.S. § 3174-AA(2)).
+diff --git a/policyengine_us/variables/gov/irs/credits/claim_of_right/claim_of_right_credit_applies.py b/policyengine_us/variables/gov/irs/credits/claim_of_right/claim_of_right_credit_applies.py
+index 7c46719ad72..cde4c2ae02b 100644
+--- a/policyengine_us/variables/gov/irs/credits/claim_of_right/claim_of_right_credit_applies.py
++++ b/policyengine_us/variables/gov/irs/credits/claim_of_right/claim_of_right_credit_applies.py
+@@ -35,6 +35,5 @@ class claim_of_right_credit_applies(Variable):
+         tax_if_deduction = tax_unit(
+             "income_tax_if_claiming_claim_of_right_deduction", period
+         )
+-        # Ties go to the deduction (26 CFR 1.1341-1(b)(3)). Comparing to the
+-        # cent keeps floating-point noise from deciding a tie.
+-        return eligible & (np.round(tax_if_credit, 2) < np.round(tax_if_deduction, 2))
++        # Ties go to the deduction (26 CFR 1.1341-1(b)(3)).
++        return eligible & below(tax_if_credit, tax_if_deduction)
+diff --git a/policyengine_us/variables/gov/irs/tax_unit_is_required_to_file_under_section_6012.py b/policyengine_us/variables/gov/irs/tax_unit_is_required_to_file_under_section_6012.py
+index a4dc74ef92a..a71430400cd 100644
+--- a/policyengine_us/variables/gov/irs/tax_unit_is_required_to_file_under_section_6012.py
++++ b/policyengine_us/variables/gov/irs/tax_unit_is_required_to_file_under_section_6012.py
+@@ -89,7 +89,7 @@ class tax_unit_is_required_to_file_under_section_6012(Variable):
+         )
+         # Compared to the cent: incomes are stored in 32 bits, so their total
+         # can come out a fraction of a cent off.
+-        income_over_standard_deduction = np.round(gross_income - threshold, 2) > 0
++        income_over_standard_deduction = above(gross_income, threshold)
+ 
+         # Section 6012(a)(1)(A) and (B), from 2026 (and before 2018): no return
+         # is required when gross income is less than the exemption amount for
+@@ -120,12 +120,8 @@ class tax_unit_is_required_to_file_under_section_6012(Variable):
+         # the threshold falls to the exemption amount, without the age
+         # addition, whatever the filing status.
+         no_exception = separate | tax_unit("separate_filer_itemizes", period)
+-        income_at_least_basic_threshold = (
+-            np.round(
+-                gross_income - where(no_exception, exemption_amount, basic_threshold),
+-                2,
+-            )
+-            >= 0
++        income_at_least_basic_threshold = at_least(
++            gross_income, where(no_exception, exemption_amount, basic_threshold)
+         )
+ 
+         # Section 6012(a)(1)(A)(iv), the joint-return exception, "shall not
+@@ -252,8 +248,7 @@ class tax_unit_is_required_to_file_under_section_6012(Variable):
+             additional_standard_deduction,
+         )
+         unearned_income_over_threshold = tax_unit.any(
+-            can_be_claimed
+-            & (np.round(unearned_income - unearned_income_threshold, 2) > 0)
++            can_be_claimed & above(unearned_income, unearned_income_threshold)
+         )
+ 
+         return income_over_threshold | unearned_income_over_threshold
+diff --git a/policyengine_us/variables/gov/local/ca/riv/general_relief/eligibility/ca_riv_general_relief_property_eligible.py b/policyengine_us/variables/gov/local/ca/riv/general_relief/eligibility/ca_riv_general_relief_property_eligible.py
+index f0d23358da0..d31fecf66cd 100644
+--- a/policyengine_us/variables/gov/local/ca/riv/general_relief/eligibility/ca_riv_general_relief_property_eligible.py
++++ b/policyengine_us/variables/gov/local/ca/riv/general_relief/eligibility/ca_riv_general_relief_property_eligible.py
+@@ -16,5 +16,4 @@ class ca_riv_general_relief_property_eligible(Variable):
+         )
+         # The fact sheet's property bullet says the total cannot exceed the
+         # limit, so a unit holding exactly the limit is eligible.
+-        # Inputs are stored as float32, so compare whole cents with the limit.
+-        return np.round(total_property_value, 2) <= p.limit
++        return at_most(total_property_value, p.limit)
+diff --git a/policyengine_us/variables/gov/local/ca/sbd/general_relief/eligibility/ca_sbd_general_relief_income_eligible.py b/policyengine_us/variables/gov/local/ca/sbd/general_relief/eligibility/ca_sbd_general_relief_income_eligible.py
+index 316353b8326..8b871b7fb21 100644
+--- a/policyengine_us/variables/gov/local/ca/sbd/general_relief/eligibility/ca_sbd_general_relief_income_eligible.py
++++ b/policyengine_us/variables/gov/local/ca/sbd/general_relief/eligibility/ca_sbd_general_relief_income_eligible.py
+@@ -14,7 +14,5 @@ class ca_sbd_general_relief_income_eligible(Variable):
+         grant = spm_unit("ca_sbd_general_relief_maximum_basic_grant", period)
+         # NOTE: Chapter A states no explicit boundary; a unit whose countable
+         # income exactly equals the maximum basic grant would receive a zero
+-        # payment, so it is treated as not in need. Countable income is
+-        # rounded to the cent first so float error in the earned-exemption
+-        # arithmetic cannot flip the exact-equality boundary either way.
+-        return np.round(countable_income, 2) < grant
++        # payment, so it is treated as not in need.
++        return below(countable_income, grant)
+diff --git a/policyengine_us/variables/gov/states/co/ccap/entry/co_ccap_fpg_eligible.py b/policyengine_us/variables/gov/states/co/ccap/entry/co_ccap_fpg_eligible.py
+index c5c1a1b16f2..7079144c0c7 100644
+--- a/policyengine_us/variables/gov/states/co/ccap/entry/co_ccap_fpg_eligible.py
++++ b/policyengine_us/variables/gov/states/co/ccap/entry/co_ccap_fpg_eligible.py
+@@ -18,10 +18,7 @@ class co_ccap_fpg_eligible(Variable):
+     def formula(spm_unit, period, parameters):
+         household = spm_unit.household
+         state_eligible = household("state_code_str", period.this_year) == "CO"
+-        monthly_gross_income = np.round(
+-            spm_unit("co_ccap_countable_income", period),
+-            2,
+-        )
++        monthly_gross_income = spm_unit("co_ccap_countable_income", period)
+         instant_str = co_ccap_parameter_instant(period)
+         p = parameters(instant_str).gov.states.co.ccap
+         # Calculate monthly fpg limit, only for counties in Colorado.
+@@ -38,5 +35,5 @@ class co_ccap_fpg_eligible(Variable):
+             fpg_rate[mask] = p.entry.fpg_rate[lookup_county[mask]]
+         fpg = spm_unit("spm_unit_fpg", period)
+         fpg_limit = np.round(fpg * fpg_rate, 2)
+-        meets_income_limit = monthly_gross_income < fpg_limit
++        meets_income_limit = below(monthly_gross_income, fpg_limit)
+         return state_eligible & meets_income_limit
+diff --git a/policyengine_us/variables/gov/states/co/ccap/entry/co_ccap_smi_eligible.py b/policyengine_us/variables/gov/states/co/ccap/entry/co_ccap_smi_eligible.py
+index 6c3cbea2d7e..f5aca8fb632 100644
+--- a/policyengine_us/variables/gov/states/co/ccap/entry/co_ccap_smi_eligible.py
++++ b/policyengine_us/variables/gov/states/co/ccap/entry/co_ccap_smi_eligible.py
+@@ -13,13 +13,10 @@ class co_ccap_smi_eligible(Variable):
+     # defined_for = StateCode.CO
+ 
+     def formula(spm_unit, period, parameters):
+-        monthly_gross_income = np.round(
+-            spm_unit("co_ccap_countable_income", period),
+-            2,
+-        )
++        monthly_gross_income = spm_unit("co_ccap_countable_income", period)
+         instant_str = co_ccap_parameter_instant(period)
+         p = parameters(instant_str).gov.states.co.ccap
+         # Calculate monthly smi limit
+         smi = spm_unit("co_ccap_smi", period)
+         income_limit = np.round(smi * p.entry.smi_rate, 2)
+-        return monthly_gross_income < income_limit
++        return below(monthly_gross_income, income_limit)
+diff --git a/policyengine_us/variables/gov/states/co/ccap/re_determination/co_ccap_re_determination_income_eligible.py b/policyengine_us/variables/gov/states/co/ccap/re_determination/co_ccap_re_determination_income_eligible.py
+index 5af7a245b96..c76eb5e2809 100644
+--- a/policyengine_us/variables/gov/states/co/ccap/re_determination/co_ccap_re_determination_income_eligible.py
++++ b/policyengine_us/variables/gov/states/co/ccap/re_determination/co_ccap_re_determination_income_eligible.py
+@@ -13,13 +13,10 @@ class co_ccap_re_determination_income_eligible(Variable):
+     # defined_for = StateCode.CO
+ 
+     def formula(spm_unit, period, parameters):
+-        monthly_gross_income = np.round(
+-            spm_unit("co_ccap_countable_income", period),
+-            2,
+-        )
++        monthly_gross_income = spm_unit("co_ccap_countable_income", period)
+         instant_str = co_ccap_parameter_instant(period)
+         p = parameters(instant_str).gov.states.co.ccap
+         # Calculate monthly smi limit
+         smi = spm_unit("co_ccap_smi", period)
+         income_limit = np.round(smi * p.re_determination.smi_rate, 2)
+-        return monthly_gross_income < income_limit
++        return below(monthly_gross_income, income_limit)
+diff --git a/policyengine_us/variables/gov/states/co/ssa/state_supplement/co_state_supplement.py b/policyengine_us/variables/gov/states/co/ssa/state_supplement/co_state_supplement.py
+index beb6452a0f1..491c23aa5da 100644
+--- a/policyengine_us/variables/gov/states/co/ssa/state_supplement/co_state_supplement.py
++++ b/policyengine_us/variables/gov/states/co/ssa/state_supplement/co_state_supplement.py
+@@ -29,7 +29,7 @@ class co_state_supplement(Variable):
+         # countable income has SSI plus that income exactly at the standard,
+         # so the test is on the grant in cents: single-precision arithmetic
+         # must not turn a $0 grant into a positive one.
+-        eligible = np.round(grant, 2) > 0
++        eligible = above(grant, 0)
+         # 3.546(C)(2), (E), 3.549(B): an eligible client's grant below the
+         # payment floor standard is raised to it by a state supplementary
+         # payment.
+diff --git a/policyengine_us/variables/gov/states/ga/decal/caps/eligibility/priority_groups/ga_caps_priority_group_eligible.py b/policyengine_us/variables/gov/states/ga/decal/caps/eligibility/priority_groups/ga_caps_priority_group_eligible.py
+index 1b149aec030..b77ecdd0df1 100644
+--- a/policyengine_us/variables/gov/states/ga/decal/caps/eligibility/priority_groups/ga_caps_priority_group_eligible.py
++++ b/policyengine_us/variables/gov/states/ga/decal/caps/eligibility/priority_groups/ga_caps_priority_group_eligible.py
+@@ -55,11 +55,8 @@ class ga_caps_priority_group_eligible(Variable):
+         parent_group = spm_unit.any(is_parent & (minor_parent | student_parent))
+         # 7.12 and Appendix A: gross applicable income against an annual chart built
+         # on the year's guideline from the update month on; earlier months keep the
+-        # prior year's. Round to cents so floating-point noise can't move a family at
+-        # the limit.
+-        annual_income = np.round(
+-            spm_unit("ga_caps_countable_income", period) * MONTHS_IN_YEAR, 2
+-        )
++        # prior year's.
++        annual_income = spm_unit("ga_caps_countable_income", period) * MONTHS_IN_YEAR
+         size = spm_unit("ga_caps_family_size", period)
+         state_group = spm_unit.household("state_group_str", period.this_year)
+         guideline = fpg(
+@@ -71,7 +68,7 @@ class ga_caps_priority_group_eligible(Variable):
+         )
+         very_low_income_limit = np.round(guideline * p.very_low_income_fpg_rate, 2)
+         very_low_income = (
+-            annual_income <= very_low_income_limit
++            at_most(annual_income, very_low_income_limit)
+         ) & p.very_low_income_in_effect
+         # The funding Q&A adds the homeless, domestic violence and very low income
+         # groups on October 1, 2016, two months after the other groups.
+diff --git a/policyengine_us/variables/gov/states/hi/bessd/ccap/eligibility/hi_ccap_income_eligible.py b/policyengine_us/variables/gov/states/hi/bessd/ccap/eligibility/hi_ccap_income_eligible.py
+index 5b82d926f1b..7187d43a8d4 100644
+--- a/policyengine_us/variables/gov/states/hi/bessd/ccap/eligibility/hi_ccap_income_eligible.py
++++ b/policyengine_us/variables/gov/states/hi/bessd/ccap/eligibility/hi_ccap_income_eligible.py
+@@ -18,8 +18,11 @@ class hi_ccap_income_eligible(Variable):
+         # Monthly gross income must not exceed 85% of the State Median
+         # Income for a family of the same size (HAR 17-798.2-9(b)(1)).
+         annual_smi = smi(size, state, period.this_year, parameters)
+-        monthly_limit = annual_smi * p.smi_rate / MONTHS_IN_YEAR
+-        income_eligible = countable_income <= monthly_limit
++        # A monthly limit can fall between cents. Preserve the stored
++        # income when annualizing, then compare annual amounts in cents.
++        annual_income = countable_income.astype(np.float64) * MONTHS_IN_YEAR
++        annual_limit = annual_smi * p.smi_rate
++        income_eligible = to_cents(annual_income) <= to_cents(annual_limit)
+         # The income test is waived for family units receiving child
+         # protective services (HAR 17-798.2-9(b)(1)(B)). The foster-parent
+         # waiver under (b)(1)(A) is not modeled because no licensed
+diff --git a/policyengine_us/variables/gov/states/hi/tax/income/claim_of_right/hi_claim_of_right_credit_applies.py b/policyengine_us/variables/gov/states/hi/tax/income/claim_of_right/hi_claim_of_right_credit_applies.py
+index 49d20064054..497cdb4efdc 100644
+--- a/policyengine_us/variables/gov/states/hi/tax/income/claim_of_right/hi_claim_of_right_credit_applies.py
++++ b/policyengine_us/variables/gov/states/hi/tax/income/claim_of_right/hi_claim_of_right_credit_applies.py
+@@ -35,6 +35,5 @@ class hi_claim_of_right_credit_applies(Variable):
+         tax_if_deduction = tax_unit(
+             "hi_income_tax_if_claiming_claim_of_right_deduction", period
+         )
+-        # Ties go to the deduction (26 CFR 1.1341-1(b)(3)); comparing to the
+-        # cent keeps floating-point noise from deciding a tie.
+-        return eligible & (np.round(tax_if_credit, 2) < np.round(tax_if_deduction, 2))
++        # Ties go to the deduction (26 CFR 1.1341-1(b)(3)).
++        return eligible & below(tax_if_credit, tax_if_deduction)
+diff --git a/policyengine_us/variables/gov/states/ks/dcf/ccap/eligibility/ks_ccap_income_eligible.py b/policyengine_us/variables/gov/states/ks/dcf/ccap/eligibility/ks_ccap_income_eligible.py
+index f200080e3c0..f5b64f3b34b 100644
+--- a/policyengine_us/variables/gov/states/ks/dcf/ccap/eligibility/ks_ccap_income_eligible.py
++++ b/policyengine_us/variables/gov/states/ks/dcf/ccap/eligibility/ks_ccap_income_eligible.py
+@@ -37,9 +37,7 @@ class ks_ccap_income_eligible(Variable):
+         income_limit = np.floor(
+             p.smi_income_limit_rate * annual_smi / MONTHS_IN_YEAR + 0.5
+         )
+-        # Round to cents in float64 to absorb float32 representation error
+-        # at the inclusive F-1 income limit.
+-        income_eligible = np.round(income.astype(np.float64), 2) <= income_limit
++        income_eligible = at_most(income, income_limit)
+         # KEESM 7540: a family need not demonstrate financial need (the income
+         # test) when someone in the household is a TANF recipient.
+         is_tanf = spm_unit("is_tanf_enrolled", period)
+diff --git a/policyengine_us/variables/gov/states/md/tax/income/filing_requirement/md_must_file.py b/policyengine_us/variables/gov/states/md/tax/income/filing_requirement/md_must_file.py
+index edee23a7224..bd33b938498 100644
+--- a/policyengine_us/variables/gov/states/md/tax/income/filing_requirement/md_must_file.py
++++ b/policyengine_us/variables/gov/states/md/tax/income/filing_requirement/md_must_file.py
+@@ -26,10 +26,10 @@ class md_must_file(Variable):
+         # § 10-805(a)(2) and (b)(1): gross income with Maryland modifications
+         # "exceeds" the level. Gross income is a 32-bit total with Social
+         # Security taken back out, so compare it to the cent.
+-        excess = tax_unit("md_gross_income", period) - tax_unit(
+-            "md_minimum_filing_level", period
++        exceeds_level = above(
++            tax_unit("md_gross_income", period),
++            tax_unit("md_minimum_filing_level", period),
+         )
+-        exceeds_level = np.round(excess, 2) > 0
+         # § 10-805(a)(1): or the resident "would be required to file a federal
+         # income tax return under § 6012(a)" after leaving out Social Security.
+         # The federal test counts taxable Social Security, so it answers this
+diff --git a/policyengine_us/variables/gov/states/mn/commerce/eap/payment/mn_eap_pay_share.py b/policyengine_us/variables/gov/states/mn/commerce/eap/payment/mn_eap_pay_share.py
+index 2adbc28ecb3..d8dfe461692 100644
+--- a/policyengine_us/variables/gov/states/mn/commerce/eap/payment/mn_eap_pay_share.py
++++ b/policyengine_us/variables/gov/states/mn/commerce/eap/payment/mn_eap_pay_share.py
+@@ -24,12 +24,9 @@ class mn_eap_pay_share(Variable):
+         limit = spm_unit("mn_eap_income_limit", period)
+         # Qualified Eligibility places households whose only income is DWP,
+         # General Assistance, MFIP or SSI at the lowest income level, read here
+-        # as an income percentile of zero. Amounts are compared to the cent so
+-        # that summation order does not decide the test.
++        # as an income percentile of zero. Allow for differences in summation order.
+         qualified_income = add(spm_unit, period, p.income.qualified_eligibility_sources)
+-        qualified_only = (qualified_income > 0) & (
+-            np.round(income, 2) <= np.round(qualified_income, 2)
+-        )
++        qualified_only = (qualified_income > 0) & at_most(income, qualified_income)
+         # The income percentile is income over the limit for the household
+         # size; annual equivalents give the same ratio as monthly amounts.
+         ratio = np.divide(income, limit, out=np.zeros_like(income), where=limit > 0)
+diff --git a/policyengine_us/variables/gov/states/mo/dss/ssp/eligibility/mo_ssp_resource_eligible.py b/policyengine_us/variables/gov/states/mo/dss/ssp/eligibility/mo_ssp_resource_eligible.py
+index 8c8c5f6b7c7..937dd713fcd 100644
+--- a/policyengine_us/variables/gov/states/mo/dss/ssp/eligibility/mo_ssp_resource_eligible.py
++++ b/policyengine_us/variables/gov/states/mo/dss/ssp/eligibility/mo_ssp_resource_eligible.py
+@@ -47,7 +47,5 @@ class mo_ssp_resource_eligible(Variable):
+         snc_limit = where(married, p.snc.couple, p.snc.individual)
+         resource_limit = where(is_sab, sab_limit, snc_limit)
+         # RSMo 208.010.2(7) allows resources "not to exceed" the limit, so a
+-        # claimant exactly at the limit passes. Inputs are stored as float32,
+-        # so compare whole cents.
+-        resources = np.round(countable_resources.astype(np.float64), 2)
+-        return ~(is_sab | is_snc) | (resources <= resource_limit)
++        # claimant exactly at the limit passes.
++        return ~(is_sab | is_snc) | at_most(countable_resources, resource_limit)
+diff --git a/policyengine_us/variables/gov/states/mt/dphhs/ccap/eligibility/mt_ccap_income_eligible.py b/policyengine_us/variables/gov/states/mt/dphhs/ccap/eligibility/mt_ccap_income_eligible.py
+index d5730918738..cea027898c6 100644
+--- a/policyengine_us/variables/gov/states/mt/dphhs/ccap/eligibility/mt_ccap_income_eligible.py
++++ b/policyengine_us/variables/gov/states/mt/dphhs/ccap/eligibility/mt_ccap_income_eligible.py
+@@ -15,7 +15,9 @@ class mt_ccap_income_eligible(Variable):
+     def formula(spm_unit, period, parameters):
+         p = parameters(period).gov.states.mt.dphhs.ccap.income
+         countable_income = spm_unit("mt_ccap_countable_income", period)
+-        fpg = spm_unit("spm_unit_fpg", period)
++        # Monthly limits can fall between cents. Compare both limits by year.
++        annual_income = countable_income * MONTHS_IN_YEAR
++        fpg = spm_unit("spm_unit_fpg", period.this_year)
+         # ARM 37.80.202(1): initial eligibility for income below 150% FPG (first-
+         # time applicant). ARM 37.80.202(2): graduated eligibility for non-TANF
+         # households at annual redetermination, income below 185% FPG. We proxy "at
+@@ -33,17 +35,15 @@ class mt_ccap_income_eligible(Variable):
+         #
+         # FPG uses an exclusive `<` ("below" in the ARM text); the 85% SMI overlay
+         # below uses `<=` because 45 CFR 98.20(a)(2) frames it as remaining "at or
+-        # below" 85% SMI. The two comparators intentionally differ. (The exact-cent
+-        # FPG boundary is float32-precision sensitive since monthly income and
+-        # monthly FPG are each annual/12; unit tests pin the +/- $1 behavior.)
++        # below" 85% SMI. The two comparators intentionally differ.
+         enrolled = spm_unit("mt_ccap_enrolled", period)
+         fpg_rate = where(enrolled, p.fpg_limit.graduated, p.fpg_limit.initial)
+-        fpg_eligible = countable_income < fpg * fpg_rate
++        fpg_eligible = below(annual_income, fpg * fpg_rate)
+         # 85% SMI ineligibility overlay (45 CFR 98.20(a)(2) / Sliding Fee Scale).
+         # With the 185% FPG ceiling the FPG limit binds first for all but the
+         # largest households, so this rarely controls eligibility.
+-        smi = spm_unit("hhs_smi", period)
+-        smi_eligible = countable_income <= smi * p.income_limit_smi_rate
++        smi = spm_unit("hhs_smi", period.this_year)
++        smi_eligible = at_most(annual_income, smi * p.income_limit_smi_rate)
+         income_eligible = fpg_eligible & smi_eligible
+         # TANF cash-assistance families are categorically income eligible (TANF
+         # child care pathway; their income is far below the FPG limits regardless).
+diff --git a/policyengine_us/variables/gov/states/nj/tax/income/property_tax/nj_taking_property_tax_deduction.py b/policyengine_us/variables/gov/states/nj/tax/income/property_tax/nj_taking_property_tax_deduction.py
+index 06b2c15cd4f..ed6a531e154 100644
+--- a/policyengine_us/variables/gov/states/nj/tax/income/property_tax/nj_taking_property_tax_deduction.py
++++ b/policyengine_us/variables/gov/states/nj/tax/income/property_tax/nj_taking_property_tax_deduction.py
+@@ -70,4 +70,4 @@ class nj_taking_property_tax_deduction(Variable):
+         )
+ 
+         # Compare in cents to absorb rounding from float32 taxable income.
+-        return np.round(deduction_benefit, 2) >= credit_amount
++        return at_least(deduction_benefit, credit_amount)
+diff --git a/policyengine_us/variables/gov/states/ny/otda/tanf/eligibility/ny_tanf_income_eligible.py b/policyengine_us/variables/gov/states/ny/otda/tanf/eligibility/ny_tanf_income_eligible.py
+index 346e8276c5f..b2da540ef66 100644
+--- a/policyengine_us/variables/gov/states/ny/otda/tanf/eligibility/ny_tanf_income_eligible.py
++++ b/policyengine_us/variables/gov/states/ny/otda/tanf/eligibility/ny_tanf_income_eligible.py
+@@ -47,11 +47,9 @@ class ny_tanf_income_eligible(Variable):
+             spm_unit("ny_tanf_countable_income", period),
+             earned_after_work_expense + unearned_income,
+         )
+-        # Income equal to need fails the test. Income is taken to the cent,
+-        # as the budget runs in dollars and cents, which also keeps float32
+-        # noise from passing income that equals need.
++        # Income equal to budgeted need fails the test.
+         need = spm_unit("ny_tanf_budgeted_need", period)
+-        needs_test_eligible = np.round(income, 2) < need
++        needs_test_eligible = below(income, need)
+ 
+         # Gross income test (only applies pre-October 2022)
+         gross_income_eligible = spm_unit("ny_tanf_gross_income_eligible", period)
+diff --git a/policyengine_us/variables/gov/states/ok/dhs/tanf/eligibility/ok_tanf_income_eligible.py b/policyengine_us/variables/gov/states/ok/dhs/tanf/eligibility/ok_tanf_income_eligible.py
+index 0a912d556ac..d6ac0125734 100644
+--- a/policyengine_us/variables/gov/states/ok/dhs/tanf/eligibility/ok_tanf_income_eligible.py
++++ b/policyengine_us/variables/gov/states/ok/dhs/tanf/eligibility/ok_tanf_income_eligible.py
+@@ -47,10 +47,9 @@ class ok_tanf_income_eligible(Variable):
+         )
+ 
+         # Compare at cent precision to exclude equality despite float storage.
+-        gross_income = np.round(gross_income.astype(np.float64), 2)
+-        gross_income_limit = np.round(need_standard * p.gross_income_limit_rate, 2)
++        gross_income_limit = need_standard * p.gross_income_limit_rate
+         # Candidate: us-ok:tanf-gross-income-limit
+-        gross_income_eligible = gross_income < gross_income_limit
++        gross_income_eligible = below(gross_income, gross_income_limit)
+ 
+         if not p.applicant_net_income_test:
+             return gross_income_eligible
+diff --git a/policyengine_us/variables/gov/states/sc/tanf/eligibility/sc_tanf_gross_income_eligible.py b/policyengine_us/variables/gov/states/sc/tanf/eligibility/sc_tanf_gross_income_eligible.py
+index 1e2868f8116..330cefb6f6f 100644
+--- a/policyengine_us/variables/gov/states/sc/tanf/eligibility/sc_tanf_gross_income_eligible.py
++++ b/policyengine_us/variables/gov/states/sc/tanf/eligibility/sc_tanf_gross_income_eligible.py
+@@ -20,4 +20,4 @@ class sc_tanf_gross_income_eligible(Variable):
+         # of need and the payment amount, so the limit keeps its cents.
+         gross_income_limit = need_standard * p.gross_income_limit
+         gross_income = spm_unit("sc_tanf_gross_income", period)
+-        return gross_income <= gross_income_limit
++        return at_most(gross_income, gross_income_limit)
+diff --git a/policyengine_us/variables/gov/states/sd/dss/ssp/sd_ssp_care.py b/policyengine_us/variables/gov/states/sd/dss/ssp/sd_ssp_care.py
+index ec41a7bd988..de015b6931f 100644
+--- a/policyengine_us/variables/gov/states/sd/dss/ssp/sd_ssp_care.py
++++ b/policyengine_us/variables/gov/states/sd/dss/ssp/sd_ssp_care.py
+@@ -57,10 +57,7 @@ class sd_ssp_care(Variable):
+             person("sd_ssp_care_certified", period)
+             & person("is_ssi_aged_blind_disabled", period.this_year)
+             & citizenship
+-            & (
+-                np.round(np.asarray(resources, dtype=np.float64) * 100)
+-                <= np.round(np.asarray(limit, dtype=np.float64) * 100)
+-            )
++            & at_most(resources, limit)
+             & ~person("is_incarcerated", period)
+             & pursues_ssi
+         )
+@@ -74,8 +71,9 @@ class sd_ssp_care(Variable):
+         # ARSD 67:46:04:15 makes a resident whose net income exceeds the monthly
+         # care rate ineligible. 67:46:06:01 applies this chapter 67:46:04 test
+         # before the 67:46:06:09 partial-month rule, so the covered-days charge
+-        # is scaled to a full month.
+-        monthly_rate = cost * period.days / days
++        # is scaled to a full month. Multiply both sides by the covered
++        # days so the rate does not introduce a fraction of a cent.
++        scaled_cost = cost * period.days
+         # Care uses gross income, including SSI, before state-approved
+         # deductions. Federal SSI's $20/$65 exclusions are not applied.
+         own_income = (
+@@ -102,10 +100,5 @@ class sd_ssp_care(Variable):
+             "sd_ssp_care_died_or_transferred", period
+         )
+         contribution = where(income_not_applied, 0, net_income)
+-        net_income_cents = np.round(np.asarray(net_income, dtype=np.float64) * 100)
+-        monthly_rate_cents = np.round(np.asarray(monthly_rate, dtype=np.float64) * 100)
+-        return (
+-            eligible
+-            * (net_income_cents <= monthly_rate_cents)
+-            * max_(cost - contribution, 0)
+-        )
++        within_rate = at_most(net_income * days, scaled_cost)
++        return eligible * within_rate * max_(cost - contribution, 0)
+diff --git a/policyengine_us/variables/gov/states/wy/dfs/power/eligibility/wy_power_resources_eligible.py b/policyengine_us/variables/gov/states/wy/dfs/power/eligibility/wy_power_resources_eligible.py
+index f3b93b4636e..66a64e9ad65 100644
+--- a/policyengine_us/variables/gov/states/wy/dfs/power/eligibility/wy_power_resources_eligible.py
++++ b/policyengine_us/variables/gov/states/wy/dfs/power/eligibility/wy_power_resources_eligible.py
+@@ -25,6 +25,4 @@ class wy_power_resources_eligible(Variable):
+                 reported_cash_assets >= 0, reported_cash_assets, cash_assets
+             )
+         countable_equity = countable_real_estate_equity(spm_unit, period)
+-        # Round the combined balance to cents to absorb floating-point error.
+-        resources = np.round(cash_assets + countable_equity, 2)
+-        return resources <= p.limit
++        return at_most(cash_assets + countable_equity, p.limit)
