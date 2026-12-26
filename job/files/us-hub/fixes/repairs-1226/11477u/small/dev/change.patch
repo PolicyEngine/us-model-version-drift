@@ -1,0 +1,2350 @@
+diff --git a/changelog.d/11477-followup.fixed.md b/changelog.d/11477-followup.fixed.md
+index 1a688c125d8f..481771eac3dc 100644
+--- a/changelog.d/11477-followup.fixed.md
++++ b/changelog.d/11477-followup.fixed.md
+@@ -1 +1 @@
+-Corrected Kentucky State Supplementation for couples: two spouses who both receive caretaker services get the $1,606 couple standard, and each spouse in a care home or community integration has a separate budget with their own income and SSI.
++Corrected Kentucky State Supplementation for couples: two spouses who both receive caretaker services get the $1,606 couple standard, and each spouse in a care home or community integration has a separate budget with their own income and SSI after the first month there, unless two spouses in the same arrangement combine their income because one would be ineligible alone. A caretaker recipient whose spouse is in care has the $1,552 couple standard less both spouses' income. The SSI that counts is the amount for one person unless the spouses lived in one household on the first day of the month. Some couples look the same in the entries, and their payment can then be further from the law than before: by up to $10,362 a year if SSI is entered but not for both spouses in the same care arrangement (enter both amounts), $7,392 if two spouses live in two personal care homes and $4,038 in two family care homes (enter two households), and $1,610 for a January in which someone enters care (enter the category for December). If part E of the state manual's section on couples (MS 2400) covers a caretaker recipient whose spouse is in a care home, and not part A, it is up to $9,312 a year (enter two households).
+diff --git a/policyengine_us/tests/core/scratch/analyse.py b/policyengine_us/tests/core/scratch/analyse.py
+new file mode 100644
+index 000000000000..5110d768ad0a
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/analyse.py
+@@ -0,0 +1,117 @@
++"""Compares the three trees' payments with the lawful amounts."""
++import sys, json, collections
++here = sys.argv[1]; sys.path[:0] = [here]
++from groups import groups
++from replica import *
++G = groups(); R = {n: json.load(open(f"{here}/{n}.json")) for n in ("MAIN", "NOW")}; R["PREV"] = R["NOW"]
++KEYS = [f"2026-{m:02d}" for m in range(1, 13)]; C = 0.0101
++def dist(a, l): return sum(abs(x - y) for x, y in zip(a, l))
++def kind(n):
++    if len(n) == 1: return "one person"
++    s = sorted(n)
++    if s == ["NONE", "NONE"]: return "none"
++    if n[0] == n[1]: return {"PCH": "same personal care home", "FCH": "same family care home", "CIS": "both community integration", "CARETAKER": "both caretaker"}[n[0]]
++    if "NONE" in s: return "one caretaker, one none" if "CARETAKER" in s else "one in care, one none"
++    return "one caretaker, one in care" if "CARETAKER" in s else "different care"
++def offsets(hs):
++    k = 0
++    for h in hs: yield h, k; k += len(h["people"])
++def study(label, hs, get, months, run, known=True, table=False, reading=None):
++    T = collections.Counter(); K = collections.defaultdict(collections.Counter); mism = collections.Counter(); worst = []; big = {}; years = collections.Counter(); el = collections.Counter(); tot = collections.Counter(); gap = [0, None]
++    for i, (h, k) in enumerate(offsets(hs)):
++        p = h["people"]; n_ = len(p); ry = {t: True for t in R}; dy = {t: 0.0 for t in R}; ty = dict(dy); at = dict(dy); any_ = False; hk = None; lost = won = False
++        for key in months(h):
++            m = int(key[-2:]); b = [x[m - 1] for x in h["history"]]; n = [x[m] for x in h["history"]]
++            if all(c == "NONE" for c in n): continue
++            any_ = True; L, s = law(p, b, n); L = [float(x) for x in L]
++            pay = {t: get(t, i, k, key, 0, n_) for t in R}; ssi = get("NOW", i, k, key, 2, n_)
++            known_ = known(h, m) if callable(known) else known
++            rb = b if known_ is not None else ["NONE"] * 2
++            for t, v in (("MAIN", "main"), ("NOW", "new")):
++                if n_ == 2 and known_ is None: v = "main" if v == "new" and any(c in CARE for c in n) else v
++                X, _ = model(v, p, rb, n, known_ is not False and True, run, "two")
++                if dist([float(x) for x in X], pay[t]) > C: mism[t] += 1; mism.setdefault(t + " example", (h["move"], m, b, n, [(float(x["un"]), float(x["w"]), x["refuses"], x["entry"] and float(x["entry"])) for x in p], [float(x) for x in X], pay[t]))
++            d = {t: dist(pay[t], L) for t in R}; e = {t: abs(sum(pay[t]) - sum(L)) for t in R}
++            right = {t: d[t] < C for t in R}
++            c = "both" if right["MAIN"] and right["NOW"] else "only now" if right["NOW"] else "only main" if right["MAIN"] else "neither"
++            K[kind(n)][c] += 1; K[kind(n)]["months"] += 1; K[kind(n)]["prev right"] += right["PREV"]
++            f = max(d["NOW"] - d["MAIN"], e["NOW"] - e["MAIN"])
++            if f > C: K[kind(n)]["further"] += 1; worst.append((f, h["move"], m, b, n, [(round(float(x["un"]), 2), round(float(x["w"]), 2), x["refuses"]) for x in p], pay["MAIN"], pay["NOW"], L))
++            if max(d["PREV"] - d["MAIN"], e["PREV"] - e["MAIN"]) > C: K[kind(n)]["prev further"] += 1
++            if c == "neither": gap = max(gap, [d["NOW"], [b, n, [(round(float(x["un"]), 2), round(float(x["w"]), 2)) for x in p], pay["MAIN"], pay["NOW"], L]], key=lambda z: z[0])
++            for t in R:
++                ry[t] &= right[t]; dy[t] += d[t]; ty[t] += e[t]
++                flags = get(t, i, k, key, 1, n_); el[t] += any(bool(q) != (x > 0 and c_ != "NONE") for q, x, c_ in zip(flags, L, n))
++            tm = {t: abs(sum(pay[t]) + sum(ssi) - sum(L) - float(sum(s))) for t in R}
++            for t in R: at[t] += tm[t]
++            fl = {t: all(bool(q) == (x > 0 and c_ != "NONE") for q, x, c_ in zip(get(t, i, k, key, 1, n_), L, n)) for t in R}
++            lost |= fl["MAIN"] and not fl["NOW"]; won |= fl["NOW"] and not fl["MAIN"]
++            tot["nearer" if tm["NOW"] < tm["MAIN"] - C else "further" if tm["NOW"] > tm["MAIN"] + C else "same"] += 1
++        if not any_: continue
++        c = "both" if ry["MAIN"] and ry["NOW"] else "only now" if ry["NOW"] else "only main" if ry["MAIN"] else "neither"
++        w = "one" if n_ == 1 else "two"
++        for g in ("all", w):
++            years[g, c] += 1; years[g, "n"] += 1; years[g, "prev right"] += ry["PREV"]
++            years[g, "further"] += max(dy["NOW"] - dy["MAIN"], ty["NOW"] - ty["MAIN"]) > C
++            years[g, "nearer"] += dy["NOW"] < dy["MAIN"] - C
++            years[g, "prev further"] += max(dy["PREV"] - dy["MAIN"], ty["PREV"] - ty["MAIN"]) > C
++            years[g, "SSI and payment together further"] += at["NOW"] > at["MAIN"] + C; years[g, "SSI and payment together nearer"] += at["NOW"] < at["MAIN"] - C
++            o, q_ = at["MAIN"] < 0.1, at["NOW"] < 0.1; years[g, "together: " + ("both" if o and q_ else "only main" if o else "only now" if q_ else "neither")] += 1
++            years[g, "a month with eligibility right on main, wrong now"] += lost; years[g, "a month with eligibility right now, wrong on main"] += won
++            if c == "neither": years[g, "neither, nearer now"] += dy["NOW"] < dy["MAIN"] - C; years[g, "neither, same"] += abs(dy["NOW"] - dy["MAIN"]) <= C
++        big[c] = max(big.get(c, 0), round(max(dy["MAIN"], dy["NOW"]), 2)); big["now", c] = max(big.get(("now", c), 0), round(dy["NOW"], 2))
++        if at["NOW"] - at["MAIN"] > big.get("together further", 0): big["together further"] = round(at["NOW"] - at["MAIN"], 2)
++        if at["MAIN"] - at["NOW"] > big.get("together nearer", 0): big["together nearer"] = round(at["MAIN"] - at["NOW"], 2)
++        big["moved"] = max(big.get("moved", 0), round(sum(dy.values()) and abs(dy["MAIN"] - dy["NOW"]), 2))
++    print(f"\n=== {label}: households"); [print("  ", *k, v) for k, v in sorted(years.items())]
++    print("   largest yearly distances", big); print("   largest monthly gap now", gap)
++    print("   months by kind"); [print("     ", k, dict(v)) for k, v in sorted(K.items())]
++    print("   eligibility flag differs from the law, months", dict(el)); print("   SSI and payment together, now against main, months", dict(tot))
++    print("   differs from the separate copy of each code", {k: v for k, v in mism.items() if "example" not in k}); [print("     ", k, v) for k, v in mism.items() if "example" in k]
++    for z in sorted(worst, key=lambda z: -z[0])[:12]: print("   FURTHER", *z)
++together = lambda g: (lambda t, i, k, key, v, n: R[t][g][key][v][k:k + n])
++alone = lambda g: (lambda t, i, k, key, v, n: R[t][g][i][key][v])
++every = lambda h: KEYS
++study("main population", G["main"], together("main"), every, "free")
++study("SSI entered, one or both spouses", G["entered"], together("entered"), every, "one")
++study("SSI entered, truth: a zero is no entry", [dict(h, people=[dict(x, fact=x["entry"] or None) for x in h["people"]]) for h in G["entered"]], together("entered"), every, "one")
++study("SSI entered as zero, couple alone in the run", G["alone zero"], alone("alone zero"), lambda h: [x for x in KEYS if x in R["NOW"]["alone zero"][next(i for i, z in enumerate(G["alone zero"]) if z is h)]], "one")
++for truth in ("no entry", "zero"):
++    hs = [G["mixed zero"][0]] + [dict(h, people=[dict(x, fact=F(0) if truth == "zero" else None) for x in h["people"]]) for h in G["mixed zero"][1:]]
++    study("zero SSI beside another household's entry, truth: " + truth, hs, together("mixed zero"), every, "several")
++study("January without a December entry", G["january"], together("january"), lambda h: KEYS[:1], "free", False)
++for w in ("stayed", "moved"):
++    keep = [i for i, h in enumerate(G["january"]) if (h["move"] == 1) == (w == "moved")]
++    study("January without a December entry, " + w, [G["january"][i] for i in keep], lambda t, i, k, key, v, n: R[t]["january"][key][v][2 * keep[i]:2 * keep[i] + 2], lambda h: KEYS[:1], "free", False)
++study("only November entered", G["gap"], together("gap"), lambda h: KEYS[10:11], "free", None)
++study("January after an entered December, couple alone in the run", G["alone january"], alone("alone january"), lambda h: KEYS[:2], "free")
++same = max(max(abs(x - y) for x, y in zip(R["NOW"]["younger"][k][0], R["MAIN"]["younger"][k][0])) for k in KEYS)
++print("\nspouse of 50 who isn't disabled: 200 couples, largest difference now against main", same)
++bad = n = 0; where = {id(h): k for h, k in offsets(G["main"])}
++for i, h in enumerate(G["alone"]):
++    for key, v in R["NOW"]["alone"][i].items(): n += 1; bad += v[0] != R["NOW"]["main"][key][0][where[id(h)]:where[id(h)] + 2]
++print("alone and together:", len(G["alone"]), "couples,", n, "months, differences", bad)
++
++from named import *
++import named as N
++def far(X, M, L): return max(dist(X, L) - dist(M, L), abs(sum(X) - sum(L)) - abs(sum(M) - sum(L)))
++total = collections.Counter()
++for kind in KINDS:
++    g = "named entry" if kind == "one_entry" else "named"
++    for reading in ("A", "E") if kind == "caretaker_beside_home" else ("A",):
++        T = collections.Counter(); top = (0,)
++        for i, h in enumerate(named(kind, "run")):
++            k = R["NOW"][g]["where"][f"{kind} {i}"]; L, s = truth(kind, h, reading); L = [float(x) for x in L]; s = [float(x) for x in s]; cm, cx, _ = copies(kind, h)
++            M, X = (R[t][g]["2026-01"][0][k:k + 2] for t in ("MAIN", "NOW")); S = R["NOW"][g]["2026-01"][2][k:k + 2]
++            tag = ("", " with " + h["history"][0][0]) if kind == "children" else ("",)
++            for q in tag:
++                T["n" + q] += 1; o, w = dist(M, L) < C, dist(X, L) < C; T[("right in both" if o and w else "only now" if w else "only main" if o else "neither") + q] += 1
++                T["further" + q] += far(X, M, L) > C; T["nearer" + q] += far(X, M, L) <= C and dist(X, L) < dist(M, L) - C; T["same" + q] += dist(X, M) < C
++                T["further, payment and SSI" + q] += abs(sum(X) + sum(S) - sum(L) - sum(s)) > abs(sum(M) + sum(S) - sum(L) - sum(s)) + C
++            T["differs from the copies"] += dist(M, [float(x) for x in cm]) > C or dist(X, [float(x) for x in cx]) > C
++            T["July differs"] += any(R[t][g]["2026-07"][0][k:k + 2] != R[t][g]["2026-01"][0][k:k + 2] for t in ("MAIN", "NOW"))
++            f = far(X, M, L)
++            if f > top[0]: top = (f, h["history"][0][0], h["history"][1][0], h["kids"], [(round(float(x["un"]), 2), round(float(x["w"]), 2), x["refuses"]) for x in h["people"]], M, X, L)
++        if reading == "A": total.update({k: v for k, v in T.items() if " with " not in k})
++        print(f"\nNAMED {kind} (part {reading})", dict(T)); print("   furthest", top)
++print("\nNAMED all", dict(total))
+diff --git a/policyengine_us/tests/core/scratch/check/groups_check.py b/policyengine_us/tests/core/scratch/check/groups_check.py
+new file mode 100644
+index 000000000000..aeb4623176bf
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/check/groups_check.py
+@@ -0,0 +1,35 @@
++from mypop import *
++
++
++def groups():
++    G = {}
++    G["hand"] = list(hand().values())
++    G["main"] = [h for h in make(8101, 2900) if readable(h)][:2700]
++    r = random.Random(77)
++    # Actual SSI entered for everybody, as the law gives it that month.
++    G["entered"] = [h for h in make(8102, 700, 0.1) if readable(h)][:600]
++    # The same couples of another seed, with SSI entered only where it is above zero for one spouse; the other's entry is missing.
++    G["one entry"] = [h for h in make(8103, 600, 0) if readable(h)][:500]
++    # A category entered for 2026 as a whole.
++    G["yearly"] = []
++    for _ in range(900):
++        c = r.choice((("PCH", "PCH"), ("FCH", "FCH"), ("CIS", "CIS"), ("CARETAKER", "CARETAKER"), None))
++        c = c or (r.choice(CARE), r.choice(CARE[:4]))
++        G["yearly"].append(dict(people=[person(r), person(r)], path=[[x] * 13 for x in c]))
++    # Only entries from June on, nothing before.
++    G["june"] = [h for h in make(8104, 450, 0) if any(x[6] != "NONE" for x in h["path"])][:350]
++    return G
++
++
++def ssi_entries(name, h):
++    """Monthly SSI entries per person for 2026, or None."""
++    if name not in ("entered", "one entry"):
++        return None
++    rows = []
++    for m in range(1, 13):
++        b, c = ([x[k] for x in h["path"]] for k in (m - 1, m))
++        rows.append(federal(h["people"], b))
++    cols = [list(x) for x in zip(*rows)]
++    if name == "one entry" and len(cols) == 2:
++        cols[1] = None
++    return cols
+diff --git a/policyengine_us/tests/core/scratch/check/mylaw.py b/policyengine_us/tests/core/scratch/check/mylaw.py
+new file mode 100644
+index 000000000000..bb4c051b7bbd
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/check/mylaw.py
+@@ -0,0 +1,118 @@
++"""Lawful Kentucky payments, written from the rules only (exact fractions). 2026 amounts.
++
++MS 1200: PCH 1,610, CIS 1,514, FCH 1,166; caretaker 1,056 alone, 1,552 for an eligible couple with one receiving care, 1,606 with both.
++MS 2000 C: wages less $65 and half of the rest, no $20. MS 2200 A: SSI counts.
++MS 2400 A: caretaker services, both spouses aged/blind/disabled: income of both against the couple's standard.
++C.1-C.5, D.1-D.4, E, G.1-G.2: half of everything in the first month, then each spouse alone; two in the same arrangement again half if one is ineligible alone.
++SSI: 994 / 1,491; couple only if both are eligible, have applied and shared a household on the first day of the month (416.1801(c)); PCH is an institution (416.201, 416.1132(a)).
++"""
++from fractions import Fraction as Q
++
++STD = dict(PCH=1610, CIS=1514, FCH=1166)
++ZERO = Q(0)
++
++
++def pos(x):
++    return x if x > 0 else ZERO
++
++
++def state_earnings(w):
++    return pos(w - 65) / 2
++
++
++def ssi_countable(unearned, wages):
++    left = pos(20 - unearned)
++    return pos(unearned - 20) + pos(wages - 65 - left) / 2
++
++
++def one_household(b):
++    """Two spouses by their arrangements on the first day of the month."""
++    if "PCH" in b:
++        return False
++    if b[0] == b[1] == "FCH":
++        return True
++    return "FCH" not in b
++
++
++def federal(people, before):
++    if len(people) == 1:
++        p = people[0]
++        return [ZERO if p["no_ssi"] else pos(994 - ssi_countable(p["u"], p["w"]))]
++    a, b = people
++    alone = [pos(994 - ssi_countable(p["u"], p["w"])) for p in people]
++    joint = pos(1491 - ssi_countable(a["u"] + b["u"], a["w"] + b["w"]))
++    out = []
++    for me, other, mine in ((a, b, alone[0]), (b, a, alone[1])):
++        if me["no_ssi"]:
++            out.append(ZERO)
++        elif not one_household(before):
++            out.append(mine)
++        elif other["no_ssi"]:  # ineligible spouse: 416.1163(d), (e)(2)
++            out.append(min(mine, joint) if other["u"] + other["w"] > 497 else mine)
++        else:
++            out.append(joint / 2)
++    return out
++
++
++def starts(me, before, now):
++    """Is this a month in which MS 2400 counts half for spouse `me`?"""
++    c, d, b, e = now[me], now[1 - me], before[me], before[1 - me]
++    care = ("PCH", "FCH", "CIS")
++    if c == d:  # C.1-2: the month they begin to live in the home or to receive CIS
++        return not (b in care and e in care)
++    if c == "CIS":  # G.1: the start month of CIS services
++        return b != "CIS"
++    return b not in ("PCH", "FCH") and e not in ("PCH", "FCH")  # D.1, E: the couple stop living together
++
++
++def pay(people, before, now, ssi=None, caretaker_alone=False):
++    """Payments by law. `ssi`: the SSI that they actually get. caretaker_alone: read part E for a caretaker recipient whose spouse is in a home."""
++    ssi = federal(people, before) if ssi is None else ssi
++    if len(people) == 1:
++        c, p = now[0], people[0]
++        std = 1056 if c == "CARETAKER" else STD.get(c, 0)
++        return [pos(std - p["u"] - state_earnings(p["w"]) - ssi[0]) if std else ZERO], ssi
++    u, w = (sum(p[k] for p in people) for k in "uw")
++    whole = u + state_earnings(w) + sum(ssi)
++    own = [p["u"] + state_earnings(p["w"]) + s for p, s in zip(people, ssi)]
++    out = []
++    for i, c in enumerate(now):
++        d = now[1 - i]
++        if c == "NONE":
++            out.append(ZERO)
++        elif c == "CARETAKER":
++            if d == "CARETAKER":
++                out.append(pos(1606 - whole) / 2)
++            elif caretaker_alone and d in ("PCH", "FCH"):
++                out.append(pos(1056 - own[i]))
++            else:
++                out.append(pos(1552 - whole))
++        elif starts(i, before, now) or (c == d and max(own) >= STD[c]):
++            out.append(pos(STD[c] - whole / 2))
++        else:
++            out.append(pos(STD[c] - own[i]))
++    return out, ssi
++
++
++def main_pays(people, now, ssi=None):
++    """Main today, from its code: half of the couple's income in every month, one shared shortfall."""
++    if len(people) == 1:
++        return pay(people, ["NONE"], now, ssi)
++    u, w = (sum(p[k] for p in people) for k in "uw")
++    joint = u + state_earnings(w)
++    if ssi is None:
++        half = pos(1491 - ssi_countable(u, w)) / 2
++        ssi = [ZERO if p["no_ssi"] else half for p in people]
++    std = {**STD, "NONE": 0, "CARETAKER": 776}
++    if "NONE" not in now:
++        each = pos(std[now[0]] + std[now[1]] - joint - sum(ssi)) / 2
++        return [each, each], ssi
++    out = []
++    for i, c in enumerate(now):
++        if c == "NONE":
++            out.append(ZERO)
++        elif c == "CARETAKER":
++            out.append(pos(1552 - joint - sum(ssi)))
++        else:
++            out.append(pos(std[c] - joint / 2 - ssi[i]))
++    return out, ssi
+diff --git a/policyengine_us/tests/core/scratch/check/mypop.py b/policyengine_us/tests/core/scratch/check/mypop.py
+new file mode 100644
+index 000000000000..9657ba4d8b77
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/check/mypop.py
+@@ -0,0 +1,91 @@
++"""Made-up households of the check. Fixed seeds, the same for both trees."""
++import random
++from mylaw import *
++
++CARE = ("PCH", "FCH", "CIS", "CARETAKER", "NONE")
++MONTHS = ["2025-12"] + [f"2026-{m:02d}" for m in range(1, 13)]
++
++
++def cents(x):
++    return Q(round(x * 100), 100)
++
++
++def person(r, limits=(1610, 1514, 1166, 994, 1014, 616, 497, 517)):
++    ss = pension = wages = Q(0)
++    k = r.random()
++    if k < 0.25:
++        pass
++    elif k < 0.80:
++        ss = cents(r.choice((r.gauss(1300, 450), r.uniform(200, 2600))) * 12) if r.random() < 0.8 else Q(r.choice(limits)) * 12 + Q(r.choice((-1, 0, 1)), 100)
++        ss = pos(ss)
++    else:
++        pension = cents(r.uniform(50, 1800) * 12)
++    if k > 0.6 and r.random() < 0.3:
++        pension += cents(r.uniform(20, 600) * 12)
++    if r.random() < 0.25:
++        wages = cents(r.uniform(100, 3600) * 12) if r.random() < 0.8 else Q(r.choice((3285, 3093, 2397, 2053, 65, 85))) * 12 + Q(r.choice((-1, 0, 1)), 100)
++    return dict(ss=ss, pension=pension, wages=wages, u=(ss + pension) / 12, w=wages / 12, no_ssi=r.random() < 0.1, age=r.choice((65, 68, 72, 80, 91)))
++
++
++def path(r, n, moves):
++    """Arrangements December 2025 to December 2026 for n people with up to two dates of change."""
++    dates = sorted(r.sample(range(1, 13), moves))
++    states = [[r.choice(CARE) for _ in range(n)] for _ in range(moves + 1)]
++    for s in states:
++        if n == 2 and r.random() < 0.3:
++            s[1] = s[0]
++    return [[states[sum(m >= d for d in dates)][i] for m in range(13)] for i in range(n)]
++
++
++def make(seed, count, singles=0.15, moves=(0, 1, 1, 2)):
++    r = random.Random(seed)
++    out = []
++    while len(out) < count:
++        n = 1 if r.random() < singles else 2
++        h = path(r, n, r.choice(moves))
++        if all(c == "NONE" for x in h for c in x[1:]):
++            continue
++        out.append(dict(people=[person(r) for _ in range(n)], path=h))
++    return out
++
++
++def readable(h):
++    """With several families in a run, an entered December of NONE for both reads like no entry (core#810)."""
++    dec, jan = ([x[m] for x in h["path"]] for m in (0, 1))
++    return len(h["people"]) == 1 or dec == jan or any(c != "NONE" for c in dec)
++
++
++P = lambda **k: dict(dict(ss=Q(0), pension=Q(0), wages=Q(0), no_ssi=False, age=70), **k)
++
++
++def fixed(people, *cats):
++    """cats: one arrangement for all months, or a dict {first month index: arrangement}."""
++    full = []
++    for c in cats:
++        c = {0: c} if isinstance(c, str) else c
++        full.append([c[max(k for k in c if k <= m)] for m in range(13)])
++    for p in people:
++        p["u"], p["w"] = (p["ss"] + p["pension"]) / 12, p["wages"] / 12
++    return dict(people=people, path=full)
++
++
++def hand():
++    y = lambda monthly, c=0: Q(monthly) * 12 + Q(c, 100)
++    H = {}
++    for c in (-1, 0, 1):
++        H[f"same PCH, SS 1,200, wages 39,420 a year {c:+d} cent"] = fixed([P(ss=y(1200)), P(wages=y(3285, c))], "PCH", "PCH")
++        H[f"FCH beside PCH, SS 1,166 a month {c:+d} cent, and none"] = fixed([P(ss=y(1166, c)), P()], "FCH", "PCH")
++        H[f"same FCH, SS 1,166 a month {c:+d} cent, and none"] = fixed([P(ss=y(1166, c)), P()], "FCH", "FCH")
++    H["same PCH, none"] = fixed([P(), P()], "PCH", "PCH")
++    H["same PCH, SS 700 and none"] = fixed([P(ss=y(700)), P()], "PCH", "PCH")
++    H["same PCH from July, SS 1,300 and 400"] = fixed([P(ss=y(1300)), P(ss=y(400))], {0: "NONE", 7: "PCH"}, {0: "NONE", 7: "PCH"})
++    H["caretakers, one to an FCH in July, SS 450 and 250"] = fixed([P(ss=y(450)), P(ss=y(250))], {0: "CARETAKER", 7: "FCH"}, "CARETAKER")
++    H["shared FCH, one to a PCH in July, SS 0 and 1,100"] = fixed([P(), P(ss=y(1100))], {0: "FCH", 7: "PCH"}, "FCH")
++    H["one joins the other's PCH in July, SS 1,200 and none"] = fixed([P(ss=y(1200)), P()], "PCH", {0: "NONE", 7: "PCH"})
++    H["single FCH, SS 500"] = fixed([P(ss=y(500))], "FCH")
++    H["one caretaker, spouse at home, SS 300 each"] = fixed([P(ss=y(300)), P(ss=y(300))], "CARETAKER", "NONE")
++    H["caretaker, spouse at home without SSI claim, SS 510"] = fixed([P(), P(ss=y(510), no_ssi=True)], "CARETAKER", "NONE")
++    H["caretaker, spouse in PCH without SSI claim, SS 200 and 300"] = fixed([P(ss=y(200), no_ssi=True), P(ss=y(300), no_ssi=True)], "CARETAKER", "PCH")
++    H["caretaker beside PCH, SS 760 and 1,590"] = fixed([P(ss=y(760)), P(ss=y(1590))], "CARETAKER", "PCH")
++    H["CIS beside a spouse at home, SS 0 and 1,000"] = fixed([P(), P(ss=y(1000))], "CIS", "NONE")
++    return H
+diff --git a/policyengine_us/tests/core/scratch/check/offline.py b/policyengine_us/tests/core/scratch/check/offline.py
+new file mode 100644
+index 000000000000..aef273d8aa76
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/check/offline.py
+@@ -0,0 +1,43 @@
++"""My own copies: the new commit's payment from my law with the SSI that it deducts. Counts by kind with my households."""
++import sys; sys.path.insert(0, sys.argv[1] + '/check')
++from mypop import *
++from collections import Counter, defaultdict
++C = Q(1, 100)
++def model_ssi(p):
++    if len(p) == 1: return federal(p, ["NONE"])
++    half = pos(1491 - ssi_countable(p[0]["u"] + p[1]["u"], p[0]["w"] + p[1]["w"])) / 2
++    return [ZERO if x["no_ssi"] else half for x in p]
++def now_pays(p, b, c):
++    """SSI from the model, month before known."""
++    if len(p) == 1: return pay(p, b, c)[0]
++    law_ssi = federal(p, b); mod = model_ssi(p)
++    if c == ["CARETAKER"] * 2 and one_household(b) and p[0]["no_ssi"] != p[1]["no_ssi"] and sum(mod) != sum(law_ssi):
++        return main_pays(p, c)[0]
++    ded = law_ssi if p[0]["no_ssi"] or p[1]["no_ssi"] else [max(x, y) for x, y in zip(mod, law_ssi)]
++    return pay(p, b, c, ded)[0]
++dist = lambda a, l: sum(abs(x - y) for x, y in zip(a, l))
++def worse(X, M, L): return max(dist(X, L) - dist(M, L), abs(sum(X) - sum(L)) - abs(sum(M) - sum(L)))
++def better(X, M, L): return min(dist(X, L) - dist(M, L), abs(sum(X) - sum(L)) - abs(sum(M) - sum(L)))
++def tally(t, X, M, L):
++    m, x = dist(M, L) < C, dist(X, L) < C
++    t["both" if m and x else "only now" if x else "only main" if m else "neither"] += 1; t["n"] += 1
++    t["further"] += worse(X, M, L) > C; t["nearer"] += worse(X, M, L) <= C and better(X, M, L) < -C
++if __name__ == "__main__":
++    # A. main population, readings A and E, months; payment and payment + SSI
++    for alone in (False, True):
++        T = Counter(); K = Counter(); top = (0,)
++        for h in make(9001, 9000):
++            p = h["people"]
++            for m in range(1, 13):
++                b, c = ([x[k] for x in h["path"]] for k in (m - 1, m))
++                if all(x == "NONE" for x in c): continue
++                if m > 1 and [x[m - 2] for x in h["path"]] == b and b == c and m > 2: continue
++                L, s = pay(p, b, c, caretaker_alone=alone); M, ms = main_pays(p, c); X = now_pays(p, b, c)
++                tally(T, X, M, L); w = worse(X, M, L)
++                if w > C:
++                    K[tuple(sorted(c))] += 1
++                    if w > top[0]: top = (w, b, c, [(float(x["u"]), float(x["w"]), x["no_ssi"]) for x in p], *[[round(float(v), 2) for v in z] for z in (M, X, L)])
++                if len(p) == 2:
++                    TM, TX = (abs(sum(z) + sum(ms) - sum(L) - sum(s)) for z in (M, X))
++                    T["sum further"] += TX > TM + C; T["sum nearer"] += TX < TM - C; T["sum right on main only"] += TM < C <= TX; T["sum right now only"] += TX < C <= TM; T["couple months"] += 1
++        print("reading", "E" if alone else "A", dict(T), dict(K)); print("  top", float(top[0]), *top[1:])
+diff --git a/policyengine_us/tests/core/scratch/check/run_check.py b/policyengine_us/tests/core/scratch/check/run_check.py
+new file mode 100644
+index 000000000000..28eecadf5d8c
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/check/run_check.py
+@@ -0,0 +1,48 @@
++"""Payments of the made-up households on one tree, as compressed lines."""
++import sys, json, zlib, base64, time
++core, tree, here, name = sys.argv[1:5]
++sys.path[:0] = [core, tree, here]
++import numpy as np
++import policyengine_us
++from policyengine_us import Simulation
++assert policyengine_us.__file__.startswith(tree), policyengine_us.__file__
++from groups_check import *
++t0 = time.time()
++
++
++def situation(gname, hs):
++    people, groups = {}, {k: {} for k in ("families", "marital_units", "tax_units", "spm_units", "households")}
++    for i, h in enumerate(hs):
++        names = [f"p{i}_{j}" for j in range(len(h["people"]))]
++        entries = ssi_entries(gname, h)
++        for j, (n, x) in enumerate(zip(names, h["people"])):
++            d = {
++                "age": {"2025": x["age"], "2026": x["age"]},
++                "social_security": {"2025": float(x["ss"]), "2026": float(x["ss"])},
++                "employment_income": {"2025": float(x["wages"]), "2026": float(x["wages"])},
++                "taxable_pension_income": {"2025": float(x["pension"]), "2026": float(x["pension"])},
++            }
++            if x["no_ssi"]:
++                d["takes_up_ssi_if_eligible"] = {"2025": False, "2026": False}
++            if gname == "yearly":
++                d["ky_ssp_category"] = {"2026": h["path"][j][1]}
++            elif gname == "june":
++                d["ky_ssp_category"] = {MONTHS[m]: h["path"][j][m] for m in range(6, 13)}
++            else:
++                d["ky_ssp_category"] = {MONTHS[m]: h["path"][j][m] for m in range(13)}
++            if entries and entries[j] is not None:
++                d["ssi"] = {MONTHS[m]: float(entries[j][m - 1]) for m in range(1, 13)}
++            people[n] = d
++        for kind in groups:
++            groups[kind][f"{kind}{i}"] = {"members": names}
++        groups["households"][f"households{i}"]["state_code"] = {"2025": "KY", "2026": "KY"}
++    return {"people": people, **groups}
++
++
++out = {}
++for g, hs in groups().items():
++    sim = Simulation(situation=situation(g, hs))
++    months = MONTHS[6:9] if g == "june" else MONTHS if g == "hand" else MONTHS[1:]
++    out[g] = {m: {v: np.asarray(sim.calculate(v, m)).astype(float).round(4).tolist() for v in ("ky_ssp", "ssi", "ky_ssp_eligible")} for m in months}
++    print(name, g, len(hs), round(time.time() - t0), flush=True)
++json.dump(out, open(f"{here}/../check_{name}.json", "w"))
+diff --git a/policyengine_us/tests/core/scratch/check/score.py b/policyengine_us/tests/core/scratch/check/score.py
+new file mode 100644
+index 000000000000..9e35416e08ae
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/check/score.py
+@@ -0,0 +1,40 @@
++from offline import *
++import json
++from groups_check import groups, ssi_entries
++R = {t: json.load(open(f"{sys.argv[1]}/check_{t}.json")) for t in ("MAIN", "NOW")}; G = groups(); K = lambda c: " + ".join(sorted(c))
++E = Q(101, 10000)
++def flt(z): return [float(x) for x in z]
++def d(a, l): return sum(abs(x - float(y)) for x, y in zip(a, l))
++def run(name, months, truth, alone=False):
++    Y = Counter(); T = Counter(); mism = Counter(); W = []; kinds = Counter(); k = 0; top = Counter()
++    for h in G[name]:
++        n = len(h["people"]); at = Counter(); right = {"MAIN": True, "NOW": True}; seen = False
++        ent = ssi_entries(name, h)
++        for m in months:
++            b, c = truth(h, m)
++            if all(x == "NONE" for x in c): continue
++            seen = True; key = MONTHS[m]; v = {t: R[t][name][key]["ky_ssp"][k:k + n] for t in R}; s = R["NOW"][name][key]["ssi"][k:k + n]; assert s == R["MAIN"][name][key]["ssi"][k:k + n]
++            law, ls = pay(h["people"], b, c, caretaker_alone=alone)
++            for t in v:
++                x = d(v[t], law); y = abs(sum(v[t]) - float(sum(law))); z = abs(sum(v[t]) + sum(s) - float(sum(law) + sum(ls)))
++                at[t, "each"] += x; at[t, "sum"] += y; at[t, "all"] += z; right[t] &= x < .0101
++            w = max(d(v["NOW"], law) - d(v["MAIN"], law), abs(sum(v["NOW"]) - float(sum(law))) - abs(sum(v["MAIN"]) - float(sum(law))))
++            T["months"] += 1
++            if w > .0101: T["further"] += 1; kinds[K(c)] += 1; W.append((round(w, 2), key, b, c, [(round(float(p["u"]), 2), round(float(p["w"]), 2), p["no_ssi"]) for p in h["people"]], v["MAIN"], v["NOW"], flt(law), s))
++            if name in ("main", "hand"):
++                if d(v["NOW"], now_pays(h["people"], b, c)) > .0101: mism["now"] += 1; W.append(("copy", key, b, c, v["NOW"], flt(now_pays(h["people"], b, c))))
++                if d(v["MAIN"], main_pays(h["people"], c)[0]) > .0101: mism["main"] += 1
++        k += n
++        if not seen: continue
++        g = "one" if n == 1 else "two"; Y[g, "n"] += 1; mr, xr = right["MAIN"], right["NOW"]
++        Y[g, "right in both" if mr and xr else "only now" if xr else "only main" if mr else "neither"] += 1
++        Y[g, "further"] += max(at["NOW", q] - at["MAIN", q] for q in ("each", "sum")) > .0101; Y[g, "nearer"] += at["NOW", "each"] < at["MAIN", "each"] - .0101
++        q = at["NOW", "all"] - at["MAIN", "all"]; Y[g, "with SSI: further"] += q > .0101; Y[g, "with SSI: nearer"] += q < -.0101; top["with SSI further"] = max(top["with SSI further"], q)
++        a, bb = at["MAIN", "all"] < .1, at["NOW", "all"] < .1; Y[g, "with SSI: only main right"] += a and not bb; Y[g, "with SSI: only now right"] += bb and not a; Y[g, "with SSI: both right"] += a and bb; Y[g, "with SSI: neither right"] += not a and not bb
++    print(f"\n== {name}{' (part E for caretakers)' if alone else ''}", dict(T), "differences from my copies", dict(mism), dict(kinds)); print("  ", {" ".join(k): v for k, v in sorted(Y.items())}, dict(top))
++    for w in sorted((x for x in W if x[0] != "copy"), key=lambda x: -x[0])[:4]: print("   F", w)
++    for w in [x for x in W if x[0] == "copy"][:4]: print("   C", w)
++true = lambda h, m: ([x[m - 1] for x in h["path"]], [x[m] for x in h["path"]])
++if __name__ == "__main__":
++    allm = range(1, 13)
++    run("main", allm, true); run("main", allm, true, True); run("entered", allm, true); run("one entry", allm, true); run("yearly", allm, true); run("june", (6,), true); run("june", (7,), true); run("june", (8,), true); run("hand", allm, true)
+diff --git a/policyengine_us/tests/core/scratch/groups.py b/policyengine_us/tests/core/scratch/groups.py
+new file mode 100644
+index 000000000000..ba96636c5d2d
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/groups.py
+@@ -0,0 +1,33 @@
++"""The groups of made-up households. The same for every tree."""
++from pop import *
++def readable(h):
++    """A January move shows only if one spouse had an arrangement in December."""
++    return h["move"] != 1 or len(h["people"]) == 1 or any(x[0] != "NONE" for x in h["history"])
++def groups():
++    r = random.Random(1226); G = {}
++    G["main"] = [h for h in make(13227, 3700) if readable(h)][:3600]
++    G["younger"] = make(1, 200, 0)
++    for h in G["younger"]:
++        h["ages"] = (70, 50)
++        for m in range(13): h["history"][1][m] = "NONE"
++        if all(c == "NONE" for c in h["history"][0]): h["history"][0] = ["PCH"] * 13
++    couples = [h for h in make(2, 1500, 0) if readable(h)]
++    for h in couples:
++        for x in h["people"]: x["refuses"] = False
++    G["entered"] = couples[:500]
++    for h in G["entered"]:
++        a = r.choice((100, 300, 497, 745.5, 994)); b = r.choice((0, 0, 100, 300, 745.5, 994))
++        e = [F(a), F(b)]; r.shuffle(e)
++        for x, y in zip(h["people"], e): x["entry"] = x["fact"] = y
++    G["mixed zero"] = [dict(people=[dict(person(r), refuses=False, entry=F(300), fact=F(300))], history=[["PCH"] * 13], move=None)] + couples[500:1000]
++    for h in G["mixed zero"][1:]:
++        for x in h["people"]: x["entry"] = F(0)
++    G["january"] = make(3, 1500, 0)
++    for h in G["january"]:
++        for j, x in enumerate(h["history"]):
++            if h["move"] != 1: x[0] = x[1]
++    G["gap"] = [h for h in make(4, 700, 0) if any(x[11] != "NONE" for x in h["history"])]
++    G["alone zero"] = [dict(h, people=[dict(x, entry=F(0), fact=F(0)) for x in h["people"]]) for h in couples[1000:1030]]
++    G["alone january"] = [h for h in make(5, 1200, 0) if h["move"] == 1 and not readable(h)][:25]
++    G["alone"] = [h for h in G["main"] if h["move"] and len(h["people"]) == 2][:25]
++    return G
+diff --git a/policyengine_us/tests/core/scratch/named.py b/policyengine_us/tests/core/scratch/named.py
+new file mode 100644
+index 000000000000..37e87acc7131
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/named.py
+@@ -0,0 +1,54 @@
++"""Families of the kinds that the findings name. Fixed seeds. Lawful amounts from the rules only, with 20 CFR 416.1163(b) for children."""
++from pop import *
++def deemed_kids(x, y, kids):
++    """SSI of x beside y, who doesn't take it up, with children without income: $497 each comes off y's unearned income first, then off the earnings."""
++    alone = fed(x['un'], x['w'], F(994)); left = F(497 * kids)
++    un = max(y['un'] - left, F(0)); left = max(left - y['un'], F(0)); w = max(y['w'] - left, F(0))
++    if un + w <= 497: return alone
++    return min(alone, fed(x['un'] + un, x['w'] + w, F(1491)))
++def law_kids(two, now, kids):
++    """All year in the same arrangements. now[1] is NONE and two[1] doesn't take up SSI."""
++    x, y = two; s = F(0) if x['refuses'] else deemed_kids(x, y, kids)
++    if now[0] == 'CARETAKER': pay = 1552 - x['un'] - y['un'] - earn(x['w'] + y['w']) - s
++    else: pay = STD[now[0]] - x['un'] - earn(x['w']) - s
++    return [max(pay, F(0)), F(0)], [s, F(0)]
++P0 = lambda **k: dict(dict(ss=F(0), wages=F(0), pension=F(0), un=F(0), w=F(0), refuses=False, entry=None, fact=None), **k)
++def ss(monthly): return P0(ss=F(monthly) * 12, un=F(monthly))
++def fam(two, cats, kids=0): return dict(people=two, history=[[c] * 13 for c in cats], move=None, kids=kids)
++def same_pch(r): return fam([person(r), person(r)], ('PCH', 'PCH'))
++def fch_beside_pch(r):
++    return fam([ss(F(r.randrange(56000, 116600), 100)), P0() if r.random() < .5 else person(r)], ('FCH', 'PCH'))
++def caretaker_beside_home(r):
++    t = [person(r), person(r)]
++    return fam(t, ('CARETAKER', r.choice(HOME)))
++def children(r):
++    a, b = person(r), person(r)
++    if r.random() < .5: a = P0()
++    a['refuses'] = False; b['refuses'] = True
++    return fam([a, b], (r.choice(('CARETAKER', 'CIS')), 'NONE'), r.choice((1, 1, 2, 3)))
++def combine(r):
++    while True:
++        c = r.choice(CARE); t = [person(r), person(r)]
++        own = [x['un'] + earn(x['w']) for x in t]
++        if max(own) >= STD[c] and all(x['refuses'] or fed(x['un'], x['w'], F(994)) == 0 for x in t): return fam(t, (c, c))
++def one_entry(r):
++    """SSI by law entered for the first spouse only, both in the same care arrangement, both with SSI by law."""
++    while True:
++        c = r.choice(CARE); t = [dict(person(r), refuses=False), dict(person(r), refuses=False)]
++        s = law(t, (c, c), (c, c))[1]
++        if min(s) > 0: break
++    s = [F(round(q * 100)) / 100 for q in s]
++    t[0]['entry'] = s[0]; t[1]['entry'] = F(0)
++    for x, q in zip(t, s): x['fact'] = q
++    return fam(t, (c, c))
++KINDS = dict(same_pch=(same_pch, 200), fch_beside_pch=(fch_beside_pch, 150), caretaker_beside_home=(caretaker_beside_home, 300), children=(children, 300), combine=(combine, 200), one_entry=(one_entry, 200))
++def named(kind, seed, count=None):
++    f, n = KINDS[kind]; r = random.Random(f'{kind} {seed}'); return [f(r) for _ in range(count or n)]
++def truth(kind, h, reading='A'):
++    now = [x[1] for x in h['history']]
++    if kind == 'children': return law_kids(h['people'], now, h['kids'])
++    return law(h['people'], now, now, reading)
++def copies(kind, h):
++    """main's and the new commit's amounts from the separate copies of the codes."""
++    now = [x[1] for x in h['history']]; run = 'one' if kind == 'one_entry' else 'free'
++    return model('main', h['people'], now, now, True, run)[0], *model('new', h['people'], now, now, True, run, 'two')
+diff --git a/policyengine_us/tests/core/scratch/pop.py b/policyengine_us/tests/core/scratch/pop.py
+new file mode 100644
+index 000000000000..ae4a1feb3415
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/pop.py
+@@ -0,0 +1,34 @@
++"""The made-up households: entries, true history and the lawful amounts. Fixed seed."""
++from replica import *
++CATS = ('NONE', 'CARETAKER', 'PCH', 'FCH', 'CIS')
++W = (3, 2, 4, 3, 2)
++def money(r, near):
++    """A yearly amount in cents: zero, broad, or within a dollar of a limit."""
++    k = r.random()
++    if k < .3: return F(0)
++    if k < .85: return F(r.randrange(0, 2600 * 1200)) / 100
++    return F(12 * near * 100 + r.choice((-100, -12, -1, 0, 1, 12, 100))) / 100
++def person(r):
++    ss = money(r, r.choice((1610, 1166, 1514, 1014, 994, 20))) if r.random() < .8 else F(0)
++    w = money(r, r.choice((3285, 2397, 2073, 85, 65))) if r.random() < .3 else F(0)
++    p = money(r, 300) / 4 if r.random() < .2 else F(0)
++    p = F(int(p * 100)) / 100
++    return dict(ss=ss, wages=w, pension=p, un=(ss + p) / 12, w=w / 12, refuses=r.random() < .08, entry=None, fact=None)
++def history(r, n):
++    """Arrangements for December 2025 to December 2026, with at most one move, in a random month."""
++    while True:
++        old = [r.choices(CATS, W)[0] for _ in range(n)]
++        new = [r.choices(CATS, W)[0] for _ in range(n)]
++        if n == 2 and r.random() < .35: new[1] = new[0]
++        if n == 2 and r.random() < .35: old = ['NONE', 'NONE']
++        move = r.randrange(1, 13) if r.random() < .6 else None
++        if move is None: old = new
++        if any(c != 'NONE' for c in new + old): break
++    return [[(old[i] if move and m < move else new[i]) for m in range(0, 13)] for i in range(n)], (move if old != new else None)
++def make(seed, count, singles=.2):
++    r = random.Random(seed); out = []
++    for _ in range(count):
++        n = 1 if r.random() < singles else 2
++        h, move = history(r, n)
++        out.append(dict(people=[person(r) for _ in range(n)], history=h, move=move))
++    return out
+diff --git a/policyengine_us/tests/core/scratch/replica.py b/policyengine_us/tests/core/scratch/replica.py
+new file mode 100644
+index 000000000000..f3bf7f25ae6f
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/replica.py
+@@ -0,0 +1,112 @@
++"""Exact amounts for made-up Kentucky households in January-December 2026: by law, and as main, the reviewed commit and the new commit work them out.
++law() is written from the rules only; model() mirrors the three codes and is checked against real runs."""
++from fractions import Fraction as F
++import random, collections
++STD = {'NONE': 0, 'PCH': 1610, 'FCH': 1166, 'CIS': 1514, 'CARETAKER': 1056}
++HOME, CARE = ('PCH', 'FCH'), ('PCH', 'FCH', 'CIS')
++earn = lambda w: max(w - 65, 0) / F(2)
++def fed(un, earned, rate):
++    general = min(un, 20); return max(rate - (un - general) - max(earned - 65 - (20 - general), 0) / F(2), F(0))
++def deemed(x, y):
++    """20 CFR 416.1163: someone who takes up SSI and lives with a spouse who doesn't."""
++    alone = fed(x['un'], x['w'], F(994))
++    if y['un'] + y['w'] <= 497: return alone
++    return min(alone, fed(x['un'] + y['un'], x['w'] + y['w'], F(1491)))
++def shares(x, y): return (x == y == 'FCH') or not (x in HOME or y in HOME)
++
++def law(two, before, now, reading='A'):
++    """MS 2400, MS 1200, MS 2000 C, 20 CFR 416.1801(c), 416.1132(a), 416.201, 416.1830(a). before, now: the true arrangements."""
++    if len(two) == 1:
++        x, c = two[0], now[0]
++        s = x['fact'] if x['fact'] is not None else F(0) if x['refuses'] else fed(x['un'], x['w'], F(994))
++        return [F(0) if c == 'NONE' else max(STD[c] - x['un'] - earn(x['w']) - s, F(0))], [s]
++    together = shares(*before)            # on the first day of the month
++    un, w = sum(x['un'] for x in two), sum(x['w'] for x in two)
++    ssi = []
++    for x, y in zip(two, two[::-1]):
++        if x['fact'] is not None: ssi.append(x['fact'])
++        elif x['refuses']: ssi.append(F(0))
++        elif together and y['refuses']: ssi.append(deemed(x, y))
++        else: ssi.append(fed(un, w, F(1491)) / 2 if together else fed(x['un'], x['w'], F(994)))
++    half = (un + earn(w) + sum(ssi)) / 2  # half of the couple's total income
++    own = [x['un'] + earn(x['w']) + s for x, s in zip(two, ssi)]
++    out = []
++    for i in (0, 1):
++        c, d, b, e = now[i], now[1 - i], before[i], before[1 - i]
++        if c == 'NONE': out.append(F(0)); continue
++        if c == 'CARETAKER':
++            if d == 'CARETAKER': out.append(max(F(1606) / 2 - half, F(0)))
++            elif d == 'NONE': out.append(max(1552 - 2 * half, F(0)))
++            else: out.append(max(1552 - 2 * half, F(0)) if reading == 'A' else max(1056 - own[i], F(0)))
++            continue
++        if c == d: first = not (b in CARE and e in CARE)
++        elif c in HOME: first = not (b in HOME or e in HOME)
++        else: first = b != 'CIS'
++        if first: out.append(max(STD[c] - half, F(0))); continue
++        if c == d and (own[0] >= STD[c] or own[1] >= STD[c]): out.append(max(STD[c] - half, F(0))); continue
++        out.append(max(STD[c] - own[i], F(0)))
++    return out, ssi
++
++def model(which, two, rb, now, known, run, mixed='full'):
++    """rb: arrangements read for the month before; known: that reading can be trusted; run: 'free' (SSI from the model), 'one' (SSI entered, one household), 'several'."""
++    def one(x, c):
++        s = x['entry'] if run != 'free' else F(0) if x['refuses'] else fed(x['un'], x['w'], F(994))
++        return [F(0) if c == 'NONE' else max(STD[c] - x['un'] - earn(x['w']) - s, F(0))], [s]
++    if len(two) == 1: return one(two[0], now[0])
++    un, w = sum(x['un'] for x in two), sum(x['w'] for x in two); joint = un + earn(w)
++    calc = [F(0) if x['refuses'] else fed(un, w, F(1491)) / 2 for x in two]
++    alone = [F(0) if x['refuses'] else fed(x['un'], x['w'], F(994)) for x in two]
++    ssi = [x['entry'] for x in two] if run != 'free' else list(calc)
++    both = now[0] != 'NONE' and now[1] != 'NONE'; ct = [c == 'CARETAKER' for c in now]
++    std = [F(803) if all(ct) else F(776) if t and both else F(STD[c]) for c, t in zip(now, ct)]
++    if which == 'main' and all(ct): std = [F(776)] * 2
++    def main_budget(std):
++        out = []
++        for i in (0, 1):
++            if now[i] == 'NONE': out.append(F(0))
++            elif both: out.append(max((sum(std) - joint - sum(ssi)) / 2, F(0)))
++            elif ct[i]: out.append(max(1552 - joint - sum(ssi), F(0)))
++            else: out.append(max(std[i] - joint / 2 - ssi[i], F(0)))
++        return out
++    if which == 'main': return main_budget(std), ssi
++    before = rb if known else now
++    same = now[0] == now[1]
++    def begins(i):
++        c, d, b, e = now[i], now[1 - i], before[i], before[1 - i]
++        if c not in CARE: return False
++        if same: return not (b in CARE and e in CARE)
++        if c in HOME: return not (b in HOME or e in HOME)
++        return b != 'CIS'
++    first = [begins(0), begins(1)]
++    if which == 'prev':
++        sep = [first[i] and now[i] in HOME and not same for i in (0, 1)]
++        apart = [now[i] in CARE and not same and (now[0] in HOME or now[1] in HOME) and not any(sep) for i in (0, 1)]
++        ssi = [max(s, a) if p and not (run != 'free' and s > 0) else s for s, a, p in zip(ssi, alone, apart)]
++        unclear = False
++    else:
++        ap = not shares(*before)
++        would = [F(0) if x['refuses'] else a if ap else deemed(x, y) if y['refuses'] else c for x, y, a, c in zip(two, two[::-1], alone, calc)]
++        if run == 'free' and all(ct) and not ap and two[0]['refuses'] != two[1]['refuses'] and sum(calc) != sum(would): return main_budget([F(776)] * 2), calc
++        # A zero that may be no entry, for someone who could have SSI. It matters unless that spouse has no arrangement and the other an own budget.
++        gap = [run != 'free' and which != 'zero' and s == 0 and w > 0 for s, w in zip(ssi, would)]
++        matters = any(gap[z] and (now[z] != 'NONE' or now[1 - z] not in CARE or first[1 - z]) for z in (0, 1))
++        unclear = matters and not (same and now[0] in CARE)
++        if run == 'free' or which == 'guess' and run == 'several' and sum(ssi) == 0: ssi = [max(s, a) if mixed != 'two' or two[0]['refuses'] == two[1]['refuses'] else a for s, a in zip(ssi, would)]
++        elif unclear: return main_budget([F(776)] * 2 if all(ct) else std), ssi
++    own = [x['un'] + earn(x['w']) + s for x, s in zip(two, ssi)]
++    tot = (joint + sum(ssi)) / 2
++    out = []
++    for i in (0, 1):
++        c = now[i]
++        if c == 'NONE': out.append(F(0)); continue
++        if ct[i]:
++            if all(ct): v = (sum(std) - joint - sum(ssi)) / 2
++            elif not both: v = 1552 - joint - sum(ssi)
++            elif which != 'prev' and mixed in ('full', 'two'): v = 2 * std[i] - joint - sum(ssi)
++            elif which != 'prev' and mixed == 'lawful': v = 2 * std[i] - joint - sum(would if run == 'free' else ssi)
++            else: v = std[i] - joint / 2 - ssi[i]
++        elif first[i]: v = std[i] - tot
++        elif same and min(std[0] - own[0], std[1] - own[1]) <= 0: v = std[i] - tot
++        else: v = std[i] - own[i]
++        out.append(max(v, F(0)))
++    return out, ssi
+diff --git a/policyengine_us/tests/core/scratch/rows.py b/policyengine_us/tests/core/scratch/rows.py
+new file mode 100644
+index 000000000000..4d3b9428a2a0
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/rows.py
+@@ -0,0 +1,97 @@
++def show(title, couple, months=("2026-01",), extra=(), **kwargs):
++    people, groups = {}, {k: {} for k in ("families", "marital_units", "tax_units", "spm_units", "households")}
++    names = [f"p{j}" for j in range(len(couple))]
++    for n, entries in zip(names, couple):
++        people[n] = {"age": {"2025": 70, "2026": 70}, **{k: v if isinstance(v, dict) else {"2026": v} for k, v in entries.items()}}
++    for kind in groups: groups[kind][kind] = {"members": names}
++    groups["households"]["households"]["state_code"] = {"2025": "KY", "2026": "KY"}
++    try:
++        sim = Simulation(situation={"people": people, **groups}, **kwargs)
++        for m in months:
++            get = lambda v: [round(float(x), 4) for x in np.asarray(sim.calculate(v, m))]
++            print(f"  {title} | {m} | ssp {get('ky_ssp')} | ssi {get('ssi')} | eligible {get('ky_ssp_eligible')} | allowance {get('ky_ssp_personal_needs_allowance')}" + "".join(f" | {v} {round(float(np.sum(sim.calculate(v, 2026))), 2)}" for v in extra), flush=True)
++    except Exception as error:
++        print(f"  {title} | {type(error).__name__}: {str(error)[:300]}", flush=True)
++def p(category=None, ss=0, wages=0, **more):
++    d = dict(more)
++    if category: d["ky_ssp_category"] = category
++    if ss: d["social_security"] = round(ss * 12, 2)
++    if wages: d["employment_income"] = round(wages * 12, 2)
++    return d
++def path(old, new, m=11): return {**{f"2026-{i:02d}": old for i in range(1, m)}, **{f"2026-{i:02d}": new for i in range(m, 13)}}
++HOSPITAL = dict(ssi_lives_in_medical_treatment_facility=True, ssi_medicaid_pays_majority_of_care=True)
++C, P, H, I, N = "CARETAKER", "PCH", "FCH", "CIS", "NONE"
++ND = ("2026-11", "2026-12"); OND = ("2026-10", *ND)
++print("ROWS", name)
++show("caretakers 1457", [p(C), p(C, 1457)])
++show("caretakers 1485", [p(C), p(C, 1485)])
++show("caretakers 1550", [p(C), p(C, 1550)])
++show("caretakers none", [p(C), p(C)])
++show("caretakers 700 each", [p(C, 700), p(C, 700)])
++show("caretakers BOTH for one", [p(C, ky_ssp_care_receivers="BOTH"), p(C, 1520)])
++show("A", [p(path(N, P)), p(path(N, N), 3100)], OND)
++show("B", [p(path(N, P), 1500), p(path(N, P), 300)], OND)
++show("PCH home 1988", [p(P), p(None, 1988)], ("2026-01",), ("household_net_income", "snap"))
++show("PCH home none", [p(P), p()])
++show("PCH FCH 800", [p(P, 800), p(H, 800)])
++show("CIS FCH 800", [p(I, 800), p(H, 800)])
++show("CIS caretaker 800", [p(I, 800), p(C, 800)])
++show("PCH FCH none", [p(P), p(H)])
++show("PCH 1500 FCH 1050", [p(P, 1500), p(H, 1050)])
++show("PCH 1300 CIS 1050", [p(P, 1300), p(I, 1050)])
++show("CIS 1400 FCH 1100", [p(I, 1400), p(H, 1100)])
++show("PCH wages 2000 FCH wages 1000", [p(P, wages=2000), p(H, wages=1000)])
++show("same PCH 1500 300", [p(P, 1500), p(P, 300)])
++show("same PCH 1000 600", [p(P, 1000), p(P, 600)])
++show("same PCH 900 1128", [p(P, 900), p(P, 1128)])
++show("same PCH 500 1528", [p(P, 500), p(P, 1528)])
++show("same PCH none", [p(P), p(P)])
++show("same PCH joins", [p(path(P, P), 1500), p(path(N, P), 300)], OND)
++show("same PCH hospital", [p(P, 1100, **HOSPITAL), p(P, 1200)])
++show("same PCH one takes up", [p(P), p(P, takes_up_ssi_if_eligible=False)])
++show("same PCH 1700 1000", [p(P, 1700), p(P, 1000)])
++show("same PCH 2500 1000", [p(P, 2500), p(P, 1000)])
++show("same PCH wages 1000 each", [p(P, wages=1000), p(P, wages=1000)])
++show("same PCH wages 2000 1000", [p(P, wages=2000), p(P, wages=1000)])
++show("same PCH 38,639.99", [p(P, social_security=38639.99), p(P)])
++show("same PCH 19,320.36 19,319.63", [p(P, social_security=19320.36), p(P, social_security=19319.63)])
++show("same PCH wages 78,059.99", [p(P, employment_income=78059.99), p(P)])
++show("same PCH wages 54,203.99", [p(P, employment_income=54203.99), p(P)])
++show("same PCH wages 54,203.98", [p(P, employment_income=54203.98), p(P)])
++show("same PCH wages 60,000.00 18,059.99", [p(P, employment_income=60000), p(P, employment_income=18059.99)])
++show("same PCH wages 45,000.00 33,059.99", [p(P, employment_income=45000), p(P, employment_income=33059.99)])
++show("same PCH wages 51,000.00 27,059.98", [p(P, employment_income=51000), p(P, employment_income=27059.98)])
++show("same PCH wages 51,000.00 27,059.99", [p(P, employment_income=51000), p(P, employment_income=27059.99)])
++show("CIS wages 73,451.99", [p(I, employment_income=73451.99), p(I)])
++show("PCH 1500 home", [p(P, 1500), p()])
++show("PCH 1014 home", [p(P, 1014), p()])
++show("PCH home 1500", [p(P), p(None, 1500)])
++show("same PCH 1014 0", [p(P, 1014), p(P)])
++show("PCH caretaker none", [p(P), p(C)])
++show("PCH no SSI caretaker", [p(P, takes_up_ssi_if_eligible=False), p(C)])
++show("CIS caretaker none", [p(I), p(C)])
++show("caretakers one takes up", [p(C), p(C, takes_up_ssi_if_eligible=False)])
++show("one care, spouse home", [p(C), p()])
++show("one care, spouse no SSI", [p(C), p(takes_up_ssi_if_eligible=False)])
++show("leaves FCH for PCH", [p(path(H, P), 600), p(path(H, H), 300)], OND)
++show("leaves FCH for home", [p(path(H, H), 600), p(path(H, N), 300)], OND)
++show("leaves FCH, none", [p(path(H, P)), p(path(H, H))], OND)
++show("joins FCH", [p(path(H, H), 700), p(path(N, H), 500)], OND)
++show("PCH to CIS, spouse home", [p(path(P, I), 600), p(path(N, N), 1800)], OND)
++show("both PCH to caretaker", [p(path(P, C)), p(path(P, C))], OND)
++show("both PCH to CIS", [p(path(P, I), 1500), p(path(P, I))], OND)
++show("CIS home 1988", [p(I), p(None, 1988)])
++show("CIS home none", [p(I), p()])
++show("PCH FCH zero entered", [p(P, ssi=0), p(H, ssi=0)])
++show("PCH FCH entered 994 0", [p(P, ssi=11928), p(H, ssi=0)])
++show("PCH entered 994, home 500", [p(P, ssi=11928), p(None, 500, ssi=0)])
++show("same PCH entered 994 0", [p(P, ssi=11928), p(P, ssi=0)])
++show("same PCH 1014 600", [p(P, 1014), p(P, 600)])
++show("PCH FCH entered 745.50", [p(P, ssi=8946), p(H, ssi=8946)])
++show("PCH FCH only November", [p({"2026-11": P, "2026-12": P}, 1600), p({"2026-11": H, "2026-12": H}, 1100)], ND)
++show("PCH FCH from November", [p(path(N, P), 1600), p(path(N, H), 1100)], ND)
++show("January after December", [p({"2025-12": N, "2026-01": P, "2026-02": P}), p({"2025-12": N, "2026-01": N, "2026-02": N}, 3100)], ("2026-01", "2026-02"))
++show("single PCH wages 39,419.99", [p(P, employment_income=39419.99)])
++show("single PCH 900", [p(P, 900)])
++show("SSI abolished", [p(P), p(None, 1988)], reform={"gov.ssa.ssi.abolish_ssi": {"2020-01-01.2100-12-31": True}})
++show("2025", [p({"2025": P, "2026": P}), p(None, social_security={"2025": 23856, "2026": 23856})], ("2025-06",))
+diff --git a/policyengine_us/tests/core/scratch/run.py b/policyengine_us/tests/core/scratch/run.py
+new file mode 100644
+index 000000000000..c101053c071c
+--- /dev/null
++++ b/policyengine_us/tests/core/scratch/run.py
+@@ -0,0 +1,78 @@
++"""Runs the made-up households on one tree and writes the payments to a file."""
++import sys, json, copy, time
++core, tree, here, name = sys.argv[1:5]
++sys.path[:0] = [core, tree, here]
++import numpy as np
++import policyengine_us
++from policyengine_us import Simulation
++assert policyengine_us.__file__.startswith(tree), policyengine_us.__file__
++from pop import make, history, person
++from replica import F
++import random
++t0 = time.time()
++KEYS = [f"2026-{m:02d}" for m in range(1, 13)]
++def situation(households, cats, ssi=None, older=None):
++    people, groups = {}, {k: {} for k in ("families", "marital_units", "tax_units", "spm_units", "households")}
++    for i, h in enumerate(households):
++        names = [f"p{i}_{j}" for j in range(len(h["people"]))]
++        for j, (n, x) in enumerate(zip(names, h["people"])):
++            age = h.get("ages", (70, 70))[j]
++            d = {"age": {"2025": age, "2026": age}, "social_security": {"2026": float(x["ss"])}, "employment_income": {"2026": float(x["wages"])}, "taxable_pension_income": {"2026": float(x["pension"])}}
++            if x["refuses"]: d["takes_up_ssi_if_eligible"] = {"2026": False}
++            c = cats(h, j)
++            if c: d["ky_ssp_category"] = c
++            if ssi and x["entry"] is not None: d["ssi"] = {k: float(x["entry"]) for k in KEYS}
++            people[n] = d
++        for kind in groups: groups[kind][f"{kind}{i}"] = {"members": names}
++        groups["households"][f"households{i}"]["state_code"] = {"2025": "KY", "2026": "KY"}
++    return {"people": people, **groups}
++def run(households, cats, months=KEYS, **kw):
++    sim = Simulation(situation=situation(households, cats, **kw)); out = {}
++    for m in months:
++        out[m] = [np.asarray(sim.calculate(v, m)).astype(float).round(5).tolist() for v in ("ky_ssp", "ky_ssp_eligible", "ssi")]
++    return out
++every = lambda h, j: {"2025-12": h["history"][j][0], **{k: h["history"][j][m] for m, k in enumerate(KEYS, 1)}}
++no_december = lambda h, j: {k: h["history"][j][m] for m, k in enumerate(KEYS, 1)}
++only = lambda m: (lambda h, j: {KEYS[m - 1]: h["history"][j][m]})
++from groups import groups
++G = groups(); result = {}
++result["main"] = run(G["main"], every)
++print(name, "main", round(time.time() - t0), flush=True)
++result["younger"] = run(G["younger"], every)
++result["entered"] = run(G["entered"], every, ssi=True)
++result["mixed zero"] = run(G["mixed zero"], every, ssi=True)
++result["january"] = run(G["january"], no_december, KEYS[:2])
++result["gap"] = run(G["gap"], only(11), KEYS[10:11])
++print(name, "groups", round(time.time() - t0), flush=True)
++for g, cats, months, kw in (("alone zero", every, None, dict(ssi=True)), ("alone january", every, KEYS[:2], {}), ("alone", every, None, {})):
++    result[g] = []
++    for h in G[g]:
++        ms = months or KEYS[max(h["move"] or 5, 1) - 1 : (h["move"] or 5) + 1]
++        result[g].append(run([h], cats, ms, **kw))
++    print(name, g, round(time.time() - t0), flush=True)
++from named import KINDS, named
++def named_run(kinds, entry):
++    people, groups = {}, {k: {} for k in ("families", "marital_units", "tax_units", "spm_units", "households")}; where = {}
++    for kind in kinds:
++        for i, h in enumerate(named(kind, "run")):
++            names = [f"{kind}{i}_{j}" for j in range(2)]; where[f"{kind} {i}"] = len(people)
++            for j, (n, x) in enumerate(zip(names, h["people"])):
++                c = h["history"][j][0]
++                d = {"age": {"2025": 70, "2026": 70}, "social_security": {"2026": float(x["ss"])}, "employment_income": {"2026": float(x["wages"])}, "taxable_pension_income": {"2026": float(x["pension"])}, "ky_ssp_category": {"2025-12": c, **{k: c for k in KEYS}}}
++                if x["refuses"]: d["takes_up_ssi_if_eligible"] = {"2026": False}
++                if entry and j == 0: d["ssi"] = {k: float(x["entry"]) for k in KEYS}
++                people[n] = d
++            kids = [f"{kind}{i}_child{q}" for q in range(h["kids"])]
++            for k in kids: people[k] = {"age": {"2025": 10, "2026": 10}}
++            for g in groups: groups[g][f"{kind}{i}"] = {"members": names + (kids if g != "marital_units" else [])}
++            for k in kids: groups["marital_units"][k] = {"members": [k]}
++            groups["households"][f"{kind}{i}"]["state_code"] = {"2025": "KY", "2026": "KY"}
++    sim = Simulation(situation={"people": people, **groups}); out = {"where": where}
++    for m in ("2026-01", "2026-07"):
++        out[m] = [np.asarray(sim.calculate(v, m)).astype(float).round(5).tolist() for v in ("ky_ssp", "ky_ssp_eligible", "ssi")]
++    return out
++result["named"] = named_run([k for k in KINDS if k != "one_entry"], False)
++result["named entry"] = named_run(["one_entry"], True)
++print(name, "named", round(time.time() - t0), flush=True)
++json.dump(result, open(f"{here}/{name}.json", "w"))
++exec(open(f"{here}/rows.py").read())
+diff --git a/policyengine_us/tests/core/test_scratch_compare.py b/policyengine_us/tests/core/test_scratch_compare.py
+new file mode 100644
+index 000000000000..ceb60ad4543f
+--- /dev/null
++++ b/policyengine_us/tests/core/test_scratch_compare.py
+@@ -0,0 +1,71 @@
++"""Compare households on three commits."""
++
++import os
++import pathlib
++import re
++import shutil
++import subprocess
++import sys
++
++TREE = pathlib.Path(os.getcwd())
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++DATA = pathlib.Path(__file__).parent / "scratch"
++FETCH = {
++    "MAIN": "69d43299b041e9c1d181d1ade0e40290e075335c",
++}
++YAML = r'''
++import sys
++core, tree, *files = sys.argv[1:]
++sys.path[:0] = [core, tree]
++import os
++os.chdir(tree)
++from policyengine_core.tools.test_runner import run_tests
++from policyengine_us import CountryTaxBenefitSystem
++sys.exit(run_tests(CountryTaxBenefitSystem(), files, {"verbose": False}))
++'''
++
++
++def test_scratch(capsys):
++    here = pathlib.Path("/w/tmp/scratch")
++    shutil.copytree(DATA, here, dirs_exist_ok=True)
++    (here / "yaml_run.py").write_text(YAML)
++    ky = "policyengine_us/variables/gov/states/ky/dcbs/ssp"
++    trees = {}
++    for name, sha in FETCH.items():
++        tree = here / name.lower()
++        subprocess.run(["git", "init", "-q", tree], check=True)
++        source = "https://github.com/PolicyEngine/policyengine-us"
++        subprocess.run(["git", "-C", tree, "fetch", "-q", "--depth", "1", source, sha], check=True)
++        subprocess.run(["git", "-C", tree, "checkout", "-q", "FETCH_HEAD"], check=True)
++        trees[name] = tree
++    trees["NOW"] = TREE
++    folder = "policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ssp"
++    with capsys.disabled():
++        started = [
++            (name, subprocess.Popen([str(c) for c in (sys.executable, "-I", "-B", here / "run.py", CORE, tree, here, name)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
++            for name, tree in trees.items()
++        ]
++        for name, process in started:
++            out, err = process.communicate()
++            print(f"\n##### {name}\n{out}\n{err[-2500:]}", flush=True)
++        done = subprocess.run([sys.executable, "-I", "-B", str(here / "analyse.py"), str(here)], capture_output=True, text=True)
++        print(f"\n##### COUNT\n{done.stdout}\n{done.stderr[-2500:]}", flush=True)
++        started = [
++            (name, subprocess.Popen([str(c) for c in (sys.executable, "-I", "-B", here / "check" / "run_check.py", CORE, tree, here / "check", name)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
++            for name, tree in trees.items()
++        ]
++        for name, process in started:
++            out, err = process.communicate()
++            print(f"\n##### CHECK {name}\n{out}\n{err[-2500:]}", flush=True)
++        done = subprocess.run([sys.executable, "-B", str(here / "check" / "score.py"), str(here)], capture_output=True, text=True, cwd=here / "check")
++        print(f"\n##### CHECK COUNT\n{done.stdout}\n{done.stderr[-2500:]}", flush=True)
++        for name in ("MAIN",):
++            own = trees[name] / folder
++            shutil.rmtree(own, ignore_errors=True)
++            shutil.copytree(TREE / folder, own)
++            command = [sys.executable, "-I", "-B", here / "yaml_run.py", CORE, trees[name], own]
++            done = subprocess.run([str(c) for c in command], capture_output=True, text=True)
++            print(f"\n##### CASES {name}")
++            failed = sorted(set(re.findall(r"^(?:FAILED|ERROR) .*", done.stdout, re.M)))
++            print("\n".join(line[-260:] for line in failed))
++            print("\n".join(done.stdout.strip().splitlines()[-2:]), done.stderr[-300:], flush=True)
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ssp/ky_ssp_payment_shortfall.yaml b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ssp/ky_ssp_payment_shortfall.yaml
+index b2a2ef7474b2..1d4a9b5e166a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ssp/ky_ssp_payment_shortfall.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ssp/ky_ssp_payment_shortfall.yaml
+@@ -177,9 +177,11 @@
+   output:
+     # $1,600 less $20 exceeds the $1,491 couple rate.
+     ssi: [0, 0, 0, 0, 0, 0]
+-    # MS 2400 D.2-3 and G.2-3: $1,610 - $800, $1,166 - $800, $1,514 - $800.
++    # Spouses who live apart each get SSI for one person: $994 - $780 = $214.
++    # MS 2400 D.2-3 and G.2-3: $1,610 - $800 - $214, $1,166 - $800 - $214 and
++    # $1,514 - $800 - $214. The third couple may live together: $1,514 - $800.
+     # MS 2400 A.2: $1,552 - $1,600 leaves nothing for the caretaker spouse.
+-    ky_ssp: [810, 366, 714, 366, 714, 0]
++    ky_ssp: [596, 152, 500, 152, 714, 0]
+ 
+ - name: A personal care home resident spends the month in a hospital
+   period: 2026-01
+@@ -228,7 +230,8 @@
+     # https://www.chfs.ky.gov/agencies/dcbs/dfs/Documents/OMVOLV.pdf#page=52
+     # $1,610 - $1,500 and $1,166 - $1,050, $1,610 - $1,300 and $1,514 - $1,050,
+     # $1,514 - $1,400 and $1,166 - $1,100, $1,610 - $1,300 and $1,166 - $750.
+-    ky_ssp: [110, 116, 310, 464, 114, 66, 310, 416]
++    # The last spouse also has SSI for one person: $994 - $730 = $264.
++    ky_ssp: [110, 116, 310, 464, 114, 66, 310, 152]
+ 
+ - name: Spouses in the same home each count their own Social Security
+   period: 2026-01
+@@ -252,10 +255,12 @@
+   output:
+     # ($1,491 - $980) / 2 and ($1,491 - $1,180) / 2 per spouse.
+     ssi: [0, 0, 255.50, 255.50, 155.50, 155.50]
+-    # MS 2400 C.3-4: $1,610 - $1,000 and $1,610 - $600. With SSI:
+-    # $1,610 - $1,000 - $255.50 and $1,610 - $255.50,
+-    # $1,166 - $700 - $155.50 and $1,166 - $500 - $155.50.
+-    ky_ssp: [610, 1_010, 354.50, 1_354.50, 310.50, 510.50]
++    # MS 2400 C.3-4, in a personal care home with SSI for one person:
++    # $1,610 - $1,000 - $14, $1,610 - $600 - $414 and $1,610 - $994. The third
++    # spouse's own benefit is $14, but the model pays $255.50 and deducts that.
++    # In a family care home with the couple's SSI: $1,166 - $700 - $155.50 and
++    # $1,166 - $500 - $155.50.
++    ky_ssp: [596, 596, 354.50, 616, 310.50, 510.50]
+ 
+ - name: Only the resident's own income counts when the other spouse stays at home
+   period: 2026-01
+@@ -281,8 +286,9 @@
+     ssi: [5.50, 5.50, 5.50, 5.50, 255.50, 255.50]
+     # MS 2400 E and G.2, for a spouse who is aged, blind or disabled.
+     # https://www.chfs.ky.gov/agencies/dcbs/dfs/Documents/OMVOLV.pdf#page=53
+-    # $1,610 - $1,500 - $5.50, $1,610 - $5.50 and $1,514 - $1,000 - $255.50.
+-    ky_ssp: [104.50, 0, 1_604.50, 0, 258.50, 0]
++    # $1,610 - $1,500 - $5.50 and $1,514 - $1,000 - $255.50. The second resident
++    # has SSI for one person: $1,610 - $994.
++    ky_ssp: [104.50, 0, 616, 0, 258.50, 0]
+ 
+ - name: Spouses in different homes each deduct $65 and half of the rest from their earnings
+   period: 2026-01
+@@ -300,8 +306,10 @@
+     ssi: [16.75, 16.75]
+     # ($2,000 - $65) / 2 and ($1,000 - $65) / 2.
+     ky_ssp_countable_income: [967.50, 467.50]
+-    # $1,610 - $967.50 - $16.75 and $1,166 - $467.50 - $16.75.
+-    ky_ssp: [625.75, 681.75]
++    # SSI for one person: $994 - ($2,000 - $85) / 2 = $36.50 and
++    # $994 - ($1,000 - $85) / 2 = $536.50.
++    # $1,610 - $967.50 - $36.50 and $1,166 - $467.50 - $536.50.
++    ky_ssp: [606, 162]
+ 
+ - name: Combine income if one spouse in the same home would be ineligible alone
+   period: 2026-01
+@@ -320,10 +328,11 @@
+       second: {members: [c, d], state_code: KY}
+   output:
+     ssi: [0, 0, 0, 0]
+-    # MS 2400 C.5: count half of $2,700 against each $1,610 standard.
+-    # ($3,500 - $65) / 2 = $1,717.50 also exceeds $1,610. The couple's earnings
+-    # then deduct $65 once: ($4,000 - $65) / 2 = $1,967.50, half to each.
+-    ky_ssp: [260, 260, 626.25, 626.25]
++    # MS 2400 C.5: count half of $2,700 and the second spouse's SSI of $14 against
++    # each $1,610 standard. ($3,500 - $65) / 2 = $1,717.50 also exceeds $1,610. The
++    # couple's earnings then deduct $65 once: ($4,000 - $65) / 2 = $1,967.50. The
++    # fourth spouse's SSI is $994 - ($500 - $85) / 2 = $786.50. Half to each.
++    ky_ssp: [253, 253, 233, 233]
+ 
+ - name: Caretaker couple one cent below, at and above the yearly both-care limit
+   period: 2026-01
+@@ -439,10 +448,11 @@
+       second: {members: [c, d], state_code: KY}
+       third: {members: [e, f], state_code: KY}
+   output:
+-    # 12 x $1,610 = $19,320. Below it, MS 2400 C.3 leaves less than a cent and
+-    # $1,610 - $500. From it, C.5 counts half of $2,110 for each spouse.
++    # 12 x $1,610 = $19,320. The other spouse's SSI is $994 - $480 = $514. Below the
++    # limit, MS 2400 C.3 leaves less than a cent and $1,610 - $500 - $514. From it,
++    # C.5 counts half of $2,624 for each spouse.
+     ky_ssp_eligible: [true, true, true, true, true, true]
+-    ky_ssp: [0, 1_110, 555, 555, 555, 555]
++    ky_ssp: [0, 596, 298, 298, 298, 298]
+ 
+ - name: Spouse in a different home one cent below, at and above the yearly limit
+   period: 2026-01
+@@ -490,3 +500,800 @@
+   output:
+     # 12 x $1,166 = $13,992.
+     ky_ssp_eligible: [true, true, true, false, true, false]
++
++- name: A spouse who enters a personal care home counts half of the couple's income in the first month
++  period: 2026-11
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a:
++        age: {2026: 70}
++        ky_ssp_category: {2026-10: NONE, 2026-11: PCH, 2026-12: PCH}
++      b:
++        age: {2026: 70}
++        social_security: {2026: 37_200}
++        ky_ssp_category: {2026-10: NONE, 2026-11: NONE, 2026-12: NONE}
++    marital_units:
++      pair: {members: [a, b]}
++    households:
++      pair: {members: [a, b], state_code: {2026: KY}}
++  output:
++    # MS 2400 E and D.1, for the month the couple cease living together:
++    # $1,610 - $3,100 / 2 = $60. From December D.2 counts only the resident's own
++    # income, $994 of SSI for one person: $1,610 - $994 = $616.
++    # https://www.chfs.ky.gov/agencies/dcbs/dfs/Documents/OMVOLV.pdf#page=52
++    ky_ssp:
++      2026-10: [0, 0]
++      2026-11: [60, 0]
++      2026-12: [616, 0]
++
++- name: Two spouses who enter the same home each count half of their income in the first month
++  period: 2026-11
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a:
++        age: {2026: 70}
++        social_security: {2026: 18_000}
++        ky_ssp_category: {2026-10: NONE, 2026-11: PCH, 2026-12: PCH}
++      b:
++        age: {2026: 70}
++        social_security: {2026: 3_600}
++        ky_ssp_category: {2026-10: NONE, 2026-11: PCH, 2026-12: PCH}
++    marital_units:
++      pair: {members: [a, b]}
++    households:
++      pair: {members: [a, b], state_code: {2026: KY}}
++  output:
++    # MS 2400 C.2: $1,610 - ($1,500 + $300) / 2 for each. C.3 from December, with
++    # the second spouse's SSI for one person, $994 - $280 = $714:
++    # $1,610 - $1,500 and $1,610 - $300 - $714.
++    ky_ssp:
++      2026-10: [0, 0]
++      2026-11: [710, 710]
++      2026-12: [110, 596]
++
++- name: A category entered for the whole year has no first month
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: PCH}
++      b: {age: 70, social_security: 37_200}
++      c: {age: 70, ky_ssp_category: PCH, social_security: 18_000}
++      d: {age: 70, ky_ssp_category: PCH, social_security: 3_600}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    households:
++      first: {members: [a, b], state_code: KY}
++      second: {members: [c, d], state_code: KY}
++  output:
++    # MS 2400 D.2 and C.3 in every month: $1,610 - $994 of SSI for one person,
++    # $1,610 - $1,500 and $1,610 - $300 - $714 of SSI.
++    ky_ssp:
++      2026-01: [616, 0, 110, 596]
++      2026-02: [616, 0, 110, 596]
++      2026-12: [616, 0, 110, 596]
++
++- name: January is the first month when December is entered without an arrangement
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a:
++        age: {2025: 70, 2026: 70}
++        ky_ssp_category: {2025-12: NONE, 2026-01: PCH, 2026-02: PCH}
++      b:
++        age: {2025: 70, 2026: 70}
++        social_security: {2026: 37_200}
++    marital_units:
++      pair: {members: [a, b]}
++    households:
++      pair: {members: [a, b], state_code: {2025: KY, 2026: KY}}
++  output:
++    # MS 2400 E and D.1-2: $1,610 - $3,100 / 2, then $1,610 - $994 of SSI.
++    ky_ssp:
++      2026-01: [60, 0]
++      2026-02: [616, 0]
++
++- name: January is not the first month when nothing is entered for December
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a:
++        age: {2026: 70}
++        ky_ssp_category: {2026-01: PCH, 2026-02: PCH}
++      b:
++        age: {2026: 70}
++        social_security: {2026: 37_200}
++    marital_units:
++      pair: {members: [a, b]}
++    households:
++      pair: {members: [a, b], state_code: {2026: KY}}
++  output:
++    # MS 2400 E and D.2: $1,610 - $994 of SSI for one person.
++    ky_ssp:
++      2026-01: [616, 0]
++      2026-02: [616, 0]
++
++- name: One household's December entry gives another household no first month in January
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a:
++        age: {2025: 70, 2026: 70}
++        ky_ssp_category: {2025-12: CARETAKER, 2026-01: PCH}
++      b:
++        age: {2025: 70, 2026: 70}
++        social_security: {2026: 37_200}
++      c:
++        age: {2025: 70, 2026: 70}
++        social_security: {2026: 18_000}
++        ky_ssp_category: {2026-01: PCH}
++      d:
++        age: {2025: 70, 2026: 70}
++        social_security: {2026: 3_600}
++        ky_ssp_category: {2026-01: PCH}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    households:
++      first: {members: [a, b], state_code: {2025: KY, 2026: KY}}
++      second: {members: [c, d], state_code: {2025: KY, 2026: KY}}
++  output:
++    # The second couple's December reads NONE without an entry
++    # (https://github.com/PolicyEngine/policyengine-core/issues/810).
++    # First couple, MS 2400 D.1: $1,610 - $3,100 / 2. Second couple, C.3:
++    # $1,610 - $1,500 and $1,610 - $300 - $714 of SSI.
++    ky_ssp: [60, 0, 110, 596]
++
++- name: The resident's SSI is for one person when the other spouse stays at home
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: PCH}
++      b: {age: 70, social_security: 23_856}
++      c: {age: 70, ky_ssp_category: PCH, takes_up_ssi_if_eligible: false}
++      d: {age: 70, social_security: 23_856}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    households:
++      first: {members: [a, b], state_code: KY}
++      second: {members: [c, d], state_code: KY}
++  output:
++    # The model's SSI for the couple: $1,968 exceeds the $1,491 rate.
++    ssi: [0, 0, 0, 0]
++    # 20 CFR 416.1801(c): spouses in different households are not a couple, so
++    # the benefit for one person is $994. $1,610 - $994. Someone who doesn't
++    # take up SSI has none to deduct.
++    ky_ssp: [616, 0, 1_610, 0]
++
++- name: Spouses who live apart entered as two households
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: PCH}
++      b: {age: 70, social_security: 23_856}
++    marital_units:
++      first: {members: [a]}
++      second: {members: [b]}
++    tax_units:
++      first: {members: [a]}
++      second: {members: [b]}
++    spm_units:
++      first: {members: [a]}
++      second: {members: [b]}
++    families:
++      first: {members: [a]}
++      second: {members: [b]}
++    households:
++      first: {members: [a], state_code: KY}
++      second: {members: [b], state_code: KY}
++  output:
++    ssi: [994, 0]
++    # $1,610 - $994, as in the example of MS 1200 B.1.
++    ky_ssp: [616, 0]
++
++- name: Community integration at home keeps the couple's SSI
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: CIS}
++      b: {age: 70, social_security: 23_856}
++    marital_units:
++      pair: {members: [a, b]}
++    households:
++      pair: {members: [a, b], state_code: KY}
++  output:
++    # MS 1800: this category "allows an applicant to remain at home". Spouses in one
++    # household are a couple for SSI, and $1,968 exceeds the $1,491 rate.
++    # MS 2400 G.2 counts only the recipient's own income: $1,514 - $0.
++    ssi: [0, 0]
++    ky_ssp: [1_514, 0]
++
++- name: Moves between arrangements
++  period: 2026-11
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a:
++        age: {2026: 70}
++        social_security: {2026: 7_200}
++        ky_ssp_category: {2026-09: PCH, 2026-10: PCH, 2026-11: FCH, 2026-12: FCH}
++      b:
++        age: {2026: 70}
++        social_security: {2026: 21_600}
++        ky_ssp_category: {2026-09: NONE, 2026-10: NONE, 2026-11: NONE, 2026-12: NONE}
++      c:
++        age: {2026: 70}
++        social_security: {2026: 7_200}
++        ky_ssp_category: {2026-09: PCH, 2026-10: PCH, 2026-11: CIS, 2026-12: CIS}
++      d:
++        age: {2026: 70}
++        social_security: {2026: 21_600}
++        ky_ssp_category: {2026-09: NONE, 2026-10: NONE, 2026-11: NONE, 2026-12: NONE}
++      e:
++        age: {2026: 70}
++        social_security: {2026: 18_000}
++        ky_ssp_category: {2026-09: PCH, 2026-10: PCH, 2026-11: CIS, 2026-12: CIS}
++      f:
++        age: {2026: 70}
++        social_security: {2026: 3_600}
++        ky_ssp_category: {2026-09: PCH, 2026-10: PCH, 2026-11: CIS, 2026-12: CIS}
++      g:
++        age: {2026: 70}
++        social_security: {2026: 7_200}
++        ky_ssp_category: {2026-09: CIS, 2026-10: CIS, 2026-11: PCH, 2026-12: PCH}
++      h:
++        age: {2026: 70}
++        social_security: {2026: 21_600}
++        ky_ssp_category: {2026-09: NONE, 2026-10: NONE, 2026-11: NONE, 2026-12: NONE}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      third: {members: [e, f]}
++      fourth: {members: [g, h]}
++    households:
++      first: {members: [a, b], state_code: {2026: KY}}
++      second: {members: [c, d], state_code: {2026: KY}}
++      third: {members: [e, f], state_code: {2026: KY}}
++      fourth: {members: [g, h], state_code: {2026: KY}}
++  output:
++    # A resident's SSI on their own $600: $994 - $580 = $414.
++    # First: the couple already lived apart, so D.2 applies in both homes:
++    # $1,610 - $600 - $414 and $1,166 - $600 - $414.
++    # Second: G.1 counts half of $2,400 and of the $414 in "the start month of CIS
++    # services": $1,514 - $1,407. The spouses live together again from November, so
++    # they are a couple for SSI from December, and G.2 counts $600: $1,514 - $600.
++    # Third: both received State Supplementation before, so C.3 applies. In the
++    # home and in November the second spouse has SSI of $994 - $280 = $714:
++    # $1,610 - $300 - $714 and $1,514 - $300 - $714, then $1,514 - $300.
++    # Fourth: the couple cease living together in November, so E and D.1 count
++    # half: $1,514 - $600, $1,610 - $1,200 and $1,610 - $600 - $414.
++    ky_ssp:
++      2026-10: [596, 0, 596, 0, 110, 596, 914, 0]
++      2026-11: [152, 0, 107, 0, 14, 500, 410, 0]
++      2026-12: [152, 0, 914, 0, 14, 1_214, 596, 0]
++
++- name: One spouse already lives in a home when the other enters one
++  period: 2026-11
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a:
++        age: {2026: 70}
++        social_security: {2026: 18_000}
++        ky_ssp_category: {2026-09: PCH, 2026-10: PCH, 2026-11: PCH, 2026-12: PCH}
++      b:
++        age: {2026: 70}
++        social_security: {2026: 12_600}
++        ky_ssp_category: {2026-09: NONE, 2026-10: NONE, 2026-11: FCH, 2026-12: FCH}
++      c:
++        age: {2026: 70}
++        social_security: {2026: 18_000}
++        ky_ssp_category: {2026-09: PCH, 2026-10: PCH, 2026-11: PCH, 2026-12: PCH}
++      d:
++        age: {2026: 70}
++        social_security: {2026: 3_600}
++        ky_ssp_category: {2026-09: NONE, 2026-10: NONE, 2026-11: PCH, 2026-12: PCH}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    households:
++      first: {members: [a, b], state_code: {2026: KY}}
++      second: {members: [c, d], state_code: {2026: KY}}
++  output:
++    # First: they have lived apart since before October, so D.2 applies:
++    # $1,610 - $1,500 and $1,166 - $1,050.
++    # Second: November is the first month that both receive a payment. The couple
++    # already lived apart, so the second spouse has SSI of $714. C.2 counts half of
++    # $2,514 for each. C.3 from December: $1,610 - $1,500 and $1,610 - $300 - $714.
++    ky_ssp:
++      2026-10: [110, 0, 110, 0]
++      2026-11: [110, 116, 353, 353]
++      2026-12: [110, 116, 110, 596]
++
++- name: Each spouse in the same personal care home has SSI for one person
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: PCH, social_security: 18_000}
++      b: {age: 70, ky_ssp_category: PCH, social_security: 3_600}
++      c: {age: 70, ky_ssp_category: PCH, social_security: 10_800}
++      d: {age: 70, ky_ssp_category: PCH, social_security: 13_536}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    households:
++      first: {members: [a, b], state_code: KY}
++      second: {members: [c, d], state_code: KY}
++  output:
++    # The model's SSI for each couple: $1,780 and $2,008 exceed the $1,491 rate.
++    ssi: [0, 0, 0, 0]
++    # 20 CFR 416.1132(a): "a household cannot exist within an institution". Alone,
++    # the second spouse gets $994 - $280 = $714 and the third $994 - $880 = $114.
++    # $1,610 - $1,500, $1,610 - $300 - $714, $1,610 - $900 - $114 and
++    # $1,610 - $1,128.
++    ky_ssp: [110, 596, 596, 482]
++
++- name: One spouse leaves a shared family care home
++  period: 2026-11
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a:
++        age: {2026: 70}
++        social_security: {2026: 7_200}
++        ky_ssp_category: {2026-09: FCH, 2026-10: FCH, 2026-11: PCH, 2026-12: PCH}
++      b:
++        age: {2026: 70}
++        social_security: {2026: 3_600}
++        ky_ssp_category: {2026-09: FCH, 2026-10: FCH, 2026-11: FCH, 2026-12: FCH}
++    marital_units:
++      pair: {members: [a, b]}
++    households:
++      pair: {members: [a, b], state_code: {2026: KY}}
++  output:
++    # A family care home has at most three residents (MS 1800 B), so it isn't an
++    # institution (20 CFR 416.201). The couple's SSI is ($1,491 - $880) / 2 =
++    # $305.50 each. 20 CFR 416.1830(a) keeps it in the month they separate.
++    # October: $1,166 - $600 - $305.50 and $1,166 - $300 - $305.50.
++    # November: $1,610 - $600 - $305.50 and the same as before.
++    # December: $1,610 - $600 - $414 and $1,166 - $300 - $714.
++    ky_ssp:
++      2026-10: [260.50, 560.50]
++      2026-11: [704.50, 560.50]
++      2026-12: [596, 152]
++
++- name: Spouses who start to live together are a couple for SSI from the next month
++  period: 2026-11
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a:
++        age: {2026: 70}
++        social_security: {2026: 8_400}
++        ky_ssp_category: {2026-09: FCH, 2026-10: FCH, 2026-11: FCH, 2026-12: FCH}
++      b:
++        age: {2026: 70}
++        social_security: {2026: 6_000}
++        ky_ssp_category: {2026-09: NONE, 2026-10: NONE, 2026-11: FCH, 2026-12: FCH}
++      c:
++        age: {2026: 70}
++        ky_ssp_category: {2026-09: PCH, 2026-10: PCH, 2026-11: CARETAKER, 2026-12: CARETAKER}
++      d:
++        age: {2026: 70}
++        ky_ssp_category: {2026-09: PCH, 2026-10: PCH, 2026-11: CARETAKER, 2026-12: CARETAKER}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    households:
++      first: {members: [a, b], state_code: {2026: KY}}
++      second: {members: [c, d], state_code: {2026: KY}}
++  output:
++    # 20 CFR 416.1801(c): a couple lives in the same household on "the first day of
++    # the month". In November each spouse still has SSI for one person.
++    # First: $994 - $680 = $314 and $994 - $480 = $514. MS 2400 C.2 counts half of
++    # $1,200 + $828: $1,166 - $1,014. In December the couple's SSI is $155.50 each:
++    # $1,166 - $700 - $155.50 and $1,166 - $500 - $155.50.
++    # Second: $1,606 is less than two benefits of $994. In December the couple's
++    # SSI is $1,491: ($1,606 - $1,491) / 2.
++    ky_ssp:
++      2026-10: [152, 0, 616, 616]
++      2026-11: [152, 152, 0, 0]
++      2026-12: [310.50, 510.50, 57.50, 57.50]
++
++- name: Only one of two spouses takes up SSI
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: CARETAKER}
++      b: {age: 70, takes_up_ssi_if_eligible: false}
++      c: {age: 70, ky_ssp_category: CARETAKER}
++      d: {age: 70, social_security: 7_200, takes_up_ssi_if_eligible: false}
++      e: {age: 70, ky_ssp_category: CARETAKER}
++      f: {age: 70, ky_ssp_category: PCH, takes_up_ssi_if_eligible: false}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      third: {members: [e, f]}
++    households:
++      first: {members: [a, b], state_code: KY}
++      second: {members: [c, d], state_code: KY}
++      third: {members: [e, f], state_code: KY}
++  output:
++    # A spouse who doesn't get SSI is an ineligible spouse (20 CFR 416.1160(d)).
++    # First: no income to deem, so SSI is $994. $1,552 - $994.
++    # Second: $600 exceeds $1,491 - $994 = $497, so 20 CFR 416.1163(d)(2) deems it:
++    # $1,491 - ($600 - $20) = $911. $1,552 - $600 - $911.
++    # Third, section 9(1)(c)2 and MS 2400 A for the caretaker spouse, E for the
++    # other: $1,552 - $994 and $1,610 - $0.
++    ky_ssp: [558, 0, 41, 0, 558, 1_610]
++
++- name: An SSI entry of zero can be no entry for someone who could have SSI
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: PCH, ssi: 0}
++      b: {age: 70, ky_ssp_category: FCH, ssi: 0}
++      c: {age: 70, ky_ssp_category: PCH, ssi: 994}
++      d: {age: 70, ky_ssp_category: FCH, ssi: 0}
++      e: {age: 70, ky_ssp_category: PCH, ssi: 994}
++      f: {age: 70, ky_ssp_category: FCH, ssi: 0, takes_up_ssi_if_eligible: false}
++      g: {age: 70, ky_ssp_category: PCH, ssi: 994}
++      h: {age: 70, social_security: 6_000, ssi: 0}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      third: {members: [e, f]}
++      fourth: {members: [g, h]}
++    households:
++      first: {members: [a, b], state_code: KY}
++      second: {members: [c, d], state_code: KY}
++      third: {members: [e, f], state_code: KY}
++      fourth: {members: [g, h], state_code: KY}
++  output:
++    # An entry for one person gives everyone else zero. By law both spouses could
++    # have SSI, so the first two couples keep one budget: ($1,610 + $1,166) / 2 and
++    # ($1,610 + $1,166 - $994) / 2. The second spouse of the third couple doesn't
++    # take up SSI. MS 2400 D.2-3: $1,610 - $994 and $1,166. The fourth resident's
++    # own budget doesn't depend on the SSI of the spouse at home.
++    ky_ssp: [1_388, 1_388, 891, 891, 616, 1_166, 616, 0]
++
++- name: Another household's SSI entry leaves a couple's own SSI unclear
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: PCH, ssi: 994}
++      b: {age: 70, ky_ssp_category: PCH}
++      c: {age: 70, social_security: 23_856}
++      d: {age: 70, ky_ssp_category: CARETAKER}
++      e: {age: 70, ky_ssp_category: CARETAKER}
++      f: {age: 70, ky_ssp_category: PCH, social_security: 18_000}
++      g: {age: 70, ky_ssp_category: PCH, social_security: 13_200}
++    marital_units:
++      first: {members: [a]}
++      second: {members: [b, c]}
++      third: {members: [d, e]}
++      fourth: {members: [f, g]}
++    households:
++      first: {members: [a], state_code: KY}
++      second: {members: [b, c], state_code: KY}
++      third: {members: [d, e], state_code: KY}
++      fourth: {members: [f, g], state_code: KY}
++  output:
++    # The others read zero, as if it were entered
++    # (https://github.com/PolicyEngine/policyengine-core/issues/810). By law the
++    # second and third couple could have SSI, so they keep one budget each:
++    # $1,610 - $1,988 / 2 and half of $1,552. The fourth couple has no SSI either
++    # way: $1,610 - $1,500 and $1,610 - $1,100.
++    ky_ssp: [616, 616, 0, 776, 776, 110, 510]
++
++- name: Different homes with and without an entry for the month before
++  period: 2026-11
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a:
++        age: {2026: 70}
++        social_security: {2026: 19_200}
++        ky_ssp_category: {2026-11: PCH, 2026-12: PCH}
++      b:
++        age: {2026: 70}
++        social_security: {2026: 13_200}
++        ky_ssp_category: {2026-11: FCH, 2026-12: FCH}
++    marital_units:
++      pair: {members: [a, b]}
++    households:
++      pair: {members: [a, b], state_code: {2026: KY}}
++  output:
++    # November may be the first month or a gap in the entries. The couple keeps one
++    # budget: ($1,610 + $1,166 - $2,700) / 2. November shows that December isn't the
++    # first month: $1,610 - $1,600 and $1,166 - $1,100.
++    ky_ssp:
++      2026-11: [38, 38]
++      2026-12: [10, 66]
++
++- name: Two spouses without income in the same personal care home, entered as one household and as two
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: PCH}
++      b: {age: 70, ky_ssp_category: PCH}
++      c: {age: 70, ky_ssp_category: PCH}
++      d: {age: 70, ky_ssp_category: PCH}
++    marital_units:
++      pair: {members: [a, b]}
++      third: {members: [c]}
++      fourth: {members: [d]}
++    tax_units:
++      pair: {members: [a, b]}
++      third: {members: [c]}
++      fourth: {members: [d]}
++    spm_units:
++      pair: {members: [a, b]}
++      third: {members: [c]}
++      fourth: {members: [d]}
++    families:
++      pair: {members: [a, b]}
++      third: {members: [c]}
++      fourth: {members: [d]}
++    households:
++      pair: {members: [a, b], state_code: KY}
++      third: {members: [c], state_code: KY}
++      fourth: {members: [d], state_code: KY}
++  output:
++    # 20 CFR 416.1132(a) and 416.1801(c): each spouse has SSI of $994 for one
++    # person. The model's federal SSI pays a couple in one household entry
++    # $1,491 / 2 instead. Kentucky's payment is right in both: $1,610 - $994.
++    ssi: [745.50, 745.50, 994, 994]
++    ky_ssp: [616, 616, 616, 616]
++
++- name: A family care home resident beside a spouse in a personal care home, entered as one household and as two
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: FCH, social_security: 10_127.52}
++      b: {age: 70, ky_ssp_category: PCH}
++      c: {age: 70, ky_ssp_category: FCH, social_security: 10_127.52}
++      d: {age: 70, ky_ssp_category: PCH}
++    marital_units:
++      pair: {members: [a, b]}
++      third: {members: [c]}
++      fourth: {members: [d]}
++    tax_units:
++      pair: {members: [a, b]}
++      third: {members: [c]}
++      fourth: {members: [d]}
++    spm_units:
++      pair: {members: [a, b]}
++      third: {members: [c]}
++      fourth: {members: [d]}
++    families:
++      pair: {members: [a, b]}
++      third: {members: [c]}
++      fourth: {members: [d]}
++    households:
++      pair: {members: [a, b], state_code: KY}
++      third: {members: [c], state_code: KY}
++      fourth: {members: [d], state_code: KY}
++  output:
++    # Social Security is $843.96 a month. By law the resident's SSI is
++    # $994 - $823.96 = $170.04, which leaves $1,166 - $843.96 - $170.04 = $152.
++    # In one household entry the model pays ($1,491 - $823.96) / 2 = $333.52 of
++    # SSI. The payment deducts that, and nothing is left. The spouse:
++    # $1,610 - $994.
++    ssi: [333.52, 333.52, 170.04, 994]
++    ky_ssp_eligible: [false, true, true, true]
++    ky_ssp: [0, 616, 152, 616]
++
++- name: A caretaker recipient beside a spouse in a family care home, entered as one household and as two
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: CARETAKER}
++      b: {age: 70, ky_ssp_category: FCH}
++      c: {age: 70, ky_ssp_category: CARETAKER, takes_up_ssi_if_eligible: false}
++      d: {age: 70, ky_ssp_category: FCH}
++      e: {age: 70, ky_ssp_category: CARETAKER}
++      f: {age: 70, ky_ssp_category: FCH}
++      g: {age: 70, ky_ssp_category: CARETAKER, takes_up_ssi_if_eligible: false}
++      h: {age: 70, ky_ssp_category: FCH}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      e: {members: [e]}
++      f: {members: [f]}
++      g: {members: [g]}
++      h: {members: [h]}
++    tax_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      e: {members: [e]}
++      f: {members: [f]}
++      g: {members: [g]}
++      h: {members: [h]}
++    spm_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      e: {members: [e]}
++      f: {members: [f]}
++      g: {members: [g]}
++      h: {members: [h]}
++    families:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      e: {members: [e]}
++      f: {members: [f]}
++      g: {members: [g]}
++      h: {members: [h]}
++    households:
++      first: {members: [a, b], state_code: KY}
++      second: {members: [c, d], state_code: KY}
++      e: {members: [e], state_code: KY}
++      f: {members: [f], state_code: KY}
++      g: {members: [g], state_code: KY}
++      h: {members: [h], state_code: KY}
++  output:
++    # In one household entry the caretaker spouse has section 9(1)(c)2 and
++    # MS 2400 A: $1,552 less the income of both, here $994 of SSI for each who
++    # takes it up. $1,552 - $1,988 leaves nothing, and $1,552 - $994 = $558.
++    # MS 2400 E can also be read to count the caretaker spouse alone. Two
++    # household entries give that: $1,056 - $994 = $62 and $1,056.
++    # The spouse in the home: $1,166 - $994.
++    ky_ssp: [0, 172, 558, 172, 62, 172, 1_056, 172]
++
++- name: A child beside a spouse who doesn't take up SSI, with nothing entered for SSI
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: CARETAKER}
++      b: {age: 70, social_security: 10_800, takes_up_ssi_if_eligible: false}
++      child: {age: 10}
++    marital_units:
++      pair: {members: [a, b]}
++      child: {members: [child]}
++    households:
++      home: {members: [a, b, child], state_code: KY}
++  output:
++    # The deducted SSI is $1,491 - ($900 - $20) = $611: $1,552 - $900 - $611.
++    # It leaves out 20 CFR 416.1163(b), which first takes $497 off the spouse's
++    # $900 for the child. By law SSI is then $994, and no payment is left.
++    ky_ssp: [41, 0, 0]
++
++- name: A child beside a spouse who doesn't take up SSI, with the SSI amount entered
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: CARETAKER, ssi: 994}
++      b: {age: 70, social_security: 10_800, takes_up_ssi_if_eligible: false}
++      child: {age: 10}
++    marital_units:
++      pair: {members: [a, b]}
++      child: {members: [child]}
++    households:
++      home: {members: [a, b, child], state_code: KY}
++  output:
++    # 20 CFR 416.1163(b) and (d)(1): $900 - $497 = $403 is not more than $497, so
++    # no income is deemed and SSI is $994. $1,552 - $900 - $994 leaves nothing.
++    ky_ssp: [0, 0, 0]
++
++- name: SSI entered for one or for both spouses in the same family care home
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: FCH, ssi: 215.50}
++      b: {age: 70, ky_ssp_category: FCH, social_security: 12_960}
++      c: {age: 70, ky_ssp_category: FCH, ssi: 215.50}
++      d: {age: 70, ky_ssp_category: FCH, social_security: 12_960, ssi: 215.50}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    households:
++      first: {members: [a, b], state_code: KY}
++      second: {members: [c, d], state_code: KY}
++  output:
++    # By law the couple's SSI is ($1,491 - $1,060) / 2 = $215.50 each. Without an
++    # entry the second spouse reads zero, which counts as entered:
++    # $1,166 - $215.50 and $1,166 - $1,080. With both entries the second spouse
++    # would be ineligible alone ($1,295.50), so MS 2400 C.5 counts half for each:
++    # $1,166 - ($1,080 + $431) / 2.
++    ky_ssp: [950.50, 86, 410.50, 410.50]
++
++- name: Spouses in two homes of the same kind, entered as one household and as two
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: PCH, social_security: 20_400}
++      b: {age: 70, ky_ssp_category: PCH, social_security: 12_000}
++      c: {age: 70, ky_ssp_category: FCH, social_security: 10_800}
++      d: {age: 70, ky_ssp_category: FCH, social_security: 1_200}
++      e: {age: 70, ky_ssp_category: PCH, social_security: 20_400}
++      f: {age: 70, ky_ssp_category: PCH, social_security: 12_000}
++      g: {age: 70, ky_ssp_category: FCH, social_security: 10_800}
++      h: {age: 70, ky_ssp_category: FCH, social_security: 1_200}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      e: {members: [e]}
++      f: {members: [f]}
++      g: {members: [g]}
++      h: {members: [h]}
++    tax_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      e: {members: [e]}
++      f: {members: [f]}
++      g: {members: [g]}
++      h: {members: [h]}
++    spm_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      e: {members: [e]}
++      f: {members: [f]}
++      g: {members: [g]}
++      h: {members: [h]}
++    families:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      e: {members: [e]}
++      f: {members: [f]}
++      g: {members: [g]}
++      h: {members: [h]}
++    households:
++      first: {members: [a, b], state_code: KY}
++      second: {members: [c, d], state_code: KY}
++      e: {members: [e], state_code: KY}
++      f: {members: [f], state_code: KY}
++      g: {members: [g], state_code: KY}
++      h: {members: [h], state_code: KY}
++  output:
++    # In one household entry the spouses count as residents of the same home.
++    # MS 2400 C.5: $1,610 - ($2,700 + $14 of SSI) / 2. MS 2400 C.3 with the
++    # couple's SSI of ($1,491 - $980) / 2 = $255.50 each: $1,166 - $900 - $255.50
++    # and $1,166 - $100 - $255.50.
++    # Two household entries give MS 2400 D.2-4 with SSI for one person: nothing
++    # above $1,610, $1,610 - $1,000 - $14, $1,166 - $900 - $114 and
++    # $1,166 - $100 - $914.
++    ky_ssp: [253, 253, 10.50, 810.50, 0, 596, 152, 152]
++
++- name: Combined income in the same personal care home with and without SSI on a spouse's own income
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 70, ky_ssp_category: PCH, social_security: 26_559.24}
++      b: {age: 70, ky_ssp_category: PCH, social_security: 10_458}
++      c: {age: 70, ky_ssp_category: PCH, social_security: 24_000}
++      d: {age: 70, ky_ssp_category: PCH, social_security: 13_200}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    households:
++      first: {members: [a, b], state_code: KY}
++      second: {members: [c, d], state_code: KY}
++  output:
++    # MS 2400 C.5 counts half of the couple's income and SSI for each spouse.
++    # First: $2,213.27 + $871.50, and the second spouse's own SSI is
++    # $994 - $851.50 = $142.50. Half of $3,227.27 exceeds $1,610.
++    # Second: neither would get SSI on their own income. $1,610 - $3,100 / 2.
++    ssi: [0, 0, 0, 0]
++    ky_ssp: [0, 0, 60, 60]
+diff --git a/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_care_receivers.py b/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_care_receivers.py
+index ff9f2b493cd9..234ae871de9d 100644
+--- a/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_care_receivers.py
++++ b/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_care_receivers.py
+@@ -2,6 +2,9 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_spouse_index,
+ )
++from policyengine_us.variables.gov.states.ky.dcbs.ssp.ky_ssp_countable_income import (
++    _ky_ssp_federal_ssi,
++)
+ 
+ 
+ class KYSSPCareReceivers(Enum):
+@@ -16,7 +19,9 @@ class ky_ssp_care_receivers(Variable):
+     documentation = (
+         "Both spouses receive care when each has the caretaker category. For a "
+         "couple in which one spouse receives care, enter that category for "
+-        "that spouse only."
++        "that spouse only. If SSI is entered as zero for a spouse who could "
++        "have it, or if only one takes it up, this stays at one until it is "
++        "entered."
+     )
+     definition_period = MONTH
+     defined_for = StateCode.KY
+@@ -33,4 +38,5 @@ class ky_ssp_care_receivers(Variable):
+         caretaker = category == category.possible_values.CARETAKER
+         spouse = _ssi_spouse_index(person, period.this_year)
+         both = caretaker & (spouse >= 0) & caretaker[np.maximum(spouse, 0)]
+-        return where(both, KYSSPCareReceivers.BOTH, KYSSPCareReceivers.ONE)
++        _, pooled = _ky_ssp_federal_ssi(person, period, parameters)
++        return where(both & ~pooled, KYSSPCareReceivers.BOTH, KYSSPCareReceivers.ONE)
+diff --git a/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_countable_income.py b/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_countable_income.py
+index 085c4e86c1d0..5464c093e2a5 100644
+--- a/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_countable_income.py
++++ b/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_countable_income.py
+@@ -1,4 +1,196 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi._ssi_living_arrangement_amount import (
++    ssi_living_arrangement_amount,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._apply_ssi_exclusions import (
++    _apply_ssi_exclusions_monthly,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._monthly_input import (
++    monthly_input,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_spouse_index,
++)
++
++
++def _ky_ssp_homes(category):
++    # A personal care home or a family care home. CIS supports a private home.
++    types = category.possible_values
++    return (category == types.PCH) | (category == types.FCH)
++
++
++def _ky_ssp_in_care(category):
++    return _ky_ssp_homes(category) | (category == category.possible_values.CIS)
++
++
++def _ky_ssp_spouse_row(person, period):
++    return np.maximum(_ssi_spouse_index(person, period.this_year), 0)
++
++
++def _ky_ssp_month_before(person, period):
++    """The category of the month before, and whether an entry shows it."""
++    before = period.last_month
++    earlier = person("ky_ssp_category", before)
++    entered = has_input_for_period(person.simulation, "ky_ssp_category", before)
++    # An entry for one household gives everyone else in the run NONE
++    # (https://github.com/PolicyEngine/policyengine-core/issues/810). So for a
++    # December and several households, NONE for both spouses may be no entry at all.
++    shown = earlier != earlier.possible_values.NONE
++    either = shown | shown[_ky_ssp_spouse_row(person, period)]
++    trusted = person.household.count == 1 or period.start.month > 1
++    return earlier, either | (entered and trusted)
++
++
++def _ky_ssp_first_month(person, period):
++    """Whether MS 2400 counts half of the couple's income for a spouse this month,
++    because the separate budgets start in the next one.
++
++    The category of the month before shows it. For a January, that takes an entry
++    for December. Without one, the person was there before.
++    """
++    earlier, known = _ky_ssp_month_before(person, period)
++    category = person("ky_ssp_category", period)
++    types = category.possible_values
++    spouse = _ssi_spouse_index(person, period.this_year)
++    partner = np.maximum(spouse, 0)
++    home, home_before = _ky_ssp_homes(category), _ky_ssp_homes(earlier)
++    cis, cis_before = category == types.CIS, earlier == types.CIS
++    in_care_before = home_before | cis_before
++    same_arrangement = category == category[partner]
++    # C.2: "the first month that the couple is receiving State Supplementation".
++    # D.1 and E: "the month the couple cease living together in a household".
++    # G.1: "the start month of CIS services".
++    first = where(
++        same_arrangement,
++        (home | cis) & ~(in_care_before & in_care_before[partner]),
++        where(home, ~(home_before | home_before[partner]), cis & ~cis_before),
++    )
++    if period.start.month == 1:
++        first = first & known
++    return first & (spouse >= 0)
++
++
++def _ky_ssp_share_household(category, partner):
++    # 20 CFR 416.1132(a): "An institution is not a household and a household
++    # cannot exist within an institution." An institution serves four or more
++    # people (20 CFR 416.201), a family care home two or three (MS 1800 B).
++    home = _ky_ssp_homes(category)
++    family_home = category == category.possible_values.FCH
++    return ~(home | home[partner]) | (family_home & family_home[partner])
++
++
++def _ky_ssp_federal_ssi(person, period, parameters):
++    """Federal SSI to deduct, and which couples keep one budget.
++
++    The model's SSI treats two spouses in one household entry as a couple. Under 20
++    CFR 416.1801(c), an eligible spouse "was living in the same household" on the
++    first day of the month. Without one, each spouse gets the benefit for one person.
++
++    A couple keeps one budget if the entries leave the month before or its SSI open,
++    or if only one of two caretaker spouses takes up SSI. Each spouse then has half of
++    the couple's income and of both standards, less the SSI that the model pays.
++    """
++    ssi = person("ssi", period).astype(float)
++    category = person("ky_ssp_category", period)
++    if not np.any(category != category.possible_values.NONE):
++        return ssi, np.zeros(person.count, dtype=bool)
++    partner = _ky_ssp_spouse_row(person, period)
++    couple = person("ssi_couple_computation_applies", period)
++    earlier, known = _ky_ssp_month_before(person, period)
++    in_care = _ky_ssp_in_care(category)
++    # From February on, nothing entered for the month before can be a gap in the
++    # entries or the first month.
++    pooled = couple & ~known & (period.start.month > 1) & (in_care | in_care[partner])
++
++    p = parameters(period).gov.ssa.ssi
++    given = monthly_input(person, period, "ssi")
++    entered = has_input_for_period(person.simulation, "ssi", period)
++    if p.abolish_ssi or (given is not None and not entered):
++        return ssi, pooled
++
++    def benefit(rate, earned, unearned):
++        rate = ssi_living_arrangement_amount(person, period, parameters, rate)
++        return rate - _apply_ssi_exclusions_monthly(
++            earned, unearned, parameters, period
++        )
++
++    earned = max_(
++        person("ssi_earned_income", period)
++        - person("ssi_blind_or_disabled_working_student_exclusion_monthly", period),
++        0,
++    )
++    own_unearned = person("ssi_unearned_income", period)
++    unearned = (
++        own_unearned
++        + person("ssi_unearned_income_deemed_from_ineligible_parent_monthly", period)
++        + person("ssi_in_kind_support_and_maintenance_monthly", period) / 2
++    )
++    alone = benefit(p.amount.individual, earned, unearned)
++    # Someone who doesn't take up SSI is an ineligible spouse. 20 CFR 416.1163(d)
++    # and (e)(2) deem their income, without in-kind support (416.1161(a)(11)).
++    beside_ineligible = where(
++        (earned + own_unearned)[partner] > p.amount.couple - p.amount.individual,
++        min_(
++            alone,
++            benefit(
++                p.amount.couple,
++                earned + earned[partner],
++                unearned + own_unearned[partner],
++            ),
++        ),
++        alone,
++    )
++    receives = person("is_ssi_eligible", period) & person(
++        "takes_up_ssi_if_eligible", period.this_year
++    )
++    together = where(
++        known | (period.start.month > 1),
++        _ky_ssp_share_household(earlier, partner),
++        _ky_ssp_share_household(category, partner),
++    )
++    lawful = select(
++        [~receives, ~together, ~receives[partner]],
++        [0, max_(alone, 0), max_(beside_ineligible, 0)],
++        default=person("ssi_if_takes_up", period),
++    )
++    if entered:
++        # An entered amount stands. But a zero may be no entry at all, because an
++        # entry for one person gives everyone else in the run zero
++        # (https://github.com/PolicyEngine/policyengine-core/issues/810). It leaves
++        # the payment open for someone who could have SSI, except at home beside a
++        # spouse with an own budget. In the same care arrangement the zero counts.
++        unclear = couple & (ssi == 0) & (lawful > 0)
++        own_budget = in_care & ~_ky_ssp_first_month(person, period)
++        at_home = category == category.possible_values.NONE
++        unclear = unclear & ~(at_home & own_budget[partner])
++        same_care = in_care & (category == category[partner])
++        return ssi, pooled | ((unclear | unclear[partner]) & ~same_care)
++    # Two caretaker spouses who live together pool the SSI that the model pays, also
++    # when only one of them takes it up.
++    caretaker = category == category.possible_values.CARETAKER
++    pooled = pooled | (
++        couple
++        & together
++        & (caretaker & caretaker[partner])
++        & (receives != receives[partner])
++        & ((ssi + ssi[partner]) != (lawful + lawful[partner]))
++    )
++    # If the model pays a couple more than that, the larger amount counts. Together
++    # with it, the payment then comes to the standard.
++    deducted = where(receives & receives[partner], max_(ssi, lawful), lawful)
++    return where(couple & ~pooled, deducted, ssi), pooled
++
++
++def _ky_ssp_own_budget(person, period, parameters):
++    # MS 2400 C-E and G count a spouse's own income in a PCH, an FCH or CIS
++    # after the first month. MS 2400 A combines the income of a caretaker couple.
++    _, pooled = _ky_ssp_federal_ssi(person, period, parameters)
++    return (
++        person("ssi_couple_computation_applies", period)
++        & _ky_ssp_in_care(person("ky_ssp_category", period))
++        & ~_ky_ssp_first_month(person, period)
++        & ~pooled
++    )
+ 
+ 
+ def _ky_ssp_countable_earnings(earnings, period, parameters):
+@@ -14,8 +206,10 @@ class ky_ssp_countable_income(Variable):
+     label = "Kentucky SSP countable income"
+     documentation = (
+         "A spouse in a personal care home, a family care home or community "
+-        "integration counts their own income. Other spouses who are both aged, "
+-        "blind or disabled each count half of the couple's income."
++        "integration counts their own income after the first month. Other "
++        "spouses who are both aged, blind or disabled each count half of the "
++        "couple's income. The category of the month before shows which month "
++        "is the first, so enter that too, also the December before a January."
+     )
+     unit = USD
+     definition_period = MONTH
+@@ -28,8 +222,8 @@ class ky_ssp_countable_income(Variable):
+         # deductions for medical expenses are not allowed in State
+         # Supplementation."
+         "https://www.chfs.ky.gov/agencies/dcbs/dfs/Documents/OMVOLV.pdf#page=40",
+-        # OMVOLV MS 2400 C-E and G: "Consider only the income of the
+-        # individual."
++        # OMVOLV MS 2400 C-E and G: "consider ½ as available to each" in the
++        # first month, then "Consider only the income of the individual".
+         "https://www.chfs.ky.gov/agencies/dcbs/dfs/Documents/OMVOLV.pdf#page=52",
+         "https://www.chfs.ky.gov/agencies/dcbs/dfs/Documents/OMVOLV.pdf#page=53",
+     )
+@@ -38,15 +232,7 @@ class ky_ssp_countable_income(Variable):
+         # Mirror ssi_countable_income but skip the $20 general exclusion per
+         # §8(8). The $65 earned exclusion and 50% earned share still apply.
+         both_eligible = person("ssi_couple_computation_applies", period)
+-        # MS 2400 C-E and G count a spouse's own income in a PCH, an FCH or CIS.
+-        # MS 2400 A combines the income of a caretaker couple.
+-        category = person("ky_ssp_category", period)
+-        categories = category.possible_values
+-        own_budget = (
+-            both_eligible
+-            & (category != categories.CARETAKER)
+-            & (category != categories.NONE)
+-        )
++        own_budget = _ky_ssp_own_budget(person, period, parameters)
+         earned = max_(
+             where(
+                 own_budget,
+diff --git a/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_payment_shortfall.py b/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_payment_shortfall.py
+index 497465c9ece1..64f3ad7b5702 100644
+--- a/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_payment_shortfall.py
++++ b/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_payment_shortfall.py
+@@ -4,6 +4,8 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spo
+ )
+ from policyengine_us.variables.gov.states.ky.dcbs.ssp.ky_ssp_countable_income import (
+     _ky_ssp_countable_earnings,
++    _ky_ssp_federal_ssi,
++    _ky_ssp_first_month,
+ )
+ from policyengine_us.variables.gov.states.ky.dcbs.ssp.ky_ssp_payment_standard import (
+     _ky_ssp_one_care_recipient,
+@@ -30,7 +32,11 @@ class ky_ssp_payment_shortfall(Variable):
+         "receive caretaker services split their combined shortfall. Spouses "
+         "in care homes or community integration keep separate budgets, "
+         "unless they share an arrangement and one would be ineligible alone. "
+-        "The combined budget of their first month is not modeled."
++        "In the first month, each counts half of the couple's income. Two "
++        "spouses split one shortfall if nothing is entered for the month "
++        "before, if they have different arrangements and SSI is entered as "
++        "zero for one who could have it, or if only one of two caretaker "
++        "spouses takes it up."
+     )
+     unit = USD
+     definition_period = MONTH
+@@ -39,16 +45,27 @@ class ky_ssp_payment_shortfall(Variable):
+         "https://apps.legislature.ky.gov/law/kar/titles/921/002/015/",
+         "https://www.chfs.ky.gov/agencies/dcbs/dfs/Documents/OMVOLV.pdf#page=51",
+         "https://www.chfs.ky.gov/agencies/dcbs/dfs/Documents/OMVOLV.pdf#page=52",
++        "https://www.ecfr.gov/current/title-20/section-416.1801#p-416.1801(c)",
++        "https://www.ecfr.gov/current/title-20/section-416.1132#p-416.1132(a)",
+         "https://www.ssa.gov/policy/docs/progdesc/ssi_st_asst/2011/ky.pdf#page=1",
+     )
+ 
+     def formula(person, period, parameters):
+         standard = person("ky_ssp_payment_standard", period).astype(float)
+-        income = person("ky_ssp_countable_income", period).astype(float)
+-        income += person("ssi", period)
++        countable = person("ky_ssp_countable_income", period).astype(float)
+ 
+         spouse = _ssi_spouse_index(person, period.this_year)
+         spouse_index = np.maximum(spouse, 0)
++        category = person("ky_ssp_category", period)
++        same_arrangement = category == category[spouse_index]
++        first_month = _ky_ssp_first_month(person, period)
++        couple = person("ssi_couple_computation_applies", period)
++        ssi, pooled = _ky_ssp_federal_ssi(person, period, parameters)
++        half = first_month & couple & ~pooled
++        couple_ssi = ssi + ssi[spouse_index]
++        # MS 2400 C.2, D.1 and G.1 also count half of the couple's SSI.
++        income = countable + where(half, couple_ssi / 2, ssi)
++
+         claim_type = person("ky_ssp_claim_type", period)
+         both_eligible = (
+             claim_type == claim_type.possible_values.COUPLE_BOTH_ELIGIBLE
+@@ -62,11 +79,18 @@ class ky_ssp_payment_shortfall(Variable):
+         # MS 2400 C and D treat spouses in a PCH, an FCH or CIS as individuals.
+         # Under §8(7) and MS 2400 C.5, two in the same arrangement combine their
+         # income if either would be ineligible as an individual.
+-        category = person("ky_ssp_category", period)
+         caretaker = category == category.possible_values.CARETAKER
+-        same_arrangement = category == category[spouse_index]
+         one_ineligible = min_(own_shortfall, own_shortfall[spouse_index]) <= 0
+-        combined = both_eligible & same_arrangement & (caretaker | one_ineligible)
++        combined = both_eligible & (
++            pooled | (same_arrangement & (caretaker | first_month | one_ineligible))
++        )
++        # §9(1)(c)2 and MS 2400 A: $1,552 less both incomes for a caretaker
++        # recipient whose spouse is in a PCH, an FCH or CIS. The standard and
++        # the countable income here are half of the couple's.
++        caretaker_beside_care = both_eligible & caretaker & ~same_arrangement
++        couple_countable = where(
++            couple, 2 * countable, countable + countable[spouse_index]
++        )
+ 
+         # A budget "as a couple" (MS 2400 C.5) deducts $65 from the couple's
+         # earnings once, but each spouse's own countable income deducts it.
+@@ -80,7 +104,7 @@ class ky_ssp_payment_shortfall(Variable):
+             earnings + earnings[spouse_index], period, parameters
+         )
+         second_exclusion = where(
+-            caretaker,
++            caretaker | half | pooled,
+             0,
+             joint_earnings - separate_earnings - separate_earnings[spouse_index],
+         )
+@@ -89,9 +113,10 @@ class ky_ssp_payment_shortfall(Variable):
+         # The one-care standard already covers the couple. Deduct the spouse's
+         # income and assign the entire shortfall to the spouse receiving care.
+         return select(
+-            [combined, one_care],
++            [combined, caretaker_beside_care, one_care],
+             [
+                 _shortfall(standard + standard[spouse_index], joint_income) / 2,
++                _shortfall(2 * standard, couple_countable + couple_ssi),
+                 _shortfall(standard, couple_income),
+             ],
+             default=own_shortfall,
+diff --git a/source_conflicts/candidates.yaml b/source_conflicts/candidates.yaml
+index 78596aec97d6..b72a92d16dec 100644
+--- a/source_conflicts/candidates.yaml
++++ b/source_conflicts/candidates.yaml
+@@ -32565,7 +32565,7 @@ candidates:
+     prs:
+     - https://github.com/PolicyEngine/policyengine-us/pull/11477
+   state: unreviewed
+-  note: The model follows the manual. Each spouse counts their own income and SSI. Two in the same arrangement combine theirs if either would be ineligible alone, even when that leaves both without a payment. The model has no move-in date, so it uses separate budgets in the first month too.
++  note: The model follows the manual. In the first month each spouse counts half of the couple's income. After that each counts their own income and SSI. Two in the same arrangement combine theirs if either would be ineligible alone, even when that leaves both without a payment. The category entered for the month before shows which month is the first.
+ - id: us-ky:medicaid-ltss-spousal-refusal-premarital-only
+   program: medicaid-ltss
+   years:
