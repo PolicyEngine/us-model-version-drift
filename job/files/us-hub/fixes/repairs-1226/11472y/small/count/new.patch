@@ -1,0 +1,391 @@
+diff --git a/policyengine_us/variables/gov/states/ms/dhs/tanf/eligibility/ms_tanf_eligible.py b/policyengine_us/variables/gov/states/ms/dhs/tanf/eligibility/ms_tanf_eligible.py
+index 3ffbb0ccd2f6..7d6a0cc46325 100644
+--- a/policyengine_us/variables/gov/states/ms/dhs/tanf/eligibility/ms_tanf_eligible.py
++++ b/policyengine_us/variables/gov/states/ms/dhs/tanf/eligibility/ms_tanf_eligible.py
+@@ -32,12 +32,17 @@ class ms_tanf_eligible(Variable):
+         # two parents who can both work have to pass the test of their hours. The
+         # model doesn't test the hours of parents who count without the ids.
+         parent_joined = person.spm_unit.any(family_member & ~related)
+-        child = person("ms_tanf_meets_child_age_limit", period) & (
+-            ~parent_joined | person("ms_tanf_is_deprived_of_parental_support", period)
++        under_18 = person("ms_tanf_meets_child_age_limit", period)
++        claim_ended = (
++            under_18
++            & parent_joined
++            & ~person("ms_tanf_is_deprived_of_parental_support", period)
+         )
++        child = under_18 & ~claim_ended
+         federal_test = person("is_person_demographic_tanf_eligible", period)
+         # A child with a birthday in January can be 18 from the first of the year.
+-        # No entry shows the day, so in January the federal test decides, too.
++        # This formula knows only the birth month. It doesn't read the exact date in
++        # ss_calculator_birth_date. So in January the federal test decides, too.
+         born_in_january = person("social_security_birth_month", year) == 1
+         child &= federal_test | ~(born_in_january & (period.start.month == 1))
+         qualifies = where(
+@@ -51,7 +56,10 @@ class ms_tanf_eligible(Variable):
+         somebody_left = person.spm_unit.any(
+             related & person("is_citizen_or_legal_immigrant", year) & ~in_unit
+         )
+-        qualifies = where(somebody_left, child, qualifies)
++        # The same holds when the hours of two parents end the claim of their
++        # children. If another child still qualified, those children aren't members.
++        parents_work = person.spm_unit.any(family_member & claim_ended)
++        qualifies = where(somebody_left | parents_work, child, qualifies)
+         # A child on SSI is out of the unit but still qualifies its caretaker.
+         ssi_child = child & family_member & person("ms_tanf_receives_ssi", period)
+         # In a case that the entries leave open, the federal test decides.
+diff --git a/policyengine_us/variables/gov/states/ms/dhs/tanf/eligibility/ms_tanf_is_deprived_of_parental_support.py b/policyengine_us/variables/gov/states/ms/dhs/tanf/eligibility/ms_tanf_is_deprived_of_parental_support.py
+index 248f13b579c5..6e6b88f49773 100644
+--- a/policyengine_us/variables/gov/states/ms/dhs/tanf/eligibility/ms_tanf_is_deprived_of_parental_support.py
++++ b/policyengine_us/variables/gov/states/ms/dhs/tanf/eligibility/ms_tanf_is_deprived_of_parental_support.py
+@@ -1,7 +1,4 @@
+ from policyengine_us.model_api import *
+-from policyengine_us.variables.gov.states.ms.dhs.tanf._storage_error import (
+-    is_at_most,
+-)
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     co_resident_parent_indices,
+ )
+@@ -26,12 +23,32 @@ def can_work(person, period, parameters):
+ def earnings_before_losses(person, period, parameters):
+     """Wages and business profits. A business loss doesn't lower the wages."""
+     sources = parameters(period).gov.hhs.tanf.cash.income.sources.earned
+-    return sum(max_(person(source, period), 0) for source in sources)
++    earnings = [max_(person(source, period), 0) for source in sources]
++    return sum(earnings)
++
++
++def works_full_time(person, period, parameters):
++    """Whether a person works 100 hours a month or more.
+ 
++    The limit is compared in weekly hours, as the nearest 32-bit number, because the
++    hours are stored that way. Hours that are stored below the limit stay below it.
++    """
++    limit = parameters(period).gov.states.ms.dhs.tanf.unemployed_parent_hours
++    weekly_limit = np.float32(limit * MONTHS_IN_YEAR / WEEKS_IN_YEAR)
++    return person("weekly_hours_worked", period.this_year) >= weekly_limit
+ 
+-def monthly_hours_worked(person, period):
+-    weekly_hours = person("weekly_hours_worked", period.this_year)
+-    return weekly_hours * WEEKS_IN_YEAR / MONTHS_IN_YEAR
++
++def has_another_child(person, period, children):
++    """Whether a unit has a child under 18 besides ``children`` and their own children."""
++    first, second = co_resident_parent_indices(person, period.this_year)
++    another = (
++        person("is_related_to_head_or_spouse", period.this_year)
++        & person("ms_tanf_meets_child_age_limit", period)
++        & ~children
++        & ~((first >= 0) & children[first])
++        & ~((second >= 0) & children[second])
++    )
++    return person.spm_unit.any(another)
+ 
+ 
+ class ms_tanf_is_deprived_of_parental_support(Variable):
+@@ -43,9 +60,13 @@ class ms_tanf_is_deprived_of_parental_support(Variable):
+         "in the home who can both work, when the parent with the higher earnings "
+         "works 100 hours a month or more. Hours come from weekly_hours_worked. "
+         "Earnings are wages and business profits, and a business loss doesn't lower "
+-        "them. The model reads this only when the ids bring in a parent who is "
+-        "marked as not related. It doesn't test the hours of other parents: "
+-        "ms_tanf_case_is_unsettled is true for them."
++        "them. By law, the main earner is the parent who earned more in the 24 months "
++        "before the application, and no entry shows that. So the model reads this "
++        "only when the ids bring in a parent who is marked as not related, and both "
++        "parents work 100 hours or more or both work less. Then a child for whom it "
++        "is false leaves the case if another child still qualifies, and otherwise "
++        "the family isn't eligible. For any other two parents who can both work, "
++        "ms_tanf_case_is_unsettled is true."
+     )
+     definition_period = MONTH
+     defined_for = StateCode.MS
+@@ -57,18 +78,14 @@ class ms_tanf_is_deprived_of_parental_support(Variable):
+ 
+     def formula(person, period, parameters):
+         year = period.this_year
+-        limit = parameters(period).gov.states.ms.dhs.tanf.unemployed_parent_hours
+         first, second = co_resident_parent_indices(person, year)
+         able = can_work(person, period, parameters)
+         earnings = earnings_before_losses(person, period, parameters)
+-        hours = monthly_hours_worked(person, period)
+-        main_earner_hours = select(
++        full_time = works_full_time(person, period, parameters)
++        main_earner_works_full_time = select(
+             [earnings[first] > earnings[second], earnings[second] > earnings[first]],
+-            [hours[first], hours[second]],
+-            default=min_(hours[first], hours[second]),
+-        )
+-        two_parents_who_can_work = (
+-            (first >= 0) & (second >= 0) & able[first] & able[second]
++            [full_time[first], full_time[second]],
++            default=full_time[first] & full_time[second],
+         )
+-        works_full_time = is_at_most(limit, main_earner_hours)
+-        return ~(two_parents_who_can_work & works_full_time)
++        both_can_work = (first >= 0) & (second >= 0) & able[first] & able[second]
++        return ~(both_can_work & main_earner_works_full_time)
+diff --git a/policyengine_us/variables/gov/states/ms/dhs/tanf/ms_tanf_case_is_unsettled.py b/policyengine_us/variables/gov/states/ms/dhs/tanf/ms_tanf_case_is_unsettled.py
+index 997f58df778a..de6e158bfb87 100644
+--- a/policyengine_us/variables/gov/states/ms/dhs/tanf/ms_tanf_case_is_unsettled.py
++++ b/policyengine_us/variables/gov/states/ms/dhs/tanf/ms_tanf_case_is_unsettled.py
+@@ -6,13 +6,11 @@ from policyengine_us.variables.gov.states.ms.dhs.tanf._child_support import (
+     is_paid_child_support,
+     whom_child_support_can_be_for,
+ )
+-from policyengine_us.variables.gov.states.ms.dhs.tanf._storage_error import (
+-    is_at_most,
+-)
+ from policyengine_us.variables.gov.states.ms.dhs.tanf.eligibility.ms_tanf_is_deprived_of_parental_support import (
+     can_work,
+     earnings_before_losses,
+-    monthly_hours_worked,
++    has_another_child,
++    works_full_time,
+ )
+ from policyengine_us.variables.gov.states.ms.dhs.tanf.ms_tanf_is_family_member import (
+     MINIMUM_YEARS_OLDER_THAN_CHILD,
+@@ -49,16 +47,21 @@ def child_support_is_open(person, period, parameters):
+     )
+ 
+ 
+-def parents_are_open(person, period):
+-    """A child whose entries don't show which adults here are the parents."""
++def parents_are_open(person, period, parameters):
++    """A child whose entries don't show which adults here are the parents.
++
++    Without ids, a couple, or two relatives close in age, are taken as the parents.
++    The model doesn't test their hours of work. So the case is open, too, if both can
++    work and one of them has 100 hours or more.
++    """
+     year = period.this_year
+     age = person("age", year)
+     related = person("is_related_to_head_or_spouse", year)
+     dependent = person("is_tax_unit_dependent", year)
+     is_parent = person("is_parent", year)
+-    has_child_here = linked_child_count(person, year) > 0
+     spouse = person("ssi_co_resident_spouse_index", year)
+     under_18 = person("ms_tanf_meets_child_age_limit", period)
++    has_child_here = linked_child_count(person, year, under_18) > 0
+     first, second = co_resident_parent_indices(person, year)
+     has_first_id = person("parent_1_id", year) != 0
+     has_second_id = person("parent_2_id", year) != 0
+@@ -78,7 +81,7 @@ def parents_are_open(person, period):
+         possible = (other >= 0) & (other != child) & ~(dependent[other] & too_close)
+         # With one parent named, another adult can be the second one. The ids can
+         # show that the adult is a relative of the named parent, or the parent of
+-        # another child.
++        # another child under 18. A grown child's ids don't rule the adult out.
+         can_be_second_parent |= (
+             possible
+             & (other != named)
+@@ -100,13 +103,16 @@ def parents_are_open(person, period):
+         (spouse[one] == two)
+         | (related[one] & related[two] & (years_apart < MINIMUM_YEARS_OLDER_THAN_CHILD))
+     )
++    able = can_work(person, period, parameters)
++    full_time = works_full_time(person, period, parameters)
++    hours_are_open = able[one] & able[two] & (full_time[one] | full_time[two])
+     is_open = np.zeros(person.count, dtype=bool)
+     is_open[child] = where(
+         has_first_id[child] | has_second_id[child],
+         (named >= 0)
+         & (has_first_id[child] != has_second_id[child])
+         & can_be_second_parent,
+-        (candidates > 1) & ~are_two_parents,
++        (candidates > 1) & ~(are_two_parents & ~hours_are_open),
+     )
+     return is_open
+ 
+@@ -115,39 +121,43 @@ def work_is_open(person, period, parameters):
+     """A child of two parents who can work and whose hours the model can't test.
+ 
+     It doesn't test the hours of two parents who count without the ids. If the ids
+-    bring in one of them, the test needs the hours of the main earner. It also needs
+-    earnings: hours of 100 or more without any can come from an earlier job, or from
+-    a business at a loss.
++    bring in one of them, the test is about the main earner of the 24 months before
++    the application, and no entry shows who that is. So the case is open if only one
++    of the two has 100 hours or more. It is open, too, if the parent who earns more
++    now has no hours. If that is the one who joins, this matters only next to another
++    child: from 100 hours on, that child's case doesn't have this parent's income.
++    If both have 100 hours or more and neither has earnings, the hours can come from
++    an earlier job, or from a business at a loss.
+     """
+     year = period.this_year
+     related = person("is_related_to_head_or_spouse", year)
+     first, second = co_resident_parent_indices(person, year)
+     able = can_work(person, period, parameters)
+     sources = parameters(period).gov.hhs.tanf.cash.income.sources.earned
+-    has_work = sum(person(source, period) != 0 for source in sources) > 0
++    amounts = [person(source, period) for source in sources]
++    has_work = sum(amount != 0 for amount in amounts) > 0
+     earnings = earnings_before_losses(person, period, parameters)
+-    hours = monthly_hours_worked(person, period)
+-    limit = parameters(period).gov.states.ms.dhs.tanf.unemployed_parent_hours
+-    no_hours = related & has_work & (hours == 0)
+-    works_full_time = is_at_most(limit, hours)
+-    hours_are_open = (
+-        (no_hours[first] & (earnings[first] >= earnings[second]))
+-        | (no_hours[second] & (earnings[second] >= earnings[first]))
+-        | (
+-            (earnings[first] == 0)
+-            & (earnings[second] == 0)
+-            & (works_full_time[first] | works_full_time[second])
+-        )
+-    )
+-    return (
++    full_time = works_full_time(person, period, parameters)
++    has_two_able_parents = (
+         related
+         & person("ms_tanf_meets_child_age_limit", period)
+         & (first >= 0)
+         & (second >= 0)
+         & able[first]
+         & able[second]
+-        & ((related[first] & related[second]) | hours_are_open)
+     )
++    no_hours = (
++        has_work
++        & (person("weekly_hours_worked", year) == 0)
++        & (related | has_another_child(person, period, has_two_able_parents))
++    )
++    hours_are_open = (
++        (full_time[first] != full_time[second])
++        | (no_hours[first] & (earnings[first] >= earnings[second]))
++        | (no_hours[second] & (earnings[second] >= earnings[first]))
++        | (full_time[first] & (earnings[first] == 0) & (earnings[second] == 0))
++    )
++    return has_two_able_parents & ((related[first] & related[second]) | hours_are_open)
+ 
+ 
+ def is_one_of_two_sets(person, period):
+@@ -188,20 +198,31 @@ class ms_tanf_case_is_unsettled(Variable):
+     entity = SPMUnit
+     label = "Mississippi TANF case that the entries leave open"
+     documentation = (
+-        "True where families with the same entries have different grants by law. "
++        "True in four cases in which the entries don't settle the grant by law. "
+         "Every relative with an eligible status then counts, with all income, also "
+-        "on SSI, and a high school student of 18 counts as a child. There are four "
+-        "such cases. (1) Child support is entered on an adult, or on a parent under "
++        "on SSI, and a high school student of 18 counts as a child. It isn't true "
++        "for every such family: a stepparent, for example, looks like a parent. "
++        "(1) Child support is entered on an adult, or on a parent under "
+         "18, and somebody it can be for is outside the case. Enter the support on "
+         "each child it is for. (2) A child's parent ids name one parent, and "
+-        "another adult here can be the second one; or a child has no ids, and the "
++        "another adult here can be the second one, also if a grown child's ids name "
++        "that adult; or a child has no ids, and the "
+         "people who can be the parents aren't one person or a couple. Enter the "
+         "ids. If the second parent lives elsewhere, enter an id that nobody here "
+         "has. (3) The ids name two parents who can both work and who count without "
+         "the ids, because the model doesn't test their hours of work. If one of them "
+-        "is marked as not related, the case is open only while the other one works, "
+-        "earns at least as much and has no weekly_hours_worked, or while neither has "
+-        "earnings and one has 100 hours a month or more. (4) Two sets of children "
++        "is marked as not related, the case is open while one of them has 100 hours "
++        "a month or more and the other doesn't. The test is about the parent who "
++        "earned more in the 24 months before the application, and no entry shows "
++        "that. The case is open, too, while the parent who counts without the ids "
++        "works, earns at least as much as the other one and has no "
++        "weekly_hours_worked, or while both have 100 hours or more and neither has "
++        "earnings. It is also open while the parent who joins earns at least as "
++        "much, has no hours entered, and another child would still qualify the "
++        "family. A couple, or two relatives "
++        "less than 12 years apart, can be the parents of a child without ids. If "
++        "both can work, the case is open while one of them has 100 hours a month or "
++        "more. Without an entry for the hours, it isn't open. (4) Two sets of children "
+         "have different parents here, because the model makes one case of them and "
+         "the manual makes two."
+     )
+@@ -218,7 +239,7 @@ class ms_tanf_case_is_unsettled(Variable):
+         person = spm_unit.members
+         return spm_unit.any(
+             child_support_is_open(person, period, parameters)
+-            | parents_are_open(person, period)
++            | parents_are_open(person, period, parameters)
+             | work_is_open(person, period, parameters)
+             | is_one_of_two_sets(person, period)
+         )
+diff --git a/policyengine_us/variables/gov/states/ms/dhs/tanf/ms_tanf_is_family_member.py b/policyengine_us/variables/gov/states/ms/dhs/tanf/ms_tanf_is_family_member.py
+index 58b91f445b2d..84156fefd83e 100644
+--- a/policyengine_us/variables/gov/states/ms/dhs/tanf/ms_tanf_is_family_member.py
++++ b/policyengine_us/variables/gov/states/ms/dhs/tanf/ms_tanf_is_family_member.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.ms.dhs.tanf.eligibility.ms_tanf_is_deprived_of_parental_support import (
++    has_another_child,
++)
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     co_resident_parent_indices,
+     linked_child_count,
+@@ -32,7 +35,12 @@ class ms_tanf_is_family_member(Variable):
+         "pregnant adult. The ids can name a stepparent, who isn't a legal parent. "
+         "The manual leaves a stepparent out and counts only income above the "
+         "stepparent's own need. The model doesn't do that: a stepparent and all "
+-        "of the stepparent's income count like a parent's. If the ids leave open "
++        "of the stepparent's income count like a parent's. If the ids bring in a "
++        "parent who is marked as not related, and the hours of work end the claim "
++        "of the couple's children, those children don't belong while another child "
++        "still qualifies. The manual then makes a case of the other child and that "
++        "child's own parent. The parent without another child here doesn't belong "
++        "either. If the ids leave open "
+         "who the parents are, ms_tanf_case_is_unsettled is true, and every relative "
+         "with an eligible status is in the case."
+     )
+@@ -41,6 +49,8 @@ class ms_tanf_is_family_member(Variable):
+     reference = (
+         # PDF pages 152, 192-193
+         "https://www.sos.ms.gov/adminsearch/ACCode/00000330c.pdf#page=192",
++        # Children of both parents next to one parent's own child: PDF page 457
++        "https://www.sos.ms.gov/adminsearch/ACCode/00000330c.pdf#page=457",
+         # Stepparents: PDF pages 263, 474-476
+         "https://www.sos.ms.gov/adminsearch/ACCode/00000330c.pdf#page=263",
+         "https://www.sos.ms.gov/adminsearch/ACCode/00000330c.pdf#page=474",
+@@ -49,7 +59,21 @@ class ms_tanf_is_family_member(Variable):
+     def formula(person, period, parameters):
+         year = period.this_year
+         related = person("is_related_to_head_or_spouse", year)
+-        child = related & person("ms_tanf_meets_child_age_limit", period)
++        first, second = co_resident_parent_indices(person, year)
++        under_18 = related & person("ms_tanf_meets_child_age_limit", period)
++        # The ids can bring in a parent who is marked as not related. The hours of
++        # work can then end the claim of the two parents' children. If another child
++        # still qualifies, the case is that child's.
++        parent_joins = ((first >= 0) & ~related[first]) | (
++            (second >= 0) & ~related[second]
++        )
++        claim_ended = (
++            under_18
++            & parent_joins
++            & ~person("ms_tanf_is_deprived_of_parental_support", period)
++        )
++        left_out = claim_ended & has_another_child(person, period, claim_ended)
++        child = under_18 & ~left_out
+         named_parent = linked_child_count(person, year, child) > 0
+         spouse = person("ssi_co_resident_spouse_index", year)
+         parents_spouse = (spouse >= 0) & named_parent[spouse]
+@@ -64,7 +88,6 @@ class ms_tanf_is_family_member(Variable):
+         )
+         # An adult dependent can be the parent of a child whose ids don't name
+         # one here, unless the two are too close in age.
+-        first, second = co_resident_parent_indices(person, year)
+         unnamed_child = child & (first < 0) & (second < 0)
+         age = person("age", year)
+         youngest = person.spm_unit.min(where(unnamed_child, age, np.inf))
+@@ -72,11 +95,11 @@ class ms_tanf_is_family_member(Variable):
+             age - youngest < MINIMUM_YEARS_OLDER_THAN_CHILD
+         )
+         # Without another adult relative, that adult raises the child.
+-        another_adult = person.spm_unit.any(related & ~child & ~too_young)
++        another_adult = person.spm_unit.any(related & ~under_18 & ~too_young)
+         every_parent_named = ~person.spm_unit.any(unnamed_child)
+         other_adult = (
+             person.spm_unit.any(child)
+             & ~may_belong
+             & (every_parent_named | (too_young & another_adult))
+         )
+-        return named_parent | (related & ~other_adult)
++        return named_parent | (related & ~other_adult & ~left_out)
