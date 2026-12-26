@@ -1,0 +1,228 @@
+diff --git a/policyengine_us/tests/test_school_meal_household_count.py b/policyengine_us/tests/test_school_meal_household_count.py
+new file mode 100644
+index 000000000000..ea70e558b0ec
+--- /dev/null
++++ b/policyengine_us/tests/test_school_meal_household_count.py
+@@ -0,0 +1,222 @@
++"""Print the school meal value of made-up households, one amount in cents each."""
++
++import base64
++import random
++import zlib
++
++import numpy as np
++
++YEARS = (2025, 2026)
++PER_YEAR = 2_500
++# First person and each further person: the guideline behind each school year's limits.
++GUIDELINES = {
++    "US": {2024: (15_060, 5_380), 2025: (15_650, 5_500), 2026: (15_960, 5_680)},
++    "AK": {2024: (18_810, 6_730), 2025: (19_550, 6_880), 2026: (19_950, 7_100)},
++}
++# Sources whose two parts the model adds up, with ordinary sources of one part.
++TWO_PARTS = {
++    "interest": ("taxable_interest_income", "tax_exempt_interest_income"),
++    "business": ("self_employment_income", "sstb_self_employment_income"),
++    "rent": ("rental_income", "farm_rent_income"),
++    "partners": ("partnership_income", "s_corp_income"),
++    "dividends": ("qualified_dividend_income", "non_qualified_dividend_income"),
++    "pensions": ("taxable_private_pension_income", "tax_exempt_private_pension_income"),
++    "accounts": ("taxable_ira_distributions", "tax_exempt_ira_distributions"),
++    "military": ("military_retirement_pay", "military_retirement_pay_survivors"),
++    "social security": ("social_security_disability", "social_security_survivors"),
++}
++KINDS = (
++    ["one wage"] * 2
++    + ["two wages"] * 2
++    + ["wage and one interest"]
++    + ["interest"] * 5
++    + ["business"] * 5
++    + [
++        "business only",
++        "business with a loss",
++        "rent loss",
++        "both adults",
++        "two sources",
++    ]
++    + ["rent", "partners", "dividends", "pensions", "accounts", "military"]
++    + ["social security"]
++)
++CANONICAL = {
++    "employment_income": "employment_income_before_lsr",
++    "self_employment_income": "self_employment_income_before_lsr",
++    "sstb_self_employment_income": "sstb_self_employment_income_before_lsr",
++}
++
++
++def limit(state, year, size, share):
++    first, more = GUIDELINES["AK" if state == "AK" else "US"][year]
++    return -(-share * (first + more * (size - 1)) // 100)
++
++
++def split(draw, total, parts):
++    """Split a total in cents into positive parts."""
++    weights = [draw.uniform(0.5, 2) for _ in range(parts)]
++    shares = [int(total * weight / sum(weights)) for weight in weights]
++    shares[-1] = total - sum(shares[:-1])
++    return shares
++
++
++def household(draw, year):
++    state = draw.choices(("GA", "FL", "TN", "AK"), (76, 8, 8, 8))[0]
++    adults = draw.choice((1, 2, 2))
++    children = draw.randint(1, 8 - adults if draw.random() < 0.5 else 4)
++    size = adults + children
++    limits = [
++        100 * limit(state, y, size, share)
++        for y in (year - 1, year)
++        for share in (130, 185)
++    ]
++    where = draw.random()
++    if where < 0.65:
++        total = draw.choice(limits) + draw.choice((-100, -1, 0, 0, 1, 100))
++    elif where < 0.8:
++        first = draw.choice((0, 1))
++        total = draw.randint(limits[first], limits[first + 2])
++    else:
++        total = draw.randint(500_000, int(1.4 * limits[3]))
++    kind = draw.choice(KINDS)
++    if adults == 1 and kind in ("two wages", "both adults"):
++        kind = "interest"
++    people = [{"age": draw.randint(28, 60)} for _ in range(adults)]
++    add = lambda person, source, cents: people[person].update({source: cents / 100})
++    if kind == "one wage":
++        add(0, "employment_income", total)
++    elif kind == "two wages":
++        for person, cents in enumerate(split(draw, total, 2)):
++            add(person, "employment_income", cents)
++    elif kind == "wage and one interest":
++        wage, interest = split(draw, total, 2)
++        add(0, "employment_income", wage)
++        add(adults - 1, "taxable_interest_income", interest)
++    elif kind == "business only":
++        for source, cents in zip(TWO_PARTS["business"], split(draw, total, 2)):
++            add(0, source, cents)
++    elif kind == "business with a loss":
++        wage, net = split(draw, total, 2)
++        loss = draw.randint(1, 1_500_000)
++        add(0, "employment_income", wage)
++        add(0, "self_employment_income", net + loss)
++        add(0, "sstb_self_employment_income", -loss)
++    elif kind == "rent loss":
++        rent, farm = draw.randint(1, 500_000), draw.randint(1, 500_000)
++        add(0, "employment_income", total)
++        add(0, "rental_income", -rent - farm)
++        add(0, "farm_rent_income", farm)
++    elif kind == "both adults":
++        shares = split(draw, total, 5)
++        add(0, "employment_income", shares[4])
++        for person, pair in enumerate((TWO_PARTS["interest"], TWO_PARTS["business"])):
++            for source, cents in zip(pair, shares[2 * person :]):
++                add(person, source, cents)
++    elif kind == "two sources":
++        shares = split(draw, total, 5)
++        add(0, "employment_income", shares[4])
++        pairs = TWO_PARTS["interest"] + TWO_PARTS["business"]
++        for source, cents in zip(pairs, shares):
++            add(0, source, cents)
++    else:
++        shares = split(draw, total, 3)
++        add(0, "employment_income", shares[2])
++        for source, cents in zip(TWO_PARTS[kind], shares):
++            add(adults - 1, source, cents)
++    people += [{"age": draw.randint(6, 16)} for _ in range(children)]
++    return {
++        "state": state,
++        "kind": kind,
++        "adults": adults,
++        "total": total,
++        "people": people,
++    }
++
++
++def households(year):
++    draw = random.Random(1326600 + year)
++    return [household(draw, year) for _ in range(PER_YEAR)]
++
++
++def simulate(homes, year, change=None):
++    from policyengine_core.simulations import SimulationBuilder
++    from policyengine_us.spm import share_spm_policy
++    from policyengine_us.system import system
++
++    people = {}
++    kinds = ("families", "tax_units", "spm_units", "marital_units", "households")
++    groups = {kind: {} for kind in kinds}
++    for number, home in enumerate(homes):
++        names = [f"p{number}_{i}" for i in range(len(home["people"]))]
++        for name, person in zip(names, home["people"]):
++            values = {"ssi": 0, **person}
++            people[name] = {CANONICAL.get(k, k): {year: v} for k, v in values.items()}
++        key = str(number)
++        for kind in ("families", "tax_units"):
++            groups[kind][key] = {"members": names}
++        groups["spm_units"][key] = {
++            "members": names,
++            "snap": {year: 0},
++            "tanf": {year: 0},
++        }
++        groups["households"][key] = {
++            "members": names,
++            "state_code": {year: home["state"]},
++        }
++        groups["marital_units"][key] = {"members": names[: home["adults"]]}
++        for name in names[home["adults"] :]:
++            groups["marital_units"][name] = {"members": [name]}
++    policy = share_spm_policy(system)
++    if change:
++        change(policy)
++    builder = SimulationBuilder()
++    builder.set_default_period(str(year))
++    simulation = builder.build_from_dict(policy, {"people": people, **groups})
++    simulation.default_calculation_period = year
++    return simulation
++
++
++def test_count(capsys):
++    for year in YEARS:
++        homes = households(year)
++        simulation = simulate(homes, year)
++        income = np.asarray(
++            simulation.calculate("school_meal_countable_income", year), dtype=float
++        )
++        meals = np.asarray(simulation.calculate("school_meal_net_subsidy", year))
++        off = np.abs(income - [home["total"] / 100 for home in homes])
++        cents = np.rint(meals.astype(float) * 100).astype("<i4")
++        assert len(cents) == PER_YEAR
++        text = base64.b64encode(zlib.compress(cents.tobytes(), 9)).decode()
++        with capsys.disabled():
++            print(f"\nINCOME {year}: off by over half a cent {(off > 0.005).sum()},")
++            print(f"INCOME {year}: by over 2 cents {np.flatnonzero(off > 0.02)[:20]}")
++            for start in range(0, len(text), 1_500):
++                print(f"COUNT {year} {text[start : start + 1_500]}")
++
++
++def test_later_totals_and_reforms(capsys):
++    year = 2026
++    parts = {"taxable_interest_income": 33_000.01, "tax_exempt_interest_income": 33_000}
++    adult = {"age": 36, "employment_income": 34_177.99, **parts}
++    people = [adult, {"age": 34}] + [{"age": age} for age in range(7, 13)]
++    home = {"state": "GA", "adults": 2, "people": people}
++    name = "school_meal_countable_income"
++    lines = []
++    simulation = simulate([home], year)
++    lines.append(("parts", simulation.calculate(name, year)))
++    entered = np.array([20_000.37] + [0] * 7)
++    simulation.set_input("interest_income", year, entered)
++    lines.append(
++        ("then an entered total of 20,000.37", simulation.calculate(name, year))
++    )
++    changed = simulate([home], year, lambda p: p.neutralize_variable("interest_income"))
++    lines.append(("interest neutralized", changed.calculate(name, year)))
++    rich = simulate([home], year)
++    lines.append(("marginal tax rate", rich.calculate("marginal_tax_rate", year)[:2]))
++    lines.append(("net income", rich.calculate("household_net_income", year)))
++    with capsys.disabled():
++        print()
++        for label, value in lines:
++            print("EXTRA", label, [repr(float(v)) for v in value])
