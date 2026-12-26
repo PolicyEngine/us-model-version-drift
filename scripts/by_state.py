@@ -21,9 +21,6 @@ def one(fips):
         for n in known:
             s = sim.calculate(n, year); x, w = np.asarray(s.values, float), np.asarray(s.weights, float)
             r[n] = [float((x * w).sum()), float(w[x > 0].sum()), int((x > 0).sum()), int((x != 0).sum())]
-        w = np.asarray(sim.calculate("person_weight", year).values, float); age = np.asarray(sim.calculate("age", year).values, float)
-        poor = np.asarray(sim.calculate("spm_unit_is_in_spm_poverty", year, map_to="person").values, float) > 0
-        r["_poor"] = {k: [float(w[g & poor].sum()), float(w[g].sum())] for k, g in (("all", age >= 0), ("child", age < 18))}
         trial.save(f"{folder}/{fips}.json", r); print(f"state {fips}: {len(tables['household']):,} households, {time.time() - t0:.0f} s, peak {trial.peak_gb():.2f} GB", flush=True)
     except BaseException:
         print(f"state {fips} FAILED\n{traceback.format_exc()}", flush=True); os._exit(1)
@@ -46,8 +43,6 @@ def main():
     parts = {c: json.load(open(f"{folder}/{c}.json")) for c in want}; total = {}
     for n in known:
         a = np.sum([parts[c][n] for c in want], axis=0); total[n] = dict(bn=round(a[0] / 1e9, 6), units_above_zero_m=round(a[1] / 1e6, 6), records_above_zero=int(a[2]), records_not_zero=int(a[3]))
-    for k in ("all", "child"):
-        a = np.sum([parts[c]["_poor"][k] for c in want], axis=0); total[f"spm_poverty_{k}_pct"] = round(100 * a[0] / a[1], 5)
     by = {n: {c: round(parts[c][n][0] / 1e9, 6) for c in want if parts[c][n][0]} for n in known} if len(want) > 1 else {}
     trial.save(out, dict(label=label, year=year, states=states, missing=missing, model=f"policyengine-us {version('policyengine-us')} ({label}), policyengine-core {version('policyengine-core')}",
                          dataset_sha256=trial.sha(path), run=run, run_date=trial.now(), totals=total, by_state_bn=by))
