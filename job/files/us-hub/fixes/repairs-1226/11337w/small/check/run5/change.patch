@@ -1,0 +1,1797 @@
+diff --git a/changelog.d/11337-followup.fixed.md b/changelog.d/11337-followup.fixed.md
+index a9748b0bb67c..5285766a6439 100644
+--- a/changelog.d/11337-followup.fixed.md
++++ b/changelog.d/11337-followup.fixed.md
+@@ -1 +1 @@
+-Corrected Texas TANF: the income limits of families already on TANF hold to a fraction of a cent, a disqualified immigrant parent's own needs come off that parent's income, the income of an adult whom parent ids rule out as a parent counts only if that adult's own child is an unmarried parent under 18, SSI recipients' income is left out, child support counts as the children's income even if a person on SSI collects it, a recipient's income is rounded down to the dollar before it lowers the grant, families receiving TANF can no longer get One-Time TANF, and SNAP counts the month's own Texas TANF grant unless the year's total is entered.
++Corrected Texas TANF: income of exactly the recognizable needs amount passes for recipients and new applicants, also before October 2026, and any fraction of a cent above it fails, a disqualified immigrant parent's own needs and those of a child on SSI come off that parent's income whichever parent claims the child, the income of an adult whom parent ids rule out as a parent counts only if that adult's own child is an unmarried parent under 18, SSI recipients' income is left out, a recipient's income is rounded down to the dollar before it lowers the grant, families receiving TANF can no longer get One-Time TANF, and SNAP counts the month's own Texas TANF grant unless the year's total is entered. Homes where parent ids would settle whose income or needs count keep their amounts until the ids are entered, and child support entered on an adult still counts in full unless it is entered on each child.
+diff --git a/policyengine_us/tests/core/probe_tx_check.py b/policyengine_us/tests/core/probe_tx_check.py
+new file mode 100644
+index 000000000000..427e9004881e
+--- /dev/null
++++ b/policyengine_us/tests/core/probe_tx_check.py
+@@ -0,0 +1,400 @@
++"""Invented Texas homes with a true family behind each set of entries. The grant by the
++rules is worked out from the true family. The model only sees the entries."""
++
++import json
++import random
++import sys
++from fractions import Fraction as F
++
++NEEDS = {
++    0: [0, 256, 369, 518, 617, 793, 856, 1068, 1173, 1340, 1445],
++    1: [0, 313, 650, 751, 903, 1003, 1153, 1252, 1425, 1528, 1701],
++    2: [0, 0, 498, 824, 925, 1073, 1176, 1319, 1422, 1595, 1698],
++}
++CHART = {
++    0: [0, 64, 92, 130, 154, 198, 214],
++    1: [0, 78, 163, 188, 226, 251, 288],
++    2: [0, 0, 125, 206, 231, 268, 294],
++}
++GRANT = {
++    2024: {0: [0, 126, 182, 255, 304, 391, 422], 1: [0, 154, 320, 370, 445, 494, 568], 2: [0, 0, 245, 405, 455, 528, 578]},
++    2025: {0: [0, 130, 188, 263, 314, 403, 435], 1: [0, 159, 331, 382, 459, 510, 586], 2: [0, 0, 253, 418, 470, 545, 597]},
++    2026: {0: [0, 132, 191, 267, 319, 409, 442], 1: [0, 162, 336, 388, 466, 517, 595], 2: [0, 0, 257, 425, 477, 553, 606]},
++}
++Y = 1200
++
++
++def new(role, age, status="c", ssi=False, files=True, unit=0, couple=None, parents=(), student=False):
++    return dict(role=role, age=age, status=status, ssi=ssi, files=files, unit=unit, couple=couple, parents=tuple(parents), student=student,
++                ids=(0, 0), wages=0, other=0, paid=0, support=0, true_support=0, arrears=0)
++
++
++def on_tanf(h, m):
++    if h["enrolled"] in ("all", "none"):
++        return h["enrolled"] == "all"
++    october = (h["year"], m) >= (2026, 10)
++    return m == 8 or (october and 9 <= m <= 12)
++
++
++def groups(P):
++    """Certified groups by the true family: children who share a parent, and their parents."""
++    ok = [p["status"] == "c" and not p["ssi"] for p in P]
++    has_child = {q for p in P for q in p["parents"] if q < 50}
++    kid = [p["age"] < 18 and i not in has_child for i, p in enumerate(P)]
++    kids = [i for i in range(len(P)) if kid[i] and ok[i]]
++    out = []
++    for i in kids:
++        joined = [g for g in out if any(set(P[i]["parents"]) & set(P[j]["parents"]) for j in g)]
++        merged = [i] + [j for g in joined for j in g]
++        out = [g for g in out if g not in joined] + [merged]
++    done = []
++    for g in out:
++        parents = sorted({q for j in g for q in P[j]["parents"] if q < 50})
++        # A-222 item 7: a stepparent joins the group only if the parent has a disability.
++        step = [j for j, p in enumerate(P) if ok[j] and j not in parents and p["couple"] and any(P[q]["couple"] == p["couple"] and P[q]["ssi"] for q in parents)]
++        done.append((sorted(g), [q for q in parents if ok[q]] + step, parents))
++    # A caretaker whose only children get SSI.
++    alone = []
++    taken = {q for _, _, parents in done for q in parents}
++    seen = set()
++    for i, p in enumerate(P):
++        if kid[i] and p["ssi"] and p["status"] == "c":
++            parents = [q for q in p["parents"] if q < 50 and ok[q] and q not in taken]
++            if parents and not set(parents) & seen:
++                seen |= set(parents)
++                alone.append(([], parents, [q for q in p["parents"] if q < 50]))
++    return done, alone
++
++
++def outside_members(P, i, certified):
++    me = P[i]
++    spouse = [j for j, p in enumerate(P) if j != i and me["couple"] and p["couple"] == me["couple"]]
++    units = {me["unit"]} | {P[j]["unit"] for j in spouse}
++    has_child = {q for p in P for q in p["parents"] if q < 50}
++    out = []
++    for j, p in enumerate(P):
++        if j == i or p["status"] != "c" or j in certified:
++            continue
++        mine = i in p["parents"]
++        minor = mine and p["age"] < 18
++        can_claim = mine and not p["files"] and p["age"] < me["age"] and ((p["student"] and p["age"] < 24) or p["ssi"])
++        dependent = p["unit"] in units and not p["files"]
++        if minor or can_claim or dependent or j in spouse:
++            out.append(j)
++    return out
++
++
++def month(h, m):
++    P = h["people"]
++    y, rec = h["year"], on_tanf(h, m)
++    october = (y, m) >= (2026, 10)
++    fiscal = min(y if m >= 10 else y - 1, 2026)
++    done, alone = groups(P)
++    certified = {i for kids, ok, _ in done for i in kids + ok}
++    total_grant = F(0)
++    for kids, ok, parents in done + (alone if october and rec else []):
++        members = kids + ok
++        kind, size = min(len(ok), 2), len(members)
++        rest = [F(max(P[i]["wages"] - 120 * Y, 0)) for i in members]
++        gross_rest = sum(rest)
++        earned = sum(r - min(r * F(9, 10), 1400 * Y) for r in rest) if rec else sum(r * F(67, 100) for r in rest)
++        brothers = [j for j, p in enumerate(P) if p["age"] < 18 and p["status"] == "u" and set(p["parents"]) & {q for k in kids for q in P[k]["parents"]}]
++        support = sum(P[k]["true_support"] for k in kids + brothers) + sum(P[q]["arrears"] for q in ok)
++        unearned = sum(P[i]["other"] for i in members) + sum(P[j]["other"] for j in brothers) + max(F(support) - 75 * Y, 0)
++        counted = [q for q in parents if P[q]["status"] == "u"]
++        for q in parents:
++            counted += [j for j, p in enumerate(P) if j != q and p["couple"] and p["couple"] == P[q]["couple"] and not p["ssi"] and j not in counted and j not in members and j not in parents]
++            if P[q]["age"] < 18 and not P[q]["couple"] and q in ok:
++                counted += [g for g in P[q]["parents"] if g < 50 and P[g]["status"] == "u" and g not in counted]
++        applied = F(0)
++        for q in dict.fromkeys(counted):
++            who = P[q]
++            others = outside_members(P, q, certified | set(members))
++            adult = any((P[o]["files"] and P[o]["age"] >= 18) or P[o]["age"] >= 19 for o in others)
++            needs = NEEDS[2 if adult else 1][1 + len(others)]
++            applied += max(max(who["wages"] - 120 * Y, 0) + who["other"] + who["arrears"] - who["paid"] - needs * Y, 0)
++        total = earned + unearned + applied
++        limit = F(CHART[kind][size]) if october and rec else F(NEEDS[kind][size], 4)
++        if total > limit * Y or (not rec and gross_rest + unearned + applied >= NEEDS[kind][size] * Y):
++            continue
++        income = total / Y
++        if rec:
++            income = F(income.numerator // income.denominator)
++        total_grant += max(GRANT[fiscal][kind][size] - income, F(10))
++    return total_grant
++
++
++def make(d, year):
++    P = []
++    h = dict(year=year, enrolled=d.choices(["all", "none", "aug"], [6, 3, 1.5])[0], people=P)
++
++    def status(u, ssi):
++        if d.random() < u:
++            return dict(status="u")
++        return dict(status="c", ssi=d.random() < ssi)
++
++    teen = d.random() < 0.09
++    alone_kin = not teen and d.random() < 0.03
++    if teen:
++        x = "gran"
++        P.append(new("mother", 17, "c", unit=1))
++    else:
++        x = d.choices(["none", "father", "stepfather", "boyfriend", "gran", "sister", "son", "brother"], [12, 32, 16, 8, 10, 7, 8, 7])[0]
++        P.append(new("mother", d.randrange(39 if x == "son" else 24, 46), unit=1, **status(0.33, 0.2)))
++    h["kind"] = "mother of 17 and " + x if teen else "mother and " + x
++    married = x == "stepfather" or (x == "father" and d.random() < 0.45)
++    extra_units = iter(range(3, 12))
++    xi = None
++    if x != "none":
++        xi = 1
++        if x == "stepfather":
++            s = dict(status="u") if d.random() < 0.5 else dict(status="c", ssi=d.random() < 0.15)
++        else:
++            s = status(0.8 if teen else 0.62, 0.25)
++        if x in ("father", "stepfather", "boyfriend"):
++            P.append(new(x, d.randrange(26, 50), unit=2, couple=1 if married else None, **s))
++            if married:
++                P[0]["couple"] = 1
++                if d.random() < 0.7:
++                    P[1]["unit"] = 1
++            elif d.random() < 0.1:
++                P[1]["files"], P[1]["unit"] = False, 1
++            elif d.random() < 0.1:
++                P[0]["files"], P[0]["unit"] = False, 2
++        elif x == "gran":
++            P.append(new(x, P[0]["age"] + d.randrange(17, 34), unit=2, **s))
++            P[0]["parents"] = (1, 95)
++            if not teen and d.random() < 0.25:
++                P[1]["files"], P[1]["unit"] = False, 1
++        elif x == "brother":
++            P.append(new(x, d.randrange(19, 46), unit=2, **s))
++            if d.random() < 0.6:
++                P[1]["files"], P[1]["unit"] = False, 1
++        elif x == "sister":
++            P.append(new(x, d.randrange(19, 46), unit=2, **s))
++            if d.random() < 0.2:
++                P[1]["files"], P[1]["unit"] = False, 1
++        else:
++            P.append(new(x, d.randrange(19, 24), unit=1, files=False, parents=(0, 96), student=d.random() < 0.4, **status(0.25, 0.4)))
++            if d.random() < 0.35:
++                P[1]["files"], P[1]["unit"] = True, 2
++    z = "none" if teen or x == "none" else d.choices(["none", "gran", "xgran", "lodger", "grown child"], [76, 7, 4, 6, 7])[0]
++    if z == "gran" and x != "gran":
++        P.append(new("gran", P[0]["age"] + d.randrange(17, 30), unit=next(extra_units), **status(0.5, 0.4)))
++        P[0]["parents"] = (len(P) - 1, 95)
++        if d.random() < 0.5:
++            P[-1].update(files=False, unit=P[0]["unit"])
++    elif z == "xgran" and x in ("father", "stepfather", "boyfriend"):
++        P.append(new("xgran", P[1]["age"] + d.randrange(17, 30), unit=next(extra_units), **status(0.5, 0.4)))
++        P[1]["parents"] = (len(P) - 1, 97)
++        if d.random() < 0.5:
++            P[-1].update(files=False, unit=P[1]["unit"])
++    elif z == "lodger":
++        P.append(new("lodger", d.randrange(19, 60), unit=next(extra_units), **status(0.5, 0.2)))
++    elif z == "grown child" and x == "father":
++        P[0]["age"], P[1]["age"] = d.randrange(39, 46), d.randrange(39, 50)
++        P.append(new("grown child", d.randrange(19, 24), files=False, unit=d.choice([P[0]["unit"], P[1]["unit"]]), parents=(0, 1), student=d.random() < 0.5, **status(0.15, 0.4)))
++    if z != "none":
++        h["kind"] += ", " + z
++    # Children.
++    n = 1 if teen else d.choices([1, 2, 3, 4], [35, 40, 18, 7])[0]
++    for k in range(n):
++        father = 1 if x == "father" and d.random() < 0.78 else d.choice([91, 91, 92])
++        s = dict(status="c", ssi=d.random() < 0.08) if k == 0 else (dict(status="u") if d.random() < 0.12 else dict(status="c", ssi=d.random() < 0.42))
++        age = d.randrange(0, 2) if teen else d.randrange(0, 18)
++        c = new("child", age, files=False, unit=P[0]["unit"], parents=(0, father), **s)
++        if father == 1 and d.random() < 0.45:
++            c["unit"] = P[1]["unit"]
++        if not teen and x == "gran" and P[1]["files"] and d.random() < 0.15:
++            c["unit"] = P[1]["unit"]
++        if age == 17 and d.random() < 0.6:
++            c["files"], c["unit"] = True, next(extra_units)
++        P.append(c)
++    if x == "father" and not any(p["role"] == "child" and p["parents"][1] == 1 for p in P):
++        next(p for p in P if p["role"] == "child")["parents"] = (0, 1)
++    if x in ("father", "stepfather", "boyfriend") and P[1]["files"] and d.random() < 0.12:
++        P.append(new("his child", d.randrange(0, 17), files=False, unit=P[1]["unit"], parents=(93, 1), **status(0.1, 0.4)))
++        h["kind"] += ", his child"
++    if x == "sister" and P[1]["files"] and d.random() < 0.45:
++        P.append(new("her child", d.randrange(0, 5), files=False, unit=2, parents=(1, 94), **status(0.1, 0.3)))
++        h["kind"] += " with a child"
++    if alone_kin:
++        # The mother has left. Someone else in the home looks after the children.
++        pass
++    # What the entries show.
++    mode = d.choices(["all", "home", "none", "mother", "random"], [38, 18, 14, 10, 20])[0]
++    h["ids"] = mode
++    for p in P:
++        if not p["parents"]:
++            continue
++        a, b = p["parents"]
++        code = lambda q: q + 1 if q < 50 else q
++        if mode == "all":
++            p["ids"] = (code(a), code(b))
++        elif mode == "home":
++            p["ids"] = tuple(code(q) if q < 50 else 0 for q in (a, b))
++        elif mode == "mother":
++            p["ids"] = (code(a) if a < 50 else 0, 0) if p["age"] < 18 and p["role"] != "mother" else (0, 0)
++        elif mode == "random":
++            p["ids"] = tuple(code(q) if d.random() < 0.5 else 0 for q in (a, b))
++    money(d, h)
++    return h
++
++
++def money(d, h):
++    P = h["people"]
++    adults = [i for i, p in enumerate(P) if p["age"] >= 17 and p["role"] != "child"]
++    u = [i for i in adults if P[i]["status"] == "u"]
++    target = d.choice(u) if u and d.random() < 0.85 else d.choice(adults)
++    for i in adults:
++        if i != target and d.random() < 0.3:
++            P[i]["wages"] = d.choice([d.randrange(0, 900 * Y), d.randrange(0, 90) * 10 * Y])
++        if d.random() < 0.1:
++            P[i]["other"] = d.randrange(0, 200 * Y)
++        if P[i]["status"] == "u" and d.random() < 0.2:
++            P[i]["paid"] = d.choice([52 * Y, d.randrange(0, 200 * Y)])
++        if not P[i]["files"]:
++            P[i]["wages"] = min(P[i]["wages"], 300 * Y)
++    for p in P:
++        if p["age"] < 18 and p["role"] != "mother" and d.random() < 0.05:
++            p["other"] = d.randrange(0, 150 * Y)
++    # Support from fathers who live elsewhere.
++    absent = [i for i, p in enumerate(P) if p["role"] == "child" and p["parents"][1] in (91, 92)]
++    if absent and d.random() < 0.22:
++        way = d.choices(["on the mother", "on each child", "arrears"], [5, 3, 1])[0]
++        h["support"] = way
++        father = P[absent[0]]["parents"][1]
++        his = [i for i in absent if P[i]["parents"][1] == father]
++        each = d.choice([d.randrange(20, 200) * Y, d.randrange(0, 200 * Y), 75 * Y])
++        if way == "arrears":
++            P[0]["support"] = P[0]["arrears"] = each
++        else:
++            for i in his:
++                P[i]["true_support"] = each
++                if way == "on each child":
++                    P[i]["support"] = each
++            if way == "on the mother":
++                P[0]["support"] = each * len(his)
++    t = P[target]
++    way = d.choice(["random", "random", "whole", "whole", "low", "law limit", "law limit", "main limit", "cancel"])
++    h["way"] = way
++    if way == "random":
++        t["wages"] = d.randrange(0, 1500 * Y)
++    elif way == "whole":
++        t["wages"] = d.randrange(0, 180) * 10 * Y
++    elif way == "low":
++        t["wages"] = d.randrange(0, 440 * Y)
++    elif way == "cancel":
++        needs = d.choice([313, 650, 498, 751, 824])
++        over = -(-needs * 10 // 90) * 10 + 10 * d.randrange(0, 40)
++        t["wages"], t["paid"] = (over + 120) * Y, (over * 9 // 10 - needs) * Y
++        if t["status"] == "c":
++            t["paid"] = 0
++    elif way == "main limit":
++        limit = d.choice([F(NEEDS[k][s], 4) for k, s in ((1, 2), (1, 3), (0, 1), (0, 2), (2, 3))] + [64, 92, 163, 188, 206])
++        t["wages"] = int((120 + limit / (F(1, 10) if h["enrolled"] != "none" else F(67, 100))) * Y) + d.choice([-1, 0, 0, 1])
++    else:
++        m = d.choice([3, 11])
++        t["wages"] = 0
++        if month(h, m) > 0:
++            low, high = 0, 3200 * Y
++            while high - low > 1:
++                t["wages"] = (low + high) // 2
++                low, high = (t["wages"], high) if month(h, m) > 0 else (low, t["wages"])
++            t["wages"] = max(low + d.choice([-1, 0, 0, 1]), 0)
++    if not t["files"]:
++        t["wages"] = min(t["wages"], 1200 * Y)
++
++
++def all_homes(per_year=5, seed=880431):
++    d = random.Random(seed)
++    out = {}
++    for year in (2025, 2026, 2027):
++        out[year] = []
++        while len(out[year]) < per_year:
++            h = make(d, year)
++            P = h["people"]
++            done, alone = groups(P)
++            if (done or alone) and all(len(a) + len(b) <= 6 for a, b, _ in done + alone) and len(P) <= 9:
++                out[year].append(h)
++    return out
++
++
++def situation(homes):
++    out = {k: {} for k in ("people", "tax_units", "marital_units", "families", "spm_units", "households")}
++    for n, h in enumerate(homes):
++        y = str(h["year"])
++        months = [f"{y}-{m:02d}" for m in range(1, 13)]
++        base = (n + 1) * 100
++        link = lambda i: base + i if i else 0
++        names = []
++        for i, p in enumerate(h["people"]):
++            name = f"p{n}_{i}"
++            names.append(name)
++            out["people"][name] = {
++                "age": {y: p["age"]}, "person_id": {y: link(i + 1)}, "parent_1_id": {y: link(p["ids"][0])}, "parent_2_id": {y: link(p["ids"][1])},
++                "is_tax_unit_head_or_spouse": {y: p["files"]}, "is_tax_unit_dependent": {y: not p["files"]}, "is_full_time_student": {y: p["student"]},
++                "immigration_status": {y: "UNDOCUMENTED" if p["status"] == "u" else "CITIZEN"},
++                "receives_ssi": {m: p["ssi"] for m in months}, "employment_income": {y: p["wages"] / 100}, "interest_income": {y: p["other"] / 100},
++                "child_support_expense": {y: p["paid"] / 100}, "child_support_received": {y: p["support"] / 100},
++            }
++            out["tax_units"].setdefault(f"t{n}_{p['unit']}", {"members": []})["members"].append(name)
++            out["marital_units"].setdefault(f"m{n}_c" if p["couple"] else f"m_{name}", {"members": []})["members"].append(name)
++        on = {m: h["enrolled"] == "all" or (h["enrolled"] == "aug" and m.endswith("-08")) for m in months}
++        out["families"][f"f{n}"] = {"members": names}
++        out["spm_units"][f"s{n}"] = {"members": names, "is_tanf_enrolled": on}
++        out["households"][f"h{n}"] = {"members": names, "state_code": {y: h.get("state", "TX")}}
++    return out
++
++
++def hand():
++    out = {}
++
++    def p(age, ids=(0, 0), **k):
++        amounts = {x: k.pop(x) for x in list(k) if x in ("wages", "other", "paid", "support")}
++        q = new("", age, **k)
++        q.update(ids=ids, **amounts)
++        return q
++
++    def home(people, enrolled="all"):
++        return dict(year=2026, enrolled=enrolled, people=people, state="TX")
++
++    kid = lambda age, unit=1, ids=(0, 0), **k: p(age, ids, files=False, unit=unit, **k)
++    # The mother has a child of 8 with someone else and a child of 6 on SSI with the father, who has no eligible status.
++    for cents in (519_600, 720_000, 1_008_000, 1_119_600, 1_119_601, 1_224_000):
++        for enrolled in ("all", "none"):
++            out[f"G father of only the child on SSI earns {cents / 100:.2f}, {enrolled}"] = home([p(40, status="u", unit=0, wages=cents), p(33, unit=1), kid(8, ids=(2, 91)), kid(6, ids=(2, 1), ssi=True)], enrolled)
++        out[f"G the same, married, {cents / 100:.2f}"] = home([p(40, status="u", unit=0, wages=cents, couple=1), p(33, unit=1, couple=1), kid(8, ids=(2, 91)), kid(6, ids=(2, 1), ssi=True)])
++        out[f"G the same, he is the father of both, {cents / 100:.2f}"] = home([p(40, status="u", unit=0, wages=cents), p(33, unit=1), kid(8, ids=(2, 1)), kid(6, ids=(2, 1), ssi=True)])
++    # The mother's own mother has no eligible status, is her dependent and earns 300. The father earns 595.
++    for cents in (713_999, 714_000, 715_200):
++        for w in (0, 120, 300, 433):
++            out[f"H father earns {cents / 100:.2f}, the mother's dependent mother without status earns {w}"] = home([p(40, status="u", unit=0, wages=cents), p(33, (4, 95), unit=1), kid(8, ids=(2, 1)), kid(63, status="u", wages=w * Y)])
++    for w in (0, 300):
++        out[f"H father earns 595, the mother's dependent mother is a citizen and earns {w}"] = home([p(40, status="u", unit=0, wages=595 * Y), p(33, (4, 95), unit=1), kid(8, ids=(2, 1)), kid(63, wages=w * Y)])
++    return out
++
++
++def calculate(path):
++    from policyengine_us import Simulation
++    from policyengine_us.system import system
++
++    known = system.variables if hasattr(system, "variables") else {}
++    has_flag = "tx_tanf_has_unsettled_income" in known
++    out = {"has flag": has_flag}
++    for year, homes in all_homes().items():
++        sim = Simulation(situation=situation(homes))
++        out[str(year)] = [[round(float(x), 5) for x in sim.calculate("tx_regular_tanf", f"{year}-{m:02d}")] for m in range(1, 13)]
++        if has_flag:
++            out[f"flag {year}"] = [[int(x) for x in sim.calculate("tx_tanf_has_unsettled_income", f"{year}-{m:02d}")] for m in range(1, 13)]
++    homes = list(hand().values())
++    sim = Simulation(situation=situation(homes))
++    out["hand"] = [[round(float(x), 5) for x in sim.calculate("tx_regular_tanf", f"2026-{m:02d}")] for m in range(1, 13)]
++    out["hand snap"] = [[round(float(x), 2) for x in sim.calculate("snap", f"2026-{m:02d}")] for m in range(1, 13)]
++    if has_flag:
++        out["hand flag"] = [[int(x) for x in sim.calculate("tx_tanf_has_unsettled_income", f"2026-{m:02d}")] for m in range(1, 13)]
++    json.dump(out, open(path, "w"))
++
++
++if __name__ == "__main__":
++    calculate(sys.argv[1])
+diff --git a/policyengine_us/tests/core/test_probe_tx_check.py b/policyengine_us/tests/core/test_probe_tx_check.py
+new file mode 100644
+index 000000000000..f72f64b47139
+--- /dev/null
++++ b/policyengine_us/tests/core/test_probe_tx_check.py
+@@ -0,0 +1,38 @@
++import base64
++import json
++import pathlib
++import subprocess
++import sys
++import tempfile
++import zlib
++
++import policyengine_core
++
++HERE = pathlib.Path(__file__).resolve()
++TREE = HERE.parents[3]
++CORE = pathlib.Path(policyengine_core.__file__).resolve().parents[1]
++MAIN = "69d43299b041e9c1d181d1ade0e40290e075335c"
++
++
++def start(tree, out):
++    code = f"import runpy, sys\nsys.path[:0] = [{str(CORE)!r}, {str(tree)!r}]\nimport policyengine_us\nassert policyengine_us.__file__.startswith({str(tree)!r})\nsys.argv = ['probe', {str(out)!r}]\nrunpy.run_path({str(HERE.parent / 'probe_tx_check.py')!r}, run_name='__main__')"
++    return subprocess.Popen([sys.executable, "-I", "-B", "-c", code], cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
++
++
++def test_homes(capfd):
++    with capfd.disabled():
++        folder = pathlib.Path(tempfile.mkdtemp(dir=str(TREE.parent)))
++        main = folder / "main"
++        for command in (["init", "-q", str(main)], ["-C", str(main), "fetch", "-q", "--depth", "1", "https://github.com/PolicyEngine/policyengine-us", MAIN], ["-C", str(main), "checkout", "-q", "FETCH_HEAD"]):
++            subprocess.run(["git", *command], check=True)
++        running = {name: start(tree, folder / f"{name}.json") for name, tree in (("main", main), ("now", TREE))}
++        results = {}
++        for name, process in running.items():
++            text = process.communicate()[0]
++            assert process.returncode == 0, text[-3000:]
++            results[name] = json.loads((folder / f"{name}.json").read_text())
++            print("PROBE ran", name, "has flag", results[name]["has flag"], flush=True)
++        packed = base64.b64encode(zlib.compress(json.dumps(results, separators=(",", ":")).encode(), 9)).decode()
++        print("DATA lines", -(-len(packed) // 4000), "sum", zlib.crc32(packed.encode()))
++        for i in range(0, len(packed), 4000):
++            print("DATA", packed[i : i + 4000])
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.yaml b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.yaml
+index f99186c54e2a..5fdf4d571461 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.yaml
+@@ -9,16 +9,17 @@
+     # Recognizable needs = 650 * 0.25 = 162.5
+     # Income (100) < recognizable needs (162.5) → Pass
+ 
+-- name: Case 2, income equals recognizable needs fails.
++- name: Case 2, income equals recognizable needs passes.
+   period: 2025-01
+   input:
+     tx_tanf_countable_income: 162.5
+     tx_tanf_budgetary_needs: 650
+     state_code: TX
+   output:
+-    tx_tanf_recognizable_needs_test: false
++    tx_tanf_recognizable_needs_test: true
+     # Recognizable needs = 650 * 0.25 = 162.5
+-    # Income (162.5) ≥ recognizable needs (162.5) → Fail
++    # § 372.408(a)(2) passes income "equal to or less than" it.
++    # Income (162.5) = recognizable needs (162.5) → Pass
+ 
+ - name: Case 3, income exceeds recognizable needs fails.
+   period: 2025-01
+@@ -365,3 +366,77 @@
+     # With $2,641.21, the first is 10.010083 and the total is above $330.
+     tx_tanf_recognizable_needs_test: [true, false]
+     tx_regular_tanf: [350, 0]
++
++- name: Income may equal a quarter of the budgetary needs, for recipients and applicants.
++  period: 2026-09
++  input:
++    people:
++      # A quarter of the $256 for one child is $64, and so is the October chart amount.
++      a_parent: &below {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}, immigration_status: {2026: UNDOCUMENTED}, employment_income: {2026: 5_963.88}}
++      a_child: &child_of_eight {age: {2026: 8}, is_tax_unit_dependent: {2026: true}}
++      b_parent: &at {<<: *below, employment_income: {2026: 5_964}}
++      b_child: *child_of_eight
++      c_parent: &above {<<: *below, employment_income: {2026: 5_964.12}}
++      c_child: *child_of_eight
++      d_parent: *below
++      d_child: *child_of_eight
++      e_parent: *at
++      e_child: *child_of_eight
++      f_parent: *above
++      f_child: *child_of_eight
++      # A quarter of the $650 for a parent and a child is $162.50.
++      g_parent: &interest_at {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}, interest_income: {2026: 1_950}}
++      g_child: *child_of_eight
++      h_parent: &interest_above {<<: *interest_at, interest_income: {2026: 1_950.01}}
++      h_child: *child_of_eight
++      i_parent: *interest_at
++      i_child: *child_of_eight
++      j_parent: *interest_above
++      j_child: *child_of_eight
++    tax_units:
++      a: {members: &pair_a [a_parent, a_child]}
++      b: {members: &pair_b [b_parent, b_child]}
++      c: {members: &pair_c [c_parent, c_child]}
++      d: {members: &pair_d [d_parent, d_child]}
++      e: {members: &pair_e [e_parent, e_child]}
++      f: {members: &pair_f [f_parent, f_child]}
++      g: {members: &pair_g [g_parent, g_child]}
++      h: {members: &pair_h [h_parent, h_child]}
++      i: {members: &pair_i [i_parent, i_child]}
++      j: {members: &pair_j [j_parent, j_child]}
++    spm_units:
++      a: {members: *pair_a, is_tanf_enrolled: {2026-09: true, 2026-10: true}}
++      b: {members: *pair_b, is_tanf_enrolled: {2026-09: true, 2026-10: true}}
++      c: {members: *pair_c, is_tanf_enrolled: {2026-09: true, 2026-10: true}}
++      d: {members: *pair_d}
++      e: {members: *pair_e}
++      f: {members: *pair_f}
++      g: {members: *pair_g, is_tanf_enrolled: {2026-09: true, 2026-10: true}}
++      h: {members: *pair_h, is_tanf_enrolled: {2026-09: true, 2026-10: true}}
++      i: {members: *pair_i}
++      j: {members: *pair_j}
++    households:
++      a: {members: *pair_a, state_code: {2026: TX}}
++      b: {members: *pair_b, state_code: {2026: TX}}
++      c: {members: *pair_c, state_code: {2026: TX}}
++      d: {members: *pair_d, state_code: {2026: TX}}
++      e: {members: *pair_e, state_code: {2026: TX}}
++      f: {members: *pair_f, state_code: {2026: TX}}
++      g: {members: *pair_g, state_code: {2026: TX}}
++      h: {members: *pair_h, state_code: {2026: TX}}
++      i: {members: *pair_i, state_code: {2026: TX}}
++      j: {members: *pair_j, state_code: {2026: TX}}
++  output:
++    # § 372.402 passes income "at or below" the limits, for a household that applies or
++    # receives TANF. In a to c and in d to f, monthly wages are $496.99, $497.00 and
++    # $497.01. 497 - 120 - 313 = 64. The first three and g and h receive TANF.
++    # In October a recipient's limit for a parent and a child is the chart's $163, so h
++    # passes. An applicant's limit stays at $162.50.
++    tx_tanf_recognizable_needs_test:
++      2026-09: [true, true, false, true, true, false, true, false, true, false]
++      2026-10: [true, true, false, true, true, false, true, true, true, false]
++    # The largest grants are $130 and $331 in September, $132 and $336 in October. A
++    # recipient's income is rounded down to the dollar.
++    tx_regular_tanf:
++      2026-09: [67, 66, 0, 66.01, 66, 0, 169, 0, 168.5, 0]
++      2026-10: [69, 68, 0, 68.01, 68, 0, 174, 174, 173.5, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_applied_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_applied_income.yaml
+index 4474adefd027..5a6bbfcb63f2 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_applied_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_applied_income.yaml
+@@ -484,3 +484,384 @@
+     # their own, with 336. The model has one group per home, so the 90% deduction stays:
+     # 477 for two parents and two children, less (1,000 - 120) * 0.1 = 88.
+     tx_regular_tanf: [389, 389]
++
++- name: The needs of a child on SSI come off the father's income, whichever parent claims the child.
++  period: 2026
++  input:
++    people:
++      a_father: &father_on_900 {<<: *immigrant_father, person_id: {2026: 161}, employment_income: {2026: 10_800}, child_support_expense: {2026: 624}}
++      a_mother: {<<: *citizen_mother, person_id: {2026: 162}}
++      a_child: {<<: *citizen_child, person_id: {2026: 163}, parent_1_id: {2026: 161}, parent_2_id: {2026: 162}}
++      a_ssi_child: &child_on_ssi {<<: *citizen_child, receives_ssi: true, person_id: {2026: 164}, parent_1_id: {2026: 161}, parent_2_id: {2026: 162}}
++      b_father: {<<: *father_on_900, person_id: {2026: 165}}
++      b_mother: {<<: *citizen_mother, person_id: {2026: 166}}
++      b_child: {<<: *citizen_child, person_id: {2026: 167}, parent_1_id: {2026: 165}, parent_2_id: {2026: 166}}
++      b_ssi_child: {<<: *child_on_ssi, person_id: {2026: 168}, parent_1_id: {2026: 165}, parent_2_id: {2026: 166}}
++      c_father: {<<: *father_on_900, person_id: {2026: 171}, employment_income: {2026: 10_080}, child_support_expense: {2026: 0}}
++      c_mother: {<<: *citizen_mother, person_id: {2026: 172}}
++      c_child: {<<: *citizen_child, person_id: {2026: 173}, parent_1_id: {2026: 171}, parent_2_id: {2026: 172}}
++      c_ssi_child: {<<: *child_on_ssi, person_id: {2026: 174}, parent_1_id: {2026: 171}, parent_2_id: {2026: 172}}
++      d_father: {<<: *father_on_900, person_id: {2026: 175}, employment_income: {2026: 10_080}, child_support_expense: {2026: 0}}
++      d_mother: {<<: *citizen_mother, person_id: {2026: 176}}
++      d_child: {<<: *citizen_child, person_id: {2026: 177}, parent_1_id: {2026: 175}, parent_2_id: {2026: 176}}
++      d_ssi_child: {<<: *child_on_ssi, person_id: {2026: 178}, parent_1_id: {2026: 175}, parent_2_id: {2026: 176}}
++    tax_units:
++      a: {members: [a_father]}
++      a_mother: {members: [a_mother, a_child, a_ssi_child]}
++      b: {members: [b_father, b_ssi_child]}
++      b_mother: {members: [b_mother, b_child]}
++      c: {members: [c_father]}
++      c_mother: {members: [c_mother, c_child, c_ssi_child]}
++      d: {members: [d_father, d_ssi_child]}
++      d_mother: {members: [d_mother, d_child]}
++    spm_units:
++      a: {members: &couple_a [a_father, a_mother, a_child, a_ssi_child], is_tanf_enrolled: true}
++      b: {members: &couple_b [b_father, b_mother, b_child, b_ssi_child], is_tanf_enrolled: true}
++      c: {members: &couple_c [c_father, c_mother, c_child, c_ssi_child], is_tanf_enrolled: true}
++      d: {members: &couple_d [d_father, d_mother, d_child, d_ssi_child], is_tanf_enrolled: true}
++    households:
++      a: {members: *couple_a, state_code: {2026: TX}}
++      b: {members: *couple_b, state_code: {2026: TX}}
++      c: {members: *couple_c, state_code: {2026: TX}}
++      d: {members: *couple_d, state_code: {2026: TX}}
++  output:
++    # The ids name both parents. The needs of the father and the child on SSI are $650.
++    # a and b: 900 - 120 - 52 - 650 = 78. c and d: 840 - 120 - 650 = 70.
++    # The largest grant for the mother and the other child is $331 until September and
++    # $336 from October. 9 * 253 + 3 * 258 = 3,051 and 9 * 261 + 3 * 266 = 3,147.
++    tx_regular_tanf:
++      2026-09: [253, 253, 261, 261]
++      2026-10: [258, 258, 266, 266]
++      2026: [3_051, 3_051, 3_147, 3_147]
++
++- name: The needs of a spouse or partner's child on another return come off if the entries allow it.
++  period: 2026-10
++  input:
++    people:
++      # A married couple without parent ids. The wife claims both children.
++      a_husband: {<<: *immigrant_father, employment_income: {2026: 10_080}}
++      a_wife: *citizen_mother
++      a_child: *citizen_child
++      a_ssi_child: {<<: *citizen_child, receives_ssi: true}
++      # The wife receives SSI.
++      b_husband: {<<: *immigrant_father, employment_income: {2026: 7_800}}
++      b_wife: {<<: *citizen_mother, receives_ssi: true}
++      b_child: *citizen_child
++      # Unmarried parents of both children.
++      c_father: {<<: *immigrant_father, person_id: {2026: 181}, employment_income: {2026: 10_080}}
++      c_mother: {<<: *citizen_mother, person_id: {2026: 182}}
++      c_child: {<<: *citizen_child, person_id: {2026: 183}, parent_1_id: {2026: 181}, parent_2_id: {2026: 182}}
++      c_ssi_child: {<<: *citizen_child, receives_ssi: true, person_id: {2026: 184}, parent_1_id: {2026: 181}, parent_2_id: {2026: 182}}
++      # The ids of the child on SSI name another father.
++      d_father: {<<: *immigrant_father, person_id: {2026: 185}}
++      d_mother: {<<: *citizen_mother, person_id: {2026: 186}}
++      d_child: {<<: *citizen_child, person_id: {2026: 187}, parent_1_id: {2026: 185}, parent_2_id: {2026: 186}}
++      d_ssi_child: {<<: *citizen_child, receives_ssi: true, person_id: {2026: 188}, parent_1_id: {2026: 186}, parent_2_id: {2026: 199}}
++      # The ids of the child on SSI name only the father. The mother claims both children.
++      e_father: {<<: *immigrant_father, person_id: {2026: 191}, employment_income: {2026: 10_080}}
++      e_mother: {<<: *citizen_mother, person_id: {2026: 192}}
++      e_child: {<<: *citizen_child, person_id: {2026: 193}, parent_1_id: {2026: 191}, parent_2_id: {2026: 192}}
++      e_ssi_child: {<<: *citizen_child, receives_ssi: true, person_id: {2026: 194}, parent_1_id: {2026: 191}}
++      # The ids of the child on SSI name the mother and someone who lives elsewhere.
++      f_father: {<<: *immigrant_father, person_id: {2026: 195}}
++      f_mother: {<<: *citizen_mother, person_id: {2026: 196}}
++      f_child: {<<: *citizen_child, person_id: {2026: 197}, parent_1_id: {2026: 195}, parent_2_id: {2026: 196}}
++      f_ssi_child: {<<: *citizen_child, receives_ssi: true, person_id: {2026: 198}, parent_1_id: {2026: 196}, parent_2_id: {2026: 199}}
++    tax_units:
++      a: {members: [a_husband]}
++      a_wife: {members: [a_wife, a_child, a_ssi_child]}
++      b: {members: [b_husband]}
++      b_wife: {members: [b_wife, b_child]}
++      c: {members: [c_father]}
++      c_mother: {members: [c_mother, c_child, c_ssi_child]}
++      d: {members: [d_father]}
++      d_mother: {members: [d_mother, d_child, d_ssi_child]}
++      e: {members: [e_father]}
++      e_mother: {members: [e_mother, e_child, e_ssi_child]}
++      f: {members: [f_father]}
++      f_mother: {members: [f_mother, f_child, f_ssi_child]}
++    marital_units:
++      a: {members: [a_husband, a_wife]}
++      a_child: {members: [a_child]}
++      a_ssi_child: {members: [a_ssi_child]}
++      b: {members: [b_husband, b_wife]}
++      b_child: {members: [b_child]}
++      c_father: {members: [c_father]}
++      c_mother: {members: [c_mother]}
++      c_child: {members: [c_child]}
++      c_ssi_child: {members: [c_ssi_child]}
++      d_father: {members: [d_father]}
++      d_mother: {members: [d_mother]}
++      d_child: {members: [d_child]}
++      d_ssi_child: {members: [d_ssi_child]}
++      e_father: {members: [e_father]}
++      e_mother: {members: [e_mother]}
++      e_child: {members: [e_child]}
++      e_ssi_child: {members: [e_ssi_child]}
++      f_father: {members: [f_father]}
++      f_mother: {members: [f_mother]}
++      f_child: {members: [f_child]}
++      f_ssi_child: {members: [f_ssi_child]}
++    spm_units:
++      a: {members: &home_a [a_husband, a_wife, a_child, a_ssi_child], is_tanf_enrolled: true}
++      b: {members: &home_b [b_husband, b_wife, b_child], is_tanf_enrolled: true}
++      c: {members: &home_c [c_father, c_mother, c_child, c_ssi_child], is_tanf_enrolled: true}
++      d: {members: &home_d [d_father, d_mother, d_child, d_ssi_child], is_tanf_enrolled: true}
++      e: {members: &two_returns_e [e_father, e_mother, e_child, e_ssi_child], is_tanf_enrolled: true}
++      f: {members: &two_returns_f [f_father, f_mother, f_child, f_ssi_child], is_tanf_enrolled: true}
++    households:
++      a: {members: *home_a, state_code: {2026: TX}}
++      b: {members: *home_b, state_code: {2026: TX}}
++      c: {members: *home_c, state_code: {2026: TX}}
++      d: {members: *home_d, state_code: {2026: TX}}
++      e: {members: *two_returns_e, state_code: {2026: TX}}
++      f: {members: *two_returns_f, state_code: {2026: TX}}
++  output:
++    # a: 840 - 120 - 650 = 70, as on a joint return.
++    # b: the needs of two adults are $498. 650 - 120 - 498 = 32.
++    # c and e: an id shows that the child on SSI is the father's, so its needs come off: 70.
++    # d and f: the child on SSI is not the father's. 500 - 120 - 313 = 67.
++    tx_tanf_applied_income: [70, 0, 0, 0, 32, 0, 0, 70, 0, 0, 0, 67, 0, 0, 0, 70, 0, 0, 0, 67, 0, 0, 0]
++    # a, c and e: 336 - 70 = 266. b: 132 - 32 = 100 for the child alone. d, f: 336 - 67 = 269.
++    tx_regular_tanf: [266, 100, 266, 269, 266, 269]
++
++# The same families without the id that settles whose child is on SSI. The grant by law
++# depends on it, so the home keeps the ordinary deductions until an id is entered.
++- name: Without an id that settles whose child is on SSI, the father keeps the ordinary deductions.
++  period: 2026-10
++  input:
++    people:
++      a_father: {<<: *immigrant_father, person_id: {2026: 201}, employment_income: {2026: 10_080}}
++      a_mother: {<<: *citizen_mother, person_id: {2026: 202}}
++      a_child: {<<: *citizen_child, person_id: {2026: 203}, parent_1_id: {2026: 201}, parent_2_id: {2026: 202}}
++      a_ssi_child: {<<: *citizen_child, receives_ssi: true, person_id: {2026: 204}}
++      # The ids of the child on SSI name only the mother.
++      b_father: {<<: *immigrant_father, person_id: {2026: 205}}
++      b_mother: {<<: *citizen_mother, person_id: {2026: 206}}
++      b_child: {<<: *citizen_child, person_id: {2026: 207}, parent_1_id: {2026: 205}, parent_2_id: {2026: 206}}
++      b_ssi_child: {<<: *citizen_child, receives_ssi: true, person_id: {2026: 208}, parent_1_id: {2026: 206}}
++      # The answer is the same either way.
++      c_father: {<<: *immigrant_father, person_id: {2026: 211}, employment_income: {2026: 5_160}}
++      c_mother: {<<: *citizen_mother, person_id: {2026: 212}}
++      c_child: {<<: *citizen_child, person_id: {2026: 213}, parent_1_id: {2026: 211}, parent_2_id: {2026: 212}}
++      c_ssi_child: {<<: *citizen_child, receives_ssi: true, person_id: {2026: 214}}
++      d_father: {<<: *immigrant_father, person_id: {2026: 215}, employment_income: {2026: 12_000}}
++      d_mother: {<<: *citizen_mother, person_id: {2026: 216}}
++      d_child: {<<: *citizen_child, person_id: {2026: 217}, parent_1_id: {2026: 215}, parent_2_id: {2026: 216}}
++      d_ssi_child: {<<: *citizen_child, receives_ssi: true, person_id: {2026: 218}}
++      # The id of the first child names only the father, so the mother may be someone else.
++      e_father: {<<: *immigrant_father, person_id: {2026: 291}, employment_income: {2026: 10_080}}
++      e_mother: {<<: *citizen_mother, person_id: {2026: 292}}
++      e_child: {<<: *citizen_child, person_id: {2026: 293}, parent_1_id: {2026: 291}}
++      e_ssi_child: {<<: *citizen_child, receives_ssi: true, person_id: {2026: 294}}
++    tax_units:
++      a: {members: [a_father]}
++      a_mother: {members: [a_mother, a_child, a_ssi_child]}
++      b: {members: [b_father]}
++      b_mother: {members: [b_mother, b_child, b_ssi_child]}
++      c: {members: [c_father]}
++      c_mother: {members: [c_mother, c_child, c_ssi_child]}
++      d: {members: [d_father]}
++      d_mother: {members: [d_mother, d_child, d_ssi_child]}
++      e: {members: [e_father]}
++      e_mother: {members: [e_mother, e_child, e_ssi_child]}
++    spm_units:
++      a: {members: &open_a [a_father, a_mother, a_child, a_ssi_child], is_tanf_enrolled: true}
++      b: {members: &open_b [b_father, b_mother, b_child, b_ssi_child], is_tanf_enrolled: true}
++      c: {members: &open_c [c_father, c_mother, c_child, c_ssi_child], is_tanf_enrolled: true}
++      d: {members: &open_d [d_father, d_mother, d_child, d_ssi_child], is_tanf_enrolled: true}
++      e: {members: &open_e [e_father, e_mother, e_child, e_ssi_child], is_tanf_enrolled: true}
++    households:
++      a: {members: *open_a, state_code: {2026: TX}}
++      b: {members: *open_b, state_code: {2026: TX}}
++      c: {members: *open_c, state_code: {2026: TX}}
++      d: {members: *open_d, state_code: {2026: TX}}
++      e: {members: *open_e, state_code: {2026: TX}}
++  output:
++    # a and e: (840 - 120) * 0.1 = 72 and 336 - 72 = 264. By law 266 if the child on SSI
++    # is his, and 0 if not: 840 - 120 - 313 = 407.
++    # b: (500 - 120) * 0.1 = 38 and 336 - 38 = 298. By law 336 or 269.
++    # c: 430 - 120 is less than the needs of one person, $313.
++    # d: 1,000 - 120 - 650 = 230 is above the limit of 163, also with the child's needs.
++    tx_tanf_has_unsettled_income: [true, true, false, false, true]
++    tx_tanf_applied_income: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 567, 0, 0, 0, 0, 0, 0, 0]
++    tx_regular_tanf: [264, 298, 336, 0, 264]
++
++- name: A child of 17 on SSI with an own return is the father's to support if an id names him.
++  period: 2026
++  input:
++    people:
++      a_father: {<<: *immigrant_father, age: {2026: 40}, person_id: {2026: 221}, employment_income: {2026: 10_080}}
++      a_mother: {<<: *citizen_mother, person_id: {2026: 222}}
++      a_child: {<<: *citizen_child, person_id: {2026: 223}, parent_1_id: {2026: 221}, parent_2_id: {2026: 222}}
++      a_teenager: &teenager {age: {2026: 17}, is_tax_unit_head_or_spouse: {2026: true}, receives_ssi: true, person_id: {2026: 224}, parent_1_id: {2026: 221}, parent_2_id: {2026: 222}}
++      b_father: {<<: *immigrant_father, age: {2026: 40}, person_id: {2026: 225}, employment_income: {2026: 10_080}}
++      b_mother: {<<: *citizen_mother, person_id: {2026: 226}}
++      b_child: {<<: *citizen_child, person_id: {2026: 227}, parent_1_id: {2026: 225}, parent_2_id: {2026: 226}}
++      b_teenager: {<<: *teenager, person_id: {2026: 228}, parent_1_id: {2026: 0}, parent_2_id: {2026: 0}}
++    tax_units:
++      a: {members: [a_father]}
++      a_mother: {members: [a_mother, a_child]}
++      a_teenager: {members: [a_teenager]}
++      b: {members: [b_father]}
++      b_mother: {members: [b_mother, b_child]}
++      b_teenager: {members: [b_teenager]}
++    spm_units:
++      a: {members: &with_teenager_a [a_father, a_mother, a_child, a_teenager], is_tanf_enrolled: true}
++      b: {members: &with_teenager_b [b_father, b_mother, b_child, b_teenager], is_tanf_enrolled: true}
++    households:
++      a: {members: *with_teenager_a, state_code: {2026: TX}}
++      b: {members: *with_teenager_b, state_code: {2026: TX}}
++  output:
++    # a: 840 - 120 - 650 = 70, with the needs of an adult and a child.
++    # b: no id, so the ordinary deductions stay: 72.
++    tx_regular_tanf: {2026-09: [261, 259], 2026-10: [266, 264], 2026: [3_147, 3_123]}
++
++- name: An older dependent of the mother is not a child of the father.
++  period: 2026-10
++  input:
++    people:
++      a_father: {<<: *immigrant_father, person_id: {2026: 231}}
++      a_mother: {<<: *citizen_mother, person_id: {2026: 232}}
++      a_child: {<<: *citizen_child, person_id: {2026: 233}, parent_1_id: {2026: 231}, parent_2_id: {2026: 232}}
++      a_grandmother: &dependent_grandmother {age: {2026: 62}, is_tax_unit_dependent: {2026: true}, person_id: {2026: 234}}
++      b_father: {<<: *immigrant_father, person_id: {2026: 235}, employment_income: {2026: 7_200}}
++      b_mother: {<<: *citizen_mother, person_id: {2026: 236}, parent_1_id: {2026: 238}}
++      b_child: {<<: *citizen_child, person_id: {2026: 237}, parent_1_id: {2026: 235}, parent_2_id: {2026: 236}}
++      b_grandmother: {<<: *dependent_grandmother, receives_ssi: true, person_id: {2026: 238}}
++      # A brother of 25 is too old to be claimed by both. A student of 20 is not.
++      c_father: {<<: *immigrant_father, age: {2026: 45}, person_id: {2026: 241}}
++      c_mother: {<<: *citizen_mother, person_id: {2026: 242}}
++      c_child: {<<: *citizen_child, person_id: {2026: 243}, parent_1_id: {2026: 241}, parent_2_id: {2026: 242}}
++      c_brother: {age: {2026: 25}, is_tax_unit_dependent: {2026: true}, person_id: {2026: 244}}
++      d_father: {<<: *immigrant_father, age: {2026: 45}, person_id: {2026: 245}}
++      d_mother: {<<: *citizen_mother, age: {2026: 44}, person_id: {2026: 246}}
++      d_child: {<<: *citizen_child, person_id: {2026: 247}, parent_1_id: {2026: 245}, parent_2_id: {2026: 246}}
++      d_student: &student {age: {2026: 20}, is_tax_unit_dependent: {2026: true}, is_full_time_student: {2026: true}, person_id: {2026: 248}}
++      e_father: {<<: *immigrant_father, age: {2026: 45}, person_id: {2026: 251}}
++      e_mother: {<<: *citizen_mother, age: {2026: 44}, person_id: {2026: 252}}
++      e_child: {<<: *citizen_child, person_id: {2026: 253}, parent_1_id: {2026: 251}, parent_2_id: {2026: 252}}
++      e_student: {<<: *student, person_id: {2026: 254}, parent_1_id: {2026: 251}, parent_2_id: {2026: 252}}
++    tax_units:
++      a: {members: [a_father]}
++      a_mother: {members: [a_mother, a_child, a_grandmother]}
++      b: {members: [b_father]}
++      b_mother: {members: [b_mother, b_child, b_grandmother]}
++      c: {members: [c_father]}
++      c_mother: {members: [c_mother, c_child, c_brother]}
++      d: {members: [d_father]}
++      d_mother: {members: [d_mother, d_child, d_student]}
++      e: {members: [e_father]}
++      e_mother: {members: [e_mother, e_child, e_student]}
++    spm_units:
++      a: {members: &older_a [a_father, a_mother, a_child, a_grandmother], is_tanf_enrolled: true}
++      b: {members: &older_b [b_father, b_mother, b_child, b_grandmother], is_tanf_enrolled: true}
++      c: {members: &older_c [c_father, c_mother, c_child, c_brother], is_tanf_enrolled: true}
++      d: {members: &older_d [d_father, d_mother, d_child, d_student], is_tanf_enrolled: true}
++      e: {members: &older_e [e_father, e_mother, e_child, e_student], is_tanf_enrolled: true}
++    households:
++      a: {members: *older_a, state_code: {2026: TX}}
++      b: {members: *older_b, state_code: {2026: TX}}
++      c: {members: *older_c, state_code: {2026: TX}}
++      d: {members: *older_d, state_code: {2026: TX}}
++      e: {members: *older_e, state_code: {2026: TX}}
++  output:
++    # a and c: 500 - 120 - 313 = 67 and 336 - 67 = 269. b: 600 - 120 - 313 = 167, above 163.
++    # d: the student may be the father's child too, so the ordinary deductions stay: 298.
++    # e: ids name both parents. The needs of two adults are $498, above 500 - 120.
++    tx_tanf_applied_income: [67, 0, 0, 0, 167, 0, 0, 0, 67, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
++    tx_regular_tanf: [269, 0, 269, 298, 336]
++
++- name: A child on SSI of a mother of 17 is not her mother's child if an id says so.
++  period: 2026-10
++  input:
++    people:
++      a_grandmother: {<<: *immigrant_grandmother, age: {2026: 45}, person_id: {2026: 261}, employment_income: {2026: 7_200}}
++      a_mother: {<<: *minor_mother, person_id: {2026: 262}, parent_1_id: {2026: 261}}
++      a_baby: {<<: *citizen_child, age: {2026: 1}, person_id: {2026: 263}, parent_1_id: {2026: 262}}
++      a_ssi_child: {<<: *citizen_child, receives_ssi: true, person_id: {2026: 264}, parent_1_id: {2026: 262}}
++      b_grandmother: {<<: *immigrant_grandmother, age: {2026: 45}, person_id: {2026: 265}, employment_income: {2026: 7_200}}
++      b_mother: {<<: *minor_mother, person_id: {2026: 266}, parent_1_id: {2026: 265}}
++      b_baby: {<<: *citizen_child, age: {2026: 1}, person_id: {2026: 267}, parent_1_id: {2026: 266}}
++      b_ssi_child: {<<: *citizen_child, receives_ssi: true, person_id: {2026: 268}}
++    tax_units:
++      a: {members: [a_grandmother]}
++      a_mother: {members: [a_mother, a_baby, a_ssi_child]}
++      b: {members: [b_grandmother]}
++      b_mother: {members: [b_mother, b_baby, b_ssi_child]}
++    spm_units:
++      a: {members: &young_a [a_grandmother, a_mother, a_baby, a_ssi_child], is_tanf_enrolled: true}
++      b: {members: &young_b [b_grandmother, b_mother, b_baby, b_ssi_child], is_tanf_enrolled: true}
++    households:
++      a: {members: *young_a, state_code: {2026: TX}}
++      b: {members: *young_b, state_code: {2026: TX}}
++  output:
++    # a: 600 - 120 - 313 = 167, above the limit of 163.
++    # b: the child may be the older woman's own: (600 - 120) * 0.1 = 48 and 336 - 48 = 288.
++    tx_tanf_applied_income: [167, 0, 0, 0, 0, 0, 0, 0]
++    tx_regular_tanf: [0, 288]
++
++# In a home where the entries leave the relation open, everything counts as before.
++- name: A home keeps its amounts to the cent until ids show who an adult is.
++  period: 2026-10
++  absolute_error_margin: 0.0001
++  input:
++    people:
++      # The adult earns $1,682.50. Less $120 and the largest deduction of $1,400, that is
++      # $162.50, a quarter of the $650 of needs.
++      a_mother: {<<: *citizen_mother, person_id: {2026: 271}}
++      a_child: {<<: *citizen_child, person_id: {2026: 272}, parent_1_id: {2026: 271}}
++      a_adult: {<<: *immigrant_father, person_id: {2026: 273}, employment_income: {2026: 20_190}}
++      b_mother: {<<: *citizen_mother, person_id: {2026: 274}}
++      b_child: {<<: *citizen_child, person_id: {2026: 275}, parent_1_id: {2026: 274}, parent_2_id: {2026: 279}}
++      b_adult: {<<: *immigrant_father, person_id: {2026: 276}, employment_income: {2026: 20_190}}
++      c_mother: *citizen_mother
++      c_child: *citizen_child
++      c_adult: {<<: *immigrant_father, employment_income: {2026: 12_004.20}}
++      # The mother receives SSI and earns $200.
++      d_mother: {<<: *citizen_mother, receives_ssi: &both_months {2026-09: true, 2026-10: true}, employment_income: {2026: 2_400}}
++      d_child: *citizen_child
++      d_adult: *immigrant_father
++      # The other adult is a citizen, and the mother on SSI earns $400.
++      e_mother: {<<: *citizen_mother, receives_ssi: *both_months, person_id: {2026: 281}, employment_income: {2026: 4_800}}
++      e_child: {<<: *citizen_child, person_id: {2026: 282}, parent_1_id: {2026: 281}}
++      e_adult: &citizen_adult {age: {2026: 32}, is_tax_unit_head_or_spouse: {2026: true}, person_id: {2026: 283}}
++      f_mother: {<<: *citizen_mother, receives_ssi: *both_months, person_id: {2026: 284}, employment_income: {2026: 4_800}}
++      f_child: {<<: *citizen_child, person_id: {2026: 285}, parent_1_id: {2026: 284}, parent_2_id: {2026: 286}}
++      f_adult: {<<: *citizen_adult, person_id: {2026: 286}}
++    tax_units:
++      a: {members: [a_mother, a_child]}
++      a_adult: {members: [a_adult]}
++      b: {members: [b_mother, b_child]}
++      b_adult: {members: [b_adult]}
++      c: {members: [c_mother, c_child]}
++      c_adult: {members: [c_adult]}
++      d: {members: [d_mother, d_child]}
++      d_adult: {members: [d_adult]}
++      e: {members: [e_mother, e_child]}
++      e_adult: {members: [e_adult]}
++      f: {members: [f_mother, f_child]}
++      f_adult: {members: [f_adult]}
++    spm_units:
++      a: {members: &who_a [a_mother, a_child, a_adult], is_tanf_enrolled: {2026-09: true, 2026-10: true}}
++      b: {members: &who_b [b_mother, b_child, b_adult], is_tanf_enrolled: {2026-09: true, 2026-10: true}}
++      c: {members: &who_c [c_mother, c_child, c_adult], is_tanf_enrolled: {2026-09: true, 2026-10: true}}
++      d: {members: &who_d [d_mother, d_child, d_adult], is_tanf_enrolled: {2026-09: true, 2026-10: true}}
++      e: {members: &who_e [e_mother, e_child, e_adult], is_tanf_enrolled: {2026-09: true, 2026-10: true}}
++      f: {members: &who_f [f_mother, f_child, f_adult], is_tanf_enrolled: {2026-09: true, 2026-10: true}}
++    households:
++      a: {members: *who_a, state_code: {2026: TX}}
++      b: {members: *who_b, state_code: {2026: TX}}
++      c: {members: *who_c, state_code: {2026: TX}}
++      d: {members: *who_d, state_code: {2026: TX}}
++      e: {members: *who_e, state_code: {2026: TX}}
++      f: {members: *who_f, state_code: {2026: TX}}
++  output:
++    # a: 162.50 of 162.50 does not pass in September. In October the chart has 163.
++    # By law 0 if he is the father, and the full grant if he is another relative, as in b.
++    # c: (1,000.35 - 120) * 0.1 = 88.035, not rounded down.
++    # d: (200 - 120) * 0.1 = 8 and 38. The child's grant is 130 and 132.
++    # e: (400 - 120) * 0.1 = 28. f: ids name both parents, and SSI leaves her wages out.
++    tx_regular_tanf:
++      2026-09: [0, 331, 242.965, 84, 303, 331]
++      2026-10: [173.5, 336, 247.965, 86, 308, 336]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_gross_child_support.yaml b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_gross_child_support.yaml
+index cae11445e31e..d3609dc041ba 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_gross_child_support.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_gross_child_support.yaml
+@@ -45,22 +45,22 @@
+ 
+ # "When two or more children receive child support from the same father and one child
+ # receives Supplemental Security Income, the payment is always prorated."
+-- name: Support for several children is split, and the part of a child on SSI does not count.
++- name: Support entered on each child counts, but not the part of a child on SSI.
+   period: 2026-10
+   input:
+     people:
+-      a_parent: {<<: *parent_on_ssi, child_support_received: {2026: 3_120}}
+-      a_child: *child
+-      a_sister: &sister_on_ssi {age: {2026: 10}, is_tax_unit_dependent: {2026: true}, receives_ssi: true}
+-      b_parent: {age: {2026: 32}, is_tax_unit_head_or_spouse: {2026: true}, child_support_received: {2026: 3_600}}
+-      b_child: *child
+-      b_sister: *sister_on_ssi
+-      c_parent: {age: {2026: 32}, is_tax_unit_head_or_spouse: {2026: true}, child_support_received: {2026: 1_200}}
+-      c_child: *sister_on_ssi
++      a_parent: *parent_on_ssi
++      a_child: {<<: *child, child_support_received: {2026: 1_560}}
++      a_sister: {<<: &sister_on_ssi {age: {2026: 10}, is_tax_unit_dependent: {2026: true}, receives_ssi: true}, child_support_received: {2026: 1_560}}
++      b_parent: &parent_of_two {age: {2026: 32}, is_tax_unit_head_or_spouse: {2026: true}}
++      b_child: {<<: *child, child_support_received: {2026: 1_800}}
++      b_sister: {<<: *sister_on_ssi, child_support_received: {2026: 1_800}}
++      c_parent: *parent_of_two
++      c_child: {<<: *sister_on_ssi, child_support_received: {2026: 1_200}}
+       # The ids show that the child on SSI is the mother's and the other one is not.
+-      d_mother: {age: {2026: 32}, is_tax_unit_head_or_spouse: {2026: true}, person_id: {2026: 41}, child_support_received: {2026: 3_600}}
++      d_mother: {age: {2026: 32}, is_tax_unit_head_or_spouse: {2026: true}, person_id: {2026: 41}}
+       d_husband: {age: {2026: 34}, is_tax_unit_head_or_spouse: {2026: true}, person_id: {2026: 42}}
+-      d_child: {<<: *sister_on_ssi, person_id: {2026: 43}, parent_1_id: {2026: 41}}
++      d_child: {<<: *sister_on_ssi, person_id: {2026: 43}, parent_1_id: {2026: 41}, child_support_received: {2026: 3_600}}
+       d_stepchild: {<<: *child, person_id: {2026: 44}, parent_1_id: {2026: 42}}
+     tax_units:
+       a: {members: &with_sister_a [a_parent, a_child, a_sister]}
+@@ -79,11 +79,68 @@
+       d: {members: *stepfamily, state_code: {2026: TX}}
+   output:
+     # a: 260 / 2 = 130. b: 300 / 2 = 150. c and d: all of it is for the child on SSI.
+-    tx_tanf_gross_child_support: [130, 0, 0, 150, 0, 0, 0, 0, 0, 0, 0, 0]
++    tx_tanf_gross_child_support: [0, 130, 0, 0, 150, 0, 0, 0, 0, 0, 0, 0]
+     # a: 130 - 75 = 55 and 132 - 55 = 77. b: 150 - 75 = 75 and 336 - 75 = 261.
+     # c: the grant for the parent alone. d: for two parents and one child.
+     tx_regular_tanf: [77, 261, 162, 425]
+ 
++# The handbook splits one payment among the children it covers, and counts arrears as the
++# caretaker's own income. Support entered on an adult shows neither, so the home keeps
++# the ordinary amounts until each child's part is entered on the child.
++- name: Support entered on an adult counts in full, also if a child is on SSI.
++  period: 2026-10
++  input:
++    people:
++      a_parent: {<<: *parent_on_ssi, child_support_received: {2026: 3_120}}
++      a_child: *child
++      a_sister: *sister_on_ssi
++      b_parent: {<<: *parent_of_two, child_support_received: {2026: 3_600}}
++      b_child: *child
++      b_sister: *sister_on_ssi
++      c_parent: {<<: *parent_of_two, child_support_received: {2026: 1_200}}
++      c_child: *sister_on_ssi
++      d_mother: {<<: *parent_of_two, person_id: {2026: 45}, child_support_received: {2026: 3_600}}
++      d_husband: {age: {2026: 34}, is_tax_unit_head_or_spouse: {2026: true}, person_id: {2026: 46}}
++      d_child: {<<: *sister_on_ssi, person_id: {2026: 47}, parent_1_id: {2026: 45}}
++      d_stepchild: {<<: *child, person_id: {2026: 48}, parent_1_id: {2026: 46}}
++      e_stepfather: &immigrant_stepfather {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}, immigration_status: {2026: UNDOCUMENTED}, person_id: {2026: 81}, employment_income: {2026: 11_820}, child_support_expense: {2026: 624}}
++      e_mother: {<<: *parent_of_two, person_id: {2026: 82}, child_support_received: {2026: 1_800}}
++      e_child: {<<: *child, person_id: {2026: 83}, parent_1_id: {2026: 82}, parent_2_id: {2026: 89}}
++      e_sister: {<<: *sister_on_ssi, person_id: {2026: 84}, parent_1_id: {2026: 82}, parent_2_id: {2026: 89}}
++      f_stepfather: {<<: *immigrant_stepfather, person_id: {2026: 91}}
++      f_mother: {<<: *parent_of_two, person_id: {2026: 92}}
++      f_child: {<<: *child, person_id: {2026: 93}, parent_1_id: {2026: 92}, parent_2_id: {2026: 99}, child_support_received: {2026: 900}}
++      f_sister: {<<: *sister_on_ssi, person_id: {2026: 94}, parent_1_id: {2026: 92}, parent_2_id: {2026: 99}, child_support_received: {2026: 900}}
++    tax_units:
++      a: {members: *with_sister_a}
++      b: {members: *with_sister_b}
++      c: {members: *only_child_on_ssi}
++      d: {members: *stepfamily}
++      e: {members: &with_stepfather_e [e_stepfather, e_mother, e_child, e_sister]}
++      f: {members: &with_stepfather_f [f_stepfather, f_mother, f_child, f_sister]}
++    spm_units:
++      a: {members: *with_sister_a, is_tanf_enrolled: true}
++      b: {members: *with_sister_b, is_tanf_enrolled: true}
++      c: {members: *only_child_on_ssi, is_tanf_enrolled: true}
++      d: {members: *stepfamily, is_tanf_enrolled: true}
++      e: {members: *with_stepfather_e, is_tanf_enrolled: true}
++      f: {members: *with_stepfather_f, is_tanf_enrolled: true}
++    households:
++      a: {members: *with_sister_a, state_code: {2026: TX}}
++      b: {members: *with_sister_b, state_code: {2026: TX}}
++      c: {members: *only_child_on_ssi, state_code: {2026: TX}}
++      d: {members: *stepfamily, state_code: {2026: TX}}
++      e: {members: *with_stepfather_e, state_code: {2026: TX}}
++      f: {members: *with_stepfather_f, state_code: {2026: TX}}
++  output:
++    tx_tanf_gross_child_support: [260, 0, 0, 300, 0, 0, 100, 0, 300, 0, 0, 0, 0, 150, 0, 0, 0, 0, 75, 0]
++    # a: 260 - 75 = 185, above 64. b: 300 - 75 = 225, above 163. d: 225, above 206.
++    # c: 100 - 75 = 25, and the parent alone gets 162 - 25 = 137.
++    # e: the stepfather keeps the ordinary deductions too. (985 - 120) * 0.1 = 86.50 and
++    # 150 - 75 = 75 leave 336 - 161.50 = 174.50.
++    # f: each child has 75. 985 - 120 - 52 - 650 = 163, the limit, and 336 - 163 = 173.
++    tx_regular_tanf: [0, 0, 137, 0, 174.5, 173]
++
+ - name: Support that a parent or grandparent on SSI collects counts, whoever files the return.
+   period: 2026-10
+   input:
+@@ -168,26 +225,26 @@
+     # 300 - 75 = 225 is over the limit in every month.
+     tx_regular_tanf: {2026-09: [307, 0], 2026: [3_702, 0]}
+ 
+-- name: If a parent on SSI collects the support, only a child shown to be hers takes a part out.
++- name: If a parent on SSI collects support, only the part entered on a child on SSI is left out.
+   period: 2026-10
+   input:
+     people:
+       a_father: {<<: *father, person_id: {2026: 61}}
+-      a_mother: {<<: *dependent_mother, person_id: {2026: 62}, child_support_received: {2026: 3_120}}
+-      a_toddler: {<<: *toddler, person_id: {2026: 63}, parent_1_id: {2026: 62}, parent_2_id: {2026: 61}}
+-      a_sister: {<<: *sister_on_ssi, person_id: {2026: 64}, parent_1_id: {2026: 62}}
++      a_mother: {<<: *dependent_mother, person_id: {2026: 62}, child_support_received: {2026: 0}}
++      a_toddler: {<<: *toddler, person_id: {2026: 63}, parent_1_id: {2026: 62}, parent_2_id: {2026: 61}, child_support_received: {2026: 1_560}}
++      a_sister: {<<: *sister_on_ssi, person_id: {2026: 64}, parent_1_id: {2026: 62}, child_support_received: {2026: 1_560}}
+       b_father: *father
+       b_mother: {<<: *dependent_mother, child_support_received: {2026: 3_120}}
+       b_toddler: *toddler
+       b_sister: *sister_on_ssi
+       c_father: {<<: *father, person_id: {2026: 65}}
+-      c_mother: {<<: *dependent_mother, person_id: {2026: 66}, child_support_received: {2026: 3_120}}
+-      c_toddler: {<<: *toddler, person_id: {2026: 67}}
+-      c_sister: {<<: *sister_on_ssi, person_id: {2026: 68}, parent_1_id: {2026: 66}}
++      c_mother: {<<: *dependent_mother, person_id: {2026: 66}, child_support_received: {2026: 0}}
++      c_toddler: {<<: *toddler, person_id: {2026: 67}, parent_1_id: {2026: 65}, child_support_received: {2026: 1_560}}
++      c_sister: {<<: *sister_on_ssi, person_id: {2026: 68}, parent_1_id: {2026: 66}, child_support_received: {2026: 1_560}}
+       d_father: {<<: *father, person_id: {2026: 71}}
+-      d_mother: {<<: *dependent_mother, person_id: {2026: 72}, child_support_received: {2026: 3_120}}
++      d_mother: {<<: *dependent_mother, person_id: {2026: 72}, child_support_received: {2026: 0}}
+       d_toddler: {<<: *toddler, person_id: {2026: 73}, parent_1_id: {2026: 71}, parent_2_id: {2026: 79}}
+-      d_sister: {<<: *sister_on_ssi, person_id: {2026: 74}, parent_1_id: {2026: 72}}
++      d_sister: {<<: *sister_on_ssi, person_id: {2026: 74}, parent_1_id: {2026: 72}, child_support_received: {2026: 3_120}}
+     tax_units:
+       a: {members: &shown_a [a_father, a_mother, a_toddler, a_sister]}
+       b: {members: &shown_b [b_father, b_mother, b_toddler, b_sister]}
+@@ -204,11 +261,10 @@
+       c: {members: *shown_c, state_code: {2026: TX}}
+       d: {members: *shown_d, state_code: {2026: TX}}
+   output:
+-    # a: the ids name her for both children, so half of the 260 counts.
+-    # b: the father's return does not show whose child is on SSI, so all of it counts.
+-    # c: only the child on SSI has an id. The other child may be hers too: half.
+-    # d: the other child is not hers, so all of it is for the child on SSI.
+-    tx_tanf_gross_child_support: [0, 130, 0, 0, 0, 260, 0, 0, 0, 130, 0, 0, 0, 0, 0, 0]
++    # a and c: half of the 260 is entered on the child on SSI, and the other half counts.
++    # b: it is entered on the mother and doesn't show for whom it is, so all of it counts.
++    # d: all of it is entered on the child on SSI.
++    tx_tanf_gross_child_support: [0, 0, 130, 0, 0, 260, 0, 0, 0, 0, 130, 0, 0, 0, 0, 0]
+     # The father and one child are certified: 336 - 55 = 281. 185 is over the limit of 163.
+     tx_regular_tanf: [281, 0, 281, 336]
+ 
+@@ -223,27 +279,35 @@
+       b_child: *child
+       c_parent: {<<: *disabled_parent, child_support_received: {2026: 1_560}}
+       c_child: *child
+-      d_parent: {<<: *disabled_parent, child_support_received: {2026: 3_120}}
+-      d_child: *child
+-      d_sister: {age: {2026: 10}, is_tax_unit_dependent: {2026: true}, meets_ssi_disability_criteria: {2026: true}}
++      d_parent: {<<: *disabled_parent, child_support_received: {2026: 0}}
++      d_child: {<<: *child, child_support_received: {2026: 1_560}}
++      d_sister: &disabled_sister {age: {2026: 10}, is_tax_unit_dependent: {2026: true}, meets_ssi_disability_criteria: {2026: true}, child_support_received: {2026: 1_560}}
++      e_parent: {<<: *disabled_parent, child_support_received: {2026: 3_120}}
++      e_child: *child
++      e_sister: {<<: *disabled_sister, child_support_received: {2026: 0}}
+     tax_units:
+       a: {members: &calculated_a [a_parent, a_child]}
+       b: {members: &calculated_b [b_parent, b_child]}
+       c: {members: &calculated_c [c_parent, c_child]}
+       d: {members: &calculated_d [d_parent, d_child, d_sister]}
++      e: {members: &calculated_e [e_parent, e_child, e_sister]}
+     spm_units:
+       a: {members: *calculated_a, is_tanf_enrolled: true}
+       b: {members: *calculated_b, is_tanf_enrolled: true}
+       c: {members: *calculated_c, is_tanf_enrolled: true}
+       d: {members: *calculated_d, is_tanf_enrolled: true}
++      e: {members: *calculated_e, is_tanf_enrolled: true}
+     households:
+       a: {members: *calculated_a, state_code: {2026: TX}}
+       b: {members: *calculated_b, state_code: {2026: TX}}
+       c: {members: *calculated_c, state_code: {2026: TX}}
+       d: {members: *calculated_d, state_code: {2026: TX}}
++      e: {members: *calculated_e, state_code: {2026: TX}}
+   output:
+     # The model takes the support, less $20, off the parent's SSI: 994 - 130 = 864,
+-    # 994 - 120 = 874, 994 - 110 = 884 and 994 - 240 = 754.
+-    ssi: [864, 0, 874, 0, 884, 0, 754, 0, 994]
+-    tx_tanf_gross_child_support: [150, 0, 140, 0, 130, 0, 130, 0, 0]
+-    tx_regular_tanf: [0, 0, 77, 77]
++    # 994 - 120 = 874, 994 - 110 = 884 and 994 - 240 = 754. The same goes for the support
++    # entered on a child.
++    ssi: [864, 0, 874, 0, 884, 0, 994, 0, 884, 754, 0, 994]
++    tx_tanf_gross_child_support: [150, 0, 140, 0, 130, 0, 0, 130, 0, 260, 0, 0]
++    # d and e: half is for each child. Entered on the parent, all of it counts.
++    tx_regular_tanf: [0, 0, 77, 77, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/snap/income/snap_unearned_income.yaml b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/snap_unearned_income.yaml
+index 7a1f56db3e54..c2ba2d3bcf7e 100644
+--- a/policyengine_us/tests/policy/baseline/gov/usda/snap/income/snap_unearned_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/snap_unearned_income.yaml
+@@ -494,6 +494,37 @@
+     # 1,346.40 + 43.25 - 217 = 1,172.65, rounded to 1,173. 30% rounds up to 352. 562 - 352.
+     snap: [210, 210]
+ 
++- name: SNAP counts the month's Texas TANF once ids settle whose child is on SSI
++  period: 2026-09
++  absolute_error_margin: 0.001
++  input:
++    people:
++      a_father: &immigrant_father {age: {2026: 40}, is_tax_unit_head_or_spouse: {2026: true}, immigration_status: {2026: UNDOCUMENTED}, employment_income: {2026: 10_080}, person_id: {2026: 1}}
++      a_mother: &citizen_mother {age: {2026: 33}, is_tax_unit_head_or_spouse: {2026: true}, person_id: {2026: 2}}
++      a_child: &child_of_both {age: {2026: 8}, is_tax_unit_dependent: {2026: true}, person_id: {2026: 3}, parent_1_id: {2026: 1}, parent_2_id: {2026: 2}}
++      a_ssi_child: &child_without_ids {age: {2026: 6}, is_tax_unit_dependent: {2026: true}, receives_ssi: {2026-01: true, 2026-02: true, 2026-03: true, 2026-04: true, 2026-05: true, 2026-06: true, 2026-07: true, 2026-08: true, 2026-09: true, 2026-10: true, 2026-11: true, 2026-12: true}, person_id: {2026: 4}}
++      b_father: *immigrant_father
++      b_mother: *citizen_mother
++      b_child: *child_of_both
++      b_ssi_child: {<<: *child_without_ids, parent_1_id: {2026: 1}, parent_2_id: {2026: 2}}
++    spm_units:
++      a: {members: &open_home [a_father, a_mother, a_child, a_ssi_child], is_tanf_enrolled: {2026-08: true}}
++      b: {members: &settled_home [b_father, b_mother, b_child, b_ssi_child], is_tanf_enrolled: {2026-08: true}}
++    tax_units:
++      a_father: {members: [a_father]}
++      a_mother: {members: [a_mother, a_child, a_ssi_child]}
++      b_father: {members: [b_father]}
++      b_mother: {members: [b_mother, b_child, b_ssi_child]}
++    households:
++      a: {members: *open_home, state_code: {2026: TX}}
++      b: {members: *settled_home, state_code: {2026: TX}}
++  output:
++    # a: no id, so the ordinary deductions: 331 - 72 = 259 in August and 336 - 72 = 264
++    # from October. 482.40 is over the limit for an applicant. (259 + 3 * 264) / 12.
++    # b: 840 - 120 - 650 = 70, for recipients and applicants: 331 - 70 = 261.
++    tx_tanf: [0, 261]
++    snap_unearned_income: [87.5833, 261]
++
+ - name: A Texas family that does not take up TANF has none in its SNAP income
+   period: 2026-10
+   absolute_error_margin: 0.001
+diff --git a/policyengine_us/variables/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.py b/policyengine_us/variables/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.py
+index fa94332d7f67..30a54c77cd52 100644
+--- a/policyengine_us/variables/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.py
++++ b/policyengine_us/variables/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.py
+@@ -1,6 +1,20 @@
+ from policyengine_us.model_api import *
+ 
+ 
++def passes_quarter_of_needs(spm_unit, period, countable_income, recognizable_needs):
++    """§ 372.402 and § 372.408(a)(2), in force since September 1, 2009: countable income
++    of recipients and applicants may equal the recognizable needs amount.
++
++    It does not pass at the amount in a home where the entries leave a family relation
++    open, because the income may count differently by law.
++    """
++    return where(
++        spm_unit("tx_tanf_has_unsettled_income", period),
++        countable_income < recognizable_needs,
++        countable_income <= recognizable_needs,
++    )
++
++
+ class tx_tanf_recognizable_needs_test(Variable):
+     value_type = bool
+     entity = SPMUnit
+@@ -22,7 +36,9 @@ class tx_tanf_recognizable_needs_test(Variable):
+ 
+         recognizable_needs = budgetary_needs * p.recognizable_needs.rate
+ 
+-        return countable_income < recognizable_needs
++        return passes_quarter_of_needs(
++            spm_unit, period, countable_income, recognizable_needs
++        )
+ 
+     def formula_2026_10_01(spm_unit, period, parameters):
+         p = parameters(period).gov.states.tx.tanf.needs_standard.recognizable_needs
+@@ -44,5 +60,7 @@ class tx_tanf_recognizable_needs_test(Variable):
+         recipient_passes = countable_income <= recognizable_needs
+ 
+         budgetary_needs = spm_unit("tx_tanf_budgetary_needs", period)
+-        applicant_passes = countable_income < budgetary_needs * p.rate
++        applicant_passes = passes_quarter_of_needs(
++            spm_unit, period, countable_income, budgetary_needs * p.rate
++        )
+         return where(is_continuing_recipient, recipient_passes, applicant_passes)
+diff --git a/policyengine_us/variables/gov/states/tx/tanf/income/earned/tx_tanf_gross_earned_income.py b/policyengine_us/variables/gov/states/tx/tanf/income/earned/tx_tanf_gross_earned_income.py
+index ecb104a7a57f..098df7265993 100644
+--- a/policyengine_us/variables/gov/states/tx/tanf/income/earned/tx_tanf_gross_earned_income.py
++++ b/policyengine_us/variables/gov/states/tx/tanf/income/earned/tx_tanf_gross_earned_income.py
+@@ -1,20 +1,25 @@
+ from policyengine_us.model_api import *
+ 
+ 
+-def counted_income(person, period, sources):
++def monthly_income(person, period, sources):
+     """A person's monthly income from `sources`, in 64-bit.
+ 
+     A twelfth of a yearly amount loses a fraction of a cent in 32-bit, which can
+     carry a family over a limit or keep it at one. Read each yearly amount to the
+-    cent instead. § 372.404(17) excludes "all income of Supplemental Security
+-    Income recipients".
++    cent instead.
+     """
+     yearly = np.zeros(person.count, dtype=np.float64)
+     for source in sources:
+         amount = person(source, period.this_year)
+         yearly = yearly + np.round(amount.astype(np.float64), 2)
++    return yearly / MONTHS_IN_YEAR
++
++
++def counted_income(person, period, sources):
++    """The same without "all income of Supplemental Security Income recipients", which
++    § 372.404(17) excludes."""
+     receives_ssi = person("receives_ssi", period) | (person("ssi", period) > 0)
+-    return where(receives_ssi, 0, yearly) / MONTHS_IN_YEAR
++    return where(receives_ssi, 0, monthly_income(person, period, sources))
+ 
+ 
+ class tx_tanf_gross_earned_income(Variable):
+@@ -25,7 +30,8 @@ class tx_tanf_gross_earned_income(Variable):
+         "Earnings before deductions. Zero for a person who receives SSI, for a "
+         "parent disqualified by immigration status, whose earnings are in "
+         "tx_tanf_applied_income, and for an adult with such a status whom parent "
+-        "ids rule out as a parent."
++        "ids rule out as a parent. In a home with tx_tanf_has_unsettled_income, "
++        "everyone's earnings."
+     )
+     unit = USD
+     definition_period = MONTH
+@@ -48,4 +54,8 @@ class tx_tanf_gross_earned_income(Variable):
+         applied = person("tx_tanf_immigration_disqualified_parent", period)
+         # § 372.403 does not list other adults outside the certified group.
+         not_counted = person("tx_tanf_immigration_disqualified_non_parent", period)
+-        return where(applied | not_counted, 0, counted_income(person, period, sources))
++        return where(
++            person.spm_unit("tx_tanf_has_unsettled_income", period),
++            monthly_income(person, period, sources),
++            where(applied | not_counted, 0, counted_income(person, period, sources)),
++        )
+diff --git a/policyengine_us/variables/gov/states/tx/tanf/income/tx_tanf_has_unsettled_income.py b/policyengine_us/variables/gov/states/tx/tanf/income/tx_tanf_has_unsettled_income.py
+new file mode 100644
+index 000000000000..279c35565b12
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/tx/tanf/income/tx_tanf_has_unsettled_income.py
+@@ -0,0 +1,93 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.tx.tanf.assistance_unit.tx_tanf_immigration_disqualified_parent import (
++    certifiable_child,
++    has_unknown_parent,
++    lives_with_another_adult,
++    parent_or_stepparent,
++)
++from policyengine_us.variables.gov.states.tx.tanf.income.unearned.tx_tanf_applied_income import (
++    income_before_needs,
++    remaining_income,
++)
++from policyengine_us.variables.gov.states.tx.tanf.income.unearned.tx_tanf_gross_child_support import (
++    collects_for_others,
++)
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    linked_child_count,
++)
++
++
++class tx_tanf_has_unsettled_income(Variable):
++    value_type = bool
++    entity = SPMUnit
++    label = "Texas TANF income depends on a fact that the entries leave open"
++    definition_period = MONTH
++    documentation = (
++        "The home has an adult who may be a child's parent or another relative, or a "
++        "second family, or a person outside the certified group, such as a child on "
++        "SSI, who may or may not be the child of a parent disqualified by immigration "
++        "status. Parent ids settle this. Or child support is entered on an adult who "
++        "may have a child on SSI. Support entered on each child settles that. The rules "
++        "give these homes different grants. Until then, everyone's income counts with "
++        "the ordinary deductions, income at the recognizable needs amount fails where "
++        "the chart doesn't apply, and the grant keeps its cents. This is false if the "
++        "open relation makes no difference."
++    )
++    reference = (
++        "https://www.law.cornell.edu/regulations/texas/1-Tex-Admin-Code-SS-372-403",
++        "https://www.law.cornell.edu/regulations/texas/1-Tex-Admin-Code-SS-372-409",
++    )
++    defined_for = StateCode.TX
++
++    def formula(spm_unit, period, parameters):
++        person = spm_unit.members
++        needs = parameters(period).gov.states.tx.tanf.needs_standard
++        parent = person("tx_tanf_immigration_disqualified_parent", period)
++        non_parent = person("tx_tanf_immigration_disqualified_non_parent", period)
++        eligible_status = person("is_citizen_or_legal_immigrant", period.this_year)
++        child = person("tx_tanf_age_eligible_child", period)
++
++        # Income up to one person's needs counts for nothing if the adult is a parent,
++        # and none counts if the adult is another relative.
++        income = income_before_needs(person, period, parameters)
++        own_needs = needs.budgetary_needs.caretaker_without_second_parent.calc(1)
++        open_adult = (
++            ~eligible_status & ~child & ~parent & ~non_parent & (income > own_needs)
++        )
++        # The certified group takes in every other adult who files a return.
++        open_filer = (
++            person("tx_tanf_eligible_parent", period)
++            & ~parent_or_stepparent(person, period)
++            & lives_with_another_adult(person, period)
++        )
++
++        # A disqualified parent's income with and without the needs of a person who may
++        # be the parent's child. Above the limit, there is no grant either way. The
++        # chart from October 2026 rounds a quarter of the budgetary needs.
++        without, with_open = remaining_income(person, period, parameters)
++        lowest = spm_unit.sum(parent * with_open)
++        limit = np.ceil(
++            spm_unit("tx_tanf_budgetary_needs", period) * needs.recognizable_needs.rate
++        )
++        open_needs = (spm_unit.sum(parent * without) > lowest) & (lowest <= limit)
++
++        # A-1326.2: support is the income of the children it is for, and arrears are the
++        # caretaker's own. A child on SSI may be the adult's if an id is missing.
++        year = period.this_year
++        group_child = certifiable_child(person, period)
++        on_ssi = person("receives_ssi", period) | (person("ssi", period) > 0)
++        child_on_ssi = group_child & on_ssi
++        may_be_for_child_on_ssi = (
++            linked_child_count(person, year, child_on_ssi) > 0
++        ) | person.spm_unit.any(child_on_ssi & has_unknown_parent(person, period))
++        open_support = (
++            (person("child_support_received", year) > 0)
++            & collects_for_others(person, period)
++            & may_be_for_child_on_ssi
++            # Support that a person on SSI collects for a child on SSI never counts.
++            & (~on_ssi | person.spm_unit.any(group_child & ~on_ssi))
++        )
++
++        return spm_unit.any(group_child) & (
++            spm_unit.any(open_adult | open_filer | open_support) | open_needs
++        )
+diff --git a/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_applied_income.py b/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_applied_income.py
+index be6812d47acc..85b6de564001 100644
+--- a/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_applied_income.py
++++ b/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_applied_income.py
+@@ -1,13 +1,130 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_spouse_index,
++)
++from policyengine_us.variables.gov.states._spouses import state_is_married
++from policyengine_us.variables.gov.states.tx.tanf.assistance_unit.tx_tanf_immigration_disqualified_parent import (
++    has_unknown_parent,
++)
+ from policyengine_us.variables.gov.states.tx.tanf.income.earned.tx_tanf_gross_earned_income import (
+     counted_income,
+ )
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++    household_member_indices,
++)
++
++
++def income_before_needs(person, period, parameters):
++    """Income after the work expense and the support paid to people outside the home."""
++    p = parameters(period).gov.states.tx.tanf.income
++    earned = counted_income(person, period, p.sources.earned)
++    # A-1326.2: ongoing child support is the children's own income.
++    sources = [s for s in p.sources.unearned if s != "child_support_received"]
++    return (
++        max_(earned - p.deductions.work_expense, 0)
++        + counted_income(person, period, sources)
++        - counted_income(person, period, ["child_support_expense", "alimony_expense"])
++    )
++
++
++def unmarried_minor(person, period, parameters):
++    """Someone whom the parents have to support, also with an own return."""
++    minor_age = parameters(period).gov.states.tx.tanf.age_threshold.minor_child
++    return (person("age_in_month", period) < minor_age) & ~state_is_married(
++        person, period.this_year
++    )
++
++
++def supported_members(person, period, parameters, members):
++    """How many of `members` each person can claim or has to support, each once.
++
++    The first count has the `members` on the person's return and, on another return in
++    the home, the person's children, as parent ids show, and everyone on the return of
++    the person's spouse. The second count has the others who may be the person's
++    children: an id is missing, and the age or a disability allows that both parents
++    can claim them (26 U.S.C. 152(c)).
++    """
++    year = period.this_year
++    person_index = np.arange(person.count)
++    tax_unit = person.tax_unit.reference_entity.members_entity_id
++    age = person("age", year)
++    dependent = person("is_tax_unit_dependent", period)
++    minor = unmarried_minor(person, period, parameters)
++    on_ssi = person("receives_ssi", period) | (person("ssi", period) > 0)
++    may_be_child = has_unknown_parent(person, period) & (
++        minor | person("is_irs_qualifying_child", year) | (dependent & on_ssi)
++    )
++    spouse = _ssi_spouse_index(person, year)
++    first, second = co_resident_parent_indices(person, year)
++
++    def is_child(row):
++        return (row >= 0) & (
++            (first[row] == person_index) | (second[row] == person_index)
++        )
++
++    shown = person.tax_unit.sum(members)
++    unsettled = np.zeros(person.count)
++    for member in household_member_indices(person):
++        elsewhere = (member >= 0) & members[member] & (tax_unit[member] != tax_unit)
++        with_spouse = (spouse >= 0) & (tax_unit[member] == tax_unit[spouse])
++        own_child = (dependent | minor)[member] & is_child(member)
++        grandchild = is_child(first[member]) | is_child(second[member])
++        shown = shown + (elsewhere & (own_child | with_spouse))
++        unsettled = unsettled + (
++            elsewhere
++            & ~(own_child | with_spouse | grandchild)
++            & may_be_child[member]
++            & (age[member] < age)
++        )
++    return shown, unsettled
++
++
++def remaining_income(person, period, parameters):
++    """The income of a disqualified parent that is left after the budgetary needs.
++
++    § 372.409(b)(4): the needs of the parent and of each member the parent supports who
++    is outside the certified group "for any reason other than failing to meet" the
++    citizenship rules, such as a child on SSI. It makes no difference which parent
++    claims the child. The second amount also takes off the needs of those who may be
++    the parent's children.
++    """
++    p = parameters(period).gov.states.tx.tanf
++    in_group = add(
++        person, period, ["tx_tanf_eligible_child", "tx_tanf_eligible_parent"]
++    )
++    eligible_status = person("is_citizen_or_legal_immigrant", period.this_year)
++    supported = eligible_status & (in_group == 0)
++    # A-1424.1: a spouse, or a child aged 19 or older, counts as an adult.
++    is_adult = (
++        person("is_tax_unit_head_or_spouse", period)
++        & ~unmarried_minor(person, period, parameters)
++    ) | (person("age_in_month", period) >= p.age_threshold.student_dependent)
++    income = income_before_needs(person, period, parameters)
++    members = supported_members(person, period, parameters, supported)
++    adults = supported_members(person, period, parameters, supported & is_adult)
++
++    def after_needs(member_count, adult_count):
++        needs = p.needs_standard.budgetary_needs
++        size = 1 + member_count
++        needs_amount = where(
++            adult_count > 0,
++            needs.caretaker_with_second_parent.calc(size),
++            needs.caretaker_without_second_parent.calc(size),
++        )
++        return max_(income - needs_amount, 0)
++
++    return after_needs(members[0], adults[0]), after_needs(sum(members), sum(adults))
+ 
+ 
+ class tx_tanf_applied_income(Variable):
+     value_type = float
+     entity = Person
+     label = "Texas TANF applied income of a parent disqualified by immigration status"
++    documentation = (
++        "Zero in a home with tx_tanf_has_unsettled_income, where the parent's income "
++        "counts with the ordinary deductions instead."
++    )
+     unit = USD
+     definition_period = MONTH
+     reference = (
+@@ -27,36 +144,5 @@ class tx_tanf_applied_income(Variable):
+         self.dtype = np.float64
+ 
+     def formula(person, period, parameters):
+-        p = parameters(period).gov.states.tx.tanf
+-        earned = counted_income(person, period, p.income.sources.earned)
+-        net_earned = max_(earned - p.income.deductions.work_expense, 0)
+-        # A-1326.2: ongoing child support is the children's own income.
+-        sources = [
+-            s for s in p.income.sources.unearned if s != "child_support_received"
+-        ]
+-        unearned = counted_income(person, period, sources)
+-        payments = counted_income(
+-            person, period, ["child_support_expense", "alimony_expense"]
+-        )
+-
+-        # § 372.409(b)(4): the budgetary needs of the parent and of each member
+-        # the parent supports who is outside the certified group "for any reason
+-        # other than failing to meet" the citizenship rules, such as a child on SSI.
+-        in_group = add(
+-            person, period, ["tx_tanf_eligible_child", "tx_tanf_eligible_parent"]
+-        )
+-        eligible_status = person("is_citizen_or_legal_immigrant", period.this_year)
+-        supported = eligible_status & (in_group == 0)
+-        size = 1 + person.tax_unit.sum(supported)
+-        # A-1424.1: a spouse, or a child aged 19 or older, counts as an adult.
+-        is_adult = person("is_tax_unit_head_or_spouse", period) | (
+-            person("age_in_month", period) >= p.age_threshold.student_dependent
+-        )
+-        has_second_adult = person.tax_unit.any(supported & is_adult)
+-        needs = p.needs_standard.budgetary_needs
+-        needs_amount = where(
+-            has_second_adult,
+-            needs.caretaker_with_second_parent.calc(size),
+-            needs.caretaker_without_second_parent.calc(size),
+-        )
+-        return max_(net_earned + unearned - payments - needs_amount, 0)
++        unsettled = person.spm_unit("tx_tanf_has_unsettled_income", period)
++        return where(unsettled, 0, remaining_income(person, period, parameters)[0])
+diff --git a/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_gross_child_support.py b/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_gross_child_support.py
+index 93e69b16b8e9..940f292572c6 100644
+--- a/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_gross_child_support.py
++++ b/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_gross_child_support.py
+@@ -1,34 +1,38 @@
+ from policyengine_us.model_api import *
+-from policyengine_us.variables.gov.states.tx.tanf.assistance_unit.tx_tanf_immigration_disqualified_parent import (
+-    has_unknown_parent,
+-    lives_with_named_parent,
++from policyengine_us.variables.gov.states.tx.tanf.income.earned.tx_tanf_gross_earned_income import (
++    monthly_income,
+ )
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     linked_child_count,
+ )
+ 
+ 
++def collects_for_others(person, period):
++    """Whether support entered on someone is not for that person: an adult's, or that of
++    a child whom an id shows to be a parent."""
++    return ~person("tx_tanf_age_eligible_child", period) | (
++        linked_child_count(person, period.this_year) > 0
++    )
++
++
+ class tx_tanf_gross_child_support(Variable):
+     value_type = float
+     entity = Person
+     label = "Texas TANF child support before the deduction"
+     documentation = (
+-        "The child support entered on each person that counts. Support that a tax "
+-        "filer or a person on SSI collects is the income of that person's children, "
+-        "so it counts even if the person receives SSI. It is split equally among the "
+-        "children whom parent ids show to be the person's, or else the children on "
+-        "the filer's return, and the part of a child who receives SSI does not count. "
+-        "A child on the return whose ids name no parent in the home shares in the "
+-        "split too. If an adult on SSI has no such children, all of the support "
+-        "counts while a child is in the certified group. Support entered on anyone "
+-        "else is that person's own income."
++        "The child support entered on each person that counts. Current support is the "
++        "income of the children it is for, so it does not count if it is entered on a "
++        "child who receives SSI. Support entered on an adult counts in full, also if "
++        "the adult receives SSI, while a child is in the certified group. If a child on "
++        "SSI may be the adult's, that entry does not show whether part of it is for "
++        "that child, and the home has tx_tanf_has_unsettled_income. Enter each child's "
++        "part on that child instead."
+     )
+     unit = USD
+     definition_period = MONTH
+     reference = (
+         # A-1326.2: ongoing support "is considered as income to the children, even if
+-        # someone else living in the home receives it", and one payment for several
+-        # children is "prorated among all of the children".
++        # someone else living in the home receives it".
+         "https://fhb.hhs.texas.gov/handbooks/texas-works-handbook/a-1320-types-income",
+         "https://www.law.cornell.edu/regulations/texas/1-Tex-Admin-Code-SS-372-403",
+         "https://www.law.cornell.edu/regulations/texas/1-Tex-Admin-Code-SS-372-404",
+@@ -41,39 +45,15 @@ class tx_tanf_gross_child_support(Variable):
+         self.dtype = np.float64
+ 
+     def formula(person, period, parameters):
+-        year = period.this_year
+-        yearly = person("child_support_received", year).astype(np.float64)
++        support = monthly_income(person, period, ["child_support_received"])
+         on_ssi = person("receives_ssi", period) | (person("ssi", period) > 0)
+-        files = person("is_tax_unit_head_or_spouse", period)
+-        child = person("tx_tanf_age_eligible_child", period) & ~files
+-
+-        # § 372.403(3) also counts the income of a disqualified brother or sister, so
+-        # only SSI takes a child's part out. Someone else's return does not show whose
+-        # child is whose, so it takes no part out.
+-        named = linked_child_count(person, year, child)
+-        unplaced = (
+-            child
+-            & has_unknown_parent(person, period)
+-            & ~lives_with_named_parent(person, year)
+-        )
+-        children = where(
+-            named > 0,
+-            named + person.tax_unit.sum(unplaced),
+-            files * person.tax_unit.sum(child),
+-        )
+-        left_out = where(
+-            named > 0,
+-            linked_child_count(person, year, child & on_ssi)
+-            + files * person.tax_unit.sum(unplaced & on_ssi),
+-            files * person.tax_unit.sum(child & on_ssi),
+-        )
+-        collects = (files | on_ssi) & (children > 0)
+         has_child_in_group = person.spm_unit.any(
+             person("tx_tanf_eligible_child", period)
+         )
+-        counts_in_full = ~on_ssi | (~child & has_child_in_group)
+-        # Multiply first, so that an exact share of the yearly amount stays exact.
+-        counted = np.round(yearly, 2) * where(
+-            collects, children - left_out, counts_in_full
++        unsettled = person.spm_unit("tx_tanf_has_unsettled_income", period)
++        counts = (
++            ~on_ssi
++            | (collects_for_others(person, period) & has_child_in_group)
++            | unsettled
+         )
+-        return counted / (where(collects, children, 1) * MONTHS_IN_YEAR)
++        return where(counts, support, 0)
+diff --git a/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_gross_unearned_income.py b/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_gross_unearned_income.py
+index b48114c6aa9b..2abb227e57b1 100644
+--- a/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_gross_unearned_income.py
++++ b/policyengine_us/variables/gov/states/tx/tanf/income/unearned/tx_tanf_gross_unearned_income.py
+@@ -1,6 +1,7 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states.tx.tanf.income.earned.tx_tanf_gross_earned_income import (
+     counted_income,
++    monthly_income,
+ )
+ 
+ 
+@@ -12,7 +13,8 @@ class tx_tanf_gross_unearned_income(Variable):
+         "Unearned income before deductions. Only child support for a person who "
+         "receives SSI, for a parent disqualified by immigration status, whose other "
+         "income is in tx_tanf_applied_income, and for an adult with such a status "
+-        "whom parent ids rule out as a parent."
++        "whom parent ids rule out as a parent. In a home with "
++        "tx_tanf_has_unsettled_income, everyone's unearned income."
+     )
+     unit = USD
+     definition_period = MONTH
+@@ -39,7 +41,11 @@ class tx_tanf_gross_unearned_income(Variable):
+         applied = person("tx_tanf_immigration_disqualified_parent", period)
+         not_counted = person("tx_tanf_immigration_disqualified_non_parent", period)
+         other_income = where(
+-            applied | not_counted, 0, counted_income(person, period, other_sources)
++            person.spm_unit("tx_tanf_has_unsettled_income", period),
++            monthly_income(person, period, other_sources),
++            where(
++                applied | not_counted, 0, counted_income(person, period, other_sources)
++            ),
+         )
+         if "child_support_received" not in sources:
+             return other_income
+diff --git a/policyengine_us/variables/gov/states/tx/tanf/tx_regular_tanf.py b/policyengine_us/variables/gov/states/tx/tanf/tx_regular_tanf.py
+index ba570551abe0..f919327a817e 100644
+--- a/policyengine_us/variables/gov/states/tx/tanf/tx_regular_tanf.py
++++ b/policyengine_us/variables/gov/states/tx/tanf/tx_regular_tanf.py
+@@ -19,11 +19,14 @@ class tx_regular_tanf(Variable):
+         p = parameters(period).gov.states.tx.tanf
+ 
+         # A-1341.1 subtracts "adjusted gross income, rounded down to the nearest
+-        # dollar". For a new applicant, countable income still holds the test's
+-        # one-third disregard, not adjusted gross income, so it keeps its cents.
+-        is_continuing_recipient = spm_unit("tx_tanf_is_continuing_recipient", period)
++        # dollar". For a new applicant, countable income is what the applicant test
++        # leaves after the model's 33% disregard, not adjusted gross income, so it keeps
++        # its cents. So does a home where the entries leave a family relation open.
++        rounds_down = spm_unit("tx_tanf_is_continuing_recipient", period) & ~spm_unit(
++            "tx_tanf_has_unsettled_income", period
++        )
+         countable_income = where(
+-            is_continuing_recipient, np.floor(countable_income), countable_income
++            rounds_down, np.floor(countable_income), countable_income
+         )
+ 
+         # Calculate benefit as payment standard minus countable income
+diff --git a/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income.py b/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income.py
+index ac9a8d4192ca..e3b4cf06b351 100644
+--- a/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income.py
++++ b/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income.py
+@@ -20,8 +20,9 @@ def unit_income(spm_unit, period, source):
+     # `tanf` is a yearly total, so `amount` is a twelfth of the year's grants. 7 CFR
+     # 273.10(c)(2)(i) counts income "only in the month it is expected to be received".
+     # Texas TANF limits and grants change in October, so count the month's own Texas
+-    # grant. Other states keep the twelfth, and so does a year's total that was entered
+-    # or that a reform changed.
++    # grant. Other states keep the twelfth, and so do a year's total that was entered or
++    # that a reform changed, and a home where the entries leave open how income counts
++    # for Texas TANF.
+     year = period.this_year
+     if any(
+         has_input_for_period(spm_unit.simulation, total, year)
+@@ -31,7 +32,10 @@ def unit_income(spm_unit, period, source):
+     takes_up = spm_unit("takes_up_tanf_if_eligible", year)
+     texas_grants = add(spm_unit, year, ["tx_tanf"]) * takes_up
+     is_texas_total = is_calculated(spm_unit("tanf", year), texas_grants)
+-    return where(is_texas_total, spm_unit("tx_tanf", period) * takes_up, amount)
++    settled = ~spm_unit("tx_tanf_has_unsettled_income", period)
++    return where(
++        is_texas_total & settled, spm_unit("tx_tanf", period) * takes_up, amount
++    )
+ 
+ 
+ def counted_unearned_income(spm_unit, period, parameters, share, rounding):
+diff --git a/source_conflicts/candidates.yaml b/source_conflicts/candidates.yaml
+index 8dc39340efef..2a4ef20027f0 100644
+--- a/source_conflicts/candidates.yaml
++++ b/source_conflicts/candidates.yaml
+@@ -23579,10 +23579,10 @@ candidates:
+ - id: us-tx:tanf-recognizable-needs-equality
+   program: tanf
+   years:
+-    from: 2027
++    from: 2010
+     type: federal-fiscal
+-  question: Does a Texas TANF recipient family whose countable income equals the recognizable needs amount pass the
+-    recognizable needs test?
++  question: Does a family that applies for or receives Texas TANF and whose countable income equals the recognizable
++    needs amount pass the recognizable needs test?
+   sources:
+   - kind: regulation
+     citation: 1 Tex. Admin. Code § 372.408(a)(2), effective September 1, 2009
+@@ -23612,13 +23612,17 @@ candidates:
+     - policyengine_us/variables/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.py
+     prs:
+     - https://github.com/PolicyEngine/policyengine-us/pull/11337
++    - https://github.com/PolicyEngine/policyengine-us/pull/13207
+   state: ruled
+   note: 'Follows the regulation under "Regulations are law" in CONTRIBUTING.md, as us-ks:tanf-resource-limit-equality
+-    does. The entry starts in federal fiscal year 2027 because the model applies the published chart to recipients from
+-    October 1, 2026. New applicants keep the earlier comparison, which this entry does not cover. The case "Recipient
+-    income may equal the recognizable needs amount but not exceed it by a cent" in tx_tanf_recognizable_needs_test.yaml
+-    pins the reading. Chapter 31 of the Human Resources Code was not read for this entry, because its page did not load
+-    as text. The sources'' text is not captured under source_conflicts/sources yet.'
++    does. The entry starts in federal fiscal year 2010 because both sections took effect on September 1, 2009 and the
++    form dates from January 2008. The model applies the published chart to recipients from October 1, 2026, and a quarter
++    of the budgetary needs to applicants and to earlier months. The cases "Recipient income may equal the recognizable
++    needs amount but not exceed it by a cent" and "Income may equal a quarter of the budgetary needs, for recipients and
++    applicants" in tx_tanf_recognizable_needs_test.yaml pin the reading. Where the entries leave open whose income
++    counts (tx_tanf_has_unsettled_income), income of a quarter of the budgetary needs does not pass. Chapter 31 of the
++    Human Resources Code was not read for this entry, because its page did not load as text. The sources'' text is not
++    captured under source_conflicts/sources yet.'
+ - id: us-tx:tanf-applied-income-noncitizen-dependents
+   program: tanf
+   years:
