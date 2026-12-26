@@ -1,0 +1,341 @@
+diff --git a/policyengine_us/tests/policy/test_msa_households.py b/policyengine_us/tests/policy/test_msa_households.py
+new file mode 100644
+index 00000000000..796790e80c8
+--- /dev/null
++++ b/policyengine_us/tests/policy/test_msa_households.py
+@@ -0,0 +1,335 @@
++"""Invented Minnesota households with somebody aged, blind or disabled. Prints each household's yearly aid."""
++
++import json
++import random
++
++YEARS = range(2011, 2028)
++TYPES = {
++    "alone": 35,
++    "couple": 35,
++    "ineligible spouse": 10,
++    "adult child": 22,
++    "minor child": 12,
++    "couple, adult child": 16,
++    "couple, minor child": 6,
++    "roommate": 16,
++    "roommate, own lease": 12,
++    "another's home": 12,
++    "waiver, adult child": 8,
++    "facility": 4,
++    "facility, spouse at home": 6,
++    "facility, spouse and child at home": 4,
++    "blind child": 6,
++}
++ENTRY = {
++    "alone": "INDIVIDUAL_LIVING_ALONE",
++    "couple": "COUPLE_LIVING_ALONE",
++    "adult child": "INDIVIDUAL_LIVING_WITH_OTHERS",
++    "couple, adult child": "COUPLE_LIVING_WITH_OTHERS",
++}
++
++
++def draw(rng, kind):
++    """People of one household: (role, facts). Money is a month, savings are a stock."""
++
++    def older(**more):
++        way = rng.random()
++        person = (
++            {"age": rng.randint(65, 90)}
++            if way < 0.7
++            else {
++                "age": rng.randint(22, 64),
++                "is_ssi_disabled" if way < 0.95 else "is_blind": True,
++            }
++        )
++        person["ss"] = 0 if rng.random() < 0.35 else rng.randint(100, 1900)
++        person["wages"] = rng.randint(100, 1200) if rng.random() < 0.12 else 0
++        person["savings"] = rng.choices([0, 5000, 9000, 12000], [50, 30, 15, 5])[0]
++        return {**person, **more}
++
++    def pair(first=None, second=None):
++        a, b = older(**(first or {})), older(**(second or {}))
++        a["savings"], b["savings"] = a["savings"] / 2, a["savings"] / 2
++        a["ss"], b["ss"] = a["ss"] * 3 // 4, b["ss"] * 3 // 4
++        return [("claimant", a), ("spouse", b)]
++
++    grown = lambda: (
++        "grown",
++        {"age": rng.randint(19, 60), "wages": rng.choice([0, 1500, 4000])},
++    )
++    minor = lambda: ("minor", {"age": rng.randint(1, 17)})
++    facility = {"facility": True, "age": 80, "ss": 0, "wages": 0}
++    if kind in ("alone",):
++        return [("claimant", older())]
++    if kind == "couple":
++        return pair()
++    if kind == "ineligible spouse":
++        return [("claimant", older()), ("spouse", {"age": 60})]
++    if kind in ("adult child", "waiver, adult child"):
++        return [
++            (
++                "claimant",
++                older(
++                    age=rng.randint(65, 90),
++                    **({"waiver": True} if "waiver" in kind else {}),
++                ),
++            ),
++            grown(),
++        ]
++    if kind == "minor child":
++        return [("claimant", older()), minor()]
++    if kind == "couple, adult child":
++        return [*pair({"age": 72}, {"age": 70}), grown()]
++    if kind == "couple, minor child":
++        return [*pair(), minor()]
++    if kind.startswith("roommate"):
++        return [
++            ("claimant", older()),
++            (
++                "roommate",
++                {"age": rng.randint(25, 60), "wages": rng.choice([0, 1500, 3000])},
++            ),
++        ]
++    if kind == "another's home":
++        return [("claimant", older(another=True, age=rng.randint(65, 90))), grown()]
++    if kind == "facility":
++        return [("claimant", older(**facility))]
++    if kind == "facility, spouse at home":
++        return pair(facility)
++    if kind == "facility, spouse and child at home":
++        return [*pair(facility, {"age": 72}), grown()]
++    if kind == "blind child":
++        return [
++            ("grown", {"age": 40}),
++            ("minor", {"age": rng.randint(3, 17), "is_blind": True}),
++        ]
++    raise ValueError(kind)
++
++
++def households(year, entered):
++    rng = random.Random(f"13212 {year} {entered}")
++    kinds = (
++        [k for k in ENTRY for _ in range(5)]
++        if entered
++        else [k for k, n in TYPES.items() for _ in range(n)]
++    )
++    return [(kind, draw(rng, kind)) for kind in kinds]
++
++
++def situation(homes, year, entered):
++    months = lambda value: {f"{year}-{m:02d}": value for m in range(1, 13)}
++    out = {
++        k: {}
++        for k in (
++            "people",
++            "marital_units",
++            "tax_units",
++            "families",
++            "spm_units",
++            "households",
++        )
++    }
++    for number, (kind, people) in enumerate(homes):
++        names = []
++        for place, (role, f) in enumerate(people):
++            name = f"h{number}p{place}"
++            names.append(name)
++            p = {
++                "age": {year: f["age"]},
++                "ssi_countable_resources": {year: f.get("savings", 0)},
++            }
++            for flag in ("is_blind", "is_ssi_disabled"):
++                p[flag] = {year: bool(f.get(flag))}
++            p["social_security_retirement"] = {year: 12 * f.get("ss", 0)}
++            p["employment_income"] = {year: 12 * f.get("wages", 0)}
++            if f.get("facility"):
++                p["ssi_lives_in_medical_treatment_facility"] = months(True)
++                p["ssi_medicaid_pays_majority_of_care"] = months(True)
++            if f.get("another"):
++                for flag in (
++                    "ssi_lives_in_another_persons_household",
++                    "ssi_receives_shelter_from_others_in_household",
++                    "ssi_others_pay_all_meals",
++                ):
++                    p[flag] = months(True)
++            if f.get("waiver"):
++                p["mn_msa_hcbs_waiver_eligible"] = months(True)
++            if entered and role in ("claimant", "spouse"):
++                p["mn_msa_living_arrangement"] = months(ENTRY[kind])
++            elif entered:
++                p["mn_msa_living_arrangement"] = months("INDIVIDUAL_LIVING_WITH_OTHERS")
++            out["people"][name] = p
++        roles = dict(zip(names, (role for role, _ in people)))
++        couple = [n for n in names if roles[n] in ("claimant", "spouse")]
++        minors = [n for n in names if roles[n] == "minor"]
++        rest = [n for n in names if roles[n] in ("grown", "roommate")]
++        core = couple + minors if couple else rest + minors
++        others = rest if couple else []
++        for i, unit in enumerate(
++            [couple] * bool(couple) + [[n] for n in minors + rest]
++        ):
++            out["marital_units"][f"h{number}m{i}"] = {"members": unit}
++        for i, unit in enumerate([core] + [[n] for n in others]):
++            out["tax_units"][f"h{number}t{i}"] = {"members": unit}
++        apart = kind.startswith("roommate")
++        for i, unit in enumerate([core] + [[n] for n in others] if apart else [names]):
++            out["families"][f"h{number}f{i}"] = {"members": unit}
++            out["spm_units"][f"h{number}s{i}"] = {"members": unit}
++        out["households"][f"h{number}"] = {"members": names, "state_code": {year: "MN"}}
++    return out
++
++
++def one(year, people, groups=None, **household):
++    """A named household. ``groups`` splits it into marital, tax and SPM units."""
++    names = [f"p{i}" for i in range(len(people))]
++    groups = groups or {}
++    s = {
++        "people": {
++            n: {k: {year: v} for k, v in p.items()} for n, p in zip(names, people)
++        }
++    }
++    for unit in ("marital_units", "tax_units", "families", "spm_units"):
++        s[unit] = {
++            f"{unit}{i}": {"members": [names[j] for j in g]}
++            for i, g in enumerate(groups.get(unit, [range(len(names))]))
++        }
++    s["households"] = {
++        "home": {
++            "members": names,
++            "state_code": {year: "MN"},
++            **{k: {year: v} for k, v in household.items()},
++        }
++    }
++    return s
++
++
++APART = {"marital_units": [[0], [1]], "tax_units": [[0], [1]]}
++PARENT_CHILD = {"marital_units": [[0], [1]]}
++MATES = {k: [[0], [1]] for k in ("marital_units", "tax_units", "families", "spm_units")}
++COUPLE_CHILD = {"marital_units": [[0, 1], [2]], "tax_units": [[0, 1], [2]]}
++FEDERAL = (
++    "ssi_lives_in_another_persons_household",
++    "ssi_receives_shelter_from_others_in_household",
++    "ssi_others_pay_all_meals",
++)
++
++
++def named():
++    old = lambda ss=0, savings=0, **more: {
++        "age": 72,
++        "social_security_retirement": 12 * ss,
++        "ssi_countable_resources": savings,
++        **more,
++    }
++    grown = {"age": 40, "employment_income": 48_000}
++    monthly = lambda year, flags: {
++        f: {f"{year}-{m:02d}": True for m in range(1, 13)} for f in flags
++    }
++    car = {"household_vehicles_value": 0}
++    s = one(2027, [old(1080), grown], APART, **car)
++    s["people"]["p0"].update(monthly(2027, FEDERAL))
++    yield "review: parent of 72, $1,080, adult child, three federal inputs", 2027, s
++    yield (
++        "review: parent of 72, $1,080, adult child",
++        2027,
++        one(2027, [old(1080), grown], APART, **car),
++    )
++    yield "review: couple of 72 on SSI", 2023, one(2023, [old(), old()], **car)
++    yield (
++        "review: couple of 72, $700 each",
++        2023,
++        one(2023, [old(700), old(700)], **car),
++    )
++    yield (
++        "review: one person, $1,110, savings $5,000",
++        2027,
++        one(2027, [old(1110, 5000)], **car),
++    )
++    for year in (2012, 2017, 2023, 2026, 2027):
++        yield "one person on SSI, alone", year, one(year, [old()])
++        yield "couple on SSI, alone", year, one(year, [old(), old()])
++        yield "one person on SSI, adult child", year, one(year, [old(), grown], APART)
++        yield (
++            "couple on SSI, adult child",
++            year,
++            one(year, [old(), old(), grown], COUPLE_CHILD),
++        )
++        yield (
++            "one person, $700, savings $5,000, adult child",
++            year,
++            one(year, [old(700, 5000), grown], APART),
++        )
++        yield (
++            "one person, $700, savings $5,000, minor child",
++            year,
++            one(year, [old(700, 5000), {"age": 12}], PARENT_CHILD),
++        )
++        yield (
++            "one person, $700, savings $5,000, roommate",
++            year,
++            one(year, [old(700, 5000), grown], MATES),
++        )
++        yield (
++            "couple, $500 each, savings $5,000, adult child",
++            year,
++            one(year, [old(500, 2500), old(500, 2500), grown], COUPLE_CHILD),
++        )
++        s = one(year, [old(), grown], APART)
++        s["people"]["p0"].update(monthly(year, FEDERAL))
++        yield "one person on SSI in another's home", year, s
++
++
++def test_households(capsys):
++    import numpy as np
++
++    from policyengine_us import Simulation
++
++    def total(sim, name, year):
++        try:
++            return round(float(np.sum(sim.calculate(name, year))), 2)
++        except Exception as error:
++            return type(error).__name__
++
++    lines = []
++    for name, year, s in named():
++        sim = Simulation(situation=s)
++        months = [
++            round(float(np.sum(sim.calculate("mn_msa", f"{year}-{m}"))), 2)
++            for m in ("01", "12")
++        ]
++        where = [
++            str(a) for a in sim.calculate("mn_msa_living_arrangement", f"{year}-01")
++        ]
++        amounts = {
++            v: total(sim, v, year)
++            for v in ("ssi", "mn_msa", "snap", "household_net_income")
++        }
++        eligible = [
++            bool(e) for e in sim.calculate("mn_msa_eligible_person", f"{year}-01")
++        ]
++        lines.append(
++            "NAMED " + json.dumps([name, year, months, amounts, where, eligible])
++        )
++    for entered in (0, 1):
++        for year in YEARS:
++            homes = households(year, entered)
++            sim = Simulation(situation=situation(homes, year, entered))
++            ages = [f["age"] for _, people in homes for _, f in people]
++            assert np.allclose(sim.calculate("age", year), ages)
++            aid = sim.calculate("mn_msa_person", year)
++            ssi = sim.calculate("ssi", year)
++            lines.append(
++                "SWEEP "
++                + json.dumps(
++                    [
++                        year,
++                        entered,
++                        [round(float(a), 2) for a in aid],
++                        [round(float(a), 2) for a in ssi],
++                    ]
++                )
++            )
++    with capsys.disabled():
++        print()
++        for line in lines:
++            print(line, flush=True)
