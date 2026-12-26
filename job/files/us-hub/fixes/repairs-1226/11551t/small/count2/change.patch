@@ -1,0 +1,2971 @@
+diff --git a/changelog.d/or-erdc-filing-group.fixed.md b/changelog.d/or-erdc-filing-group.fixed.md
+index 13db232516f..7b88463f8d7 100644
+--- a/changelog.d/or-erdc-filing-group.fixed.md
++++ b/changelog.d/or-erdc-filing-group.fixed.md
+@@ -1 +1 @@
+-Correct Oregon ERDC filing group size, countable income, income eligibility, monthly copays, monthly benefits and annual child care subsidies for families sharing a home.
++Correct Oregon ERDC filing group size, countable income, income eligibility, monthly copays, monthly benefits and annual child care subsidies for families sharing a home, and for married parents who both have a disability when at least one of them works.
+diff --git a/policyengine_us/tests/erdc_homes/before/or_erdc_caretaker_weekly_need_hours.txt b/policyengine_us/tests/erdc_homes/before/or_erdc_caretaker_weekly_need_hours.txt
+new file mode 100644
+index 00000000000..de0853adfcf
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/before/or_erdc_caretaker_weekly_need_hours.txt
+@@ -0,0 +1,74 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc_caretaker_weekly_need_hours(Variable):
++    value_type = float
++    entity = SPMUnit
++    definition_period = MONTH
++    unit = "hour"
++    label = "Oregon ERDC caretaker weekly child care need hours"
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0023",
++        "https://sharedsystems.dhsoha.state.or.us/DHSForms/Served/de2818.pdf#page=435",
++    )
++
++    def formula(spm_unit, period, parameters):
++        person = spm_unit.members
++        is_caretaker = person("or_erdc_caretaker", period)
++        # OAR 414-175-0023(5) sets hours from the caretaker's allowable child
++        # care need. We proxy that need with work hours before labor supply
++        # responses (avoiding a circular dependency); education, training, and
++        # study hours are not separately tracked. For two-caretaker units the
++        # OPEN worker guide (p. 435) counts only hours when both caretakers'
++        # work or school schedules overlap; we do not track schedules, so we
++        # use the lowest caretaker's hours, the maximum possible overlap.
++        # Set this variable directly when actual overlapping hours are known.
++        weekly_hours = person("weekly_hours_worked_before_lsr", period.this_year)
++        # A parent who isn't a tax filer, such as an adult student on her
++        # mother's return, may report no work hours. The same guide also counts
++        # class hours (p. 435) and study time (p. 438), and they aren't
++        # tracked. So a parent who isn't a filer and studies, or reports no
++        # hours, doesn't lower the need. The activity test still decides
++        # whether she is available to provide care.
++        year = period.this_year
++        filer = person("is_tax_unit_head_or_spouse", year)
++        student = (
++            person("is_full_time_college_student", year)
++            | person("is_part_time_college_student", year)
++            | person("is_in_secondary_school", year)
++        )
++        # An excused caretaker without work hours leaves first, so that her zero
++        # doesn't replace the hours of the caretaker who works or studies.
++        unit = person.spm_unit
++        unable_to_care = person("is_disabled", year)
++        excused = unable_to_care & (weekly_hours == 0) & (unit.sum(is_caretaker) > 1)
++        caretaker = is_caretaker & ~excused
++        hours_known = caretaker & (filer | ((weekly_hours > 0) & ~student))
++
++        def lowest_hours(counted_caretaker):
++            # OAR 414-175-0023(1)(b)(A) excuses a second caretaker who is unable
++            # to provide adequate care (proxied by disability, mirroring
++            # or_erdc_activity_eligible); drop them from the overlap minimum so
++            # a non-working excused caretaker does not collapse the need to
++            # zero. The excuse is only for a second caretaker, so a lone
++            # disabled caretaker is still counted.
++            multiple_caretakers = unit.sum(counted_caretaker) > 1
++            counted_caretaker = counted_caretaker & ~(
++                multiple_caretakers & unable_to_care
++            )
++            # Non-caretakers and caretakers left out get infinity so they never
++            # lower the need; if every caretaker is left out, fall back to zero.
++            has_counted_caretaker = spm_unit.sum(counted_caretaker) > 0
++            lowest_caretaker_hours = spm_unit.min(
++                where(counted_caretaker, weekly_hours, np.inf)
++            )
++            return where(has_counted_caretaker, lowest_caretaker_hours, 0)
++
++        own_hours = lowest_hours(where(unit.any(hours_known), hours_known, caretaker))
++        # When a caretaker studies and none in the group has known hours, the
++        # hours of the tax filers in the home stand in for school hours, if
++        # they are longer.
++        studies = spm_unit.any(is_caretaker & student)
++        untracked = studies & ~spm_unit.any(hours_known)
++        return where(untracked, max_(own_hours, lowest_hours(filer)), own_hours)
+diff --git a/policyengine_us/tests/erdc_homes/homes.py b/policyengine_us/tests/erdc_homes/homes.py
+new file mode 100644
+index 00000000000..e175e7b3063
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/homes.py
+@@ -0,0 +1,662 @@
++"""Ordinary invented homes for Oregon child care help: the households that the
++change describes, random homes, and the amount by the rule worked out by hand."""
++
++import random
++
++YEAR, MONTH = 2026, "2026-02"
++
++
++def person(age, **facts):
++    return {"age": age, **facts}
++
++
++def home(name, main, change, people, returns, couples=(), away=(), inputs=None):
++    """``away`` names people who live elsewhere, in a second home."""
++    return dict(
++        name=name,
++        main=main,
++        change=change,
++        people=people,
++        returns=returns,
++        couples=[list(c) for c in couples],
++        away=list(away),
++        inputs=inputs or {},
++    )
++
++
++def works(age, monthly, hours=40, **facts):
++    return person(age, earn=monthly, hours=hours, **facts)
++
++
++def child(age=4, care=1_000, **facts):
++    return person(age, care=care, **facts)
++
++
++def described():
++    h = []
++
++    def add(*a, **k):
++        h.append(home(*a, **k))
++
++    one = dict(kids=1)
++    # Who moves
++    p = dict(parent=works(32, 1_700), child=child(), sister=works(30, 2_500))
++    apart = [["parent", "child"], ["sister"]]
++    add("parent and child, working sister", 985, 1_000, p, apart)
++    p = dict(parent=works(32, 1_700), child=child(), sister=person(30))
++    add("parent and child, sister without work", 0, 1_000, p, apart)
++    three = [["mother", "child"], ["grandmother"]]
++    p = dict(
++        mother=works(20, 1_500), child=child(1), grandmother=works(45, 3_500)
++    )
++    add("mother of 20, working grandmother, no counts", 0, 1_000, p, three)
++    p = dict(
++        mother=works(20, 1_500, id=1, p1=3),
++        child=child(1, id=2, p1=1),
++        grandmother=works(45, 3_500, id=3),
++    )
++    add("mother of 20, working grandmother, ids", 0, 1_000, p, three)
++    p = dict(
++        mother=works(20, 1_500, id=1, p1=3, **one),
++        child=child(1, id=2, p1=1),
++        grandmother=works(45, 3_500, id=3, **one),
++    )
++    add("mother of 20, working grandmother, ids and counts", 0, 1_000, p, three)
++    p = dict(
++        mother=works(35, 1_500, **one),
++        father=works(36, 1_500, **one),
++        child=child(),
++        grandmother=works(60, 2_000, **one),
++    )
++    add(
++        "married parents, working grandmother of 60",
++        980,
++        995,
++        p,
++        [["mother", "father", "child"], ["grandmother"]],
++        [["mother", "father"]],
++    )
++    for pension, earn, main, change in (
++        (1_200, 3_400, 0, 990),
++        (200, 1_500, 995, 1_000),
++    ):
++        for count in (0, 1):
++            p = dict(
++                parent=works(38, earn, **one),
++                child=child(),
++                grandmother=person(68, pension=pension, dep=True, kids=count),
++            )
++            add(
++                f"retired grandmother, pension {pension}, count {count}",
++                main,
++                change,
++                p,
++                [["parent", "child", "grandmother"]],
++            )
++    p = dict(parent=works(32, 500), child=child(), sister=works(30, 5_000))
++    add(
++        "family on cash assistance, well-paid sister",
++        0,
++        1_000,
++        p,
++        apart,
++        inputs={"is_tanf_enrolled": {MONTH: True}},
++    )
++    p = dict(parent=works(32, 3_525), child=child(), sister=works(30, 500))
++    add("new applicant at the limit for two", 985, 0, p, apart)
++    p = dict(
++        parent=works(32, 5_683), child=child(enrolled=True), sister=works(30, 500)
++    )
++    add("enrolled parent at the limit for two", 890, 0, p, apart)
++    p = dict(parent=works(42, 3_600), child=child(), son=person(19, dep=True))
++    add("son of 19 at home", 990, 0, p, [["parent", "child", "son"]])
++    p = dict(
++        a=works(32, 2_100, **one), b=child(), c=works(35, 2_800, **one), d=child()
++    )
++    pair = [["a", "b"], ["c", "d"]]
++    add("two unrelated families", 1_980, 1_985, p, pair)
++    p = dict(a=works(32, 1_700), b=child(), c=works(35, 5_000), d=child())
++    add("two sisters with children, one earns 5,000", 0, 1_000, p, pair)
++    p = dict(
++        mother=works(18, 800, hs=True), baby=child(1, 500), grandmother=works(42, 2_500)
++    )
++    add(
++        "high-school mother on her own return",
++        495,
++        500,
++        p,
++        [["mother", "baby"], ["grandmother"]],
++    )
++    p = dict(mother=works(18, 1_763, hs=True), baby=child(1, 500))
++    alone = [["mother", "baby"]]
++    add("high-school mother alone, 1,763", 500, 495, p, alone)
++    single = [["grandmother", "daughter", "child"]]
++    p = dict(
++        grandmother=works(50, 1_700, **one),
++        daughter=person(21, dep=True, **one),
++        child=child(),
++    )
++    add("adult daughter without work or school", 1_000, 0, p, single)
++    p = dict(
++        grandmother=works(50, 3_350, **one),
++        daughter=works(21, 1_200, 20, dep=True, student=True, **one),
++        child=child(),
++    )
++    add("grandmother 3,350, student daughter 1,200", 990, 0, p, single)
++    p = dict(
++        grandmother=person(50, disabled=True, pension=1_200, **one),
++        daughter=works(21, 900, 20, dep=True, student=True, **one),
++        child=child(),
++    )
++    add("grandmother with a disability, student daughter", 0, 1_000, p, single)
++    couple = [["mother", "father", "child"]]
++    married = [["mother", "father"]]
++    p = dict(
++        mother=works(35, 1_500, disabled=True, **one),
++        father=person(36, disabled=True, **one),
++        child=child(),
++    )
++    add("both parents have a disability, one works", 0, 1_000, p, couple, married)
++    p = dict(
++        mother=person(35, disabled=True, **one),
++        father=person(36, disabled=True, pension=1_600, **one),
++        child=child(),
++        uncle=works(30, 2_000),
++    )
++    uncle = [["mother", "father", "child"], ["uncle"]]
++    add("both parents have a disability, neither works", 995, 0, p, uncle, married)
++    p = dict(
++        grandmother=works(50, 2_500, kids=1),
++        daughter=person(21, dep=True, student=True, **one),
++        child=child(),
++        aunt=works(28, 3_000, **one),
++        cousin=child(5),
++    )
++    add(
++        "student daughter, aunt with her own child",
++        1_975,
++        1_985,
++        p,
++        [["grandmother", "daughter", "child"], ["aunt", "cousin"]],
++    )
++    for count in (0, 1):
++        p = dict(
++            mother=person(25, disabled=True, kids=count),
++            child=child(8),
++            grandmother=works(46, 3_225, disabled=True, **one),
++        )
++        add(
++            f"mother of 25 and grandmother of 46, disabilities, count {count}",
++            0,
++            995,
++            p,
++            three,
++        )
++
++    # These keep main's amount
++    apart = [["mother", "child"], ["father"]]
++    for ids in (False, True):
++        p = dict(
++            mother=works(32, 1_700, **(dict(id=1) if ids else one)),
++            child=child(**(dict(id=2, p1=1, p2=3) if ids else {})),
++            father=works(33, 2_600, **(dict(id=3) if ids else one)),
++        )
++        add(f"unmarried parents, ids {ids}", 985, 985, p, apart)
++    p = dict(mother=works(32, 1_700, **one), child=child(), father=person(33, **one))
++    add("unmarried, father without work", 0, 0, p, apart)
++    p = dict(
++        mother=works(32, 1_700, **one), child=child(), father=works(33, 4_000, **one)
++    )
++    add("unmarried, father earns 4,000", 0, 0, p, apart)
++    for man in (person(46, id=3, **one), works(46, 4_000, id=3, **one)):
++        p = dict(mother=works(30, 1_700, id=1), child=child(id=2, p1=1), father=man)
++        add(f"id names the mother, man of 46, {'earn' in man}", 0, 0, p, apart)
++    for ids in (False, True):
++        two = dict(kids=2)
++        p = dict(
++            mother=works(32, 3_333, **(dict(id=1) if ids else two)),
++            child1=child(**(dict(id=2, p1=1, p2=3) if ids else {})),
++            father=works(33, 3_333, **(dict(id=3) if ids else two)),
++            child2=child(**(dict(id=4, p1=1, p2=3) if ids else {})),
++        )
++        add(
++            f"unmarried parents list one child each, ids {ids}",
++            0,
++            0,
++            p,
++            [["mother", "child1"], ["father", "child2"]],
++        )
++        p = dict(
++            grandmother=works(50, 3_600, **(dict(id=1) if ids else one)),
++            daughter=person(
++                21, dep=True, student=True, **(dict(id=2, p1=1) if ids else one)
++            ),
++            child=child(**(dict(id=3, p1=2) if ids else {})),
++        )
++        add(f"grandmother, student daughter, ids {ids}", 990, 990, p, single)
++        p = dict(
++            grandmother=works(50, 2_500, **(dict(id=1) if ids else one)),
++            grandfather=works(52, 2_500, **(dict(id=2) if ids else one)),
++            daughter=person(
++                21, dep=True, student=True, **(dict(id=3, p1=1, p2=2) if ids else one)
++            ),
++            child=child(**(dict(id=4, p1=3) if ids else {})),
++        )
++        grand = [["grandmother", "grandfather"]]
++        add(
++            f"married grandparents, student daughter, ids {ids}",
++            980,
++            980,
++            p,
++            [["grandmother", "grandfather", "daughter", "child"]],
++            grand,
++        )
++        p = dict(
++            grandmother=works(50, 2_300, **(dict(id=1) if ids else one)),
++            grandfather=works(52, 2_300, **(dict(id=2) if ids else one)),
++            child=child(**(dict(id=4, p1=3) if ids else {})),
++            mother=works(25, 700, **(dict(id=3, p1=1, p2=2) if ids else one)),
++        )
++        listed = [["grandmother", "grandfather", "child"], ["mother"]]
++        add(f"married grandparents list the child, ids {ids}", 980, 980, p, listed, grand)
++    p = dict(
++        grandmother=works(50, 2_000, **one),
++        grandfather=works(52, 2_000, **one),
++        child=child(),
++        mother=person(25, **one),
++    )
++    add("the same, mother without work", 0, 0, p, listed, grand)
++    p = dict(
++        mother=works(30, 2_000, **one),
++        child=child(),
++        grandmother=works(55, 2_700, kids=2),
++        son=person(20, dep=True),
++    )
++    add(
++        "woman of 55 with a son of 20",
++        980,
++        980,
++        p,
++        [["mother", "child"], ["grandmother", "son"]],
++    )
++    p = dict(
++        mother=works(30, 3_600, **one),
++        child=child(),
++        man=person(48, dep=True, student=True, **one),
++    )
++    add("student of 48", 990, 990, p, [["mother", "child", "man"]])
++    for hours in (0, 8, 20):
++        p = dict(
++            grandmother=works(50, 3_350, **one),
++            daughter=works(
++                21, 520 if hours else 0, hours, dep=True, student=True, **one
++            ),
++            child=child(care=1_400),
++        )
++        add(f"student daughter works {hours} hours", 1_390, 1_390, p, single)
++    p = dict(mother=works(18, 800, hs=True), baby=child(1, 500))
++    add("high-school mother alone, 800", 500, 500, p, alone)
++    p = dict(mother=works(17, 800, head=True), baby=child(1, 500))
++    add("mother of 17 heads her return", 500, 500, p, alone)
++    p = dict(
++        grandmother=works(45, 3_000, kids=2),
++        daughter=works(17, 800, 20, **one),
++        son=child(8, 500),
++        grandson=child(1, 500),
++    )
++    add(
++        "grandmother applies for everyone",
++        995,
++        995,
++        p,
++        [["grandmother", "daughter", "son", "grandson"]],
++    )
++    p = dict(
++        a=works(32, 2_100, preg=True, **one),
++        b=child(),
++        c=works(35, 2_800, **one),
++        d=child(),
++    )
++    add("two families, one parent pregnant", 1_980, 1_980, p, pair)
++    p = dict(mother=works(32, 1_700), child=child(), father=works(33, 2_600))
++    add("married couple on two returns", 985, 985, p, apart, married)
++    p = dict(
++        grandmother=person(50, disabled=True, pension=1_200, kids=2),
++        daughter=works(21, 900, 20, dep=True, student=True, **one),
++        child=child(),
++        son=works(25, 1_000),
++    )
++    add(
++        "grandmother with a disability, working son",
++        1_000,
++        1_000,
++        p,
++        [["grandmother", "daughter", "child"], ["son"]],
++    )
++    p = dict(
++        grandmother=works(45, 1_700, **one),
++        daughter=person(19, dep=True, student=True, **one),
++        baby=child(1),
++        father=works(20, 3_000),
++    )
++    add(
++        "baby on the father's return elsewhere",
++        1_000,
++        1_000,
++        p,
++        [["grandmother", "daughter"], ["father", "baby"]],
++        away=["father"],
++    )
++    p = dict(
++        wife=works(36, 2_300, **one),
++        husband=works(38, 2_300, **one),
++        child=child(),
++        woman=works(22, 700, **one),
++    )
++    add(
++        "couple of 36 and 38, woman of 22",
++        980,
++        980,
++        p,
++        [["wife", "husband", "child"], ["woman"]],
++        [["wife", "husband"]],
++    )
++    described_homes = len(h)
++
++    # The homes of the new tests, and their neighbours
++    p = dict(
++        grandmother=works(50, 1_200, disabled=True, **one),
++        daughter=works(22, 900, 30, dep=True, disabled=True, **one),
++        child=child(),
++    )
++    add("Z5 both women have a disability and work", 1_000, 1_000, p, single)
++    p = dict(
++        mother=works(35, 800, disabled=True, **one),
++        father=works(36, 700, 30, disabled=True, **one),
++        child=child(),
++        uncle=works(30, 900),
++    )
++    add("Z1 both parents have a disability and work, uncle", 1_000, 1_000, p, uncle, married)
++    p = {name: facts for name, facts in p.items() if name != "uncle"}
++    add("Z1b the same without the uncle", 0, 1_000, p, couple, married)
++    apart = [["mother", "child"], ["sister"]]
++    p = dict(
++        mother=person(30, disabled=True, student=True, pension=900, **one),
++        child=child(),
++        sister=works(28, 1_200),
++    )
++    add("Z2 student with a disability files, working sister", 1_000, 1_000, p, apart)
++    q = {name: facts for name, facts in p.items() if name != "sister"}
++    add("Z2b the same without the sister", 0, 0, q, apart[:1])
++    q = dict(p, mother=person(30, student=True, pension=900, **one))
++    add("Z2c the same, mother without a disability", 0, 0, q, apart)
++    p = dict(
++        mother=works(35, 500, 10, disabled=True, **one),
++        father=works(36, 1_500, **one),
++        child=child(care=1_400),
++    )
++    add("only the parent with 10 hours has a disability", 1_400, 1_400, p, couple, married)
++    return h, described_homes
++
++
++# ---------------------------------------------------------------- random homes
++CARE = 1_500
++# Certified center, area A, 2026: full time by the month, and 108 hours.
++PAID = {4: (min(CARE, 1_563), min(CARE, 108 * 11)), 8: (min(CARE, 1_585), min(CARE, 108 * 10.67))}
++LIMIT = [3_525, 4_442, 5_359, 6_275, 7_192, 8_109, 9_025]
++COPAY = [
++    [(0, 0), (1_763, 5), (2_644, 10)],
++    [(0, 0), (2_221, 5), (3_332, 10), (3_887, 15)],
++    [(0, 0), (2_680, 5), (4_019, 10), (4_689, 20)],
++    [(0, 0), (3_138, 5), (4_707, 10), (5_491, 25)],
++    [(0, 0), (3_596, 5), (5_394, 10), (6_293, 25)],
++    [(0, 0), (4_055, 5), (6_082, 10), (7_095, 25)],
++    [(0, 0), (4_513, 5), (6_769, 10), (7_897, 25)],
++]
++
++
++def invented(number, seed, disability):
++    r = random.Random(seed)
++    homes = []
++    for index in range(number):
++        people, returns, couples, parents = {}, [], [], {}
++
++        def adult(name, low, high, study=0.12, work=None, **facts):
++            disabled = r.random() < disability
++            p = person(r.randint(low, high), **facts)
++            if disabled:
++                p["disabled"] = True
++            chance = work if work is not None else (0.6 if disabled else 0.8)
++            if r.random() < chance:
++                p["hours"] = r.choice([10, 20, 30, 40, 40, 40])
++                p["earn"] = 25 * r.randint(8, 34 if p["hours"] < 30 else 120)
++            elif r.random() < 0.4:
++                p["pension"] = 25 * r.randint(8, 80)
++            if p["age"] < 40 and r.random() < study:
++                p["student"] = True
++            people[name] = p
++
++        def kids(of, prefix="child"):
++            names = []
++            for k in range(r.choice([1, 1, 1, 2, 2, 3])):
++                name = f"{prefix}{k + 1}"
++                people[name] = person(r.choice([4, 4, 8]), care=CARE)
++                parents[name] = list(of)
++                names.append(name)
++            return names
++
++        kind = r.choice("AABBCCDDDEEEFFGH")
++        if kind == "A":
++            adult("mother", 22, 45)
++            returns.append(["mother", *kids(["mother"])])
++        elif kind == "B":
++            adult("mother", 22, 45)
++            adult("father", 22, 45)
++            couples.append(["mother", "father"])
++            returns.append(["mother", "father", *kids(["mother", "father"])])
++        elif kind == "C":
++            adult("mother", 22, 45)
++            adult("father", 22, 45)
++            names = kids(["mother", "father"])
++            cut = r.choice([len(names), r.randint(0, len(names))])
++            returns += [["mother", *names[:cut]], ["father", *names[cut:]]]
++        elif kind in "DEF":
++            adult("grandmother", 42, 58, study=0)
++            grandparents = ["grandmother"]
++            if r.random() < 0.35:
++                adult("grandfather", 42, 58, study=0)
++                grandparents.append("grandfather")
++                couples.append(list(grandparents))
++            oldest = min(people[g]["age"] for g in grandparents) - 18
++            adult("mother", 19, max(19, min(30, oldest)), study=0.5 if kind == "D" else 0.15)
++            parents["mother"] = grandparents
++            names = kids(["mother"])
++            if kind == "D":
++                people["mother"]["dep"] = True
++                returns.append([*grandparents, "mother", *names])
++            elif kind == "E":
++                returns += [["mother", *names], grandparents]
++            else:
++                returns += [[*grandparents, *names], ["mother"]]
++            if r.random() < 0.15:
++                people["uncle_child"] = person(8, care=CARE)
++                parents["uncle_child"] = grandparents
++                returns[1 if kind == "E" else 0] = [
++                    *returns[1 if kind == "E" else 0],
++                    "uncle_child",
++                ]
++        elif kind == "G":
++            adult("mother", 22, 45)
++            adult("sister", 22, 45)
++            returns.append(["mother", *kids(["mother"])])
++            returns.append(["sister", *kids(["sister"], "cousin")])
++        else:
++            adult("mother", 28, 45)
++            adult("grandmother", 68, 80, study=0, work=0, dep=True)
++            parents["mother"] = ["grandmother"]
++            returns.append(["mother", *kids(["mother"]), "grandmother"])
++        for name in r.choice([(), (), ("uncle",), ("uncle", "roommate")]):
++            adult(name, 25, 50)
++            returns.append([name])
++            if name == "uncle" and "grandmother" in people:
++                g = people["grandmother"]["age"]
++                if r.random() < 0.5:
++                    people[name]["age"] = max(19, min(people[name]["age"], g - 18))
++                    parents[name] = [
++                        g for g in ("grandmother", "grandfather") if g in people
++                    ]
++        for name in people:
++            count = sum(name in own for own in parents.values())
++            if count:
++                people[name]["kids"] = count
++        homes.append(
++            dict(
++                name=f"{kind}{index}",
++                people=people,
++                returns=[list(t) for t in returns],
++                couples=couples,
++                away=[],
++                inputs={},
++                parents={k: list(v) for k, v in parents.items()},
++            )
++        )
++    return homes
++
++
++def by_the_rule(h, drop_disabled_workers=False):
++    """The payment that OAR 414-175-0015, -0023, -0050 and -0075 give.
++
++    A child's caretakers are the adults who file the return that lists the
++    child, the child's parents at home, and their spouses. Their other
++    children under 18 are in the group. Groups that share a person are one.
++    A student's class and study hours aren't in the entries, so she doesn't
++    lower the hours. A caretaker with a disability is left out of the hours
++    only if she neither works nor studies.
++    """
++    people, parents = h["people"], h["parents"]
++    young = [n for n, p in people.items() if p["age"] < 18]
++    spouse = {a: b for a, b in h["couples"]} | {b: a for a, b in h["couples"]}
++    responsible = {}
++    for name in young:
++        listed = next(t for t in h["returns"] if name in t)
++        adults = {
++            n for n in listed if people[n]["age"] >= 18 and not people[n].get("dep")
++        }
++        adults |= set(parents.get(name, ()))
++        responsible[name] = adults | {spouse[a] for a in adults if a in spouse}
++    groups = []
++    for name in young:
++        group = ({name}, set(responsible[name]))
++        rest = []
++        for other in groups:
++            if other[1] & group[1]:
++                group = (group[0] | other[0], group[1] | other[1])
++            else:
++                rest.append(other)
++        groups = [*rest, group]
++    total = 0
++    for children, caretakers in groups:
++        several = len(caretakers) > 1
++        hours, eligible = [], True
++        able = [c for c in caretakers if not people[c].get("disabled")]
++        for c in caretakers:
++            p = people[c]
++            if p.get("student"):
++                hours.append(40)
++            elif p.get("hours"):
++                left_out = drop_disabled_workers and p.get("disabled") and able
++                hours.append(1_000 if left_out else p["hours"])
++            elif not (several and p.get("disabled")):
++                eligible = False
++        if not eligible or not hours:
++            continue
++        need = min(hours)
++        income = sum(people[c].get("earn", 0) for c in caretakers)
++        income += sum(people[c].get("pension", 0) for c in caretakers)
++        size = min(max(len(children) + len(caretakers), 2), 8) - 2
++        if income >= LIMIT[size]:
++            continue
++        copay = [amount for start, amount in COPAY[size] if income >= start][-1]
++        cost = sum(PAID[people[c]["age"]][0 if need > 20 else 1] for c in children)
++        if copay < cost:
++            total += cost - copay
++    return total
++
++
++# ----------------------------------------------------------------- the entries
++YEARLY = {
++    "age": "age",
++    "hours": "weekly_hours_worked_before_lsr",
++    "kids": "own_children_in_household",
++    "student": "is_full_time_college_student",
++    "hs": "is_in_secondary_school",
++    "disabled": "is_disabled",
++    "dep": "is_tax_unit_dependent",
++    "head": "is_tax_unit_head",
++    "enrolled": "is_enrolled_in_ccdf",
++    "preg": "is_pregnant",
++    "id": "person_id",
++    "p1": "parent_1_id",
++    "p2": "parent_2_id",
++}
++MONTHLY = {
++    "earn": "employment_income",
++    "pension": "pension_income",
++    "care": "pre_subsidy_childcare_expenses",
++}
++
++
++def entries(facts, no_ssi=False):
++    out = {}
++    for key, value in facts.items():
++        if value is None or value is False or value == 0:
++            continue
++        if key in MONTHLY:
++            out[MONTHLY[key]] = {YEAR: value * 12}
++        else:
++            out[YEARLY[key]] = {YEAR: value}
++        if key == "care":
++            out["or_erdc_provider_area"] = {YEAR: "AREA_A"}
++    if no_ssi:
++        out["ssi"] = {MONTH: 0}
++    return out
++
++
++def situation(homes, no_ssi=False):
++    """One situation with every home; the first unit of home i is ``u{i}``."""
++    s = {
++        k: {}
++        for k in (
++            "people",
++            "tax_units",
++            "marital_units",
++            "families",
++            "spm_units",
++            "households",
++        )
++    }
++    for i, h in enumerate(homes):
++        full = {n: f"{n}_{i}" for n in h["people"]}
++        for n, facts in h["people"].items():
++            s["people"][full[n]] = entries(facts, no_ssi)
++        for k, members in enumerate(h["returns"]):
++            s["tax_units"][f"t{i}_{k}"] = {"members": [full[n] for n in members]}
++        paired = {n for couple in h["couples"] for n in couple}
++        units = [*h["couples"], *([n] for n in h["people"] if n not in paired)]
++        for k, members in enumerate(units):
++            s["marital_units"][f"m{i}_{k}"] = {"members": [full[n] for n in members]}
++        here = [full[n] for n in h["people"] if n not in h["away"]]
++        there = [full[n] for n in h["away"]]
++        for label, members in (("", here), ("_away", there)):
++            if not members:
++                continue
++            s["families"][f"f{i}{label}"] = {"members": members}
++            s["spm_units"][f"u{i}{label}"] = {
++                "members": members,
++                **({} if label else h["inputs"]),
++            }
++            s["households"][f"h{i}{label}"] = {
++                "members": members,
++                "state_code": {YEAR: "OR"},
++            }
++    return s
+diff --git a/policyengine_us/tests/erdc_homes/literal/or_erdc_caretaker_weekly_need_hours.txt b/policyengine_us/tests/erdc_homes/literal/or_erdc_caretaker_weekly_need_hours.txt
+new file mode 100644
+index 00000000000..c2e44057f9c
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/literal/or_erdc_caretaker_weekly_need_hours.txt
+@@ -0,0 +1,77 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc_caretaker_weekly_need_hours(Variable):
++    value_type = float
++    entity = SPMUnit
++    definition_period = MONTH
++    unit = "hour"
++    label = "Oregon ERDC caretaker weekly child care need hours"
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0023",
++        "https://sharedsystems.dhsoha.state.or.us/DHSForms/Served/de2818.pdf#page=435",
++    )
++
++    def formula(spm_unit, period, parameters):
++        person = spm_unit.members
++        is_caretaker = person("or_erdc_caretaker", period)
++        # OAR 414-175-0023(5) sets hours from the caretaker's allowable child
++        # care need. We proxy that need with work hours before labor supply
++        # responses (avoiding a circular dependency); education, training, and
++        # study hours are not separately tracked. For two-caretaker units the
++        # OPEN worker guide (p. 435) counts only hours when both caretakers'
++        # work or school schedules overlap; we do not track schedules, so we
++        # use the lowest caretaker's hours, the maximum possible overlap.
++        # Set this variable directly when actual overlapping hours are known.
++        weekly_hours = person("weekly_hours_worked_before_lsr", period.this_year)
++        # A parent who isn't a tax filer, such as an adult student on her
++        # mother's return, may report no work hours. The same guide also counts
++        # class hours (p. 435) and study time (p. 438), and they aren't
++        # tracked. So a parent who isn't a filer and studies, or reports no
++        # hours, doesn't lower the need. Nor does a student with a disability
++        # who files a return and reports no work hours. The activity test still
++        # decides whether she is available to provide care.
++        year = period.this_year
++        filer = person("is_tax_unit_head_or_spouse", year)
++        student = (
++            person("is_full_time_college_student", year)
++            | person("is_part_time_college_student", year)
++            | person("is_in_secondary_school", year)
++        )
++        # An excused caretaker without work hours leaves first, so that her zero
++        # doesn't replace the hours of the caretaker who works or studies.
++        unit = person.spm_unit
++        unable_to_care = person("is_disabled", year)
++        excused = unable_to_care & (weekly_hours == 0) & (unit.sum(is_caretaker) > 1)
++        caretaker = is_caretaker & ~excused
++        unable_student = student & unable_to_care & (weekly_hours == 0)
++        hours_known = caretaker & (
++            (filer & ~unable_student) | ((weekly_hours > 0) & ~student)
++        )
++
++        def lowest_hours(counted_caretaker):
++            # OAR 414-175-0023(1)(b)(A) excuses a second caretaker who is unable
++            # to provide adequate care (proxied by disability, mirroring
++            # or_erdc_activity_eligible); drop them from the overlap minimum so
++            # a non-working excused caretaker does not collapse the need to
++            # zero. The excuse is only for a second caretaker. When everyone
++            # counted has a disability, nobody is dropped, so two who both work
++            # keep their hours and a lone one is still counted.
++            able = counted_caretaker & ~(unable_to_care & (weekly_hours == 0))
++            counted_caretaker = where(unit.any(able), able, counted_caretaker)
++            # Non-caretakers and caretakers left out get infinity so they never
++            # lower the need; if nobody is counted, fall back to zero.
++            has_counted_caretaker = spm_unit.sum(counted_caretaker) > 0
++            lowest_caretaker_hours = spm_unit.min(
++                where(counted_caretaker, weekly_hours, np.inf)
++            )
++            return where(has_counted_caretaker, lowest_caretaker_hours, 0)
++
++        own_hours = lowest_hours(where(unit.any(hours_known), hours_known, caretaker))
++        # When a caretaker studies and none in the group has known hours, the
++        # hours of the tax filers in the home stand in for school hours, if
++        # they are longer.
++        studies = spm_unit.any(is_caretaker & student)
++        untracked = studies & ~spm_unit.any(hours_known)
++        return where(untracked, max_(own_hours, lowest_hours(filer)), own_hours)
+diff --git a/policyengine_us/tests/erdc_homes/main/or_erdc.txt b/policyengine_us/tests/erdc_homes/main/or_erdc.txt
+new file mode 100644
+index 00000000000..4ac00e109c5
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/main/or_erdc.txt
+@@ -0,0 +1,18 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc(Variable):
++    value_type = float
++    entity = SPMUnit
++    definition_period = MONTH
++    unit = USD
++    label = "Oregon Employment Related Day Care benefit amount"
++    defined_for = "or_erdc_eligible"
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0075"
++    )
++
++    def formula(spm_unit, period, parameters):
++        allowable_cost = spm_unit("or_erdc_allowable_child_care_cost", period)
++        copay = spm_unit("or_erdc_copay", period)
++        return max_(allowable_cost - copay, 0)
+diff --git a/policyengine_us/tests/erdc_homes/main/or_erdc_activity_eligible.txt b/policyengine_us/tests/erdc_homes/main/or_erdc_activity_eligible.txt
+new file mode 100644
+index 00000000000..fe82a5dbbd8
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/main/or_erdc_activity_eligible.txt
+@@ -0,0 +1,47 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc_activity_eligible(Variable):
++    value_type = bool
++    entity = SPMUnit
++    definition_period = MONTH
++    label = "Eligible for Oregon ERDC based on caretaker activity"
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0023"
++    )
++
++    def formula(spm_unit, period, parameters):
++        p = parameters(period).gov.states["or"].delc.erdc
++        categorical = spm_unit("or_erdc_categorically_eligible", period)
++        person = spm_unit.members
++        caretaker = person("is_tax_unit_head_or_spouse", period.this_year)
++        caretaker_count = spm_unit.sum(caretaker)
++        working = person("weekly_hours_worked_before_lsr", period.this_year) > 0
++        postsecondary_student = person(
++            "is_full_time_college_student", period.this_year
++        ) | person("is_part_time_college_student", period.this_year)
++        education_age_eligible = (
++            person("age", period.this_year) <= p.age_threshold.education
++        )
++        # OAR 414-175-0023(1)(a)(B) covers secondary school, GED, and
++        # equivalent training, which is_in_secondary_school includes; medical
++        # leave under (1)(a)(C) is not tracked at the moment.
++        secondary_student = (
++            person("is_in_secondary_school", period.this_year) & education_age_eligible
++        )
++        # OAR 414-175-0023(1)(b)(A) excuses a second caretaker who is
++        # physically or mentally unable to provide adequate care, proxied by
++        # disability status; the supervised-contact exception in (1)(b)(B)
++        # is not tracked at the moment.
++        unable_to_care = person("is_disabled", period.this_year)
++        multiple_caretakers = spm_unit.project(caretaker_count > 1)
++        caretaker_eligible = (
++            working
++            | postsecondary_student
++            | secondary_student
++            | (multiple_caretakers & unable_to_care)
++        )
++        has_caretaker = caretaker_count > 0
++        all_caretakers_eligible = spm_unit.sum(caretaker & ~caretaker_eligible) == 0
++        return categorical | (has_caretaker & all_caretakers_eligible)
+diff --git a/policyengine_us/tests/erdc_homes/main/or_erdc_allowable_child_care_cost.txt b/policyengine_us/tests/erdc_homes/main/or_erdc_allowable_child_care_cost.txt
+new file mode 100644
+index 00000000000..7fd48d146b7
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/main/or_erdc_allowable_child_care_cost.txt
+@@ -0,0 +1,20 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc_allowable_child_care_cost(Variable):
++    value_type = float
++    entity = SPMUnit
++    definition_period = MONTH
++    unit = USD
++    label = "Oregon ERDC allowable child care cost"
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0075"
++    )
++
++    def formula(spm_unit, period, parameters):
++        person = spm_unit.members
++        eligible_child = person("or_erdc_eligible_child", period)
++        expenses = person("pre_subsidy_childcare_expenses", period)
++        maximum_rate = person("or_erdc_maximum_monthly_rate", period)
++        return spm_unit.sum(where(eligible_child, min_(expenses, maximum_rate), 0))
+diff --git a/policyengine_us/tests/erdc_homes/main/or_erdc_caretaker_weekly_need_hours.txt b/policyengine_us/tests/erdc_homes/main/or_erdc_caretaker_weekly_need_hours.txt
+new file mode 100644
+index 00000000000..1a64a45a987
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/main/or_erdc_caretaker_weekly_need_hours.txt
+@@ -0,0 +1,44 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc_caretaker_weekly_need_hours(Variable):
++    value_type = float
++    entity = SPMUnit
++    definition_period = MONTH
++    unit = "hour"
++    label = "Oregon ERDC caretaker weekly child care need hours"
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0023",
++        "https://sharedsystems.dhsoha.state.or.us/DHSForms/Served/de2818.pdf#page=428",
++    )
++
++    def formula(spm_unit, period, parameters):
++        person = spm_unit.members
++        is_caretaker = person("is_tax_unit_head_or_spouse", period.this_year)
++        # OAR 414-175-0023(5) sets hours from the caretaker's allowable child
++        # care need. We proxy that need with work hours before labor supply
++        # responses (avoiding a circular dependency); education, training, and
++        # study hours are not separately tracked. For two-caretaker units the
++        # OPEN worker guide (p. 428) counts only hours when both caretakers'
++        # work or school schedules overlap; we do not track schedules, so we
++        # use the lowest caretaker's hours, the maximum possible overlap.
++        # Set this variable directly when actual overlapping hours are known.
++        weekly_hours = person("weekly_hours_worked_before_lsr", period.this_year)
++        # OAR 414-175-0023(1)(b)(A) excuses a second caretaker who is unable to
++        # provide adequate care (proxied by disability, mirroring
++        # or_erdc_activity_eligible); drop them from the overlap minimum so a
++        # non-working excused caretaker does not collapse the need to zero. The
++        # excuse is only for a second caretaker, so a lone disabled caretaker is
++        # still counted.
++        caretaker_count = spm_unit.sum(is_caretaker)
++        multiple_caretakers = spm_unit.project(caretaker_count > 1)
++        unable_to_care = person("is_disabled", period.this_year)
++        counted_caretaker = is_caretaker & ~(multiple_caretakers & unable_to_care)
++        # Non-caretakers and excused caretakers get infinity so they never lower
++        # the need; if every caretaker is excused, fall back to zero.
++        has_counted_caretaker = spm_unit.sum(counted_caretaker) > 0
++        lowest_caretaker_hours = spm_unit.min(
++            where(counted_caretaker, weekly_hours, np.inf)
++        )
++        return where(has_counted_caretaker, lowest_caretaker_hours, 0)
+diff --git a/policyengine_us/tests/erdc_homes/main/or_erdc_copay.txt b/policyengine_us/tests/erdc_homes/main/or_erdc_copay.txt
+new file mode 100644
+index 00000000000..2ec361c6c8f
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/main/or_erdc_copay.txt
+@@ -0,0 +1,48 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc_copay(Variable):
++    value_type = float
++    entity = SPMUnit
++    definition_period = MONTH
++    unit = USD
++    label = "Oregon ERDC monthly copay"
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0050"
++    )
++
++    def formula(spm_unit, period, parameters):
++        p = parameters(period).gov.states["or"].delc.erdc
++        income = spm_unit("or_erdc_countable_income", period)
++        size = clip(
++            spm_unit("spm_unit_size", period.this_year),
++            2,
++            p.max_group_size,
++        )
++        amount = select(
++            [
++                size == 2,
++                size == 3,
++                size == 4,
++                size == 5,
++                size == 6,
++                size == 7,
++                size == 8,
++            ],
++            [
++                p.copay.size_2.calc(income),
++                p.copay.size_3.calc(income),
++                p.copay.size_4.calc(income),
++                p.copay.size_5.calc(income),
++                p.copay.size_6.calc(income),
++                p.copay.size_7.calc(income),
++                p.copay.size_8.calc(income),
++            ],
++            default=p.copay.size_8.calc(income),
++        )
++        # OAR 414-175-0023(3)(d)-(f) also waives the copay after a permanent
++        # job loss, a military transition, or medical leave at application;
++        # these circumstances are not tracked at the moment.
++        categorical = spm_unit("or_erdc_categorically_eligible", period)
++        return where(categorical, 0, amount)
+diff --git a/policyengine_us/tests/erdc_homes/main/or_erdc_countable_earned_income.txt b/policyengine_us/tests/erdc_homes/main/or_erdc_countable_earned_income.txt
+new file mode 100644
+index 00000000000..e98e20adef2
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/main/or_erdc_countable_earned_income.txt
+@@ -0,0 +1,36 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc_countable_earned_income(Variable):
++    value_type = float
++    entity = Person
++    definition_period = MONTH
++    unit = USD
++    label = "Oregon ERDC countable earned income"
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0035"
++    )
++
++    def formula(person, period, parameters):
++        p = parameters(period).gov.states["or"].delc.erdc
++        earned = add(person, period, p.income.countable_income.earned_sources)
++        # OAR 414-175-0015(2)(d) keeps unmarried children under 18, and
++        # 18-year-old secondary students, in the filing group as children, and
++        # OAR 414-175-0035(21)(a) excludes a child's earned income. We don't
++        # track half-time attendance at the moment, so any 18-year-old
++        # secondary student counts as a child.
++        age = person("age", period.this_year)
++        child_age_limit = p.age_threshold.filing_group_child
++        is_secondary_student = person("is_in_secondary_school", period.this_year)
++        is_filing_group_child = (age < child_age_limit) | (
++            (age < child_age_limit + 1) & is_secondary_student
++        )
++        # Earned income is counted only from caretakers (tax unit heads and
++        # spouses), never from a filing-group child that age-based headship
++        # would otherwise treat as a spouse.
++        caretaker = (
++            person("is_tax_unit_head_or_spouse", period.this_year)
++            & ~is_filing_group_child
++        )
++        return earned * caretaker
+diff --git a/policyengine_us/tests/erdc_homes/main/or_erdc_countable_income.txt b/policyengine_us/tests/erdc_homes/main/or_erdc_countable_income.txt
+new file mode 100644
+index 00000000000..fc3f5af4488
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/main/or_erdc_countable_income.txt
+@@ -0,0 +1,14 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc_countable_income(Variable):
++    value_type = float
++    entity = SPMUnit
++    definition_period = MONTH
++    unit = USD
++    label = "Oregon ERDC countable income"
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0035"
++    )
++    adds = "gov.states.or.delc.erdc.income.countable_income.sources"
+diff --git a/policyengine_us/tests/erdc_homes/main/or_erdc_eligible.txt b/policyengine_us/tests/erdc_homes/main/or_erdc_eligible.txt
+new file mode 100644
+index 00000000000..5aec787ed8c
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/main/or_erdc_eligible.txt
+@@ -0,0 +1,27 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc_eligible(Variable):
++    value_type = bool
++    entity = SPMUnit
++    definition_period = MONTH
++    label = "Eligible for Oregon ERDC"
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0015"
++    )
++
++    def formula(spm_unit, period, parameters):
++        has_eligible_child = add(spm_unit, period, ["or_erdc_eligible_child"]) > 0
++        activity_eligible = spm_unit("or_erdc_activity_eligible", period)
++        income_eligible = spm_unit("or_erdc_income_eligible", period)
++        resource_eligible = spm_unit("is_ccdf_asset_eligible", period.this_year)
++        copay = spm_unit("or_erdc_copay", period)
++        allowable_cost = spm_unit("or_erdc_allowable_child_care_cost", period)
++        return (
++            has_eligible_child
++            & activity_eligible
++            & income_eligible
++            & resource_eligible
++            & (copay < allowable_cost)
++        )
+diff --git a/policyengine_us/tests/erdc_homes/main/or_erdc_expanded_child_welfare_eligible.txt b/policyengine_us/tests/erdc_homes/main/or_erdc_expanded_child_welfare_eligible.txt
+new file mode 100644
+index 00000000000..dcbd4291ebc
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/main/or_erdc_expanded_child_welfare_eligible.txt
+@@ -0,0 +1,19 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc_expanded_child_welfare_eligible(Variable):
++    value_type = bool
++    entity = SPMUnit
++    definition_period = MONTH
++    label = "Eligible for Oregon ERDC through Expanded Child Welfare"
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0025"
++    )
++
++    def formula(spm_unit, period, parameters):
++        # OAR 414-175-0025(1)(b)(B) grants Expanded Child Welfare eligibility
++        # for use of Child Welfare protective services; we track foster care
++        # receipt but not Child Abuse Prevention or Family Reunification
++        # services, so those pathways are omitted.
++        return add(spm_unit, period, ["is_in_foster_care"]) > 0
+diff --git a/policyengine_us/tests/erdc_homes/main/or_erdc_income_eligible.txt b/policyengine_us/tests/erdc_homes/main/or_erdc_income_eligible.txt
+new file mode 100644
+index 00000000000..0d5819c8b92
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/main/or_erdc_income_eligible.txt
+@@ -0,0 +1,47 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.hhs.hhs_smi import smi
++from policyengine_us.variables.gov.hhs.tax_unit_fpg import fpg
++
++
++class or_erdc_income_eligible(Variable):
++    value_type = bool
++    entity = SPMUnit
++    definition_period = MONTH
++    label = "Eligible for Oregon ERDC based on income"
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0050"
++    )
++
++    def formula(spm_unit, period, parameters):
++        p = parameters(period).gov.states["or"].delc.erdc
++        expanded_child_welfare = spm_unit(
++            "or_erdc_expanded_child_welfare_eligible", period
++        )
++        countable_income = spm_unit("or_erdc_countable_income", period)
++        size = spm_unit("spm_unit_size", period.this_year)
++        capped_size = clip(size, 2, p.max_group_size)
++        state_group = spm_unit.household("state_group_str", period.this_year)
++        state = spm_unit.household("state_code_str", period.this_year)
++        month = period.start.month
++        update_month = p.income.limit_update_month or month
++        months_since_update = (month - update_month) % MONTHS_IN_YEAR
++        limit_date = period.first_month.start.offset(-months_since_update, MONTH)
++        monthly_fpg = (
++            fpg(capped_size, state_group, limit_date, parameters) / MONTHS_IN_YEAR
++        )
++        monthly_smi = smi(capped_size, state, limit_date, parameters) / MONTHS_IN_YEAR
++        enrolled = add(spm_unit, period.this_year, ["is_enrolled_in_ccdf"]) > 0
++        initial_limit = np.ceil(monthly_fpg * p.income.fpl_rate.initial)
++        ongoing_limit = max_(
++            np.ceil(monthly_fpg * p.income.fpl_rate.ongoing),
++            np.ceil(monthly_smi * p.income.smi_rate.ongoing),
++        )
++        published_limits = getattr(
++            p.income, "published_ongoing_limits", [0] * (p.max_group_size - 1)
++        )
++        published_limit = np.asarray(published_limits)[capped_size - 2]
++        ongoing_limit = where(published_limit > 0, published_limit, ongoing_limit)
++        return expanded_child_welfare | (
++            countable_income < where(enrolled, ongoing_limit, initial_limit)
++        )
+diff --git a/policyengine_us/tests/erdc_homes/main/or_erdc_monthly_care_hours.txt b/policyengine_us/tests/erdc_homes/main/or_erdc_monthly_care_hours.txt
+new file mode 100644
+index 00000000000..e740221b898
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/main/or_erdc_monthly_care_hours.txt
+@@ -0,0 +1,40 @@
++from policyengine_us.model_api import *
++
++
++class or_erdc_monthly_care_hours(Variable):
++    value_type = float
++    entity = Person
++    definition_period = MONTH
++    unit = "hour"
++    label = "Oregon ERDC monthly child care hours"
++    defined_for = "or_erdc_eligible_child"
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0023",
++        "https://sharedsystems.dhsoha.state.or.us/DHSForms/Served/de2818.pdf#page=428",
++    )
++
++    def formula(person, period, parameters):
++        p = parameters(period).gov.states["or"].delc.erdc.hours
++        need_hours = person.spm_unit("or_erdc_caretaker_weekly_need_hours", period)
++        # OAR 414-175-0023(5)(a): band the weekly need into 20 / 40 / up to 75
++        # allowed weekly hours.
++        banded_weekly = p.authorized.weekly.calc(need_hours)
++        # OAR 414-175-0023(5)(b): categorically eligible caretakers receive a
++        # 20-hour weekly baseline even when the activity test is waived.
++        categorical = person.spm_unit("or_erdc_categorically_eligible", period)
++        weekly_allowance = where(
++            categorical,
++            max_(banded_weekly, p.authorized.categorical_default),
++            banded_weekly,
++        )
++        # OAR 414-175-0023(5)(c)-(d): add a travel allowance, then convert the
++        # weekly allowance to monthly hours, capped at the monthly maximum.
++        weekly_with_travel = weekly_allowance * (1 + p.authorized.travel_allowance)
++        monthly = weekly_with_travel * p.authorized.weekly_to_monthly
++        # The OPEN worker guide (p. 428) publishes the 20-hour band as 108
++        # monthly hours (20 * 1.25 * 4.3 = 107.5), so fractional monthly
++        # hours round up before the cap. OAR 414-175-0075(9)-(10) allow
++        # payment beyond the cap (up to about 323 hours) with a
++        # Department-approved special-circumstances determination, which is
++        # not modeled (see hours/max_monthly.yaml).
++        return min_(np.ceil(monthly), p.max_monthly)
+diff --git a/policyengine_us/tests/erdc_homes/test_erdc_homes.py b/policyengine_us/tests/erdc_homes/test_erdc_homes.py
+new file mode 100644
+index 00000000000..ec17ae93aec
+--- /dev/null
++++ b/policyengine_us/tests/erdc_homes/test_erdc_homes.py
+@@ -0,0 +1,170 @@
++"""Compare main's formulas, the commit before and this commit for Oregon child
++care help: the households that the change describes, and invented homes whose
++amount is worked out by hand from the rule."""
++
++import collections
++import copy
++import pathlib
++import sys
++
++import numpy as np
++from policyengine_core.reforms import Reform
++
++HERE = pathlib.Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE))
++sys.dont_write_bytecode = True
++import homes as H  # noqa: E402
++
++from policyengine_us import Simulation  # noqa: E402
++
++
++def variables(folder):
++    """The variable classes that a folder's texts define."""
++    found = []
++    for path in sorted((HERE / folder).glob("*.txt")):
++        space = {"__name__": path.stem}
++        exec(compile(path.read_text(), path.name, "exec"), space)
++        found.append(space[path.stem])
++    return found
++
++
++def with_formulas(folder):
++    classes = variables(folder)
++
++    class formulas(Reform):
++        def apply(self):
++            for each in classes:
++                self.replace_variable(each)
++
++    return formulas
++
++
++VERSIONS = {
++    "main": with_formulas("main"),
++    "before": with_formulas("before"),
++    "now": None,
++    "literal": with_formulas("literal"),
++}
++
++
++def simulate(homes, version, no_ssi=False):
++    reform = VERSIONS[version]
++    sim = Simulation(
++        situation=copy.deepcopy(H.situation(homes, no_ssi)),
++        **({"reform": reform} if reform else {}),
++    )
++    ids = [str(i) for i in sim.populations["spm_unit"].ids]
++    place = {name: k for k, name in enumerate(ids)}
++    first = [place[f"u{i}"] for i in range(len(homes))]
++    return sim, lambda variable: np.asarray(
++        sim.calculate(variable, H.MONTH), dtype=float
++    )[first]
++
++
++def facts(home):
++    def one(name):
++        p = home["people"][name]
++        words = [str(p["age"])]
++        words += [k for k in ("dep", "disabled", "student") if p.get(k)]
++        words += [f"{k}={p[k]}" for k in ("hours", "earn", "pension", "kids") if p.get(k)]
++        return f"{name}({' '.join(words)})"
++
++    text = " | ".join(", ".join(one(n) for n in t) for t in home["returns"])
++    return text + (f" married {home['couples']}" if home["couples"] else "")
++
++
++def cause(home, shorter):
++    """Why an amount may differ from the rule, the first that applies."""
++    people = home["people"]
++    filing_student = any(
++        p.get("student") and not p.get("dep") and (p.get("hours") or 0) <= 20
++        for p in people.values()
++    )
++    if shorter:
++        return "a disabled worker's shorter hours"
++    if filing_student:
++        return "a filing student with 20 hours or fewer"
++    if "grandmother" in people:
++        return "a grandparent"
++    return "other"
++
++
++def compare(label, number, seed, disability, capsys, chunk=500):
++    homes = H.invented(number, seed, disability)
++    parts = collections.defaultdict(list)
++    for start in range(0, number, chunk):
++        some = homes[start : start + chunk]
++        for version in VERSIONS:
++            _, get = simulate(some, version, no_ssi=True)
++            parts[version].append(get("or_erdc"))
++            if version == "now":
++                parts["unclear"].append(get("or_erdc_filing_group_unclear"))
++    got = {k: np.concatenate(v) for k, v in parts.items()}
++    lines = [f"##### {label}: {number} homes, seed {seed}, disability {disability}"]
++    for reading, drop in (("every worker's hours", False), ("able caretaker's hours", True)):
++        rule = np.array([H.by_the_rule(h, drop) for h in homes])
++        gap = {v: np.abs(got[v] - rule) for v in VERSIONS}
++        right = {v: gap[v] < 0.5 for v in VERSIONS}
++        for version in ("before", "now", "literal"):
++            cells = [
++                int((right["main"] & right[version]).sum()),
++                int((right["main"] & ~right[version]).sum()),
++                int((~right["main"] & right[version]).sum()),
++                int((~right["main"] & ~right[version]).sum()),
++            ]
++            further = gap[version] > gap["main"] + 0.5
++            closer = gap[version] < gap["main"] - 0.5
++            lines.append(
++                f"{reading} | {version}: main right, right {cells[0]} wrong {cells[1]};"
++                f" main wrong, right {cells[2]} wrong {cells[3]};"
++                f" further than main {int(further.sum())}, closer {int(closer.sum())},"
++                f" sum of gaps {gap[version].sum():.0f} (main {gap['main'].sum():.0f})"
++            )
++        if drop:
++            continue
++        further = gap["now"] > gap["main"] + 0.5
++        steps = right["now"].astype(int) - right["before"].astype(int)
++        lines.append(f"by this commit alone: right {(steps > 0).sum()}, wrong {(steps < 0).sum()}")
++        nearer = gap["now"] - gap["before"]
++        lines.append(
++            f"by this commit alone: closer {(nearer < -0.5).sum()}, further {(nearer > 0.5).sum()}"
++        )
++        other = np.array([H.by_the_rule(h, True) for h in homes])
++        causes = np.array([cause(h, abs(rule[i] - other[i]) > 0.5) for i, h in enumerate(homes)])
++        same = np.abs(got["now"] - got["main"]) < 0.5
++        for title, some in (
++            ("main right, now wrong", right["main"] & ~right["now"]),
++            ("main wrong, now wrong", ~right["main"] & ~right["now"]),
++            ("further than main", further),
++            ("further than before", nearer > 0.5),
++        ):
++            tally = collections.Counter(causes[some])
++            lines.append(
++                f"{title} {some.sum()}, main's amount {(some & same).sum()}: "
++                + ", ".join(f"{k} {n}" for k, n in tally.most_common())
++            )
++        kinds = collections.Counter(
++            (h["name"][0], bool(got["unclear"][i]))
++            for i, h in enumerate(homes)
++            if further[i]
++        )
++        lines.append(f"further, by kind and unclear: {sorted(kinds.items())}")
++        lost = np.flatnonzero(right["main"] & ~right["now"])
++        worse = [i for i in np.flatnonzero(further) if i not in set(lost)]
++        for title, some in (("main right, now wrong", [i for i in lost if "shorter" not in causes[i]][:12]), ("further", [i for i in worse if "shorter" not in causes[i]][:10])):
++            for i in some:
++                lines.append(
++                    f"{title}: rule {rule[i]:.0f} main {got['main'][i]:.0f} before"
++                    f" {got['before'][i]:.0f} now {got['now'][i]:.0f}"
++                    f" unclear {int(got['unclear'][i])}: {facts(homes[i])}"
++                )
++    with capsys.disabled():
++        print("\n" + "\n".join(lines), flush=True)
++
++
++def test_invented_homes(capsys):
++    compare("ordinary", 11_000, 20261226, 0.12, capsys)
++
++
++def test_invented_homes_with_many_disabilities(capsys):
++    compare("many disabilities", 11_000, 20261227, 0.5, capsys)
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_filing_group_id.yaml b/policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_filing_group_id.yaml
+new file mode 100644
+index 00000000000..71dcc857613
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_filing_group_id.yaml
+@@ -0,0 +1,947 @@
++# Who applies together under OAR 414-175-0015(2), when the entries show the
++# parents in different ways. Amounts are for February 2026 unless noted.
++# Limits: $3,525 for two, $4,442 for three and $5,359 for four people.
++
++- name: An unmarried father who files alone joins the group through his own child count.
++  # ($20,400 + $31,200) / 12 = $4,300 for three. The $15 band starts at
++  # $3,887, so $1,000 - $15 = $985.
++  period: 2026-02
++  input:
++    people:
++      mother: {age: {2026: 32}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      father: {age: {2026: 33}, employment_income: {2026: 31_200}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++    tax_units:
++      one: {members: [mother, child]}
++      two: {members: [father]}
++    spm_units:
++      unit: {members: [mother, child, father]}
++    households:
++      home: {members: [mother, child, father], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1]
++    or_erdc_countable_income: 4_300
++    or_erdc_copay: 15
++    or_erdc: 985
++
++- name: A father at home without work is available to care for the child.
++  # OAR 414-175-0023(1)(b): every caretaker needs an activity.
++  period: 2026-02
++  input:
++    people:
++      mother: {age: {2026: 32}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      father: {age: {2026: 33}, own_children_in_household: {2026: 1}}
++    tax_units:
++      one: {members: [mother, child]}
++      two: {members: [father]}
++    spm_units:
++      unit: {members: [mother, child, father]}
++    households:
++      home: {members: [mother, child, father], state_code: {2026: OR}}
++  output:
++    or_erdc_income_eligible: true
++    or_erdc_activity_eligible: false
++    or_erdc: 0
++
++- name: A father's wages can put the family over the limit for three.
++  # ($20,400 + $48,000) / 12 = $5,700, above $4,442.
++  period: 2026-02
++  input:
++    people:
++      mother: {age: {2026: 32}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      father: {age: {2026: 33}, employment_income: {2026: 48_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++    tax_units:
++      one: {members: [mother, child]}
++      two: {members: [father]}
++    spm_units:
++      unit: {members: [mother, child, father]}
++    households:
++      home: {members: [mother, child, father], state_code: {2026: OR}}
++  output:
++    or_erdc_countable_income: 5_700
++    or_erdc_income_eligible: false
++    or_erdc: 0
++
++- name: Unmarried parents who each list one of their two children are one group of four.
++  # $80,000 / 12 = $6,666.67, above $5,359.
++  period: 2026-02
++  absolute_error_margin: 0.01
++  input:
++    people:
++      mother: {age: {2026: 32}, employment_income: {2026: 40_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 2}}
++      child1: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      father: {age: {2026: 33}, employment_income: {2026: 40_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 2}}
++      child2: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [mother, child1]}
++      two: {members: [father, child2]}
++    spm_units:
++      unit: {members: [mother, child1, father, child2]}
++    households:
++      home: {members: [mother, child1, father, child2], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1, 1]
++    or_erdc_filing_group_size: 4
++    or_erdc_countable_income: 6_666.67
++    or_erdc: 0
++
++- name: Two families whose own children are all on their returns stay two applications.
++  # $25,200 / 12 = $2,100 pays $5 and $33,600 / 12 = $2,800 pays $10,
++  # so ($1,000 - $5) + ($1,000 - $10) = $1,985.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 32}, employment_income: {2026: 25_200}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      b: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      c: {age: {2026: 35}, employment_income: {2026: 33_600}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      d: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [a, b]}
++      two: {members: [c, d]}
++    spm_units:
++      unit: {members: [a, b, c, d]}
++    households:
++      home: {members: [a, b, c, d], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 2, 2]
++    or_erdc: 1_985
++
++- name: The same two families stay together when one parent is pregnant and unmarried.
++  # OAR 414-175-0015(2)(d)(D) adds any parent of an unborn child.
++  # $2,100 + $2,800 = $4,900 for four pays $20, so $2,000 - $20 = $1,980.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 32}, employment_income: {2026: 25_200}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}, is_pregnant: {2026: true}}
++      b: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      c: {age: {2026: 35}, employment_income: {2026: 33_600}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      d: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [a, b]}
++      two: {members: [c, d]}
++    spm_units:
++      unit: {members: [a, b, c, d]}
++    households:
++      home: {members: [a, b, c, d], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1, 1]
++    or_erdc: 1_980
++
++- name: A grandmother, her student daughter and the daughter's child on one return are three.
++  # Worker guide, chapter 8, ERDC example 2 (Molly and Liza).
++  # $43,200 / 12 = $3,600 for three pays $10, so $1,000 - $10 = $990.
++  # The daughter's school hours aren't tracked, so her mother's 40 count.
++  period: 2026-02
++  input:
++    people:
++      grandmother: {age: {2026: 50}, employment_income: {2026: 43_200}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      daughter: {age: {2026: 21}, is_full_time_college_student: {2026: true}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [grandmother, daughter, child]}
++    spm_units:
++      unit: {members: [grandmother, daughter, child]}
++    households:
++      home: {members: [grandmother, daughter, child], state_code: {2026: OR}}
++  output:
++    or_erdc_caretaker: [true, true, false]
++    or_erdc_filing_group_size: 3
++    or_erdc_caretaker_weekly_need_hours: 40
++    or_erdc: 990
++
++- name: Parent ids give the grandmother and her student daughter the same result.
++  period: 2026-02
++  input:
++    people:
++      grandmother: {person_id: {2026: 1}, age: {2026: 50}, employment_income: {2026: 43_200}, weekly_hours_worked_before_lsr: {2026: 40}}
++      daughter: {person_id: {2026: 2}, age: {2026: 21}, is_full_time_college_student: {2026: true}, parent_1_id: {2026: 1}}
++      child: {person_id: {2026: 3}, age: {2026: 4}, parent_1_id: {2026: 2}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [grandmother, daughter, child]}
++    spm_units:
++      unit: {members: [grandmother, daughter, child]}
++    households:
++      home: {members: [grandmother, daughter, child], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_size: 3
++    or_erdc: 990
++
++- name: A daughter who neither works nor studies is available to care for her child.
++  # The same worker guide example denies the case when Liza isn't working.
++  period: 2026-02
++  input:
++    people:
++      grandmother: {age: {2026: 50}, employment_income: {2026: 43_200}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      daughter: {age: {2026: 21}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [grandmother, daughter, child]}
++    spm_units:
++      unit: {members: [grandmother, daughter, child]}
++    households:
++      home: {members: [grandmother, daughter, child], state_code: {2026: OR}}
++  output:
++    or_erdc_caretaker: [true, true, false]
++    or_erdc_income_eligible: true
++    or_erdc_activity_eligible: false
++    or_erdc: 0
++
++- name: A high-school mother alone with her baby is the caretaker.
++  # Her $9,600 / 12 = $800 counts and is below $1,763, so $500 - $0 = $500.
++  period: 2026-02
++  input:
++    people:
++      mother: {age: {2026: 18}, is_in_secondary_school: {2026: true}, employment_income: {2026: 9_600}, weekly_hours_worked_before_lsr: {2026: 40}}
++      baby: {age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 6_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [mother, baby]}
++    spm_units:
++      unit: {members: [mother, baby]}
++    households:
++      home: {members: [mother, baby], state_code: {2026: OR}}
++  output:
++    or_erdc_caretaker: [true, false]
++    or_erdc_countable_income: 800
++    or_erdc: 500
++
++- name: A mother of 17 is the caretaker when she heads a return or has a child count.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 17}, is_tax_unit_head: {2026: true}, employment_income: {2026: 9_600}, weekly_hours_worked_before_lsr: {2026: 40}}
++      b: {age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 6_000}, or_erdc_provider_area: {2026: AREA_A}}
++      c: {age: {2026: 17}, own_children_in_household: {2026: 1}, employment_income: {2026: 9_600}, weekly_hours_worked_before_lsr: {2026: 40}}
++      d: {age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 6_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [a, b]}
++      two: {members: [c, d]}
++    spm_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    households:
++      first: {members: [a, b], state_code: {2026: OR}}
++      second: {members: [c, d], state_code: {2026: OR}}
++  output:
++    or_erdc_caretaker: [true, false, true, false]
++    or_erdc_countable_income: [800, 800]
++    or_erdc: [500, 500]
++
++- name: A high-school mother with her own return applies apart from her own mother.
++  # OAR 414-175-0015(2)(e) and worker guide, chapter 8, ERDC example 3, option
++  # 2 (Kara). The second home enters a child count for each mother.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 18}, is_in_secondary_school: {2026: true}, employment_income: {2026: 9_600}, weekly_hours_worked_before_lsr: {2026: 40}}
++      b: {age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 6_000}, or_erdc_provider_area: {2026: AREA_A}}
++      c: {age: {2026: 42}, employment_income: {2026: 30_000}, weekly_hours_worked_before_lsr: {2026: 40}}
++      d: {age: {2026: 18}, is_in_secondary_school: {2026: true}, employment_income: {2026: 9_600}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      e: {age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 6_000}, or_erdc_provider_area: {2026: AREA_A}}
++      f: {age: {2026: 42}, employment_income: {2026: 30_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++    tax_units:
++      one: {members: [a, b]}
++      two: {members: [c]}
++      three: {members: [d, e]}
++      four: {members: [f]}
++    spm_units:
++      first: {members: [a, b, c]}
++      second: {members: [d, e, f]}
++    households:
++      first: {members: [a, b, c], state_code: {2026: OR}}
++      second: {members: [d, e, f], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 0, 1, 1, 0]
++    or_erdc_countable_income: [800, 800]
++    or_erdc: [500, 500]
++
++- name: Her own number separates a high-school mother whose parent an id names.
++  # With ids alone the grandmother applies for everyone, and her $30,000 / 12
++  # = $2,500 for three pays $5. With a number, the mother applies herself.
++  period: 2026-02
++  input:
++    people:
++      a: {person_id: {2026: 1}, parent_1_id: {2026: 3}, age: {2026: 18}, is_in_secondary_school: {2026: true}, employment_income: {2026: 9_600}, weekly_hours_worked_before_lsr: {2026: 40}}
++      b: {person_id: {2026: 2}, parent_1_id: {2026: 1}, age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 6_000}, or_erdc_provider_area: {2026: AREA_A}}
++      c: {person_id: {2026: 3}, age: {2026: 42}, employment_income: {2026: 30_000}, weekly_hours_worked_before_lsr: {2026: 40}}
++      d: {person_id: {2026: 4}, parent_1_id: {2026: 6}, age: {2026: 18}, is_in_secondary_school: {2026: true}, employment_income: {2026: 9_600}, weekly_hours_worked_before_lsr: {2026: 40}, or_erdc_filing_group_override: 1}
++      e: {person_id: {2026: 5}, parent_1_id: {2026: 4}, age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 6_000}, or_erdc_provider_area: {2026: AREA_A}, or_erdc_filing_group_override: 1}
++      f: {person_id: {2026: 6}, age: {2026: 42}, employment_income: {2026: 30_000}, weekly_hours_worked_before_lsr: {2026: 40}, or_erdc_filing_group_override: 0}
++    tax_units:
++      one: {members: [a, b]}
++      two: {members: [c]}
++      three: {members: [d, e]}
++      four: {members: [f]}
++    spm_units:
++      first: {members: [a, b, c]}
++      second: {members: [d, e, f]}
++    households:
++      first: {members: [a, b, c], state_code: {2026: OR}}
++      second: {members: [d, e, f], state_code: {2026: OR}}
++  output:
++    or_erdc_caretaker: [false, false, true, true, false, false]
++    or_erdc_countable_income: [2_500, 800]
++    or_erdc: [495, 500]
++
++- name: A grandmother who applies for her young daughter, son and grandson keeps one group.
++  # Worker guide, chapter 8, ERDC example 3, option 1 (Samantha).
++  # $36,000 / 12 = $3,000 for four pays $5. The daughter's $800 is excluded.
++  # $500 + $500 - $5 = $995.
++  period: 2026-02
++  input:
++    people:
++      grandmother: {age: {2026: 45}, employment_income: {2026: 36_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 2}}
++      daughter: {age: {2026: 17}, employment_income: {2026: 9_600}, weekly_hours_worked_before_lsr: {2026: 20}, own_children_in_household: {2026: 1}}
++      son: {age: {2026: 8}, pre_subsidy_childcare_expenses: {2026: 6_000}, or_erdc_provider_area: {2026: AREA_A}}
++      grandson: {age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 6_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [grandmother, daughter, son, grandson]}
++    spm_units:
++      unit: {members: [grandmother, daughter, son, grandson]}
++    households:
++      home: {members: [grandmother, daughter, son, grandson], state_code: {2026: OR}}
++  output:
++    or_erdc_caretaker: [true, false, false, false]
++    or_erdc_filing_group_size: 4
++    or_erdc_countable_income: 3_000
++    or_erdc: 995
++
++- name: A young couple with a baby are both caretakers.
++  # First home: both are 18 and in school, married, on two returns.
++  # ($15,600 + $15,600) / 12 = $2,600 for three pays $5, so $495.
++  # Second home: the father is 19. His $28,800 / 12 = $2,400 counts and pays
++  # $5. The mother is a child for the income test, so her $800 doesn't count.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 18}, is_in_secondary_school: {2026: true}, employment_income: {2026: 15_600}, weekly_hours_worked_before_lsr: {2026: 40}}
++      b: {age: {2026: 18}, is_in_secondary_school: {2026: true}, employment_income: {2026: 15_600}, weekly_hours_worked_before_lsr: {2026: 40}}
++      c: {age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 6_000}, or_erdc_provider_area: {2026: AREA_A}}
++      d: {age: {2026: 18}, is_in_secondary_school: {2026: true}, employment_income: {2026: 9_600}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      e: {age: {2026: 19}, employment_income: {2026: 28_800}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      f: {age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 6_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [a, c]}
++      two: {members: [b]}
++      three: {members: [d, f]}
++      four: {members: [e]}
++    marital_units:
++      couple: {members: [a, b]}
++      baby1: {members: [c]}
++      mother: {members: [d]}
++      father: {members: [e]}
++      baby2: {members: [f]}
++    spm_units:
++      first: {members: [a, b, c]}
++      second: {members: [d, e, f]}
++    households:
++      first: {members: [a, b, c], state_code: {2026: OR}}
++      second: {members: [d, e, f], state_code: {2026: OR}}
++  output:
++    or_erdc_caretaker: [true, true, false, true, true, false]
++    or_erdc_countable_income: [2_600, 2_400]
++    or_erdc: [495, 495]
++
++- name: The parent at home is found when the child is on the return of a parent elsewhere.
++  # The mother's $1,700 for two pays nothing, so $1,000. In the second home
++  # her child count keeps her working sister out.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 32}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}}
++      b: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      c: {age: {2026: 34}, employment_income: {2026: 36_000}, weekly_hours_worked_before_lsr: {2026: 40}}
++      d: {age: {2026: 32}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      e: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      f: {age: {2026: 30}, employment_income: {2026: 27_600}, weekly_hours_worked_before_lsr: {2026: 40}}
++      g: {age: {2026: 34}, employment_income: {2026: 36_000}, weekly_hours_worked_before_lsr: {2026: 40}}
++    tax_units:
++      mother1: {members: [a]}
++      father1: {members: [c, b]}
++      mother2: {members: [d]}
++      sister: {members: [f]}
++      father2: {members: [g, e]}
++    spm_units:
++      first: {members: [a, b]}
++      second: {members: [c]}
++      third: {members: [d, e, f]}
++      fourth: {members: [g]}
++    households:
++      first: {members: [a, b], state_code: {2026: OR}}
++      second: {members: [c], state_code: {2026: OR}}
++      third: {members: [d, e, f], state_code: {2026: OR}}
++      fourth: {members: [g], state_code: {2026: OR}}
++  output:
++    or_erdc: [1_000, 0, 1_000, 0]
++
++- name: A parent whose own child can't be told from the entries stays with the family.
++  # First home: the count of 1 for the woman of 45 may mean the mother or the
++  # child, so the two families stay one. ($20,400 + $48,000) / 12 = $5,700 is
++  # above $4,442. Second home: ids show that she is the mother's parent, so
++  # $1,700 for two pays $1,000.
++  period: 2026-02
++  input:
++    people:
++      a: {person_id: {2026: 1}, age: {2026: 20}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      b: {person_id: {2026: 2}, age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      c: {person_id: {2026: 3}, age: {2026: 45}, employment_income: {2026: 48_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      d: {person_id: {2026: 4}, parent_1_id: {2026: 6}, age: {2026: 20}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      e: {person_id: {2026: 5}, parent_1_id: {2026: 4}, age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      f: {person_id: {2026: 6}, age: {2026: 45}, employment_income: {2026: 48_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++    tax_units:
++      one: {members: [a, b]}
++      two: {members: [c]}
++      three: {members: [d, e]}
++      four: {members: [f]}
++    spm_units:
++      first: {members: [a, b, c]}
++      second: {members: [d, e, f]}
++    households:
++      first: {members: [a, b, c], state_code: {2026: OR}}
++      second: {members: [d, e, f], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1, 1, 1, 0]
++    or_erdc: [0, 1_000]
++
++- name: A child whose ids name one parent can gain the other from a child count.
++  # First home: the father of 33 is too young to be the mother's parent.
++  # $4,300 for three pays $15. Second home: the woman of 45 may be the child's
++  # other parent or the mother's parent, so everyone is one group.
++  # ($20,400 + $48,000) / 12 = $5,700 is above $4,442.
++  period: 2026-02
++  input:
++    people:
++      a: {person_id: {2026: 1}, age: {2026: 32}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}}
++      b: {person_id: {2026: 2}, parent_1_id: {2026: 1}, age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      c: {person_id: {2026: 3}, age: {2026: 33}, employment_income: {2026: 31_200}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      d: {person_id: {2026: 4}, age: {2026: 20}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}}
++      e: {person_id: {2026: 5}, parent_1_id: {2026: 4}, age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      f: {person_id: {2026: 6}, age: {2026: 45}, employment_income: {2026: 48_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++    tax_units:
++      one: {members: [a, b]}
++      two: {members: [c]}
++      three: {members: [d, e]}
++      four: {members: [f]}
++    spm_units:
++      first: {members: [a, b, c]}
++      second: {members: [d, e, f]}
++    households:
++      first: {members: [a, b, c], state_code: {2026: OR}}
++      second: {members: [d, e, f], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1, 1, 1, 1]
++    or_erdc: [985, 0]
++
++- name: A teenager on a separate return still counts in the family.
++  # $43,200 / 12 = $3,600 is above the limit for two and pays $10 for three.
++  # The second teenager is a tax filer in school, and isn't a caretaker.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 42}, employment_income: {2026: 43_200}, weekly_hours_worked_before_lsr: {2026: 40}}
++      b: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      c: {age: {2026: 17}}
++      d: {age: {2026: 42}, employment_income: {2026: 43_200}, weekly_hours_worked_before_lsr: {2026: 40}}
++      e: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      f: {age: {2026: 18}, is_in_secondary_school: {2026: true}}
++    tax_units:
++      one: {members: [a, b]}
++      two: {members: [c]}
++      three: {members: [d, e]}
++      four: {members: [f]}
++    spm_units:
++      first: {members: [a, b, c]}
++      second: {members: [d, e, f]}
++    households:
++      first: {members: [a, b, c], state_code: {2026: OR}}
++      second: {members: [d, e, f], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_size: [3, 3]
++    or_erdc_caretaker: [true, false, false, true, false, false]
++    or_erdc: [990, 990]
++
++- name: An adult daughter who is only expecting a child is counted but isn't a caretaker.
++  # $3,600 for three pays $10, and only the mother needs an activity.
++  period: 2026-02
++  input:
++    people:
++      mother: {age: {2026: 50}, employment_income: {2026: 43_200}, weekly_hours_worked_before_lsr: {2026: 40}}
++      daughter: {age: {2026: 21}, is_tax_unit_dependent: {2026: true}, is_pregnant: {2026: true}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [mother, daughter, child]}
++    spm_units:
++      unit: {members: [mother, daughter, child]}
++    households:
++      home: {members: [mother, daughter, child], state_code: {2026: OR}}
++  output:
++    or_erdc_caretaker: [true, false, false]
++    or_erdc_filing_group_size: 3
++    or_erdc: 990
++
++- name: A mother joins when her own parents, a married couple, list her child.
++  # First home: she is 21, studies and is on their return. $30,000 x 2 / 12 =
++  # $5,000 for four pays $20. Second home: she files alone and earns $700.
++  # $4,600 + $700 = $5,300 for four pays $20. Third home: she doesn't work, so
++  # she is available to care for the child.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 50}, employment_income: {2026: 30_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      b: {age: {2026: 52}, employment_income: {2026: 30_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      c: {age: {2026: 21}, is_full_time_college_student: {2026: true}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      d: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      e: {age: {2026: 50}, employment_income: {2026: 27_600}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      f: {age: {2026: 52}, employment_income: {2026: 27_600}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      g: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      h: {age: {2026: 25}, employment_income: {2026: 8_400}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      i: {age: {2026: 50}, employment_income: {2026: 24_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      j: {age: {2026: 52}, employment_income: {2026: 24_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      k: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      l: {age: {2026: 25}, own_children_in_household: {2026: 1}}
++    tax_units:
++      one: {members: [a, b, c, d]}
++      two: {members: [e, f, g]}
++      three: {members: [h]}
++      four: {members: [i, j, k]}
++      five: {members: [l]}
++    marital_units:
++      couple1: {members: [a, b]}
++      c: {members: [c]}
++      d: {members: [d]}
++      couple2: {members: [e, f]}
++      g: {members: [g]}
++      h: {members: [h]}
++      couple3: {members: [i, j]}
++      k: {members: [k]}
++      l: {members: [l]}
++    spm_units:
++      first: {members: [a, b, c, d]}
++      second: {members: [e, f, g, h]}
++      third: {members: [i, j, k, l]}
++    households:
++      first: {members: [a, b, c, d], state_code: {2026: OR}}
++      second: {members: [e, f, g, h], state_code: {2026: OR}}
++      third: {members: [i, j, k, l], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_unclear: [false, false, false]
++    or_erdc_filing_group_size: [4, 4, 4]
++    or_erdc_countable_income: [5_000, 5_300, 4_000]
++    or_erdc_activity_eligible: [true, true, false]
++    or_erdc: [980, 980, 0]
++
++- name: A retired grandmother on her daughter's return isn't the child's parent.
++  # $18,000 / 12 = $1,500 for two pays nothing. Both homes give the same, with
++  # and without a child count for the grandmother.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 38}, employment_income: {2026: 18_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      b: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      c: {age: {2026: 68}, pension_income: {2026: 2_400}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      d: {age: {2026: 38}, employment_income: {2026: 18_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      e: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      f: {age: {2026: 68}, pension_income: {2026: 2_400}, is_tax_unit_dependent: {2026: true}}
++    tax_units:
++      one: {members: [a, b, c]}
++      two: {members: [d, e, f]}
++    marital_units:
++      a: {members: [a]}
++      b: {members: [b]}
++      c: {members: [c]}
++      d: {members: [d]}
++      e: {members: [e]}
++      f: {members: [f]}
++    spm_units:
++      first: {members: [a, b, c]}
++      second: {members: [d, e, f]}
++    households:
++      first: {members: [a, b, c], state_code: {2026: OR}}
++      second: {members: [d, e, f], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 0, 1, 1, 0]
++    or_erdc_countable_income: [1_500, 1_500]
++    or_erdc: [1_000, 1_000]
++
++- name: A dependent who can be the father or a grandfather counts in the family.
++  # The man of 48 studies and is on the return of the mother of 30. His count
++  # can mean the child or the mother. $43,200 / 12 = $3,600 for three pays $10.
++  # Only the tax filer is a caretaker.
++  period: 2026-02
++  input:
++    people:
++      mother: {age: {2026: 30}, employment_income: {2026: 43_200}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      man: {age: {2026: 48}, is_full_time_college_student: {2026: true}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++    tax_units:
++      one: {members: [mother, child, man]}
++    marital_units:
++      mother: {members: [mother]}
++      child: {members: [child]}
++      man: {members: [man]}
++    spm_units:
++      unit: {members: [mother, child, man]}
++    households:
++      home: {members: [mother, child, man], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_unclear: true
++    or_erdc_caretaker: [true, false, false]
++    or_erdc_filing_group_size: 3
++    or_erdc: 990
++
++- name: An older adult beside one named parent can be the father, so everyone counts.
++  # An id names the mother of 30, and a man of 46 has a child count. In the
++  # first home he doesn't work. In the second, ($20,400 + $48,000) / 12 =
++  # $5,700 is above $4,442 for three.
++  period: 2026-02
++  input:
++    people:
++      a: {person_id: {2026: 1}, age: {2026: 30}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}}
++      b: {person_id: {2026: 2}, parent_1_id: {2026: 1}, age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      c: {person_id: {2026: 3}, age: {2026: 46}, own_children_in_household: {2026: 1}}
++      d: {person_id: {2026: 4}, age: {2026: 30}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}}
++      e: {person_id: {2026: 5}, parent_1_id: {2026: 4}, age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      f: {person_id: {2026: 6}, age: {2026: 46}, employment_income: {2026: 48_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++    tax_units:
++      one: {members: [a, b]}
++      two: {members: [c]}
++      three: {members: [d, e]}
++      four: {members: [f]}
++    spm_units:
++      first: {members: [a, b, c]}
++      second: {members: [d, e, f]}
++    households:
++      first: {members: [a, b, c], state_code: {2026: OR}}
++      second: {members: [d, e, f], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1, 1, 1, 1]
++    or_erdc_activity_eligible: [false, true]
++    or_erdc_income_eligible: [true, false]
++    or_erdc: [0, 0]
++
++- name: A grandmother's other child counts too when her count can mean the mother.
++  # The woman of 55 lists a son of 20 and has a count of 2. Her other child can
++  # be the mother of 30 or the mother's child, so everyone is one group.
++  # ($24,000 + $32,400) / 12 = $4,700 for four pays $20.
++  period: 2026-02
++  input:
++    people:
++      mother: {age: {2026: 30}, employment_income: {2026: 24_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      grandmother: {age: {2026: 55}, employment_income: {2026: 32_400}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 2}}
++      son: {age: {2026: 20}, is_tax_unit_dependent: {2026: true}}
++    tax_units:
++      one: {members: [mother, child]}
++      two: {members: [grandmother, son]}
++    marital_units:
++      mother: {members: [mother]}
++      child: {members: [child]}
++      grandmother: {members: [grandmother]}
++      son: {members: [son]}
++    spm_units:
++      unit: {members: [mother, child, grandmother, son]}
++    households:
++      home: {members: [mother, child, grandmother, son], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_unclear: true
++    or_erdc_filing_group_size: 4
++    or_erdc_caretaker: [true, false, true, false]
++    or_erdc_countable_income: 4_700
++    or_erdc: 980
++
++- name: A student daughter's work hours don't lower the family's care hours.
++  # Worker guide, pages 435 and 438: class hours and study time count too. The
++  # daughter works 0, 8 or 20 hours. The grandmother's 40 hours give full-time
++  # care, so $16,800 / 12 = $1,400. $3,350, or $3,350 + $520 = $3,870, for
++  # three pays $10. In the fourth home the grandmother has a disability.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 50}, employment_income: {2026: 40_200}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      b: {age: {2026: 21}, is_full_time_college_student: {2026: true}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      c: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 16_800}, or_erdc_provider_area: {2026: AREA_A}}
++      d: {age: {2026: 50}, employment_income: {2026: 40_200}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      e: {age: {2026: 21}, is_full_time_college_student: {2026: true}, employment_income: {2026: 6_240}, weekly_hours_worked_before_lsr: {2026: 8}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      f: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 16_800}, or_erdc_provider_area: {2026: AREA_A}}
++      g: {age: {2026: 50}, employment_income: {2026: 40_200}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      h: {age: {2026: 21}, is_full_time_college_student: {2026: true}, employment_income: {2026: 6_240}, weekly_hours_worked_before_lsr: {2026: 20}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      i: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 16_800}, or_erdc_provider_area: {2026: AREA_A}}
++      j: {age: {2026: 50}, is_disabled: {2026: true}, employment_income: {2026: 40_200}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      k: {age: {2026: 21}, is_full_time_college_student: {2026: true}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      l: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 16_800}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [a, b, c]}
++      two: {members: [d, e, f]}
++      three: {members: [g, h, i]}
++      four: {members: [j, k, l]}
++    spm_units:
++      first: {members: [a, b, c]}
++      second: {members: [d, e, f]}
++      third: {members: [g, h, i]}
++      fourth: {members: [j, k, l]}
++    households:
++      first: {members: [a, b, c], state_code: {2026: OR}}
++      second: {members: [d, e, f], state_code: {2026: OR}}
++      third: {members: [g, h, i], state_code: {2026: OR}}
++      fourth: {members: [j, k, l], state_code: {2026: OR}}
++  output:
++    or_erdc_countable_income: [3_350, 3_870, 3_870, 3_350]
++    or_erdc_caretaker_weekly_need_hours: [40, 40, 40, 40]
++    or_erdc: [1_390, 1_390, 1_390, 1_390]
++
++- name: A student daughter's hours count when nobody else in her group reports any.
++  # OAR 414-175-0023(1)(b)(A) excuses the grandmother in the first two homes,
++  # so the daughter's 20 hours, her classes and her study time set the need.
++  # $1,200 + $900 = $2,100 for three pays nothing. In the second home a working
++  # son files alone. In the third the baby is on the return of the father, who
++  # lives elsewhere. The daughter has no income, and her mother's 40 hours
++  # stand in for her school hours.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 50}, is_disabled: {2026: true}, pension_income: {2026: 14_400}, own_children_in_household: {2026: 1}}
++      b: {age: {2026: 21}, is_full_time_college_student: {2026: true}, employment_income: {2026: 10_800}, weekly_hours_worked_before_lsr: {2026: 20}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      c: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      d: {age: {2026: 50}, is_disabled: {2026: true}, pension_income: {2026: 14_400}, own_children_in_household: {2026: 2}}
++      e: {age: {2026: 21}, is_full_time_college_student: {2026: true}, employment_income: {2026: 10_800}, weekly_hours_worked_before_lsr: {2026: 20}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      f: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      g: {age: {2026: 25}, employment_income: {2026: 12_000}, weekly_hours_worked_before_lsr: {2026: 40}}
++      h: {age: {2026: 45}, employment_income: {2026: 20_400}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      i: {age: {2026: 19}, is_full_time_college_student: {2026: true}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      j: {age: {2026: 1}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      k: {age: {2026: 20}, employment_income: {2026: 36_000}, weekly_hours_worked_before_lsr: {2026: 40}}
++    tax_units:
++      one: {members: [a, b, c]}
++      two: {members: [d, e, f]}
++      three: {members: [g]}
++      four: {members: [h, i]}
++      five: {members: [k, j]}
++    spm_units:
++      first: {members: [a, b, c]}
++      second: {members: [d, e, f, g]}
++      third: {members: [h, i, j]}
++      elsewhere: {members: [k]}
++    households:
++      first: {members: [a, b, c], state_code: {2026: OR}}
++      second: {members: [d, e, f, g], state_code: {2026: OR}}
++      third: {members: [h, i, j], state_code: {2026: OR}}
++      elsewhere: {members: [k], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1]
++    or_erdc_countable_income: [2_100, 2_100, 0, 3_000]
++    or_erdc_caretaker_weekly_need_hours: [20, 40, 40, 40]
++    or_erdc: [1_000, 1_000, 1_000, 0]
++
++- name: When both parents have a disability, only their own work gives care hours.
++  # OAR 414-175-0023(1)(b)(A) excuses a second caretaker. First home: the
++  # mother works, so her 40 hours count, and $1,500 for three pays nothing.
++  # Second home: neither parent works or studies, so no care is needed. The
++  # hours of the uncle, who files alone, don't count.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 35}, is_disabled: {2026: true}, employment_income: {2026: 18_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      b: {age: {2026: 36}, is_disabled: {2026: true}, own_children_in_household: {2026: 1}}
++      c: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      d: {age: {2026: 35}, is_disabled: {2026: true}, own_children_in_household: {2026: 1}}
++      e: {age: {2026: 36}, is_disabled: {2026: true}, pension_income: {2026: 19_200}, own_children_in_household: {2026: 1}}
++      f: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      g: {age: {2026: 30}, employment_income: {2026: 24_000}, weekly_hours_worked_before_lsr: {2026: 40}}
++    tax_units:
++      one: {members: [a, b, c]}
++      two: {members: [d, e, f]}
++      three: {members: [g]}
++    marital_units:
++      couple1: {members: [a, b]}
++      c: {members: [c]}
++      couple2: {members: [d, e]}
++      f: {members: [f]}
++      g: {members: [g]}
++    spm_units:
++      first: {members: [a, b, c]}
++      second: {members: [d, e, f, g]}
++    households:
++      first: {members: [a, b, c], state_code: {2026: OR}}
++      second: {members: [d, e, f, g], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1, 1, 1, 1, 0]
++    or_erdc_caretaker_weekly_need_hours: [40, 0]
++    or_erdc: [1_000, 0]
++
++- name: A grandmother and a mother who both have a disability and work keep their care hours.
++  # OAR 414-175-0023(1)(a): both caretakers work, so neither needs the excuse
++  # in (1)(b)(A). At most 30 of their hours overlap, which gives full-time
++  # care. $1,200 + $900 = $2,100 for three pays nothing.
++  period: 2026-02
++  input:
++    people:
++      grandmother: {age: {2026: 50}, is_disabled: {2026: true}, employment_income: {2026: 14_400}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      daughter: {age: {2026: 22}, is_disabled: {2026: true}, employment_income: {2026: 10_800}, weekly_hours_worked_before_lsr: {2026: 30}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [grandmother, daughter, child]}
++    spm_units:
++      unit: {members: [grandmother, daughter, child]}
++    households:
++      home: {members: [grandmother, daughter, child], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1]
++    or_erdc_caretaker: [true, true, false]
++    or_erdc_caretaker_weekly_need_hours: 30
++    or_erdc: 1_000
++
++- name: Married parents who both have a disability and work keep their care hours.
++  # Their own 40 and 30 hours count, and the hours of the uncle, who files
++  # alone, don't. $800 + $700 = $1,500 for three pays nothing.
++  period: 2026-02
++  input:
++    people:
++      mother: {age: {2026: 35}, is_disabled: {2026: true}, employment_income: {2026: 9_600}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      father: {age: {2026: 36}, is_disabled: {2026: true}, employment_income: {2026: 8_400}, weekly_hours_worked_before_lsr: {2026: 30}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      uncle: {age: {2026: 30}, employment_income: {2026: 10_800}, weekly_hours_worked_before_lsr: {2026: 40}}
++    tax_units:
++      one: {members: [mother, father, child]}
++      two: {members: [uncle]}
++    marital_units:
++      couple: {members: [mother, father]}
++      child: {members: [child]}
++      uncle: {members: [uncle]}
++    spm_units:
++      unit: {members: [mother, father, child, uncle]}
++    households:
++      home: {members: [mother, father, child, uncle], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1, 0]
++    or_erdc_caretaker_weekly_need_hours: 30
++    or_erdc: 1_000
++
++- name: A student parent with a disability who files a return and reports no work hours keeps care.
++  # Worker guide, page 435: school hours count too, and they aren't tracked.
++  # Her sister's 40 hours stand in for them. The mother alone is the
++  # caretaker, and her pension of $10,800 / 12 = $900 for two pays nothing.
++  period: 2026-02
++  input:
++    people:
++      mother: {age: {2026: 30}, is_disabled: {2026: true}, is_full_time_college_student: {2026: true}, pension_income: {2026: 10_800}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      sister: {age: {2026: 28}, employment_income: {2026: 14_400}, weekly_hours_worked_before_lsr: {2026: 40}}
++    tax_units:
++      one: {members: [mother, child]}
++      two: {members: [sister]}
++    spm_units:
++      unit: {members: [mother, child, sister]}
++    households:
++      home: {members: [mother, child, sister], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 0]
++    or_erdc_caretaker: [true, false, false]
++    or_erdc_caretaker_weekly_need_hours: 40
++    or_erdc: 1_000
++
++- name: A married couple whose counts cover the child they list are both parents.
++  # First two homes: the count of a grandmother of 60 then means the mother, so
++  # she stays out, with and without work. $1,500 x 2 = $3,000 for three pays
++  # $5. Third home: a couple without a child count list a niece, and her mother
++  # files alone. The mother's count means the niece, so she joins, and a
++  # working roommate stays out. $1,500 x 2 + $2,000 = $5,000 for four pays $20.
++  period: 2026-02
++  input:
++    people:
++      a: {age: {2026: 35}, employment_income: {2026: 18_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      b: {age: {2026: 36}, employment_income: {2026: 18_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      c: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      d: {age: {2026: 60}, employment_income: {2026: 24_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      e: {age: {2026: 35}, employment_income: {2026: 18_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      f: {age: {2026: 36}, employment_income: {2026: 18_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      g: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      h: {age: {2026: 60}, own_children_in_household: {2026: 1}}
++      i: {age: {2026: 35}, employment_income: {2026: 18_000}, weekly_hours_worked_before_lsr: {2026: 40}}
++      j: {age: {2026: 36}, employment_income: {2026: 18_000}, weekly_hours_worked_before_lsr: {2026: 40}}
++      k: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      l: {age: {2026: 28}, employment_income: {2026: 24_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      m: {age: {2026: 40}, employment_income: {2026: 36_000}, weekly_hours_worked_before_lsr: {2026: 40}}
++    tax_units:
++      one: {members: [a, b, c]}
++      two: {members: [d]}
++      three: {members: [e, f, g]}
++      four: {members: [h]}
++      five: {members: [i, j, k]}
++      six: {members: [l]}
++      seven: {members: [m]}
++    marital_units:
++      couple1: {members: [a, b]}
++      c: {members: [c]}
++      d: {members: [d]}
++      couple2: {members: [e, f]}
++      g: {members: [g]}
++      h: {members: [h]}
++      couple3: {members: [i, j]}
++      k: {members: [k]}
++      l: {members: [l]}
++      m: {members: [m]}
++    spm_units:
++      first: {members: [a, b, c, d]}
++      second: {members: [e, f, g, h]}
++      third: {members: [i, j, k, l, m]}
++    households:
++      first: {members: [a, b, c, d], state_code: {2026: OR}}
++      second: {members: [e, f, g, h], state_code: {2026: OR}}
++      third: {members: [i, j, k, l, m], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0]
++    or_erdc_countable_income: [3_000, 3_000, 5_000]
++    or_erdc: [995, 995, 980]
++
++- name: A mother on her mother's return is matched to her own child there first.
++  # An aunt with her own child files apart. The student mother's count of 1
++  # means the child on the same return, not the aunt's child. $2,500 for three
++  # pays $5 and $3,000 for two pays $10, so $995 + $990 = $1,985.
++  period: 2026-02
++  input:
++    people:
++      grandmother: {age: {2026: 50}, employment_income: {2026: 30_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 2}}
++      mother: {age: {2026: 21}, is_full_time_college_student: {2026: true}, is_tax_unit_dependent: {2026: true}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      aunt: {age: {2026: 28}, employment_income: {2026: 36_000}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      cousin: {age: {2026: 5}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++    tax_units:
++      one: {members: [grandmother, mother, child]}
++      two: {members: [aunt, cousin]}
++    spm_units:
++      unit: {members: [grandmother, mother, child, aunt, cousin]}
++    households:
++      home: {members: [grandmother, mother, child, aunt, cousin], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_id: [1, 1, 1, 2, 2]
++    or_erdc: 1_985
++
++- name: A child count that only a married couple's child explains keeps everyone together.
++  # A couple of 36 and 38 list the child, and their counts cover the child. The
++  # count of a woman of 22 can mean nobody else, so she can be the mother.
++  # $2,300 x 2 + $700 = $5,300 for four pays $20. Without her, $4,600 is above
++  # the $4,442 limit for three.
++  period: 2026-02
++  input:
++    people:
++      wife: {age: {2026: 36}, employment_income: {2026: 27_600}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      husband: {age: {2026: 38}, employment_income: {2026: 27_600}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++      child: {age: {2026: 4}, pre_subsidy_childcare_expenses: {2026: 12_000}, or_erdc_provider_area: {2026: AREA_A}}
++      woman: {age: {2026: 22}, employment_income: {2026: 8_400}, weekly_hours_worked_before_lsr: {2026: 40}, own_children_in_household: {2026: 1}}
++    tax_units:
++      one: {members: [wife, husband, child]}
++      two: {members: [woman]}
++    marital_units:
++      couple: {members: [wife, husband]}
++      child: {members: [child]}
++      woman: {members: [woman]}
++    spm_units:
++      unit: {members: [wife, husband, child, woman]}
++    households:
++      home: {members: [wife, husband, child, woman], state_code: {2026: OR}}
++  output:
++    or_erdc_filing_group_unclear: true
++    or_erdc_filing_group_size: 4
++    or_erdc_countable_income: 5_300
++    or_erdc: 980
+diff --git a/policyengine_us/variables/gov/states/or/delc/erdc/copay/or_erdc_copay.py b/policyengine_us/variables/gov/states/or/delc/erdc/copay/or_erdc_copay.py
+index 48ff8db03af..db25cb37050 100644
+--- a/policyengine_us/variables/gov/states/or/delc/erdc/copay/or_erdc_copay.py
++++ b/policyengine_us/variables/gov/states/or/delc/erdc/copay/or_erdc_copay.py
+@@ -7,6 +7,10 @@ class or_erdc_copay(Variable):
+     definition_period = MONTH
+     unit = USD
+     label = "Oregon ERDC monthly copay"
++    documentation = (
++        "Covers the first application in the SPM unit only. When several "
++        "families apply, or_erdc adds the payments of all of them."
++    )
+     defined_for = StateCode.OR
+     reference = (
+         "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0050"
+diff --git a/policyengine_us/variables/gov/states/or/delc/erdc/eligibility/or_erdc_eligible.py b/policyengine_us/variables/gov/states/or/delc/erdc/eligibility/or_erdc_eligible.py
+index 84cb2f8b503..72253615b55 100644
+--- a/policyengine_us/variables/gov/states/or/delc/erdc/eligibility/or_erdc_eligible.py
++++ b/policyengine_us/variables/gov/states/or/delc/erdc/eligibility/or_erdc_eligible.py
+@@ -6,6 +6,11 @@ class or_erdc_eligible(Variable):
+     entity = SPMUnit
+     definition_period = MONTH
+     label = "Eligible for Oregon ERDC"
++    documentation = (
++        "Covers the first application in the SPM unit only. When several "
++        "families apply, or_erdc adds the payments of all of them, so it "
++        "can be positive when this is false."
++    )
+     defined_for = StateCode.OR
+     reference = (
+         "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0015"
+diff --git a/policyengine_us/variables/gov/states/or/delc/erdc/hours/or_erdc_caretaker_weekly_need_hours.py b/policyengine_us/variables/gov/states/or/delc/erdc/hours/or_erdc_caretaker_weekly_need_hours.py
+index 94a07e7f59c..a5ae41bf6c8 100644
+--- a/policyengine_us/variables/gov/states/or/delc/erdc/hours/or_erdc_caretaker_weekly_need_hours.py
++++ b/policyengine_us/variables/gov/states/or/delc/erdc/hours/or_erdc_caretaker_weekly_need_hours.py
+@@ -10,7 +10,7 @@ class or_erdc_caretaker_weekly_need_hours(Variable):
+     defined_for = StateCode.OR
+     reference = (
+         "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0023",
+-        "https://sharedsystems.dhsoha.state.or.us/DHSForms/Served/de2818.pdf#page=428",
++        "https://sharedsystems.dhsoha.state.or.us/DHSForms/Served/de2818.pdf#page=435",
+     )
+ 
+     def formula(spm_unit, period, parameters):
+@@ -20,25 +20,58 @@ class or_erdc_caretaker_weekly_need_hours(Variable):
+         # care need. We proxy that need with work hours before labor supply
+         # responses (avoiding a circular dependency); education, training, and
+         # study hours are not separately tracked. For two-caretaker units the
+-        # OPEN worker guide (p. 428) counts only hours when both caretakers'
++        # OPEN worker guide (p. 435) counts only hours when both caretakers'
+         # work or school schedules overlap; we do not track schedules, so we
+         # use the lowest caretaker's hours, the maximum possible overlap.
+         # Set this variable directly when actual overlapping hours are known.
+         weekly_hours = person("weekly_hours_worked_before_lsr", period.this_year)
+-        # OAR 414-175-0023(1)(b)(A) excuses a second caretaker who is unable to
+-        # provide adequate care (proxied by disability, mirroring
+-        # or_erdc_activity_eligible); drop them from the overlap minimum so a
+-        # non-working excused caretaker does not collapse the need to zero. The
+-        # excuse is only for a second caretaker, so a lone disabled caretaker is
+-        # still counted.
+-        caretaker_count = spm_unit.sum(is_caretaker)
+-        multiple_caretakers = spm_unit.project(caretaker_count > 1)
+-        unable_to_care = person("is_disabled", period.this_year)
+-        counted_caretaker = is_caretaker & ~(multiple_caretakers & unable_to_care)
+-        # Non-caretakers and excused caretakers get infinity so they never lower
+-        # the need; if every caretaker is excused, fall back to zero.
+-        has_counted_caretaker = spm_unit.sum(counted_caretaker) > 0
+-        lowest_caretaker_hours = spm_unit.min(
+-            where(counted_caretaker, weekly_hours, np.inf)
++        # A parent who isn't a tax filer, such as an adult student on her
++        # mother's return, may report no work hours. The same guide also counts
++        # class hours (p. 435) and study time (p. 438), and they aren't
++        # tracked. So a parent who isn't a filer and studies, or reports no
++        # hours, doesn't lower the need. Nor does a student with a disability
++        # who files a return and reports no work hours. The activity test still
++        # decides whether she is available to provide care.
++        year = period.this_year
++        filer = person("is_tax_unit_head_or_spouse", year)
++        student = (
++            person("is_full_time_college_student", year)
++            | person("is_part_time_college_student", year)
++            | person("is_in_secondary_school", year)
+         )
+-        return where(has_counted_caretaker, lowest_caretaker_hours, 0)
++        # An excused caretaker without work hours leaves first, so that her zero
++        # doesn't replace the hours of the caretaker who works or studies.
++        unit = person.spm_unit
++        unable_to_care = person("is_disabled", year)
++        excused = unable_to_care & (weekly_hours == 0) & (unit.sum(is_caretaker) > 1)
++        caretaker = is_caretaker & ~excused
++        unable_student = student & unable_to_care & (weekly_hours == 0)
++        hours_known = caretaker & (
++            (filer & ~unable_student) | ((weekly_hours > 0) & ~student)
++        )
++
++        def lowest_hours(counted_caretaker):
++            # OAR 414-175-0023(1)(b)(A) excuses a second caretaker who is unable
++            # to provide adequate care (proxied by disability, mirroring
++            # or_erdc_activity_eligible); drop them from the overlap minimum so
++            # a non-working excused caretaker does not collapse the need to
++            # zero. The excuse is only for a second caretaker. When everyone
++            # counted has a disability, nobody is dropped, so two who both work
++            # keep their hours and a lone one is still counted.
++            able = counted_caretaker & ~unable_to_care
++            counted_caretaker = where(unit.any(able), able, counted_caretaker)
++            # Non-caretakers and caretakers left out get infinity so they never
++            # lower the need; if nobody is counted, fall back to zero.
++            has_counted_caretaker = spm_unit.sum(counted_caretaker) > 0
++            lowest_caretaker_hours = spm_unit.min(
++                where(counted_caretaker, weekly_hours, np.inf)
++            )
++            return where(has_counted_caretaker, lowest_caretaker_hours, 0)
++
++        own_hours = lowest_hours(where(unit.any(hours_known), hours_known, caretaker))
++        # When a caretaker studies and none in the group has known hours, the
++        # hours of the tax filers in the home stand in for school hours, if
++        # they are longer.
++        studies = spm_unit.any(is_caretaker & student)
++        untracked = studies & ~spm_unit.any(hours_known)
++        return where(untracked, max_(own_hours, lowest_hours(filer)), own_hours)
+diff --git a/policyengine_us/variables/gov/states/or/delc/erdc/hours/or_erdc_monthly_care_hours.py b/policyengine_us/variables/gov/states/or/delc/erdc/hours/or_erdc_monthly_care_hours.py
+index e740221b898..56e0a5aaac0 100644
+--- a/policyengine_us/variables/gov/states/or/delc/erdc/hours/or_erdc_monthly_care_hours.py
++++ b/policyengine_us/variables/gov/states/or/delc/erdc/hours/or_erdc_monthly_care_hours.py
+@@ -10,7 +10,7 @@ class or_erdc_monthly_care_hours(Variable):
+     defined_for = "or_erdc_eligible_child"
+     reference = (
+         "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0023",
+-        "https://sharedsystems.dhsoha.state.or.us/DHSForms/Served/de2818.pdf#page=428",
++        "https://sharedsystems.dhsoha.state.or.us/DHSForms/Served/de2818.pdf#page=435",
+     )
+ 
+     def formula(person, period, parameters):
+@@ -31,7 +31,7 @@ class or_erdc_monthly_care_hours(Variable):
+         # weekly allowance to monthly hours, capped at the monthly maximum.
+         weekly_with_travel = weekly_allowance * (1 + p.authorized.travel_allowance)
+         monthly = weekly_with_travel * p.authorized.weekly_to_monthly
+-        # The OPEN worker guide (p. 428) publishes the 20-hour band as 108
++        # The OPEN worker guide (p. 435) publishes the 20-hour band as 108
+         # monthly hours (20 * 1.25 * 4.3 = 107.5), so fractional monthly
+         # hours round up before the cap. OAR 414-175-0075(9)-(10) allow
+         # payment beyond the cap (up to about 323 hours) with a
+diff --git a/policyengine_us/variables/gov/states/or/delc/erdc/income/or_erdc_countable_earned_income.py b/policyengine_us/variables/gov/states/or/delc/erdc/income/or_erdc_countable_earned_income.py
+index d78978efc41..a41f70af60d 100644
+--- a/policyengine_us/variables/gov/states/or/delc/erdc/income/or_erdc_countable_earned_income.py
++++ b/policyengine_us/variables/gov/states/or/delc/erdc/income/or_erdc_countable_earned_income.py
+@@ -15,5 +15,9 @@ class or_erdc_countable_earned_income(Variable):
+     def formula(person, period, parameters):
+         p = parameters(period).gov.states["or"].delc.erdc
+         earned = add(person, period, p.income.countable_income.earned_sources)
+-        # OAR 414-175-0035(21)(a) excludes a child's earnings.
+-        return earned * person("or_erdc_caretaker", period)
++        # OAR 414-175-0035(21)(a) excludes a child's earnings. A young parent's
++        # earnings count when she applies without an adult caretaker.
++        caretaker = person("or_erdc_caretaker", period)
++        adult = caretaker & ~person("or_erdc_filing_group_child", period)
++        counted = where(person.spm_unit.any(adult), adult, caretaker)
++        return earned * counted
+diff --git a/policyengine_us/variables/gov/states/or/delc/erdc/income/or_erdc_countable_income.py b/policyengine_us/variables/gov/states/or/delc/erdc/income/or_erdc_countable_income.py
+index 7b5010d296e..46240bb342a 100644
+--- a/policyengine_us/variables/gov/states/or/delc/erdc/income/or_erdc_countable_income.py
++++ b/policyengine_us/variables/gov/states/or/delc/erdc/income/or_erdc_countable_income.py
+@@ -7,6 +7,10 @@ class or_erdc_countable_income(Variable):
+     definition_period = MONTH
+     unit = USD
+     label = "Oregon ERDC countable income"
++    documentation = (
++        "Covers the first application in the SPM unit only. When several "
++        "families apply, or_erdc adds the payments of all of them."
++    )
+     defined_for = StateCode.OR
+     reference = (
+         "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0035"
+diff --git a/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc.py b/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc.py
+index 0c912c175cb..634aff27919 100644
+--- a/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc.py
++++ b/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc.py
+@@ -7,6 +7,10 @@ class or_erdc(Variable):
+     definition_period = MONTH
+     unit = USD
+     label = "Oregon Employment Related Day Care benefit amount"
++    documentation = (
++        "Adds the payments of every application in the SPM unit. The other "
++        "or_erdc variables for the unit cover the first application only."
++    )
+     defined_for = StateCode.OR
+     reference = (
+         "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0075"
+diff --git a/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_caretaker.py b/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_caretaker.py
+index b002f56dcac..6c9bf949d33 100644
+--- a/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_caretaker.py
++++ b/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_caretaker.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++)
+ 
+ 
+ class or_erdc_caretaker(Variable):
+@@ -12,5 +15,28 @@ class or_erdc_caretaker(Variable):
+     )
+ 
+     def formula(person, period, parameters):
++        year = period.this_year
++        unit = person.spm_unit
+         member = person("or_erdc_filing_group_member", period)
+-        return member & ~person("or_erdc_filing_group_child", period)
++        child = person("or_erdc_filing_group_child", period)
++        filer = person("is_tax_unit_head_or_spouse", year)
++        is_parent = person("is_parent", year)
++        numbered = person("or_erdc_filing_group_override", period) > 0
++        # An adult dependent who is only expecting a child isn't a caretaker.
++        # Where the entries can't tell whose child a count refers to, only
++        # tax filers are caretakers.
++        unclear = unit("or_erdc_filing_group_unclear", period)
++        adult = member & ~child
++        shown = adult & (filer | numbered | (is_parent & ~unclear))
++        adult = where(unit.any(shown), shown, adult)
++        # OAR 414-175-0015(2)(e): a minor parent may apply as the caretaker of
++        # her own child. An 18-year-old student is treated alike, since a
++        # caretaker is whoever is responsible for the child, under OAR
++        # 414-175-0002(9). When an adult applies for her too she is a child.
++        # She still counts beside the other parent, when she files a return
++        # and doesn't live with a parent of her own.
++        parent = is_parent | (filer & person.tax_unit.any(child & ~filer))
++        first, second = co_resident_parent_indices(person, year)
++        beside_adult = parent & filer & (first < 0) & (second < 0)
++        young = where(unit.any(adult), beside_adult, parent | filer)
++        return adult | (member & child & young)
+diff --git a/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_id.py b/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_id.py
+index 78e9c0d3669..add9b5f30b0 100644
+--- a/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_id.py
++++ b/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_id.py
+@@ -1,64 +1,249 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     co_resident_parent_indices,
++    group_member_indices,
++    linked_child_count,
+ )
+ 
++# A modeling choice, not a rule: someone at least this many years older could
++# be a person's parent. It only helps to tell whose child a count refers to.
++PARENT_AGE_GAP = 15
++# Also a modeling choice: a dependent at least this many years older than a
++# child is taken for a grandparent, such as the filer's mother.
++GRANDPARENT_AGE_GAP = 60
++
++
++def spread_lowest(values, links):
++    """Give everyone in a linked family the family's lowest value."""
++    values = values.copy()
++    while True:
++        previous = values.copy()
++        for left, right in links:
++            np.minimum.at(values, left, values[right])
++            np.minimum.at(values, right, values[left])
++        if np.array_equal(previous, values):
++            return values
++
++
++def own_child_links(person, year, child, included, tax_head, partner, family):
++    """Find the children that own_children_in_household can refer to.
++
++    The input says how many children a person lives with, not which ones.
++    ``tax_head`` and ``partner`` are the rows of the head of each person's
++    return and of each person's spouse, or -1 outside the SPM unit. ``family``
++    is one number for people whom returns, ids and marriages link.
++
++    Return (row, applies) pairs that join a person to own children, and the
++    people whose count has more than one reading.
++    """
++    rows = np.arange(person.count)
++    members = list(group_member_indices(person.spm_unit))
++    age = person("age", year)
++    filer = person("is_tax_unit_head_or_spouse", year)
++    count = person("own_children_in_household", year)
++    first, second = co_resident_parent_indices(person, year)
++    linked = (first >= 0) | (second >= 0)
++    known = where(first >= 0, first, where(second >= 0, second, tax_head))
++    one_id_open = (person("parent_1_id", year) == 0) | (
++        person("parent_2_id", year) == 0
++    )
++    # OAR 414-175-0015(2)(e): a minor parent may apply for her own child. A
++    # young parent who isn't on an adult's return is taken to do so.
++    young_parent = child & (
++        person("is_parent", year) | (filer & person.tax_unit.any(child & ~filer))
++    )
++    applies_alone = young_parent & ((tax_head == rows) | (tax_head < 0))
++
++    def could_be_own(member):
++        named = (first[member] == rows) | (second[member] == rows)
++        return (member >= 0) & one_id_open[member] & ~named & (age[member] < age)
++
++    def old_enough(member):
++        return age - age[member] >= PARENT_AGE_GAP
++
++    def on_return_with(member):
++        same_return = (tax_head >= 0) & (tax_head[member] == tax_head)
++        return same_return & ~filer[member]
++
++    # These people fill a count first, beside the children whose ids name the
++    # person: dependents on the return that the person files, and a young
++    # parent who applies for her own child.
++    fills = [
++        could_be_own(member)
++        & old_enough(member)
++        & ((filer & on_return_with(member)) | applies_alone[member])
++        for member in members
++    ]
++    left = count - linked_child_count(person, year) - sum(fills)
++
++    # A married couple are both parents of a child they list, or whose id
++    # names one of them, when their counts cover the children they list.
++    covers = (count > 0) & (left >= 0)
++    mate = where(known >= 0, partner[known], -1)
++    parents_shown = (mate >= 0) & (linked | covers[known]) & covers[mate]
++    # They can also be the child's grandparents, when someone with a count
++    # left over is young enough to be the child of both.
++    for member in members:
++        applies = (
++            (left > 0)
++            & could_be_own(member)
++            & ~linked[member]
++            & (age[known[member]] - age >= PARENT_AGE_GAP)
++            & (age[mate[member]] - age >= PARENT_AGE_GAP)
++        )
++        parents_shown[member[applies]] = False
++
++    # Sort the other people whom the rest of the count can mean.
++    open_children, closed_children, nearby, grown = [], [], [], []
++    for member, fill in zip(members, fills):
++        possible = could_be_own(member) & ~fill & included[member]
++        elsewhere = family[member] != family
++        grown.append(possible & ~child[member] & old_enough(member) & elsewhere)
++        possible = (
++            possible
++            & child[member]
++            & (filer | (age - age[member] < GRANDPARENT_AGE_GAP))
++        )
++        closed = parents_shown[member] & elsewhere
++        closed_children.append(possible & closed)
++        open_children.append(possible & ~closed)
++        nearby.append(
++            possible & ~closed & old_enough(member) & ~filer & on_return_with(member)
++        )
++    # Look for a dependent's own child on the same return first.
++    more = left > sum(nearby)
++    open_children = [
++        applies & (near | more) for applies, near in zip(open_children, nearby)
++    ]
++    elsewhere = np.zeros(person.count, dtype=bool)
++    lowest = np.full(person.count, person.count)
++    highest = np.full(person.count, -1)
++    for member, applies in zip(members, open_children):
++        elsewhere = elsewhere | (applies & (family[member] != family))
++        lowest = where(applies, np.minimum(lowest, family[member]), lowest)
++        highest = where(applies, np.maximum(highest, family[member]), highest)
++    # The count can only mean children when no adult can be the person's child.
++    # Then it is certain that they belong together when the count covers all of
++    # the children, or when all of them are in one family.
++    certain = (sum(grown) == 0) & ((sum(open_children) <= left) | (lowest == highest))
++    # A couple's own child only comes in question when nobody else explains it.
++    unexplained = left > sum(open_children) + sum(grown)
++    unclear = (left > 0) & (
++        (elsewhere & ~certain) | (unexplained & (sum(closed_children) > 0))
++    )
++    links = [
++        (member, applies & (left > 0) & certain)
++        for member, applies in zip(members, open_children)
++    ]
++    return links, unclear
++
++
++def filing_group_links(person, period):
++    """Link the people of each family, and show where the entries are unclear.
++
++    Return (rows, rows) pairs, and whether each person's SPM unit is kept
++    together because the entries can't tell who belongs to the filing group.
++    """
++    year = period.this_year
++    unit = person.spm_unit
++    entered = person("or_erdc_filing_group_override", period)
++    child = person("or_erdc_filing_group_child", period)
++    rows = np.arange(person.count)
++    units = unit.reference_entity.members_entity_id
++    first, second = co_resident_parent_indices(person, year)
++    # OAR 414-175-0015(2)-(3). The head of the return that lists a child
++    # is taken for its caretaker, beside the parents whom ids name.
++    # Marital units link spouses even across returns. Other children
++    # follow the same links.
++    head = person("is_tax_unit_head", year)
++    tax_head = person.tax_unit.max(where(head, rows, -1)).astype(int)
++    tax_head = where((tax_head >= 0) & (units == units[tax_head]), tax_head, -1)
++    couple = person.marital_unit.nb_persons() == 2
++    spouse = person.marital_unit.sum(rows).astype(int) - rows
++    spouse = where(couple, spouse, -1)
++    spouse = where((spouse >= 0) & (units == units[spouse]), spouse, -1)
++    links = []
++    placed = np.zeros(person.count, dtype=bool)
++
++    def join(pairs):
++        for target, applies in pairs:
++            valid = (
++                applies
++                & (target >= 0)
++                & (units == units[target])
++                & (entered != 0)
++                & (entered[target] != 0)
++                & (target != rows)
++            )
++            links.append((rows[valid], target[valid]))
++            placed[rows[valid]] = True
++            placed[target[valid]] = True
++
++    join([(tax_head, child), (first, child), (second, child), (spouse, couple)])
++    # OAR 414-175-0015(2)(d)(C) adds any parent of a child in the group.
++    # Assumption: a second adult with no parent id, spouse or own child
++    # count entered isn't a parent, and stays outside the group.
++    family = spread_lowest(rows, links)
++    own_children, unclear = own_child_links(
++        person, year, child, entered != 0, tax_head, spouse, family
++    )
++    join(own_children)
++    # A child may be on the return of someone outside the unit, and an
++    # unborn child's other parent, whom OAR 414-175-0015(2)(d)(D) adds,
++    # isn't an input. Nothing then tells who belongs with them either. An
++    # entered number places a person.
++    pregnant = person("is_pregnant", year) & (spouse < 0)
++    unclear = (unclear | (child & ~placed) | pregnant) & (entered < 0)
++    together = unit.any(unclear)
++    join([(member, together) for member in group_member_indices(unit)])
++    return links, together
++
+ 
+ class or_erdc_filing_group_id(Variable):
+     value_type = int
+     entity = Person
+     definition_period = MONTH
+     label = "Oregon ERDC filing group number within the SPM unit"
++    documentation = (
++        "Numbers the families that apply separately. A child is grouped with "
++        "the head of the return that lists the child, the parents whom "
++        "parent_1_id and parent_2_id name, a parent known from "
++        "own_children_in_household, and these people's spouses. Any other "
++        "adult is not taken for a parent and stays outside the group, even "
++        "one who might be the child's other parent, until own children or "
++        "parent ids are entered. A young parent who heads the return that "
++        "lists her child applies for herself, unless an id names her own "
++        "parent at home. A child count means the children on the person's own "
++        "return first. A married couple are taken for both parents when their "
++        "counts cover the children they list. A dependent at least 60 years "
++        "older than a child is taken for a grandparent. When a child count "
++        "still has more than one reading, a child has no parent shown at "
++        "home, or a pregnancy has no spouse entered, everyone in the SPM unit "
++        "is one group and the tax filers are the caretakers. For example, an "
++        "id names a mother of 30, and an adult of 46 with a child count can "
++        "be the father or a grandfather. Or a mother of 30 lists her child, "
++        "and the count of a woman of 55 can mean the mother or the child. So "
++        "a grandmother with a child count is often in the group. Enter parent "
++        "ids or or_erdc_filing_group_override to separate them."
++    )
+     defined_for = StateCode.OR
+     reference = (
+         "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0015"
+     )
+ 
+     def formula(person, period, parameters):
+-        year = period.this_year
+         unit = person.spm_unit
+         entered = person("or_erdc_filing_group_override", period)
+-        child = person("or_erdc_filing_group_child", period)
+         care = person("or_erdc_eligible_child", period) & (entered != 0)
+         billed = care & (person("pre_subsidy_childcare_expenses", period) > 0)
+         # Without reported charges, use potential applicants for the
+         # stand-alone income and copay tests.
+         applicant = where(unit.any(billed), billed, care)
+         rows = np.arange(person.count)
+-        units = unit.reference_entity.members_entity_id
+-        first, second = co_resident_parent_indices(person, year)
+-        # OAR 414-175-0015(2)-(3). In the absence of parent links use
+-        # the child's tax head as applicant. Marital units link spouses
+-        # even across returns. Other children follow the same links.
+-        head = person("is_tax_unit_head", year)
+-        tax_head = person.tax_unit.max(where(head, rows, -1)).astype(int)
+-        primary = where((first < 0) & (second < 0), tax_head, first)
+-        spouse = person.marital_unit.min(rows).astype(int)
+-        links = []
+-        for target, applies in (
+-            (primary, child),
+-            (second, child),
+-            (spouse, ~child & (person.marital_unit.nb_persons() == 2)),
+-        ):
+-            valid = (
+-                applies
+-                & (target >= 0)
+-                & (units == units[target])
+-                & (entered != 0)
+-                & (entered[target] != 0)
+-            )
+-            links.append((rows[valid], target[valid]))
+-
++        links, _ = filing_group_links(person, period)
+         # Propagate the first applying child's row through each connected
+         # family. A child shared by two parents joins their groups.
+-        group = where(applicant, rows, person.count)
+-        while True:
+-            previous = group.copy()
+-            for left, right in links:
+-                np.minimum.at(group, left, group[right])
+-                np.minimum.at(group, right, group[left])
+-            if np.array_equal(previous, group):
+-                break
++        group = spread_lowest(where(applicant, rows, person.count), links)
+         # Rank distinct applications locally so other homes cannot affect
+         # either the inferred numbers or an explicit membership input.
+         rank = np.zeros(person.count, dtype=int)
+@@ -72,3 +257,24 @@ class or_erdc_filing_group_id(Variable):
+             remaining = remaining & ~selected
+         inferred = where(unit.any(care), rank, 1)
+         return where(entered >= 0, entered, inferred)
++
++
++class or_erdc_filing_group_unclear(Variable):
++    value_type = bool
++    entity = SPMUnit
++    definition_period = MONTH
++    label = "Oregon ERDC entries don't show who belongs to the filing group"
++    documentation = (
++        "True when or_erdc_filing_group_id keeps everyone in the SPM unit "
++        "together because a child count has more than one reading, a child "
++        "has no parent shown at home, or a pregnancy has no spouse entered. "
++        "Only tax filers are caretakers then."
++    )
++    defined_for = StateCode.OR
++    reference = (
++        "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0015"
++    )
++
++    def formula(spm_unit, period, parameters):
++        _, together = filing_group_links(spm_unit.members, period)
++        return spm_unit.any(together)
+diff --git a/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_override.py b/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_override.py
+index abf656f72e5..83f4f9973b2 100644
+--- a/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_override.py
++++ b/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_override.py
+@@ -10,7 +10,14 @@ class or_erdc_filing_group_override(Variable):
+     documentation = (
+         "Leave at -1 to infer membership, enter 0 to exclude a person, or "
+         "give all members of each application the same positive number "
+-        "within their SPM unit. Number applications starting at 1."
++        "within their SPM unit. Number applications starting at 1. If you "
++        "enter a number for one person, enter one for everyone in the SPM "
++        "unit: inferred numbers also start at 1, so a family left at -1 can "
++        "be joined to the family numbered 1. Give two families who expect a "
++        "child together the same number, because the unborn child's other "
++        "parent isn't an input. Give a young parent and her child their own "
++        "number when she applies for herself and her parent is in the "
++        "inferred group."
+     )
+     defined_for = StateCode.OR
+     reference = (
+diff --git a/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_size.py b/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_size.py
+index 8acc63ef0a7..be2aa283d01 100644
+--- a/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_size.py
++++ b/policyengine_us/variables/gov/states/or/delc/erdc/or_erdc_filing_group_size.py
+@@ -6,6 +6,10 @@ class or_erdc_filing_group_size(Variable):
+     entity = SPMUnit
+     definition_period = MONTH
+     label = "Oregon ERDC filing group size"
++    documentation = (
++        "Covers the first application in the SPM unit only. When several "
++        "families apply, or_erdc adds the payments of all of them."
++    )
+     defined_for = StateCode.OR
+     reference = (
+         "https://secure.sos.state.or.us/oard/view.action?ruleNumber=414-175-0015"
