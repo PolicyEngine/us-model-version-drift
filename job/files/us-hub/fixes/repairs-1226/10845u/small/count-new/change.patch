@@ -1,0 +1,611 @@
+diff --git a/changelog.d/10845-followup.fixed.md b/changelog.d/10845-followup.fixed.md
+index d41d4eebd812..4bdfdb1fa74b 100644
+--- a/changelog.d/10845-followup.fixed.md
++++ b/changelog.d/10845-followup.fixed.md
+@@ -1 +1 @@
+-Counted Georgia's new school meal income limits from July, as federal law does, instead of January, from 2025, so a family between two years' limits gets the new year's meals only from July through December. Family income for school meals now adds up to the cent in every state.
++Counted Georgia's new school meal income limits from July, as federal law does, instead of January, from 2025, so a family between two years' limits gets the new year's meals only from July through December. Family income for school meals now adds each amount to the cent in every state, including each part of a total such as interest or self-employment income. Amounts of $131,072 or more can still be off by a cent.
+diff --git a/policyengine_us/tests/core/test_school_meal_countable_income.py b/policyengine_us/tests/core/test_school_meal_countable_income.py
+index b4a4909de184..0059fc81b303 100644
+--- a/policyengine_us/tests/core/test_school_meal_countable_income.py
++++ b/policyengine_us/tests/core/test_school_meal_countable_income.py
+@@ -1,6 +1,7 @@
+ """Check school meal income with generated households and model calculations."""
+ 
+ import numpy as np
++import pytest
+ from hypothesis import HealthCheck, given, settings
+ from hypothesis import strategies as st
+ 
+@@ -98,7 +99,7 @@ def _simulation(units):
+         }
+         groups["households"][str(unit_index)] = {
+             "members": members,
+-            "state_code": {YEAR: "TN"},
++            "state_code": {YEAR: unit.get("state_code", "TN")},
+         }
+     builder = SimulationBuilder()
+     builder.set_default_period(str(YEAR))
+@@ -234,3 +235,65 @@ def test_ancillary_income_measures_keep_the_original_source_sum(people, tanf):
+     ):
+         actual = np.asarray(simulation.calculate(variable, YEAR), dtype=float)
+         np.testing.assert_allclose(actual, [expected], atol=0.01)
++
++
++# At 32 bits, $33,000 and $33,000 plus any of these cents add up to a cent too much.
++MOVED_CENTS = (1, 26, 37, 51, 76, 87)
++
++
++@pytest.mark.parametrize(
++    "first, second",
++    [
++        ("taxable_interest_income", "tax_exempt_interest_income"),
++        ("sstb_self_employment_income", "self_employment_income"),
++    ],
++)
++def test_two_parts_of_a_source_add_up_to_the_cent(first, second):
++    # The reduced-price limits of eight people: $100,178 through June 2026 and
++    # $103,082 from July. Six Georgia children get 6 * 1,119.60 = 6,717.60 for
++    # the year, or half of it from July.
++    units, incomes, meals = [], [], []
++    for limit, up_to, over in ((100_178, 6_717.60, 3_358.80), (103_082, 3_358.80, 0)):
++        for cents in MOVED_CENTS:
++            for extra in (-1, 0, 1):
++                parts = {first: 33_000 + cents / 100, second: 33_000}
++                wages = (100 * (limit - 66_000) - cents + extra) / 100
++                parents = [{"employment_income": wages, **parts}, {}]
++                children = [{"age": age} for age in range(7, 13)]
++                units.append({"people": parents + children, "state_code": "GA"})
++                incomes.append(limit + extra / 100)
++                meals.append(over if extra > 0 else up_to)
++    simulation = _simulation(units)
++    for variable, expected in (
++        ("school_meal_countable_income", incomes),
++        ("school_meal_net_subsidy", meals),
++    ):
++        actual = np.asarray(simulation.calculate(variable, YEAR), dtype=float)
++        np.testing.assert_allclose(actual, expected, rtol=0, atol=0.005)
++
++
++def test_an_entered_total_replaces_its_parts():
++    parts = {"taxable_interest_income": 33_000.01, "tax_exempt_interest_income": 33_000}
++    total = {"interest_income": 40_000.37}
++    actual = _income([{"people": [{**parts, **total}]}, {"people": [total]}])
++    np.testing.assert_allclose(actual, [40_000.37, 40_000.37], rtol=0, atol=0.005)
++
++
++def test_a_loss_lowers_only_its_own_source_to_the_cent():
++    person = {
++        "employment_income": 1_000.10,
++        "self_employment_income": 60_000.37,
++        "sstb_self_employment_income": -10_000.36,
++        "rental_income": -33_000.01,
++        "farm_rent_income": 3_000,
++    }
++    # 1,000.10 + (60,000.37 - 10,000.36) + 0 = 51,000.11.
++    actual = _income([{"people": [person]}])
++    np.testing.assert_allclose(actual, [51_000.11], rtol=0, atol=0.005)
++
++
++def test_wages_too_large_for_cents_at_32_bits_stay_as_stored():
++    # 132,000.37 is stored as 132,000.375. Rounding that up to 132,000.38 would
++    # put this family a cent over $134,606, the limit for eleven people.
++    people = [{"employment_income": 132_000.37}, {"employment_income": 2_605.63}]
++    assert _income([{"people": people}])[0] == 134_606
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/school_meals/school_meal_net_subsidy.yaml b/policyengine_us/tests/policy/baseline/gov/usda/school_meals/school_meal_net_subsidy.yaml
+index b2b46a061ea3..09856f3dce51 100644
+--- a/policyengine_us/tests/policy/baseline/gov/usda/school_meals/school_meal_net_subsidy.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/usda/school_meals/school_meal_net_subsidy.yaml
+@@ -1336,3 +1336,215 @@
+   output:
+     # $134,606.00: 9 children * 559.80 = 5,038.20. $134,606.01: full price.
+     school_meal_net_subsidy: [5_038.20, 0]
++
++# Eight people: 1.85 * (32,150 + 4 * 5,500) = 100,177.50, rounded up to $100,178
++# for SY 2025-26 (90 FR 11939), and 1.85 * (33,000 + 4 * 5,680) = $103,082 for
++# SY 2026-27 (91 FR 17934). Each family is exactly at one of these limits. At 32
++# bits, $33,000.01 and $33,000 add up to a cent too much.
++- name: Two kinds of interest or business income of an eight-person family add up to an income limit in 2026.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent1_1:
++        {
++          age: 36,
++          employment_income: 34_177.99,
++          taxable_interest_income: 33_000.01,
++          tax_exempt_interest_income: 33_000,
++        }
++      parent1_2: {age: 34}
++      child1_1: {age: 7}
++      child1_2: {age: 8}
++      child1_3: {age: 9}
++      child1_4: {age: 10}
++      child1_5: {age: 11}
++      child1_6: {age: 12}
++      parent2_1:
++        {
++          age: 36,
++          employment_income: 34_177.99,
++          sstb_self_employment_income: 33_000.01,
++          self_employment_income: 33_000,
++        }
++      parent2_2: {age: 34}
++      child2_1: {age: 7}
++      child2_2: {age: 8}
++      child2_3: {age: 9}
++      child2_4: {age: 10}
++      child2_5: {age: 11}
++      child2_6: {age: 12}
++      parent3_1:
++        {
++          age: 36,
++          employment_income: 37_081.99,
++          taxable_interest_income: 33_000.01,
++          tax_exempt_interest_income: 33_000,
++        }
++      parent3_2: {age: 34}
++      child3_1: {age: 7}
++      child3_2: {age: 8}
++      child3_3: {age: 9}
++      child3_4: {age: 10}
++      child3_5: {age: 11}
++      child3_6: {age: 12}
++      parent4_1:
++        {
++          age: 36,
++          employment_income: 37_081.99,
++          sstb_self_employment_income: 33_000.01,
++          self_employment_income: 33_000,
++        }
++      parent4_2: {age: 34}
++      child4_1: {age: 7}
++      child4_2: {age: 8}
++      child4_3: {age: 9}
++      child4_4: {age: 10}
++      child4_5: {age: 11}
++      child4_6: {age: 12}
++    spm_units:
++      spm_unit1:
++        members:
++          [
++            parent1_1,
++            parent1_2,
++            child1_1,
++            child1_2,
++            child1_3,
++            child1_4,
++            child1_5,
++            child1_6,
++          ]
++        tanf: 0
++        snap: 0
++      spm_unit2:
++        members:
++          [
++            parent2_1,
++            parent2_2,
++            child2_1,
++            child2_2,
++            child2_3,
++            child2_4,
++            child2_5,
++            child2_6,
++          ]
++        tanf: 0
++        snap: 0
++      spm_unit3:
++        members:
++          [
++            parent3_1,
++            parent3_2,
++            child3_1,
++            child3_2,
++            child3_3,
++            child3_4,
++            child3_5,
++            child3_6,
++          ]
++        tanf: 0
++        snap: 0
++      spm_unit4:
++        members:
++          [
++            parent4_1,
++            parent4_2,
++            child4_1,
++            child4_2,
++            child4_3,
++            child4_4,
++            child4_5,
++            child4_6,
++          ]
++        tanf: 0
++        snap: 0
++    households:
++      household1:
++        members:
++          [
++            parent1_1,
++            parent1_2,
++            child1_1,
++            child1_2,
++            child1_3,
++            child1_4,
++            child1_5,
++            child1_6,
++          ]
++        state_code: GA
++      household2:
++        members:
++          [
++            parent2_1,
++            parent2_2,
++            child2_1,
++            child2_2,
++            child2_3,
++            child2_4,
++            child2_5,
++            child2_6,
++          ]
++        state_code: GA
++      household3:
++        members:
++          [
++            parent3_1,
++            parent3_2,
++            child3_1,
++            child3_2,
++            child3_3,
++            child3_4,
++            child3_5,
++            child3_6,
++          ]
++        state_code: FL
++      household4:
++        members:
++          [
++            parent4_1,
++            parent4_2,
++            child4_1,
++            child4_2,
++            child4_3,
++            child4_4,
++            child4_5,
++            child4_6,
++          ]
++        state_code: FL
++  output:
++    # Georgia pays the copays all year: 6 children * 1,119.60 = 6,717.60.
++    # Florida has reduced-price meals: 6 * 180 * (2.16 + 4.20 - 0.40 - 0.44).
++    school_meal_countable_income: [100_178, 100_178, 103_082, 103_082]
++    school_meal_net_subsidy: [6_717.60, 6_717.60, 5_961.60, 5_961.60]
++
++# Five people: 1.85 * 37,650 = 69,652.50, rounded up to $69,653 (90 FR 11939).
++- name: Two kinds of interest of a five-person Georgia family add up to the income limit through June 2026.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent1_1:
++        {
++          age: 36,
++          employment_income: 3_652.99,
++          taxable_interest_income: 33_000.01,
++          tax_exempt_interest_income: 33_000,
++        }
++      parent1_2: {age: 34}
++      child1_1: {age: 7}
++      child1_2: {age: 8}
++      child1_3: {age: 9}
++    spm_units:
++      spm_unit1:
++        members: [parent1_1, parent1_2, child1_1, child1_2, child1_3]
++        tanf: 0
++        snap: 0
++    households:
++      household1:
++        members: [parent1_1, parent1_2, child1_1, child1_2, child1_3]
++        state_code: GA
++  output:
++    # 3 children * 1,119.60 = 3,358.80.
++    school_meal_countable_income: 69_653
++    school_meal_net_subsidy: 3_358.80
+diff --git a/policyengine_us/tests/test_school_meal_household_count.py b/policyengine_us/tests/test_school_meal_household_count.py
+new file mode 100644
+index 000000000000..ea70e558b0ec
+--- /dev/null
++++ b/policyengine_us/tests/test_school_meal_household_count.py
+@@ -0,0 +1,222 @@
++"""Print the school meal value of made-up households, one amount in cents each."""
++
++import base64
++import random
++import zlib
++
++import numpy as np
++
++YEARS = (2025, 2026)
++PER_YEAR = 2_500
++# First person and each further person: the guideline behind each school year's limits.
++GUIDELINES = {
++    "US": {2024: (15_060, 5_380), 2025: (15_650, 5_500), 2026: (15_960, 5_680)},
++    "AK": {2024: (18_810, 6_730), 2025: (19_550, 6_880), 2026: (19_950, 7_100)},
++}
++# Sources whose two parts the model adds up, with ordinary sources of one part.
++TWO_PARTS = {
++    "interest": ("taxable_interest_income", "tax_exempt_interest_income"),
++    "business": ("self_employment_income", "sstb_self_employment_income"),
++    "rent": ("rental_income", "farm_rent_income"),
++    "partners": ("partnership_income", "s_corp_income"),
++    "dividends": ("qualified_dividend_income", "non_qualified_dividend_income"),
++    "pensions": ("taxable_private_pension_income", "tax_exempt_private_pension_income"),
++    "accounts": ("taxable_ira_distributions", "tax_exempt_ira_distributions"),
++    "military": ("military_retirement_pay", "military_retirement_pay_survivors"),
++    "social security": ("social_security_disability", "social_security_survivors"),
++}
++KINDS = (
++    ["one wage"] * 2
++    + ["two wages"] * 2
++    + ["wage and one interest"]
++    + ["interest"] * 5
++    + ["business"] * 5
++    + [
++        "business only",
++        "business with a loss",
++        "rent loss",
++        "both adults",
++        "two sources",
++    ]
++    + ["rent", "partners", "dividends", "pensions", "accounts", "military"]
++    + ["social security"]
++)
++CANONICAL = {
++    "employment_income": "employment_income_before_lsr",
++    "self_employment_income": "self_employment_income_before_lsr",
++    "sstb_self_employment_income": "sstb_self_employment_income_before_lsr",
++}
++
++
++def limit(state, year, size, share):
++    first, more = GUIDELINES["AK" if state == "AK" else "US"][year]
++    return -(-share * (first + more * (size - 1)) // 100)
++
++
++def split(draw, total, parts):
++    """Split a total in cents into positive parts."""
++    weights = [draw.uniform(0.5, 2) for _ in range(parts)]
++    shares = [int(total * weight / sum(weights)) for weight in weights]
++    shares[-1] = total - sum(shares[:-1])
++    return shares
++
++
++def household(draw, year):
++    state = draw.choices(("GA", "FL", "TN", "AK"), (76, 8, 8, 8))[0]
++    adults = draw.choice((1, 2, 2))
++    children = draw.randint(1, 8 - adults if draw.random() < 0.5 else 4)
++    size = adults + children
++    limits = [
++        100 * limit(state, y, size, share)
++        for y in (year - 1, year)
++        for share in (130, 185)
++    ]
++    where = draw.random()
++    if where < 0.65:
++        total = draw.choice(limits) + draw.choice((-100, -1, 0, 0, 1, 100))
++    elif where < 0.8:
++        first = draw.choice((0, 1))
++        total = draw.randint(limits[first], limits[first + 2])
++    else:
++        total = draw.randint(500_000, int(1.4 * limits[3]))
++    kind = draw.choice(KINDS)
++    if adults == 1 and kind in ("two wages", "both adults"):
++        kind = "interest"
++    people = [{"age": draw.randint(28, 60)} for _ in range(adults)]
++    add = lambda person, source, cents: people[person].update({source: cents / 100})
++    if kind == "one wage":
++        add(0, "employment_income", total)
++    elif kind == "two wages":
++        for person, cents in enumerate(split(draw, total, 2)):
++            add(person, "employment_income", cents)
++    elif kind == "wage and one interest":
++        wage, interest = split(draw, total, 2)
++        add(0, "employment_income", wage)
++        add(adults - 1, "taxable_interest_income", interest)
++    elif kind == "business only":
++        for source, cents in zip(TWO_PARTS["business"], split(draw, total, 2)):
++            add(0, source, cents)
++    elif kind == "business with a loss":
++        wage, net = split(draw, total, 2)
++        loss = draw.randint(1, 1_500_000)
++        add(0, "employment_income", wage)
++        add(0, "self_employment_income", net + loss)
++        add(0, "sstb_self_employment_income", -loss)
++    elif kind == "rent loss":
++        rent, farm = draw.randint(1, 500_000), draw.randint(1, 500_000)
++        add(0, "employment_income", total)
++        add(0, "rental_income", -rent - farm)
++        add(0, "farm_rent_income", farm)
++    elif kind == "both adults":
++        shares = split(draw, total, 5)
++        add(0, "employment_income", shares[4])
++        for person, pair in enumerate((TWO_PARTS["interest"], TWO_PARTS["business"])):
++            for source, cents in zip(pair, shares[2 * person :]):
++                add(person, source, cents)
++    elif kind == "two sources":
++        shares = split(draw, total, 5)
++        add(0, "employment_income", shares[4])
++        pairs = TWO_PARTS["interest"] + TWO_PARTS["business"]
++        for source, cents in zip(pairs, shares):
++            add(0, source, cents)
++    else:
++        shares = split(draw, total, 3)
++        add(0, "employment_income", shares[2])
++        for source, cents in zip(TWO_PARTS[kind], shares):
++            add(adults - 1, source, cents)
++    people += [{"age": draw.randint(6, 16)} for _ in range(children)]
++    return {
++        "state": state,
++        "kind": kind,
++        "adults": adults,
++        "total": total,
++        "people": people,
++    }
++
++
++def households(year):
++    draw = random.Random(1326600 + year)
++    return [household(draw, year) for _ in range(PER_YEAR)]
++
++
++def simulate(homes, year, change=None):
++    from policyengine_core.simulations import SimulationBuilder
++    from policyengine_us.spm import share_spm_policy
++    from policyengine_us.system import system
++
++    people = {}
++    kinds = ("families", "tax_units", "spm_units", "marital_units", "households")
++    groups = {kind: {} for kind in kinds}
++    for number, home in enumerate(homes):
++        names = [f"p{number}_{i}" for i in range(len(home["people"]))]
++        for name, person in zip(names, home["people"]):
++            values = {"ssi": 0, **person}
++            people[name] = {CANONICAL.get(k, k): {year: v} for k, v in values.items()}
++        key = str(number)
++        for kind in ("families", "tax_units"):
++            groups[kind][key] = {"members": names}
++        groups["spm_units"][key] = {
++            "members": names,
++            "snap": {year: 0},
++            "tanf": {year: 0},
++        }
++        groups["households"][key] = {
++            "members": names,
++            "state_code": {year: home["state"]},
++        }
++        groups["marital_units"][key] = {"members": names[: home["adults"]]}
++        for name in names[home["adults"] :]:
++            groups["marital_units"][name] = {"members": [name]}
++    policy = share_spm_policy(system)
++    if change:
++        change(policy)
++    builder = SimulationBuilder()
++    builder.set_default_period(str(year))
++    simulation = builder.build_from_dict(policy, {"people": people, **groups})
++    simulation.default_calculation_period = year
++    return simulation
++
++
++def test_count(capsys):
++    for year in YEARS:
++        homes = households(year)
++        simulation = simulate(homes, year)
++        income = np.asarray(
++            simulation.calculate("school_meal_countable_income", year), dtype=float
++        )
++        meals = np.asarray(simulation.calculate("school_meal_net_subsidy", year))
++        off = np.abs(income - [home["total"] / 100 for home in homes])
++        cents = np.rint(meals.astype(float) * 100).astype("<i4")
++        assert len(cents) == PER_YEAR
++        text = base64.b64encode(zlib.compress(cents.tobytes(), 9)).decode()
++        with capsys.disabled():
++            print(f"\nINCOME {year}: off by over half a cent {(off > 0.005).sum()},")
++            print(f"INCOME {year}: by over 2 cents {np.flatnonzero(off > 0.02)[:20]}")
++            for start in range(0, len(text), 1_500):
++                print(f"COUNT {year} {text[start : start + 1_500]}")
++
++
++def test_later_totals_and_reforms(capsys):
++    year = 2026
++    parts = {"taxable_interest_income": 33_000.01, "tax_exempt_interest_income": 33_000}
++    adult = {"age": 36, "employment_income": 34_177.99, **parts}
++    people = [adult, {"age": 34}] + [{"age": age} for age in range(7, 13)]
++    home = {"state": "GA", "adults": 2, "people": people}
++    name = "school_meal_countable_income"
++    lines = []
++    simulation = simulate([home], year)
++    lines.append(("parts", simulation.calculate(name, year)))
++    entered = np.array([20_000.37] + [0] * 7)
++    simulation.set_input("interest_income", year, entered)
++    lines.append(
++        ("then an entered total of 20,000.37", simulation.calculate(name, year))
++    )
++    changed = simulate([home], year, lambda p: p.neutralize_variable("interest_income"))
++    lines.append(("interest neutralized", changed.calculate(name, year)))
++    rich = simulate([home], year)
++    lines.append(("marginal tax rate", rich.calculate("marginal_tax_rate", year)[:2]))
++    lines.append(("net income", rich.calculate("household_net_income", year)))
++    with capsys.disabled():
++        print()
++        for label, value in lines:
++            print("EXTRA", label, [repr(float(v)) for v in value])
+diff --git a/policyengine_us/variables/gov/usda/school_meals/school_meal_countable_income.py b/policyengine_us/variables/gov/usda/school_meals/school_meal_countable_income.py
+index 55413182f058..b672f5d0c1e9 100644
+--- a/policyengine_us/variables/gov/usda/school_meals/school_meal_countable_income.py
++++ b/policyengine_us/variables/gov/usda/school_meals/school_meal_countable_income.py
+@@ -1,9 +1,44 @@
+ from policyengine_us.model_api import *
+ 
+ 
++# From this amount up, 32-bit amounts are more than a cent apart.
++NO_CENTS_AT_32_BITS = 2**17
++
++
+ def to_the_cent(amount):
+-    """Return stored 32-bit amounts at 64 bits, rounded to the nearest cent."""
+-    return np.round(np.asarray(amount, dtype=np.float64), 2)
++    """Return stored 32-bit amounts at 64 bits, rounded to the nearest cent.
++
++    From $131,072 up, an amount stays as stored. Rounding it could add a cent.
++    """
++    amount = np.asarray(amount, dtype=np.float64)
++    return where(np.abs(amount) < NO_CENTS_AT_32_BITS, np.round(amount, 2), amount)
++
++
++def source_to_the_cent(person, source, period):
++    """Return each person's amount from a source at 64 bits, to the cent.
++
++    The engine adds the parts of a source, such as taxable and tax-exempt
++    interest, at 32 bits, which can move the sum by a cent. So round each part
++    by itself and add the rounded parts. A source that is itself an input is
++    one amount. A sum that a reform changes stays as stored.
++    """
++    # Calculate the source before testing for an input: an input set later
++    # drops only the values calculated after the source.
++    stored = person(source, period)
++    simulation = person.simulation
++    system = simulation.tax_benefit_system
++    variable = system.get_variable(source)
++    if (
++        not variable.adds
++        or isinstance(variable.adds, str)
++        or variable.subtracts
++        or variable.defined_for is not None
++        or has_input_for_period(simulation, source, period)
++    ):
++        return to_the_cent(stored)
++    if reform_changed_variable(system, source, period):
++        return np.asarray(stored, dtype=np.float64)
++    return sum(source_to_the_cent(person, part, period) for part in variable.adds)
+ 
+ 
+ class school_meal_countable_income(Variable):
+@@ -26,13 +61,15 @@ class school_meal_countable_income(Variable):
+         income = 0
+         for source in [*p.sources, *p.state_supplement_sources]:
+             if spm_unit.entity.get_variable(source).entity.is_person:
+-                amount = spm_unit.sum(to_the_cent(spm_unit.members(source, period)))
++                amount = spm_unit.sum(
++                    source_to_the_cent(spm_unit.members, source, period)
++                )
+             else:
+                 amount = to_the_cent(add(spm_unit, period, [source]))
+             income = income + amount
+         # Treat each person's net loss in each business, rental or
+         # pass-through source as zero.
+         for source in p.business_sources:
+-            amount = to_the_cent(spm_unit.members(source, period))
++            amount = source_to_the_cent(spm_unit.members, source, period)
+             income = income + spm_unit.sum(max_(amount, 0))
+         return income
