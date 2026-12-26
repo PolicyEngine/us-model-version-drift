@@ -221,7 +221,8 @@ def simulate(tables, year, law=None, **options):
     from policyengine_us import Microsimulation
     from policyengine_us.data.dataset_schema import USSingleYearDataset
     reform = reform_of(law, year)
-    return Microsimulation(dataset=USSingleYearDataset(**tables, time_period=FILE_YEAR), dataset_end_year=year, **({} if reform is None else {"reform": reform}), **options)
+    from policyengine_us.data.economic_assumptions import extend_single_year_dataset
+    return Microsimulation(dataset=extend_single_year_dataset(USSingleYearDataset(**tables, time_period=FILE_YEAR), end_year=year), **({} if reform is None else {"reform": reform}), **options)
 
 
 def build(tables, factor, arm, law, year, b=None, **options):
