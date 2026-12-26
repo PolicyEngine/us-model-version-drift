@@ -1,0 +1,10 @@
+import os, sys
+FILES = ['policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/court_supervision.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/integration.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_activity_eligible.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_age_group.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_allowable_child_care_cost.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_categorically_eligible.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_copay.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_countable_earned_income.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_countable_income.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_eligible_child.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_expanded_child_welfare_eligible.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_income_eligible.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_maximum_monthly_rate.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_monthly_care_hours.yaml', 'policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc/or_erdc_payable_hours.yaml']
+root = sys.argv[1] if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "repo")
+probe = "policyengine_us/tests/policy/probe.yaml"
+if os.path.exists(os.path.join(root, probe)): FILES.append(probe)
+import policyengine_us, policyengine_core
+print("pe-us", policyengine_us.__file__, "core", policyengine_core.__file__)
+from policyengine_core.tools.test_runner import run_tests
+from policyengine_us import CountryTaxBenefitSystem
+sys.exit(run_tests(CountryTaxBenefitSystem(), [os.path.join(root, p) for p in FILES], {"verbose": False}))
