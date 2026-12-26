@@ -1,0 +1,573 @@
+diff --git a/policyengine_us/tests/policy/test_invented_fanf_families.py b/policyengine_us/tests/policy/test_invented_fanf_families.py
+new file mode 100644
+index 00000000000..28edbea4926
+--- /dev/null
++++ b/policyengine_us/tests/policy/test_invented_fanf_families.py
+@@ -0,0 +1,567 @@
++"""Invented New Hampshire families next to FANF amounts worked out by hand rules."""
++
++import base64
++import json
++import math
++import pathlib
++import random
++import zlib
++from collections import defaultdict
++from fractions import Fraction as F
++
++from policyengine_us import Simulation
++
++HERE = pathlib.Path(__file__).parent
++GUIDELINE = {2024: (15_060, 5_380), 2025: (15_650, 5_500), 2026: (15_960, 5_680)}
++YEARS = (2024, 2025, 2026, 2027)
++PER_YEAR, CHUNK = 1_500, 250
++WAGES = "employment_income_before_lsr"
++BUSINESS = "self_employment_income_before_lsr"
++SECOND_BUSINESS = "sstb_self_employment_income_before_lsr"
++
++
++def months(year):
++    return {
++        k: f"{year - 1}-{13 + k:02d}" if k < 0 else f"{year}-{k + 1:02d}"
++        for k in range(-6, 12)
++    }
++
++
++def money(r, low, high):
++    style = r.random()
++    if style < 0.3:
++        return r.randrange(low, high, 100) * 100
++    if style < 0.5:
++        return r.randrange(low, high) * 100
++    return r.randrange(low * 100, high * 100)
++
++
++def standard_cents(year, size):
++    first, each = GUIDELINE[year]
++    return F((first + each * (size - 1)) * 60, 12)
++
++
++def counted(f, signed=False):
++    """Yearly cents: each parent's earnings, and the family's other income."""
++    floor = (lambda x: x) if signed else (lambda x: max(x, 0))
++    earned = [p["wages"] + floor(p["business"] + p["second"]) for p in f["parents"]]
++    other = sum(floor(p["rent"]) + p["veterans"] for p in f["parents"]) + f["support"]
++    return earned, other
++
++
++def care_cents(f, earned):
++    full = any(e >= 377 * 1_200 for e in earned)
++    cap = sum(
++        (20_000 if a < 6 else 17_500) if full else (10_000 if a < 6 else 8_750)
++        for a in f["ages"]
++    )
++    return min(F(f["care"], 12), cap)
++
++
++def by_hand(f, standard, signed=False, old_receipt=False):
++    """Twelve monthly grants in dollars. The two options switch main's rules on."""
++    earned, other = counted(f, signed)
++    care = care_cents(f, earned)
++    grants = []
++    for m in range(12):
++        now = m in f["received"]
++        recent = (
++            now if old_receipt else any(k in f["received"] for k in range(m - 6, m + 1))
++        )
++        saver = (0 in f["received"]) if old_receipt else recent
++        kept = F(1, 2) if recent else F(4, 5)
++        test = max(F(sum(earned), 12) * kept - care, 0) + F(other, 12)
++        net = max(F(sum(earned), 12) / 2 - care, 0) + F(other, 12)
++        passes = f["savings"] < (500_000 if saver else 100_000) and test < standard
++        grant = math.floor((standard - max(net, 0)) / 100) if passes else 0
++        grants.append(grant if grant >= 10 else 0)
++    return grants
++
++
++def exact_limit_months(f, standard):
++    earned, other = counted(f)
++    care = care_cents(f, earned)
++    out = []
++    for m in range(12):
++        recent = any(k in f["received"] for k in range(m - 6, m + 1))
++        if (
++            recent
++            and max(F(sum(earned), 24) - care, 0) + F(other, 12) == standard
++            and f["savings"] < 500_000
++        ):
++            out.append(m)
++    return out
++
++
++def invent(r, year):
++    ages = [r.randrange(1, 16) for _ in range(r.choice([1, 1, 1, 2, 2, 3, 4]))]
++    parents = []
++    for number in range(2 if r.random() < 0.3 else 1):
++        p = dict(wages=0, business=0, second=0, rent=0, veterans=0)
++        if r.random() < (0.85 if number == 0 else 0.5):
++            p["wages"] = money(r, 1_000, 26_000 + 8_000 * len(ages))
++        kind = r.random()
++        if 0.42 <= kind < 0.6:
++            p[r.choice(["business", "second"])] = money(r, 200, 20_000)
++        elif 0.6 <= kind < 0.85:
++            p[r.choice(["business", "second"])] = -money(r, 200, 24_000)
++        elif kind >= 0.85:
++            names = r.sample(["business", "second"], 2)
++            p[names[0]], p[names[1]] = money(r, 200, 16_000), -money(r, 200, 16_000)
++        rent = r.random()
++        if rent < 0.05:
++            p["rent"] = money(r, 300, 12_000)
++        elif rent < 0.11:
++            p["rent"] = -money(r, 300, 10_000)
++        if r.random() < 0.08:
++            p["veterans"] = money(r, 600, 6_000)
++        parents.append(p)
++    f = dict(year=year, ages=ages, parents=parents)
++    f["support"] = money(r, 600, 7_200) if r.random() < 0.25 else 0
++    f["support_on_child"] = r.random() < 0.5
++    f["care"] = money(r, 100, 7_000) if r.random() < 0.45 else 0
++    f["savings"] = (
++        0
++        if r.random() < 0.5
++        else r.choice(
++            [
++                money(r, 100, 6_500),
++                money(r, 100, 6_500),
++                99_999,
++                100_000,
++                499_999,
++                500_000,
++            ]
++        )
++    )
++    pattern = r.random()
++    if pattern < 0.3:
++        received = set()
++    elif pattern < 0.52:
++        received = set(range(-6, 12))
++    else:
++        received = set()
++        for _ in range(2 if pattern > 0.9 else 1):
++            start = r.randrange(-6, 12)
++            received |= set(range(start, min(12, start + r.randrange(1, 10))))
++    f["received"] = received
++    f["edge"] = False
++    if year in GUIDELINE and r.random() < 0.3:
++        to_edge(r, f)
++    if sum(e > 0 for e in counted(f)[0]) > 1:
++        f["care"] = 0  # no input says which of two earners pays for care
++    return f
++
++
++def to_edge(r, f):
++    """Set the first parent's wages so that income is on a limit or a grant on a whole dollar."""
++    standard = standard_cents(f["year"], len(f["ages"]) + len(f["parents"]))
++    first = f["parents"][0]
++    if (
++        len(f["parents"]) > 1
++        and f["parents"][1]["wages"]
++        + f["parents"][1]["business"]
++        + f["parents"][1]["second"]
++        > 0
++    ):
++        f["care"] = 0
++    applicant = not f["received"]
++    below = (
++        0
++        if applicant or r.random() < 0.35
++        else r.choice([10, 10, r.randrange(11, 700)]) * 100
++    )
++    kept = F(4, 5) if applicant else F(1, 2)
++    for _ in range(4):
++        first["wages"] = 10_000_000
++        earned, other = counted(f)
++        rest = sum(earned) - 10_000_000
++        need = (
++            12 * (standard - below) + 12 * care_cents(f, earned) - other
++        ) / kept - rest
++        if need.denominator == 1:
++            break
++        f["care"] += 1
++    if need.denominator == 1 and 0 < need < 13_000_000:
++        first["wages"] = max(int(need) + r.choice([-2, -1, 0, 0, 0, 1, 2]), 0)
++        f["edge"] = True
++    else:
++        first["wages"] = money(r, 1_000, 30_000)
++
++
++def situation(families):
++    out = dict(people={}, tax_units={}, spm_units={}, families={}, households={})
++    for i, f in enumerate(families):
++        y, names = f["year"], []
++        for j, p in enumerate(f["parents"]):
++            person = {"age": {y: 32 + j}}
++            for key, variable in (
++                ("wages", WAGES),
++                ("business", BUSINESS),
++                ("second", SECOND_BUSINESS),
++                ("rent", "rental_income"),
++                ("veterans", "veterans_benefits"),
++            ):
++                person[variable] = {y: p[key] / 100}
++            person["child_support_received"] = {y: 0}
++            names.append(f"f{i}p{j}")
++            out["people"][names[-1]] = person
++        for j, age in enumerate(f["ages"]):
++            names.append(f"f{i}c{j}")
++            out["people"][names[-1]] = {
++                "age": {y: age},
++                "child_support_received": {y: 0},
++            }
++        getter = f"f{i}c0" if f["support_on_child"] else f"f{i}p0"
++        out["people"][getter]["child_support_received"] = {y: f["support"] / 100}
++        out["tax_units"][f"f{i}t"] = {"members": names}
++        out["families"][f"f{i}f"] = {"members": names}
++        out["spm_units"][f"f{i}s"] = {
++            "members": names,
++            "is_tanf_enrolled": {
++                name: k in f["received"] for k, name in months(y).items()
++            },
++            "childcare_expenses": {y: f["care"] / 100},
++            "spm_unit_cash_assets": {y: f["savings"] / 100},
++        }
++        out["households"][f"f{i}h"] = {"members": names, "state_code": {y: "NH"}}
++    return out
++
++
++def model(families):
++    y = families[0]["year"]
++    simulation = Simulation(situation=situation(families))
++    read = lambda name: [
++        list(map(float, simulation.calculate(name, f"{y}-{m:02d}")))
++        for m in range(1, 13)
++    ]
++    grants, eligible, standard = (
++        read("nh_fanf"),
++        read("nh_fanf_eligible"),
++        read("nh_fanf_payment_standard"),
++    )
++    return [
++        ([row[i] for row in grants], [row[i] > 0 for row in eligible], standard[0][i])
++        for i in range(len(families))
++    ]
++
++
++def family_note(f):
++    cents = {
++        k: [round(p[k] / 100, 2) for p in f["parents"]]
++        for k in f["parents"][0]
++        if any(p[k] for p in f["parents"])
++    }
++    return dict(
++        year=f["year"],
++        ages=f["ages"],
++        parents=len(f["parents"]),
++        **cents,
++        support=f["support"] / 100,
++        care=f["care"] / 100,
++        savings=f["savings"] / 100,
++        received=sorted(f["received"]),
++        edge=f["edge"],
++    )
++
++
++def cause(f, standard, there, right):
++    """Which of main's rules, put into the hand calculation, gives main's amounts."""
++    for name, options in (
++        ("losses", dict(signed=True)),
++        ("receipt and savings", dict(old_receipt=True)),
++        ("losses with receipt and savings", dict(signed=True, old_receipt=True)),
++    ):
++        if by_hand(f, standard, **options) == there:
++            return name
++    return "stored amounts, alone or with the others"
++
++
++def household(
++    year, parents, ages, received, savings=0, care=0, support=0, on_child=False, **more
++):
++    base = dict(wages=0, business=0, second=0, rent=0, veterans=0)
++    return dict(
++        year=year,
++        parents=[
++            {**base, **{k: round(v * 100) for k, v in p.items()}} for p in parents
++        ],
++        ages=ages,
++        received=set(received),
++        savings=savings * 100,
++        care=round(care * 100),
++        support=round(support * 100),
++        support_on_child=on_child,
++        edge=False,
++        more=more,
++    )
++
++
++ALL_YEAR = range(-6, 12)
++NAMED = {
++    "A, 30,000 of wages, a loss of 9,600, received in December 2025": household(
++        2026, [dict(wages=30_000, business=-9_600)], [8], [-1]
++    ),
++    "A with the loss from rent": household(
++        2026, [dict(wages=30_000, rent=-9_600)], [8], [-1]
++    ),
++    "B, 27,704.16 of wages, a loss of 9,600, savings of 3,000, received in May 2025": household(
++        2025,
++        [dict(wages=27_704.16, business=-9_600)],
++        [6],
++        [4],
++        savings=3_000,
++        disabled=True,
++        vehicle=8_000,
++    ),
++    "C, recipient, 30,000 of wages, a loss of 12,000": household(
++        2026, [dict(wages=30_000, business=-12_000)], [4], ALL_YEAR
++    ),
++    "D, recipient, 18,000 of wages, a loss of 6,000": household(
++        2026, [dict(wages=18_000, business=-6_000)], [4], ALL_YEAR
++    ),
++    "E, two parents, 24,000 of wages and the other's loss of 6,000": household(
++        2026, [dict(wages=24_000), dict(business=-6_000)], [4], ALL_YEAR
++    ),
++    "F, recipient, 12,000 of wages, businesses with -6,000 and 10,000": household(
++        2026, [dict(wages=12_000, business=-6_000, second=10_000)], [4], ALL_YEAR
++    ),
++    "G, recipient, 24,000 of wages, a loss of 6,000 from rent": household(
++        2026, [dict(wages=24_000, rent=-6_000)], [4], ALL_YEAR
++    ),
++    "H, recipient, 4,800 of wages, a loss of 600, care of 1,800": household(
++        2026, [dict(wages=4_800, business=-600)], [4], ALL_YEAR, care=1_800
++    ),
++    "I, applicant, 18,000 of wages, a loss of 6,000": household(
++        2026, [dict(wages=18_000, business=-6_000)], [4], []
++    ),
++    "J, SSI of 12,000, support of 3,600 entered on the parent": household(
++        2026, [{}], [8], ALL_YEAR, support=3_600, ssi=True
++    ),
++    "K, SSI of 12,000, support of 3,600 entered on the child": household(
++        2026, [{}], [8], ALL_YEAR, support=3_600, on_child=True, ssi=True
++    ),
++    "L, recipient at the limit, 25,968 of wages": household(
++        2026, [dict(wages=25_968)], [4], ALL_YEAR
++    ),
++    "M, applicant, 16,230.06 of wages, a care bill of 131,072.04, a subsidy of 131,072": household(
++        2026, [dict(wages=16_230.06)], [4], [], bill=(131_072.04, 131_072)
++    ),
++}
++
++
++def named(name):
++    f = NAMED[name]
++    y, more, s = f["year"], f["more"], situation([f])
++    parent, child, unit = (
++        s["people"]["f0p0"],
++        s["people"]["f0c0"],
++        s["spm_units"]["f0s"],
++    )
++    if more.get("disabled"):
++        parent["age"], parent["is_disabled"] = {y: 33}, {y: True}
++        s["households"]["f0h"]["household_vehicles_value"] = {y: more["vehicle"]}
++    if more.get("ssi"):
++        parent["is_disabled"], parent["ssi"] = {y: True}, {y: 12_000}
++    if more.get("bill"):
++        del unit["childcare_expenses"]
++        child["pre_subsidy_childcare_expenses"] = {y: more["bill"][0]}
++        unit["child_care_subsidies"] = {y: more["bill"][1]}
++        f = {**f, "care": round(more["bill"][0] * 100) - round(more["bill"][1] * 100)}
++    simulation = Simulation(situation=s)
++    read = lambda v: [
++        round(float(simulation.calculate(v, f"{y}-{m:02d}")[0]), 4)
++        for m in range(1, 13)
++    ]
++    size = len(f["ages"]) + len(f["parents"])
++    print("NAMED", name)
++    print(
++        "   grants",
++        read("nh_fanf"),
++        "year",
++        round(sum(read("nh_fanf")), 2),
++        "| by hand",
++        by_hand(f, standard_cents(y, size)),
++        "| eligible months",
++        sum(read("nh_fanf_eligible")),
++        "| income for the grant",
++        read("nh_fanf_countable_income")[8],
++        "| care deducted",
++        read("nh_fanf_child_care_deduction")[8],
++    )
++
++
++def pack(rows):
++    return base64.b64encode(
++        zlib.compress(json.dumps(rows, separators=(",", ":")).encode(), 9)
++    ).decode()
++
++
++def test_families(capfd):
++    with capfd.disabled():
++        print("\nBEGIN FAMILIES")
++        for name in NAMED:
++            named(name)
++        families, here, flags, standards = [], [], [], []
++        for year in YEARS:
++            r = random.Random(13_197 + year)
++            invented = [invent(r, year) for _ in range(PER_YEAR)]
++            for start in range(0, PER_YEAR, CHUNK):
++                part = invented[start : start + CHUNK]
++                for f, (grants, eligible, standard) in zip(part, model(part)):
++                    size = len(f["ages"]) + len(f["parents"])
++                    exact = (
++                        standard_cents(year, size)
++                        if year in GUIDELINE
++                        else F(standard) * 100
++                    )
++                    assert abs(float(exact) - standard * 100) < 1e-6, (
++                        year,
++                        size,
++                        standard,
++                    )
++                    (
++                        families.append(f),
++                        here.append(grants),
++                        flags.append(eligible),
++                        standards.append(exact),
++                    )
++        right = [by_hand(f, s) for f, s in zip(families, standards)]
++        same = lambda a, b: all(abs(x - y) < 0.005 for x, y in zip(a, b))
++        good = [same(a, b) for a, b in zip(here, right)]
++        count = lambda test: sum(map(bool, map(test, families)))
++        lost = lambda f: any(
++            p["business"] + p["second"] < 0 or p["rent"] < 0 for p in f["parents"]
++        )
++        print(
++            "families",
++            len(families),
++            "with a loss that counts as zero",
++            count(lost),
++            "with two businesses",
++            count(lambda f: any(p["business"] and p["second"] for p in f["parents"])),
++            "on an edge",
++            count(lambda f: f["edge"]),
++            "never received",
++            count(lambda f: not f["received"]),
++            "with savings",
++            count(lambda f: f["savings"]),
++            "with care",
++            count(lambda f: f["care"]),
++            "with support",
++            count(lambda f: f["support"]),
++            "two parents",
++            count(lambda f: len(f["parents"]) > 1),
++        )
++        print(
++            "this commit equals the hand calculation for",
++            sum(good),
++            "of",
++            len(good),
++            "; families with a grant by hand",
++            sum(any(g) for g in right),
++        )
++        for f, g, h in [
++            (f, g, h) for f, g, h, ok in zip(families, here, right, good) if not ok
++        ][:12]:
++            print("   DIFFERENT", family_note(f), "model", g, "hand", h)
++        at_limit = [
++            (i, m)
++            for i, f in enumerate(families)
++            for m in exact_limit_months(f, standards[i])
++        ]
++        print(
++            "recipient months with income exactly at the limit",
++            len(at_limit),
++            "called eligible",
++            sum(flags[i][m] for i, m in at_limit),
++            "paid",
++            sum(here[i][m] > 0 for i, m in at_limit),
++            "in families without a loss",
++            len([1 for i, m in at_limit if not lost(families[i])]),
++            "called eligible there",
++            sum(flags[i][m] for i, m in at_limit if not lost(families[i])),
++        )
++        for i, m in [
++            (i, m) for i, m in at_limit if flags[i][m] and not lost(families[i])
++        ][:3]:
++            print("   AT THE LIMIT, eligible in month", m + 1, family_note(families[i]))
++        for path in sorted(HERE.glob("invented_fanf_*.txt")):
++            there = json.loads(
++                zlib.decompress(base64.b64decode("".join(path.read_text().split())))
++            )
++            there_good = [same(a, b) for a, b in zip(there, right)]
++            print(
++                "NEXT TO",
++                path.stem,
++                "| right there",
++                sum(there_good),
++                "| right in both",
++                sum(a and b for a, b in zip(good, there_good)),
++                "| wrong in both",
++                sum(not a and not b for a, b in zip(good, there_good)),
++            )
++            for title, chosen, wrong in (
++                (
++                    "right there, wrong here",
++                    [i for i in range(len(good)) if there_good[i] and not good[i]],
++                    here,
++                ),
++                (
++                    "wrong there, right here",
++                    [i for i in range(len(good)) if good[i] and not there_good[i]],
++                    there,
++                ),
++            ):
++                groups = defaultdict(list)
++                for i in chosen:
++                    key = (
++                        cause(
++                            families[i],
++                            standards[i],
++                            [round(x) for x in wrong[i]],
++                            right[i],
++                        )
++                        if wrong is there
++                        else ("loss" if lost(families[i]) else "no loss")
++                    )
++                    groups[key].append(sum(wrong[i]) - sum(right[i]))
++                print("  ", title, len(chosen))
++                for key, gaps in sorted(groups.items()):
++                    over, under = (
++                        [g for g in gaps if g > 0],
++                        [-g for g in gaps if g < 0],
++                    )
++                    print(
++                        "     ",
++                        key,
++                        len(gaps),
++                        "| too much",
++                        len(over),
++                        "sum",
++                        round(sum(over), 2),
++                        "largest",
++                        round(max(over, default=0), 2),
++                        "| too little",
++                        len(under),
++                        "sum",
++                        round(sum(under), 2),
++                        "largest",
++                        round(max(under, default=0), 2),
++                        "| other months only",
++                        len(gaps) - len(over) - len(under),
++                    )
++                for i in chosen[:8] if wrong is here else []:
++                    print(
++                        "     CASE",
++                        family_note(families[i]),
++                        "here",
++                        here[i],
++                        "right",
++                        right[i],
++                    )
++        text = pack([[round(x, 4) for x in row] for row in here])
++        print("AMOUNTS")
++        for start in range(0, len(text), 180):
++            print("@" + text[start : start + 180])
++        print("END FAMILIES", flush=True)
