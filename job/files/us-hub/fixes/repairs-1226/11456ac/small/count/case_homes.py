@@ -1,0 +1,37 @@
+"""The families whose amounts the description of 13251 states, each with its entries. Three groups, because an entry for one person is an entry for everybody in the run."""
+E = dict(ssi="entered", style="full", ids="none", away=False, step=False, own="nobody", raising=False, support="parent", hours="total", school="default"); CASES = []
+
+
+def add(name, people, returns=None, group="cases", wed=(), enrolled=None):
+    """people: {id: (age, entries by year)}."""
+    P = []
+    for i, (age, row) in people.items():
+        row = dict(row); ssi = row.pop("ssi", 0); q = dict(id=i, age=age, ssi=bool(ssi), row=row)
+        for w in wed:
+            if i in w: q["spouse"] = next(x for x in w if x != i)
+        P.append(q)
+    CASES.append(dict(n=name, group=group, kind="case", entered=E, good_cause=True, people=P, returns=returns or [[[next(iter(people))], list(people)[1:]]]))
+
+
+O, W, P, H, A, G = "own_children_in_household", "employment_income_before_lsr", "self_employment_income_before_lsr", "weekly_hours_worked_before_lsr", "alimony_expense", "child_support_received"
+S = {"is_in_secondary_school": True}; got = {G: 3600.0}; apart = [[["a"], []], [["m"], ["c", "d"]]]
+young = lambda m, c: dict(a=(21, {"person_id": 1, O: 1}), m=(18, {"person_id": 2, "parent_1_id": 99, O: 2, "ssi": 1, **S, **m}), c=(2, {"person_id": 3, "parent_1_id": 2, **c}), d=(0, {"person_id": 4, "parent_1_id": 2, "parent_2_id": 1}))
+add("father, mother of 18, two children; support on the mother", young(got, {}), apart); add("the same, support on the child of 2", young({}, got), apart)
+three = lambda a={}, m={}, b={}, on="m": dict(a=(40, dict(a)), m=(18, {**S, "ssi": 1, **m, **(got if on == "m" else {})}), b=(0, {**b, **(got if on == "b" else {})}))
+add("three generations, nothing entered, support on the daughter", three()); add("three generations, own children 1 for the daughter", three(m={O: 1})); add("three generations, the baby's id names the daughter", three({"person_id": 1}, {"person_id": 2}, {"person_id": 3, "parent_1_id": 2}))
+add("three generations, support on the baby", three(on="b")); add("the grandmother's baby by ids for both", three({"person_id": 1}, {"person_id": 2, "parent_1_id": 1}, {"person_id": 3, "parent_1_id": 1})); add("the grandmother's baby by her count of two", three({O: 2}))
+add("the grandmother's baby by the baby's id alone", three({"person_id": 1}, {"person_id": 2}, {"person_id": 3, "parent_1_id": 1})); add("three generations, $600 of support", {**three(), "m": (18, {**S, "ssi": 1, G: 7200.0})})
+pay = lambda w, p, h, a, **k: dict(a=(39, {O: 1, W: w, P: p, H: h, A: a, **k}), c=(8, {}))
+for name, w, p, h, a in (("48,000.24 + 3,000 at 40 h", 48000.24, 3000.0, 40, 43344.23), ("48,000.23 + 3,000 at 40 h", 48000.23, 3000.0, 40, 43344.23), ("48,000.24 + 3,000 at 15 h", 48000.24, 3000.0, 15, 43344.23), ("48,000.23 + 3,000 at 15 h", 48000.23, 3000.0, 15, 43344.23),
+                         ("65,536.16 at 40 h", 65536.16, 0.0, 40, 57880.15), ("65,536.15 at 40 h", 65536.15, 0.0, 40, 57880.15), ("48,000 + 3,000 at 40 h, 43,344", 48000.0, 3000.0, 40, 43344.0), ("48,000 at 40 h, 40,344", 48000.0, 0.0, 40, 40344.0)): add(name, pay(w, p, h, a))
+add("eight people, 72,000 + 3,000 at 40 h, 60,000", dict(a=(39, {O: 7, W: 72000.0, P: 3000.0, H: 40, A: 60000.0}), **{f"c{i}": (i + 1, {}) for i in range(7)}))
+preg = {"is_pregnant": True}
+add("pregnant, alone", dict(a=(30, preg))); add("pregnant, with a partner", dict(a=(30, preg), b=(32, {})), [[["a"], []], [["b"], []]])
+add("pregnant, husband on SSI with $180", dict(a=(30, preg), b=(33, {"ssi": 1, "social_security": 2160.0})), [[["a", "b"], []]], wed=[("a", "b")])
+six = {**S, W: 6000.0, H: 6}
+add("pupil of 17, no entry on full-time school", dict(a=(39, {}), k=(17, six)))
+add("pupil of 18, no entry on full-time school", dict(a=(39, {}), k=(18, six)))
+for name, v in (("false", False), ("true", True)): add(f"pupil of 17, is_full_time_student {name}", dict(a=(39, {"is_full_time_student": False}), k=(17, {**six, "is_full_time_student": v})), group="cases, full-time entered")
+paid = {"child_support_expense": 1200.0}
+for name, row, kid in (("$600 of wages, $100 of support, no hours", {W: 7200.0}, (8, {})), ("the same at 7 hours", {W: 7200.0, H: 7}, (8, {})), ("$400 of profit, $100 of support, no hours", {P: 4800.0}, (8, {})), ("the same, own children 1", {P: 4800.0, O: 1}, (8, {})), ("$300 pension, $100 of support, pupil with pay", {"pension_income": 3600.0}, (17, {**S, W: 3600.0}))): add(name, dict(a=(38, {**row, **paid}), c=kid))
+if __name__ == "__main__": print(len(CASES)); [print(c["n"]) for c in CASES]

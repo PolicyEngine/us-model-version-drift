@@ -1,0 +1,976 @@
+diff --git a/policyengine_us/parameters/gov/dol/minimum_wage.yaml b/policyengine_us/parameters/gov/dol/minimum_wage.yaml
+index 62bb5abf76fa..c97a57ae563f 100644
+--- a/policyengine_us/parameters/gov/dol/minimum_wage.yaml
++++ b/policyengine_us/parameters/gov/dol/minimum_wage.yaml
+@@ -1,4 +1,4 @@
+-description: The US requires each employer to pay each of its employees the following federal minimum wage rate. PolicyEngine uses this rate only as a threshold in program rules (the SNAP and Medicaid work requirements, the New Mexico child and dependent care credit income limit, and the South Dakota and Oklahoma child care activity tests); changing it does not change modeled wages or employment.
++description: The US requires each employer to pay each of its employees the following federal minimum wage rate. PolicyEngine uses this rate only as a threshold in program rules (the SNAP and Medicaid work requirements, the New Mexico child and dependent care credit income limit, the South Dakota and Oklahoma child care activity tests, and the hours of self-employed New Jersey WFNJ recipients); changing it does not change modeled wages or employment.
+ values:
+   2007-07-24: 5.85
+   2008-07-24: 6.55
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_dependent_child.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_dependent_child.py
+new file mode 100644
+index 000000000000..c09769f7380b
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_dependent_child.py
+@@ -0,0 +1,21 @@
++from policyengine_us.model_api import *
++
++
++class nj_wfnj_dependent_child(Variable):
++    value_type = bool
++    entity = Person
++    label = "Dependent child by age for New Jersey WFNJ"
++    definition_period = MONTH
++    defined_for = StateCode.NJ
++    # N.J.A.C. 10:90-2.7(a)1
++    reference = "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=48"
++    documentation = """
++    Under 18, or under 19 in secondary school. The rule also covers people under
++    21 in a special education program, which the model leaves out.
++    """
++
++    def formula(person, period, parameters):
++        p = parameters(period).gov.hhs.tanf.cash.eligibility.age_limit
++        student = person("is_in_secondary_school", period.this_year)
++        limit = where(student, p.student, p.non_student)
++        return person("age_in_month", period) < limit
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_family_settled.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_family_settled.py
+new file mode 100644
+index 000000000000..7e6b15b5af94
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_family_settled.py
+@@ -0,0 +1,167 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.nj.njdhs.wfnj.income._deeming import (
++    MIN_YEARS_OLDER,
++    hours_from_profit,
++    known_couple,
++    may_be_parent,
++    parents_by_count,
++    yearly_profit,
++)
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++    has_parent_ids,
++)
++
++# Grade 5, the first grade that can be in a middle school, starts at 10. Not
++# parameterized because this is an imputation rather than a policy rule.
++MIDDLE_SCHOOL_AGE = 10
++
++
++class nj_wfnj_family_settled(Variable):
++    value_type = bool
++    entity = SPMUnit
++    label = "Entries settle how New Jersey WFNJ counts this family"
++    definition_period = MONTH
++    defined_for = StateCode.NJ
++    documentation = """
++    A parent and an aunt, a pupil and a school leaver, or full-time and
++    part-time work can have the same entries. The hours worked out from profit,
++    the pupils' exemption, support paid, the income of a parent on SSI and the
++    exemption of a veteran's child apply only where this is true.
++
++    The entries have to show three things:
++
++    - Who the family is. The SPM unit is one or two parents and their children.
++      The children's parent ids name them, or own_children_in_household of a
++      parent covers everybody in the home who has no ids and is at least 12
++      years younger, apart from the spouse. Spouses at least 12 years apart
++      also need a child whose ids name both. Ids can also name a stepparent, so
++      each of a married couple needs the count, without stepchildren. Without
++      these entries, one adult or a couple with children is enough if neither
++      gets SSI and the rules can only raise the grant. A child who is or can be a
++      parent leaves the family open if they get SSI, because the model doesn't
++      count their income for their own child, or if no adult here can be their
++      parent. Parent ids for every child show whose child each one is.
++    - The weekly hours of every earner in the months when they matter, February to
++      July. If they are open then, support paid doesn't come off in any month.
++    - The school of a child of 10 or older who earns money:
++      is_in_secondary_school or nj_wfnj_is_middle_school_student. If
++      is_full_time_student is entered for somebody, it has to be true for the pupil.
++      is_in_k12_school shows a school leaver only if it is false for everybody in
++      the unit: entered for one child, it is false for all people without an entry.
++
++    Where other facts show all this, enter true for the months. Before 2015, when
++    the model's amounts for the program start, this is false.
++    """
++    # N.J.A.C. 10:90-2.7(a)1, 10:90-3.8(b) and 10:90-3.19(a)7
++    reference = (
++        "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=48",
++        "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=95",
++        "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=127",
++    )
++
++    def formula_2015_01_01(spm_unit, period, parameters):
++        person = spm_unit.members
++        year = period.this_year
++        child = person("nj_wfnj_dependent_child", period)
++        adults = spm_unit.sum(~child)
++        on_ssi = person("receives_ssi", period) | (person("ssi", period) > 0)
++
++        # The parents whom the entries show for each child.
++        with_ids = has_parent_ids(person, year)
++        counted = parents_by_count(person, period)
++        parents = where(with_ids, 0, person.spm_unit.sum(counted))
++        unit = person.spm_unit.reference_entity.members_entity_id
++        parent_outside = person.filled_array(False)
++        adult_named = person.filled_array(False)
++        for parent in co_resident_parent_indices(person, year):
++            named = parent >= 0
++            here = unit[parent] == unit
++            adult_named = adult_named | (named & here & ~child[parent])
++            parents = parents + (named & here & ~child[parent])
++            parent_outside = parent_outside | (named & ~here)
++        one_home = ~spm_unit.any(child & parent_outside)
++        single = person.marital_unit.nb_persons() == 1
++        are_parents = (
++            one_home
++            & ((adults == 1) | (adults == 2))
++            & ~spm_unit.any(child & (parents == 0))
++            & (spm_unit.max(where(child, parents, 0)) == adults)
++            & ~spm_unit.any(~child & ~single & ~counted)
++        )
++        # Support entered on an adult can be for a child outside the unit.
++        outsider = on_ssi | (
++            person("immigration_status", year).decode_to_str() != "CITIZEN"
++        )
++        gets_support = person("child_support_received", period) > 0
++        support_unclear = spm_unit.any(~child & gets_support) & spm_unit.any(
++            child & outsider
++        )
++        may_lower = are_parents & ~support_unclear
++
++        # Income and support of a child on SSI can be for a child of their own.
++        # And a partner isn't the parent of a child who lives with them.
++        age = person("age", year)
++        oldest_adult = person.spm_unit.max(where(child, 0, age))
++        adult_can_be = where(
++            with_ids, adult_named, oldest_adult - age >= MIN_YEARS_OLDER
++        )
++        young_parent = child & may_be_parent(person, period)
++        parent_unclear = spm_unit.any(young_parent & (on_ssi | ~adult_can_be))
++
++        couple = person.marital_unit.reference_entity.members_entity_id
++        one_couple = spm_unit.max(where(child, -1, couple)) == spm_unit.min(
++            where(child, np.inf, couple)
++        )
++        no_parent_and_child = ~spm_unit.any(~child & ~known_couple(person, year))
++        all_or_none = ~(
++            spm_unit.any(child & with_ids) & spm_unit.any(child & ~with_ids)
++        )
++        may_raise = (
++            one_home
++            & all_or_none
++            & spm_unit.any(child)
++            & ((adults == 1) | ((adults == 2) & one_couple & no_parent_and_child))
++            & ~spm_unit.any(~child & on_ssi)
++        )
++
++        only_raises = may_raise & ~(may_lower & (adults == 2))
++
++        # Under 20 hours a week the disregard is lower, but not in the first
++        # month or once it is 50% for everybody.
++        p = parameters(period).gov.states.nj.njdhs.wfnj.income
++        month = period.start.month
++        full_time_rate = p.earned_income_disregard.calc(month)
++        hours_matter = (month > 1) & (full_time_rate > p.part_time_disregard.rate)
++        wages = person("employment_income_before_lsr", year)
++        profit = yearly_profit(person, year)
++        by_profit = hours_from_profit(profit, period, parameters)
++        entered = person("weekly_hours_worked", year)
++        full_time = p.part_time_disregard.hours
++        entered_part_time = (entered > 0) & (entered < full_time)
++        known = select(
++            [profit == 0, wages <= 0],
++            [
++                entered > 0,
++                # The lower disregard for these hours can take a grant away.
++                spm_unit.project(may_lower) | entered_part_time,
++            ],
++            # Entered hours can include the self-employment or not. The model
++            # takes the lower total, which is safe where the grant only rises.
++            default=entered_part_time
++            & ((entered + by_profit < full_time) | spm_unit.project(only_raises)),
++        )
++        known = known | (by_profit >= full_time)
++        earns = (wages > 0) | (profit > 0)
++        exempt = person("nj_wfnj_exempt_student_earner", period)
++        hours_unknown = hours_matter & earns & ~exempt & ~known
++
++        school_unknown = (
++            child
++            & earns
++            & ~exempt
++            & person.spm_unit.any(person("is_in_k12_school", year))
++            & (person("age_in_month", period) >= MIDDLE_SCHOOL_AGE)
++        )
++        settled = (may_lower | may_raise) & ~parent_unclear
++        return settled & ~spm_unit.any(hours_unknown | school_unknown)
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_gross_income_eligible.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_gross_income_eligible.py
+index c2ed471b50c3..3279be375327 100644
+--- a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_gross_income_eligible.py
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_gross_income_eligible.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.nj.njdhs.wfnj.income._deeming import (
++    yearly,
++)
+ 
+ 
+ class nj_wfnj_gross_income_eligible(Variable):
+@@ -17,7 +20,7 @@ class nj_wfnj_gross_income_eligible(Variable):
+         gross_income = spm_unit("nj_wfnj_gross_income", period)
+         payment_levels = spm_unit("nj_wfnj_payment_levels", period)
+         max_allowable = np.round(payment_levels * p.income.limit)
+-        return gross_income <= max_allowable
++        return yearly(gross_income) <= max_allowable * MONTHS_IN_YEAR
+ 
+     def formula_2019_07_01(spm_unit, period, parameters):
+         p = parameters(period).gov.states.nj.njdhs.wfnj
+@@ -31,6 +34,6 @@ class nj_wfnj_gross_income_eligible(Variable):
+             limit.amount[max_(capped_size, 1)] + limit.additional_person * additional
+         )
+         gross_income = spm_unit("nj_wfnj_gross_income", period)
+-        # Income parts that add up to the limit can be stored a step above it.
+-        storage_steps = 4 * np.spacing(max_allowable.astype(np.float32))
+-        return (size > 0) & (gross_income - max_allowable <= storage_steps)
++        # Twelve months, because a twelfth of a year's income can have parts of a cent.
++        yearly_limit = max_allowable * MONTHS_IN_YEAR
++        return (size > 0) & (yearly(gross_income) <= yearly_limit)
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_immigration_status_eligible.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_immigration_status_eligible.py
+index b67e26be3629..c1dab18b7642 100644
+--- a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_immigration_status_eligible.py
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_immigration_status_eligible.py
+@@ -1,4 +1,11 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.nj.njdhs.wfnj.income._deeming import (
++    parents_by_count,
++)
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++    has_parent_ids,
++)
+ 
+ 
+ class nj_wfnj_immigration_status_eligible(Variable):
+@@ -11,7 +18,9 @@ class nj_wfnj_immigration_status_eligible(Variable):
+     Permanent residents, people paroled for a year or more and conditional
+     entrants wait five years. Service members, veterans, and their spouses and
+     unmarried dependent children don't wait. The rule asks for active duty or
+-    an honorable discharge, which is_military and is_veteran don't record.
++    an honorable discharge, which is_military and is_veteran don't record. A
++    child is theirs as their tax dependent. Where nj_wfnj_family_settled is
++    true, parent ids or the veteran's own_children_in_household show it too.
+     """
+     reference = "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=59"  # N.J.A.C. 10:90-2.10
+ 
+@@ -29,11 +38,20 @@ class nj_wfnj_immigration_status_eligible(Variable):
+         unmarried = person.marital_unit.nb_persons() == 1
+         served_or_spouse = person.marital_unit.any(served)
+         head_or_spouse = person("is_tax_unit_head_or_spouse", year)
+-        dependent_child = (
+-            person("is_tax_unit_dependent", year)
+-            & unmarried
+-            & person.tax_unit.any(head_or_spouse & served)
++        claimed = person("is_tax_unit_dependent", year)
++        their_child = claimed & person.tax_unit.any(head_or_spouse & served)
++
++        young = person("nj_wfnj_dependent_child", period) & person.spm_unit(
++            "nj_wfnj_family_settled", period
++        )
++        for parent in co_resident_parent_indices(person, year):
++            named = young & (parent >= 0) & served_or_spouse[parent]
++            their_child = their_child | named
++        by_count = person.spm_unit.any(
++            parents_by_count(person, period) & served_or_spouse
+         )
++        their_child = their_child | (young & ~has_parent_ids(person, year) & by_count)
++        dependent_child = unmarried & their_child
+         exempt = served_or_spouse | dependent_child
+ 
+         # An entry of false for the federal flag also leaves a person out.
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_unit_member.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_unit_member.py
+index 036a563147d6..3d8df368c574 100644
+--- a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_unit_member.py
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/eligibility/nj_wfnj_unit_member.py
+@@ -7,6 +7,12 @@ class nj_wfnj_unit_member(Variable):
+     label = "Counts in the New Jersey WFNJ assistance unit"
+     definition_period = MONTH
+     defined_for = StateCode.NJ
++    documentation = """
++    Everybody in the SPM unit counts, apart from people on SSI and people whose
++    immigration status rules them out. That includes a partner who isn't the
++    child's parent, or a relative beside a parent. The rule leaves these out
++    (10:90-2.7(a)1). Enter them in an SPM unit of their own to do the same.
++    """
+     # N.J.A.C. 10:90-2.8(a)2-4
+     reference = "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=52"
+ 
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/_deeming.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/_deeming.py
+index ebb4f452e613..034e4b46f71b 100644
+--- a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/_deeming.py
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/_deeming.py
+@@ -1,74 +1,292 @@
+ import numpy as np
+ 
++from policyengine_us.model_api import MONTHS_IN_YEAR, WEEKS_IN_YEAR, add, max_, min_
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     co_resident_parent_indices,
+     has_parent_ids,
++    household_member_indices,
++    linked_child_count,
+     unlinked_parent,
+ )
+ 
++# Somebody at least this much younger could be a person's child.
++# Not parameterized because this is an imputation rather than a policy rule.
++MIN_YEARS_OLDER = 12
++
++
++def yearly(amount, parts_of_a_cent=1):
++    """Monthly amounts as 64-bit yearly amounts, rounded to the nearest cent.
++
++    Yearly entries have whole cents, so this takes out what storing a twelfth in
++    32 bits added. A sum of several amounts, or one from $65,536 a year, can still
++    be a cent off. ``whole_cents`` isn't. Earnings after a 75% disregard have
++    quarters of a cent: pass 4 for those.
++    """
++    parts = 100 * parts_of_a_cent
++    return np.round(amount.astype(np.float64) * MONTHS_IN_YEAR * parts) / parts
++
++
++def whole_cents(person, period, total, sources):
++    """The yearly amount of a monthly ``total``, to the cent.
++
++    It adds up the yearly amounts of the ``sources``, each rounded to the cent.
++    From $131,072 a year, 32 bits can't tell every cent apart. Where something is
++    entered for the month itself, the two differ by a cent a month or more, and
++    twelve times the month's amount counts.
++    """
++    by_month = yearly(person(total, period))
++    by_year = np.zeros(person.count)
++    for source in sources:
++        amount = add(person, period.this_year, [source])
++        by_year = by_year + np.round(amount.astype(np.float64), 2)
++    cent_a_month = 0.01 * MONTHS_IN_YEAR
++    same = np.isclose(by_year, by_month, rtol=1e-6, atol=cent_a_month)
++    return np.where(same, by_year, by_month)
++
++
++def gross_earned(person, period, parameters):
++    """Yearly earnings, in whole cents."""
++    sources = parameters(period).gov.hhs.tanf.cash.income.sources.earned
++    return whole_cents(person, period, "tanf_gross_earned_income", sources)
++
++
++def gross_unearned(person, period, parameters):
++    """Yearly unearned income without child support, in whole cents."""
++    sources = parameters(period).gov.hhs.tanf.cash.income.sources.unearned
++    others = [source for source in sources if source != "child_support_received"]
++    return whole_cents(
++        person, period, "nj_wfnj_unearned_income", [*others, "workers_compensation"]
++    )
++
++
++def known_couple(person, year):
++    """Whether the two people in a marital unit can't be a parent and a child.
++
++    Without entered marital units, the model pairs the two oldest adults of a tax
++    unit, who can be a grandparent and a parent. So the two are less than 12 years
++    apart in age, or a child's ids name both.
++    """
++    age = person("age", year)
++    marital = person.marital_unit
++    close = marital.max(age) - marital.min(age) < MIN_YEARS_OLDER
++    couple = marital.reference_entity.members_entity_id
++    first, second = co_resident_parent_indices(person, year)
++    both = (first >= 0) & (second >= 0) & (couple[first] == couple[second])
++    rows = np.arange(person.count)
++    return close | np.isin(rows, first[both]) | np.isin(rows, second[both])
++
++
++def presumed_parents(person, year):
++    """Adults who count as the parents of the children without ids in their unit.
++
++    Those are the unlinked parents. If there are none, known parents in the unit
++    stand in for them, or else its adults who are nobody's tax dependents.
++    """
++    is_parent = person("is_parent", year)
++    unlinked = unlinked_parent(person, year)
++    stand_in = (
++        (person("age", year) >= 18)
++        & ~person("is_tax_unit_dependent", year)
++        & ~person.spm_unit.any(unlinked)
++        & (is_parent | ~person.spm_unit.any(is_parent))
++    )
++    return unlinked | stand_in
++
++
++def parents_by_count(person, period):
++    """Adults whose own_children_in_household shows whose parents they are.
++
++    The count has to cover everybody in the home without parent ids who is young
++    enough to be this person's child, apart from their spouse, and the children
++    whose ids name them. A smaller count doesn't say which of these people it
++    means. It can be a grandmother's count of her grown daughter.
++    """
++    year = period.this_year
++    age = person("age", year)
++    without_ids = ~has_parent_ids(person, year)
++    child = person("nj_wfnj_dependent_child", period)
++    couple = person.marital_unit.reference_entity.members_entity_id
++    spouses = known_couple(person, year)
++    could_be_theirs = linked_child_count(person, year)
++    for other in household_member_indices(person):
++        could_be_theirs = could_be_theirs + (
++            (other >= 0)
++            & without_ids[other]
++            & (age - age[other] >= MIN_YEARS_OLDER)
++            & ~(spouses & (couple == couple[other]))
++        )
++    oldest_child = person.spm_unit.max(np.where(child & without_ids, age, 0))
++    own_children = person("own_children_in_household", year)
++    return (
++        ~child
++        & (own_children > 0)
++        & (own_children >= could_be_theirs)
++        & (age - oldest_child >= MIN_YEARS_OLDER)
++        & ~person("is_grandparent_raising_grandchild", year)
++    )
++
++
++def may_be_parent(person, period):
++    """People who are parents, or who can be by the entries.
++
++    A child without parent ids can be the child of anybody in the unit who is at
++    least 12 years older. It isn't if an adult's own_children_in_household covers
++    both of them.
++    """
++    year = period.this_year
++    age = person("age", year)
++    unit = person.spm_unit
++    open_child = person("nj_wfnj_dependent_child", period) & ~has_parent_ids(
++        person, year
++    )
++    youngest = unit.min(np.where(open_child, age, np.inf))
++    counted = unit.max(np.where(parents_by_count(person, period), age, 0))
++    covered = counted - age >= MIN_YEARS_OLDER
++    can_be = (age - youngest >= MIN_YEARS_OLDER) & ~covered
++    return person("is_parent", year) | can_be
++
+ 
+ def deeming_pairs(person, period):
+-    """Rows of (assistance unit, ineligible parent or spouse), each once.
++    """Rows of (assistance unit, parent or spouse left out of it), each once.
+ 
+     A parent whom a child's ids name counts in that child's unit, and a spouse in
+     the unit of the member they are married to, even from another SPM unit of
+-    the household. A child without ids gets the unlinked parents in their own
+-    unit. If there are none, known parents in the unit stand in for them, or
+-    else its adults who are nobody's tax dependents.
++    the household. For immigration-ineligible people, a child without ids gets
++    the presumed parents in their own unit.
++
++    Parents and spouses are left out for their immigration status or because
++    they receive SSI. By 10:90-3.12(a), a parent's income counts for children
++    under 18, and a spouse's for the other spouse whatever their child's age.
++
++    Many SSI recipients live with children who aren't theirs. So their income
++    counts only where ``nj_wfnj_family_settled`` is true. An exception is the
++    spouse of a pregnant woman without a child at home, less than 12 years apart
++    in age: she isn't eligible for TANF by the state plan.
+     """
+     year = period.this_year
+     unit = person.spm_unit.reference_entity.members_entity_id
+     rows = np.arange(person.count)
+     ineligible = ~person("nj_wfnj_immigration_status_eligible", period)
+     in_unit = person("nj_wfnj_unit_member", period)
++    on_ssi = ~ineligible & ~in_unit
+     age = person("age", year)
+     child = in_unit & (
+         (age < 18) | ((age < 19) & person("is_in_secondary_school", year))
+     )
++    dependent = person("nj_wfnj_dependent_child", period)
++    settled = person.spm_unit("nj_wfnj_family_settled", period)
++    minor = settled & in_unit & dependent & (person("age_in_month", period) < 18)
++    parent_on_ssi = settled & on_ssi & ~dependent
++    without_ids = ~has_parent_ids(person, year)
+ 
+     pairs = []
+     for parent in co_resident_parent_indices(person, year):
+-        linked = child & (parent >= 0) & ineligible[parent]
++        linked = (parent >= 0) & (
++            (child & ineligible[parent]) | (minor & parent_on_ssi[parent])
++        )
+         pairs.append(np.column_stack((unit[linked], parent[linked])))
+ 
+     marital = person.marital_unit
+     home = person.household.reference_entity.members_entity_id
+     lives_with_partner = marital.min(home) == marital.max(home)
+     partner_unit = marital.max(np.where(in_unit, unit, -1))
+-    spouse = ineligible & lives_with_partner & (partner_unit >= 0)
++    childless_pregnancy = (
++        marital.any(person("is_pregnant", period))
++        & ~marital.any(person.spm_unit.any(dependent))
++        & known_couple(person, year)
++    )
++    spouse = (
++        (ineligible | parent_on_ssi | (on_ssi & childless_pregnancy))
++        & lives_with_partner
++        & (partner_unit >= 0)
++    )
+     pairs.append(np.column_stack((partner_unit[spouse], rows[spouse])))
+ 
+-    is_parent = person("is_parent", year)
+-    unlinked = unlinked_parent(person, year)
+-    stand_in = (
+-        (age >= 18)
+-        & ~person("is_tax_unit_dependent", year)
+-        & ~person.spm_unit.any(unlinked)
+-        & (is_parent | ~person.spm_unit.any(is_parent))
+-    )
+     own = (
+         ineligible
+-        & (unlinked | stand_in)
+-        & person.spm_unit.any(child & ~has_parent_ids(person, year))
++        & presumed_parents(person, year)
++        & person.spm_unit.any(child & without_ids)
++    ) | (
++        parent_on_ssi
++        & parents_by_count(person, period)
++        & person.spm_unit.any(minor & without_ids)
+     )
+     pairs.append(np.column_stack((unit[own], rows[own])))
+     return np.unique(np.concatenate(pairs), axis=0).astype(int)
+ 
+ 
+-def deemed_income(spm_unit, period, earned):
+-    """Income of ineligible parents and spouses, by assistance unit.
++def yearly_profit(person, year):
++    """Profit from self-employment in whole cents."""
++    business = person("self_employment_income_before_lsr", year)
++    sstb = person("sstb_self_employment_income_before_lsr", year)
++    return np.round(business.astype(np.float64), 2) + np.round(
++        sstb.astype(np.float64), 2
++    )
++
++
++def hours_from_profit(profit, period, parameters):
++    """Weekly hours: the profit divided by the federal minimum wage.
+ 
+-    ``earned`` holds each person's earnings as the test counts them. Their
++    Six decimals of an hour tell yearly profits a cent apart.
++    """
++    minimum_wage = parameters(period).gov.dol.minimum_wage
++    return np.round(max_(profit, 0) / (WEEKS_IN_YEAR * minimum_wage), 6)
++
++
++def support_paid(person, period):
++    """Child and spousal support that each person pays, as a yearly amount."""
++    return sum(
++        whole_cents(person, period, expense, [expense])
++        for expense in ("child_support_expense", "alimony_expense")
++    )
++
++
++def without_known_hours(person, period):
++    """Earners whose hours the entries may leave open from February to July.
++
++    These are people with wages and no entered hours, and people who are only
++    self-employed. February shows whether their profit and the other entries are
++    enough. Entered hours beside wages and self-employment can mean one or both,
++    and these people aren't included.
++    """
++    year = period.this_year
++    wages = person("employment_income_before_lsr", year) > 0
++    profit = yearly_profit(person, year) > 0
++    no_entry = person("weekly_hours_worked", year) <= 0
++    exempt = person("nj_wfnj_exempt_student_earner", period)
++    return np.where(wages, no_entry, profit) & ~exempt
++
++
++def after_support_paid(spm_unit, period, income):
++    """Yearly income less the support that unit members pay, down to zero.
++
++    Only where the entries settle who the family is and what its income counts.
++    The hours matter from February to July. If they are open then, the support
++    doesn't come off in the other months either. Without the hours, the grant can
++    be too high from February to July, so the year's total could move away from
++    the rule.
++    """
++    person = spm_unit.members
++    in_unit = person("nj_wfnj_unit_member", period)
++    paid = spm_unit.sum(support_paid(person, period) * in_unit)
++    settled = spm_unit("nj_wfnj_family_settled", period)
++    if period.start.month not in range(2, 8):
++        february = period.this_year.first_month.offset(1, "month")
++        hours_open = spm_unit.any(without_known_hours(person, period))
++        settled = settled & (~hours_open | spm_unit("nj_wfnj_family_settled", february))
++    return income - min_(paid * settled, max_(income, 0))
++
++
++def deemed_income(spm_unit, period, parameters, earned):
++    """Yearly income of parents and spouses left out, by assistance unit.
++
++    ``earned`` holds each person's yearly earnings as the test counts them. Their
+     unearned income is added and the support they pay is taken off.
+     """
+     person = spm_unit.members
+-    support = person("child_support_expense", period) + person(
+-        "alimony_expense", period
+-    )
+-    net = (earned + person("nj_wfnj_unearned_income", period) - support).astype(
+-        np.float64
+-    )
+-    return np.maximum(sum_by_unit(spm_unit, deeming_pairs(person, period), net), 0)
++    unearned = gross_unearned(person, period, parameters)
++    net = earned + unearned - support_paid(person, period)
++    return max_(sum_by_unit(spm_unit, deeming_pairs(person, period), net), 0)
+ 
+ 
+ def sum_by_unit(spm_unit, pairs, amount):
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_child_support.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_child_support.py
+index 3fe0b7d8c36f..b902c9a77d45 100644
+--- a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_child_support.py
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_child_support.py
+@@ -17,14 +17,26 @@ class nj_wfnj_child_support(Variable):
+     documentation = (
+         "Support is for the child, so support entered on a parent counts for the "
+         "child's unit even when the parent is not in it. Support entered on a "
+-        "child who is not in the unit does not."
++        "child who is not in the unit does not. Neither does support entered on a "
++        "student of 18 who is not in it, where nj_wfnj_family_settled is true. It is "
++        "false if the student is or can be the parent of a child in the unit. Then "
++        "the support counts, because it can be for that child."
+     )
+ 
+     def formula(spm_unit, period, parameters):
+         person = spm_unit.members
+-        adult = person("age", period.this_year) >= 18
+-        ssi_adult = adult & person("nj_wfnj_immigration_status_eligible", period)
+-        counts = person("nj_wfnj_unit_member", period) | ssi_adult
++        # Another adult on SSI may receive the child's support. A student of 18
++        # is a child where the entries settle the family.
++        student = person("nj_wfnj_dependent_child", period) & person.spm_unit(
++            "nj_wfnj_family_settled", period
++        )
++        caretaker = (
++            person("nj_wfnj_immigration_status_eligible", period)
++            & (person("age", period.this_year) >= 18)
++            & ~student
++            & ~person("nj_wfnj_deeming_parent", period)
++        )
++        counts = person("nj_wfnj_unit_member", period) | caretaker
+         support = person("child_support_received", period)
+         return spm_unit.sum(support * counts) + sum_by_unit(
+             spm_unit, deeming_pairs(person, period), support
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_earned_income_person.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_earned_income_person.py
+index 459334ac00b1..4de2f1605288 100644
+--- a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_earned_income_person.py
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_earned_income_person.py
+@@ -1,4 +1,9 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.nj.njdhs.wfnj.income._deeming import (
++    hours_from_profit,
++    yearly,
++    yearly_profit,
++)
+ 
+ 
+ class nj_wfnj_countable_earned_income_person(Variable):
+@@ -8,11 +13,22 @@ class nj_wfnj_countable_earned_income_person(Variable):
+     unit = USD
+     definition_period = MONTH
+     defined_for = StateCode.NJ
+-    reference = "https://www.law.cornell.edu/regulations/new-jersey/N-J-A-C-10-90-3-8"
++    documentation = """
++    Earnings after the disregard. Under 20 hours a week the disregard is lower.
++    Wages without entered hours keep the higher one, so enter the weekly hours
++    of every earner. The hours from profit and the pupils' exemption need the
++    entries that nj_wfnj_family_settled names.
++    """
++    reference = (
++        "https://www.law.cornell.edu/regulations/new-jersey/N-J-A-C-10-90-3-8",
++        # N.J.A.C. 10:90-3.8(b) and 10:90-3.19(a)7
++        "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=95",
++        "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=127",
++    )
+ 
+     def formula(person, period, parameters):
+         p = parameters(period).gov.states.nj.njdhs.wfnj.income
+-        gross_earned = person("tanf_gross_earned_income", period)
++        gross_earned = yearly(person("tanf_gross_earned_income", period))
+         month = period.start.month
+ 
+         # Calendar month proxy for enrollment months .
+@@ -24,11 +40,27 @@ class nj_wfnj_countable_earned_income_person(Variable):
+         full_time_rate = p.earned_income_disregard.calc(month)
+         # N.J.A.C. 10:90-3.8(b): under 20 hours a week, the 50% rate applies
+         # after the first month. Earnings without hours keep the higher rate.
+-        hours = person("weekly_hours_worked", period.this_year)
+-        part_time = (hours > 0) & (hours < p.part_time_disregard.hours)
++        # For the self-employed, (b)1 divides their profit by the federal
++        # minimum wage. Beside wages, reported hours can include that work, so
++        # the larger of the two numbers counts, not their sum.
++        year = period.this_year
++        settled = person.spm_unit("nj_wfnj_family_settled", period)
++        profit = yearly_profit(person, year) * settled
++        only_self_employed = (profit > 0) & (
++            person("employment_income_before_lsr", year) <= 0
++        )
++        reported_hours = person("weekly_hours_worked", year)
++        profit_hours = hours_from_profit(profit, period, parameters)
++        hours = where(
++            only_self_employed, profit_hours, max_(reported_hours, profit_hours)
++        )
++        part_time = (only_self_employed | (reported_hours > 0)) & (
++            hours < p.part_time_disregard.hours
++        )
+         disregard_rate = where(
+             part_time,
+             min_(full_time_rate, where(month == 1, 1, p.part_time_disregard.rate)),
+             full_time_rate,
+         )
+-        return gross_earned * (1 - disregard_rate)
++        exempt = person("nj_wfnj_exempt_student_earner", period) & settled
++        return where(exempt, 0, gross_earned * (1 - disregard_rate)) / MONTHS_IN_YEAR
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_income.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_income.py
+index d04c109ef1b6..a05686ce2bca 100644
+--- a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_income.py
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_income.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.nj.njdhs.wfnj.income._deeming import (
++    after_support_paid,
++    yearly,
++)
+ 
+ 
+ class nj_wfnj_countable_income(Variable):
+@@ -17,6 +21,8 @@ class nj_wfnj_countable_income(Variable):
+     def formula(spm_unit, period, parameters):
+         person = spm_unit.members
+         in_unit = person("nj_wfnj_unit_member", period)
+-        earned = person("nj_wfnj_countable_earned_income_person", period)
+-        unearned = spm_unit("nj_wfnj_countable_unearned_income", period)
+-        return spm_unit.sum(earned * in_unit) + unearned
++        earned = yearly(person("nj_wfnj_countable_earned_income_person", period), 4)
++        unearned = yearly(spm_unit("nj_wfnj_countable_unearned_income", period), 4)
++        # N.J.A.C. 10:90-3.8(g)1 disregards support that a unit member pays.
++        income = spm_unit.sum(earned * in_unit) + unearned
++        return after_support_paid(spm_unit, period, income) / MONTHS_IN_YEAR
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_unearned_income.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_unearned_income.py
+index d7eece493f3a..792f12782388 100644
+--- a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_unearned_income.py
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_countable_unearned_income.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.nj.njdhs.wfnj.income._deeming import (
++    yearly,
++)
+ 
+ 
+ class nj_wfnj_countable_unearned_income(Variable):
+@@ -14,17 +17,19 @@ class nj_wfnj_countable_unearned_income(Variable):
+         p = parameters(period).gov.states.nj.njdhs.wfnj.income
+         person = spm_unit.members
+         in_unit = person("nj_wfnj_unit_member", period)
+-        unearned = person("nj_wfnj_unearned_income", period)
++        unearned = yearly(person("nj_wfnj_unearned_income", period))
+         gross_unearned = spm_unit.sum(unearned * in_unit)
+-        child_support = spm_unit("nj_wfnj_child_support", period)
++        child_support = yearly(spm_unit("nj_wfnj_child_support", period))
+         # Support of children outside the unit doesn't count, so neither do they.
+-        excluded_child = person("is_child", period.this_year) & ~in_unit
+-        num_children = spm_unit(
+-            "spm_unit_count_children", period.this_year
+-        ) - spm_unit.sum(excluded_child)
+-        max_disregard = p.child_support_disregard.calc(num_children)
+-        child_support_disregard = min_(child_support, max_disregard)
+-        deemed = spm_unit("nj_wfnj_deemed_income", period)
+-        return (
+-            max_(gross_unearned + child_support - child_support_disregard, 0) + deemed
++        # A student of 18 is a child where the entries settle the family.
++        child = where(
++            person.spm_unit("nj_wfnj_family_settled", period),
++            person("nj_wfnj_dependent_child", period),
++            person("is_child", period.this_year),
+         )
++        num_children = spm_unit.sum(in_unit & child)
++        max_disregard = p.child_support_disregard.calc(num_children) * MONTHS_IN_YEAR
++        child_support_disregard = min_(child_support, max_disregard)
++        deemed = yearly(spm_unit("nj_wfnj_deemed_income", period), 4)
++        countable = max_(gross_unearned + child_support - child_support_disregard, 0)
++        return (countable + deemed) / MONTHS_IN_YEAR
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_deemed_income.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_deemed_income.py
+index b8dfda2e0ba7..4fcf599be989 100644
+--- a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_deemed_income.py
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_deemed_income.py
+@@ -1,24 +1,33 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states.nj.njdhs.wfnj.income._deeming import (
+     deemed_income,
++    yearly,
+ )
+ 
+ 
+ class nj_wfnj_deemed_income(Variable):
+     value_type = float
+     entity = SPMUnit
+-    label = "New Jersey WFNJ unearned income deemed from immigration-ineligible parents and spouses"
++    label = "New Jersey WFNJ unearned income deemed from parents and spouses outside the assistance unit"
+     unit = USD
+     definition_period = MONTH
+     defined_for = StateCode.NJ
+-    reference = "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=119"  # N.J.A.C. 10:90-3.16(b)
++    reference = (
++        # N.J.A.C. 10:90-3.12(a) and (d), 10:90-3.16(b)
++        "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=109",
++        "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=119",
++    )
+ 
+     documentation = """
+-    The rule names parents and spouses. The calculation in 10:90-3.16(b) was read
+-    for parents, and the model uses it for spouses too. Entered child support
+-    and alimony count as paid outside the household.
++    Parents and spouses are left out of the unit for their immigration status or
++    because they receive SSI. The rule for immigration-ineligible parents uses
++    the calculation in 10:90-3.16(b). The model uses it for spouses and SSI
++    recipients too. SSI itself doesn't count. For SSI recipients, the entries
++    have to show that they are the parent (nj_wfnj_family_settled). Entered child
++    support and alimony count as paid outside the household.
+     """
+ 
+     def formula(spm_unit, period, parameters):
+         earned = spm_unit.members("nj_wfnj_countable_earned_income_person", period)
+-        return deemed_income(spm_unit, period, earned)
++        earned = yearly(earned, 4)
++        return deemed_income(spm_unit, period, parameters, earned) / MONTHS_IN_YEAR
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_deeming_parent.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_deeming_parent.py
+index 9c254934fd0a..bc1cb90b3a5c 100644
+--- a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_deeming_parent.py
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_deeming_parent.py
+@@ -7,10 +7,10 @@ from policyengine_us.variables.gov.states.nj.njdhs.wfnj.income._deeming import (
+ class nj_wfnj_deeming_parent(Variable):
+     value_type = bool
+     entity = Person
+-    label = "New Jersey WFNJ parent or spouse whose income is deemed because of immigration status"
++    label = "New Jersey WFNJ parent or spouse whose income is deemed because they aren't in the assistance unit"
+     definition_period = MONTH
+     defined_for = StateCode.NJ
+-    reference = "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=109"  # N.J.A.C. 10:90-3.12(d)
++    reference = "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=109"  # N.J.A.C. 10:90-3.12(a) and (d)
+ 
+     def formula(person, period, parameters):
+         deeming = person.filled_array(False)
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_exempt_student_earner.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_exempt_student_earner.py
+new file mode 100644
+index 000000000000..06ee396f0d30
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_exempt_student_earner.py
+@@ -0,0 +1,31 @@
++from policyengine_us.model_api import *
++
++
++class nj_wfnj_exempt_student_earner(Variable):
++    value_type = bool
++    entity = Person
++    label = "Student whose earnings are exempt for New Jersey WFNJ"
++    definition_period = MONTH
++    defined_for = StateCode.NJ
++    # N.J.A.C. 10:90-3.19(a)7
++    reference = "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=127"
++    documentation = """
++    A middle or secondary school student, by is_in_secondary_school or
++    nj_wfnj_is_middle_school_student. is_in_k12_school isn't enough: by default it
++    takes everybody of 5 to 17 as a pupil, also in elementary school or after
++    leaving school. The earnings are left out where nj_wfnj_family_settled is true.
++
++    The rule covers full-time students. The model assumes full-time school unless
++    is_full_time_student is entered. An entry for one person makes it false for
++    everybody without one, so enter true for each full-time pupil then.
++    """
++
++    def formula(person, period, parameters):
++        year = period.this_year
++        student = person("is_in_secondary_school", year) | person(
++            "nj_wfnj_is_middle_school_student", year
++        )
++        # (a)7i: "children who are full-time students".
++        if has_input_for_period(person.simulation, "is_full_time_student", year):
++            student = student & person("is_full_time_student", year)
++        return student & person("nj_wfnj_dependent_child", period)
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_gross_income.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_gross_income.py
+index f7b1c54b04e8..93478ef7fbcd 100644
+--- a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_gross_income.py
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_gross_income.py
+@@ -1,6 +1,10 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states.nj.njdhs.wfnj.income._deeming import (
++    after_support_paid,
+     deemed_income,
++    gross_earned,
++    gross_unearned,
++    yearly,
+ )
+ 
+ 
+@@ -11,18 +15,25 @@ class nj_wfnj_gross_income(Variable):
+     unit = USD
+     definition_period = MONTH
+     defined_for = StateCode.NJ
+-    reference = "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=109"  # N.J.A.C. 10:90-3.12(d)
++    reference = (
++        # N.J.A.C. 10:90-3.8(a), 10:90-3.8(g)1, 10:90-3.12 and 10:90-3.19(a)7
++        "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=95",
++        "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=96",
++        "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=109",
++        "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=127",
++    )
+ 
+     def formula(spm_unit, period, parameters):
+         person = spm_unit.members
+         in_unit = person("nj_wfnj_unit_member", period)
+-        earned = person("tanf_gross_earned_income", period)
+-        own = spm_unit.sum(
+-            (earned + person("nj_wfnj_unearned_income", period)) * in_unit
+-        )
++        settled = person.spm_unit("nj_wfnj_family_settled", period)
++        exempt = person("nj_wfnj_exempt_student_earner", period) & settled
+         # The initial test takes no earned income disregard (10:90-3.8(a)).
+-        return (
+-            own
+-            + spm_unit("nj_wfnj_child_support", period)
+-            + deemed_income(spm_unit, period, earned)
++        earned = gross_earned(person, period, parameters) * ~exempt
++        unearned = gross_unearned(person, period, parameters)
++        income = (
++            spm_unit.sum((earned + unearned) * in_unit)
++            + yearly(spm_unit("nj_wfnj_child_support", period))
++            + deemed_income(spm_unit, period, parameters, earned)
+         )
++        return after_support_paid(spm_unit, period, income) / MONTHS_IN_YEAR
+diff --git a/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_is_middle_school_student.py b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_is_middle_school_student.py
+new file mode 100644
+index 000000000000..e9bc89ff58a6
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nj/njdhs/wfnj/income/nj_wfnj_is_middle_school_student.py
+@@ -0,0 +1,16 @@
++from policyengine_us.model_api import *
++
++
++class nj_wfnj_is_middle_school_student(Variable):
++    value_type = bool
++    entity = Person
++    label = "Is a middle school student for New Jersey WFNJ"
++    definition_period = YEAR
++    defined_for = StateCode.NJ
++    # N.J.A.C. 10:90-3.19(a)7
++    reference = "https://nj.gov/humanservices/notices/documents/rules-and-regulations/NJAC%2010_90%20WORK%20FIRST%20NEW%20JERSEY%20PROGRAM.PDF#page=127"
++    documentation = """
++    Enter true for a full-time pupil of a middle school. Their earnings don't
++    count. Those of a pupil of an elementary school do. For a secondary school,
++    use is_in_secondary_school.
++    """
