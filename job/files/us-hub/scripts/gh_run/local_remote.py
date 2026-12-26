@@ -1,0 +1,41 @@
+"""On a GitHub runner: fetch a base commit that is on GitHub, apply a local commit's patch, prove that the tree is that commit's, and run named test files."""
+import os, pathlib, shutil, subprocess, sys, time
+
+CORE = next(p for p in sys.path if "/runtime/core-" in p)
+F, TREE, AT = pathlib.Path(os.environ["PROBEDIR"]), "/w/change-tree", os.environ.get("AT", "head")
+word = lambda n: (F / n).read_text().split()[0]
+git = lambda *a: subprocess.run(["git", "-C", TREE, *a], check=True, capture_output=True, text=True).stdout.strip()
+subprocess.run(["git", "init", "-q", TREE], check=True)
+for tried in range(3):
+    if not subprocess.run(["git", "-C", TREE, "fetch", "-q", "--depth", "1", "https://github.com/PolicyEngine/policyengine-us", word("base")]).returncode:
+        break
+    time.sleep(20)
+git("checkout", "-q", "FETCH_HEAD")
+if AT == "head":
+    git("apply", "--index", str(F / "change.patch"))
+    have = git("write-tree")
+    print("tree", have, "is the commit's tree:", have == word("tree.txt"), flush=True)
+    if have != word("tree.txt"):
+        sys.exit("another tree")
+print("ran at", AT, word("head") if AT == "head" else word("base"), flush=True)
+run = lambda code: subprocess.run([sys.executable, "-I", "-B", "-c", f"import os, sys\nsys.path[:0] = [{CORE!r}, {TREE!r}]\nos.chdir({TREE!r})\n" + code]).returncode
+files = [f for f in (F / "tests.txt").read_text().split() if (pathlib.Path(TREE) / f).exists()]
+if (F / "probe.yaml").exists():
+    shutil.copy(F / "probe.yaml", f"{TREE}/policyengine_us/tests/policy/probe.yaml"); files.append("policyengine_us/tests/policy/probe.yaml")
+bad = 0
+yaml = [f for f in files if not f.endswith(".py")]
+if yaml:
+    print(len(yaml), "YAML files or folders", flush=True)
+    bad |= run(f"""import policyengine_us, policyengine_core
+from policyengine_core.tools.test_runner import run_tests
+from policyengine_us import CountryTaxBenefitSystem
+sys.exit(run_tests(CountryTaxBenefitSystem(), [os.path.join({TREE!r}, p) for p in {yaml!r}], {{'verbose': False}}))""")
+py = [f for f in files if f.endswith(".py")]
+if AT == "head":
+    py += [p for n in ("source_conflicts", "parameter_yaml_keys", "reference_urls", "no_concatenated_reference_urls", "no_in_place_writes_to_cached_arrays", "known_dead_reference_urls", "uprating_placement")
+           for p in [f"policyengine_us/tests/code_health/test_{n}.py"] if (pathlib.Path(TREE) / p).exists() and p not in py]
+if py:
+    print("##### Python tests", flush=True)
+    bad |= run(f"import pytest\nsys.exit(pytest.main(['-q', '-p', 'no:cacheprovider', '--tb=line', '--rootdir={TREE}', *{py!r}]))") << 1
+print("SUMMARY: YAML", "FAILED" if bad & 1 else "passed", "| Python", "FAILED" if bad >> 1 else "passed" if py else "none")
+sys.exit(1 if bad else 0)
