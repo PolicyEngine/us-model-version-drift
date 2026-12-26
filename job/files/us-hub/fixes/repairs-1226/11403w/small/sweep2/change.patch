@@ -1,0 +1,745 @@
+diff --git a/policyengine_us/parameters/gov/states/nd/dhs/tanf/pregnancy/minimum_month.yaml b/policyengine_us/parameters/gov/states/nd/dhs/tanf/pregnancy/minimum_month.yaml
+new file mode 100644
+index 00000000000..8b579285f3e
+--- /dev/null
++++ b/policyengine_us/parameters/gov/states/nd/dhs/tanf/pregnancy/minimum_month.yaml
+@@ -0,0 +1,16 @@
++description: North Dakota pays a pregnant woman with no other child from this month of the pregnancy under the Temporary Assistance for Needy Families program.
++values:
++  2015-10-01: 6
++  # The October 2023 edition pays from the medical verification of the pregnancy.
++  2023-10-01: 0
++metadata:
++  unit: month
++  period: month
++  label: North Dakota TANF first month of pregnancy
++  reference:
++    - title: North Dakota TANF Policy Manual 400-19-45-30, Limitation to Pregnant Women
++      href: https://www.nd.gov/dhs/policymanuals/40019/400_19_45_30.htm
++    - title: North Dakota TANF Policy Manual 400-19-45-30, edition of January 2017
++      href: https://www.nd.gov/dhs/policymanuals/40019/Archive%20Documents/2023%20-%20ML%203749/400_19_45_30.htm
++    - title: North Dakota TANF Policy Manual 400-19-45-30, edition of October 2010
++      href: https://www.nd.gov/dhs/policymanuals/40019/Archive%20Documents/2016%20-%20ML3482/400_19_45_30%20ML%203482.htm
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_budgets_stepfamily.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_budgets_stepfamily.py
+new file mode 100644
+index 00000000000..cbc0c079c78
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_budgets_stepfamily.py
+@@ -0,0 +1,28 @@
++from policyengine_us.model_api import *
++
++
++class nd_tanf_budgets_stepfamily(Variable):
++    value_type = bool
++    entity = SPMUnit
++    label = "Applies the stepfamily rules of North Dakota TANF"
++    documentation = (
++        "Whether a stepparent without an eligible child of their own, and the "
++        "child of both spouses, are left out. Before April 2026 the model neither "
++        "counts support received nor deducts the cost of child care. For a family "
++        "with one of them it then keeps both people in the grant, because the two "
++        "gaps together would take the grant further from the state's amount."
++    )
++    definition_period = MONTH
++    defined_for = StateCode.ND
++    reference = (
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_45_05.htm",
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_105_40_55.htm",
++    )
++
++    def formula(spm_unit, period, parameters):
++        unsettled = spm_unit("nd_tanf_unsettled_child_support", period)
++        child_care = spm_unit("nd_tanf_work_child_care_expenses", period)
++        return (unsettled <= 0) & (child_care <= 0)
++
++    def formula_2026_04_01(spm_unit, period, parameters):
++        return spm_unit.filled_array(True)
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_eligible.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_eligible.py
+index 679b9b51f07..c8a1b6e46bd 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_eligible.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_eligible.py
+@@ -27,10 +27,12 @@ class nd_tanf_eligible(Variable):
+         is_minor = person("age_in_month", period) < 18
+         # A child with two able parents at home isn't a dependent child.
+         meets_deprivation = person("nd_tanf_meets_deprivation_requirement", period)
+-        sole_child_on_ssi = (spm_unit.sum(is_child) == 1) & spm_unit.any(
+-            is_child & ssi & is_minor & meets_deprivation
++        dependent_child = is_child & meets_deprivation
++        sole_child_on_ssi = (spm_unit.sum(dependent_child) == 1) & spm_unit.any(
++            dependent_child & ssi & is_minor
+         )
+-        caretaker = spm_unit.any(is_caretaker & ~ssi & immigration_status)
++        stepparent = person("nd_tanf_is_stepparent", period)
++        caretaker = spm_unit.any(is_caretaker & ~ssi & ~stepparent & immigration_status)
+         # A young caretaker of children isn't the household's child.
+         young_caretaker = (
+             is_caretaker
+@@ -41,7 +43,7 @@ class nd_tanf_eligible(Variable):
+             spm_unit.any(qualifies & ~ssi & ~young_caretaker & meets_deprivation)
+             | (sole_child_on_ssi & caretaker)
+         )
+-        left_out = ssi | person("nd_tanf_is_left_out_child", period)
++        left_out = ssi | stepparent | person("nd_tanf_is_left_out_child", period)
+         immigration_eligible = spm_unit.any(immigration_status & ~left_out)
+         income_eligible = spm_unit("nd_tanf_income_eligible", period)
+         resources_eligible = spm_unit("nd_tanf_resources_eligible", period)
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_known_parent.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_known_parent.py
+new file mode 100644
+index 00000000000..636e20fdc2a
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_known_parent.py
+@@ -0,0 +1,44 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++    linked_child_count,
++)
++
++
++class nd_tanf_is_known_parent(Variable):
++    value_type = bool
++    entity = Person
++    label = "Known parent of a child in the North Dakota TANF household"
++    documentation = (
++        "A caretaker whom parent ids name as the parent of a child who meets the "
++        "deprivation requirement. A child on SSI counts only if no other child "
++        "does. A minor parent or a pregnant girl who lives with both her parents "
++        "doesn't count, because she can have a case of her own."
++    )
++    definition_period = MONTH
++    defined_for = StateCode.ND
++    reference = (
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_45_05.htm",
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_45_25_05.htm",
++    )
++
++    def formula(person, period, parameters):
++        year = period.this_year
++        is_caretaker = person("nd_tanf_is_caretaker", period)
++        qualifies = person("is_person_demographic_tanf_eligible", period)
++        needy = (
++            qualifies
++            & ~is_caretaker
++            & person("nd_tanf_meets_deprivation_requirement", period)
++        )
++        # A child on SSI makes a parent eligible only as the last child at home.
++        included = needy & ~person("nd_tanf_receives_ssi", period)
++        eligible_child = where(person.spm_unit.any(included), included, needy)
++        first, second = co_resident_parent_indices(person, year)
++        own_case = (
++            (person("is_parent", year) | person("is_pregnant", period))
++            & (first >= 0)
++            & (second >= 0)
++        )
++        children = linked_child_count(person, year, eligible_child & ~own_case)
++        return is_caretaker & (children > 0)
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_left_out_child.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_left_out_child.py
+index 038d6986f43..5975fbf8d19 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_left_out_child.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_left_out_child.py
+@@ -9,7 +9,8 @@ class nd_tanf_is_left_out_child(Variable):
+         "A child who fails the deprivation requirement, in a unit where somebody "
+         "else meets it: for example the child of both spouses, when one of them has a "
+         "child from before. The needs and income of such a child stay out. If nobody "
+-        "meets it, the unit isn't eligible."
++        "meets it, the unit isn't eligible. For some months before April 2026 the "
++        "child stays in: see nd_tanf_budgets_stepfamily."
+     )
+     definition_period = MONTH
+     defined_for = StateCode.ND
+@@ -23,4 +24,5 @@ class nd_tanf_is_left_out_child(Variable):
+         qualifies = person("is_person_demographic_tanf_eligible", period)
+         is_child = qualifies & ~person("nd_tanf_is_caretaker", period)
+         meets = person("nd_tanf_meets_deprivation_requirement", period)
+-        return is_child & ~meets & person.spm_unit.any(qualifies & meets)
++        budgets = person.spm_unit("nd_tanf_budgets_stepfamily", period)
++        return is_child & ~meets & person.spm_unit.any(qualifies & meets) & budgets
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_stepparent.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_stepparent.py
+new file mode 100644
+index 00000000000..5cc9fcb2cce
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_stepparent.py
+@@ -0,0 +1,58 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++    has_parent_ids,
++    linked_child_count,
++)
++
++
++class nd_tanf_is_stepparent(Variable):
++    value_type = bool
++    entity = Person
++    label = "Stepparent whom North Dakota TANF doesn't pay for"
++    documentation = (
++        "The spouse of a parent, without an eligible child of their own at home. "
++        "Only parent ids show this. If a child has none, or the ids name both "
++        "spouses, nobody counts as a stepparent. If a child's ids name only one of "
++        "two parents at home, the other one counts as a stepparent, so enter both. "
++        "The grant leaves out a stepparent's needs and counts part of their income "
++        "(nd_tanf_stepparent_income)."
++    )
++    definition_period = MONTH
++    defined_for = StateCode.ND
++    reference = (
++        # "No stepparent may be included as a second eligible caretaker"
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_45_05.htm",
++        # N.D.A.C. 75-02-01.2-01(12), PDF pages 4-5
++        "https://ndlegis.gov/information/acdata/pdf/75-02-01.2.pdf#page=4",
++    )
++
++    def formula(person, period, parameters):
++        year = period.this_year
++        is_caretaker = person("nd_tanf_is_caretaker", period)
++        qualifies = person("is_person_demographic_tanf_eligible", period)
++        parent = person("nd_tanf_is_known_parent", period)
++
++        # Spouses share a return or a marital unit.
++        unit = person.spm_unit.reference_entity.members_entity_id
++        filer = person("is_tax_unit_head_or_spouse", year)
++        files_with_parent = filer & (
++            person.tax_unit.max(where(filer & parent, unit, -1)) == unit
++        )
++        married_to_parent = person.marital_unit.max(where(parent, unit, -1)) == unit
++        # Without roles, the model can take a parent and a grown child for a couple.
++        first, second = co_resident_parent_indices(person, year)
++        own_relative = (
++            ((first >= 0) & parent[first])
++            | ((second >= 0) & parent[second])
++            | (linked_child_count(person, year, parent) > 0)
++        )
++        without_ids = qualifies & ~is_caretaker & ~has_parent_ids(person, year)
++        return (
++            is_caretaker
++            & ~parent
++            & (files_with_parent | married_to_parent)
++            & ~own_relative
++            & ~person.spm_unit.any(without_ids)
++            & person.spm_unit("nd_tanf_budgets_stepfamily", period)
++        )
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_unapproved_minor_caretaker.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_unapproved_minor_caretaker.py
+new file mode 100644
+index 00000000000..f65a319fc6f
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_unapproved_minor_caretaker.py
+@@ -0,0 +1,30 @@
++from policyengine_us.model_api import *
++
++
++class nd_tanf_is_unapproved_minor_caretaker(Variable):
++    value_type = bool
++    entity = Person
++    label = "Minor caretaker without approval to live apart for North Dakota TANF"
++    documentation = (
++        "A caretaker under 18 without an adult, for whom "
++        "nd_tanf_minor_caretaker_may_live_apart isn't entered. By law she gets "
++        "nothing if she may not live there. The entries don't tell, so the model "
++        "counts her need as a child's. The same holds for a pregnant minor without "
++        "a child whose current_pregnancy_month doesn't reach the first month that "
++        "the state pays for."
++    )
++    definition_period = MONTH
++    defined_for = StateCode.ND
++    reference = (
++        "https://ndlegis.gov/information/acdata/pdf/75-02-01.2.pdf#page=24",
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_45_30.htm",
++    )
++
++    def formula(person, period, parameters):
++        p = parameters(period).gov.states.nd.dhs.tanf.pregnancy
++        is_caretaker = person("nd_tanf_is_caretaker", period)
++        adult = person("is_tax_unit_head_or_spouse", period.this_year)
++        allowed = person("nd_tanf_minor_caretaker_may_live_apart", period)
++        alone = person.spm_unit("spm_unit_size", period.this_year) == 1
++        too_early = person("current_pregnancy_month", period) < p.minimum_month
++        return is_caretaker & ~adult & (~allowed | (alone & too_early))
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_meets_deprivation_requirement.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_meets_deprivation_requirement.py
+index a2b6d6db1b9..f2ce033a0b8 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_meets_deprivation_requirement.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_meets_deprivation_requirement.py
+@@ -38,7 +38,9 @@ class nd_tanf_meets_deprivation_requirement(Variable):
+         "Without ids, the two caretakers on the child's tax return count as the "
+         "parents, unless a dependent on that return is entered as a parent. So "
+         "enter parent ids for a child who lives with a stepparent or with a couple "
+-        "of relatives. An id that names a stepparent makes them count as a parent. "
++        "of relatives. If somebody on that return gets or pays child or spousal "
++        "support, one of the two may have the child with somebody else. The child "
++        "then meets it unless ids name two able parents. An id that names a stepparent makes them count as a parent. "
+         "Enter is_disabled for an incapacitated parent without SSI or Social "
+         "Security disability benefits. A pregnant woman without a child at home "
+         "meets it unless she lives with her husband and both are able. An entry "
+@@ -73,6 +75,15 @@ class nd_tanf_meets_deprivation_requirement(Variable):
+             person.tax_unit.max(where(is_caretaker, unit, -1)) == unit
+         )
+         able_couple = same_unit & (person.tax_unit.sum(is_caretaker & able) == 2)
++        # Support in or out shows a child with somebody else, and two minors with
++        # several children can be a parent each. Then only ids name the parents.
++        without_ids = is_child & ~has_parent_ids(person, year)
++        paid = add(person, period, ["child_support_expense", "alimony_expense"])
++        support = (person("nd_tanf_child_support_received", period) > 0) | (paid > 0)
++        adults = person.tax_unit.any(person("is_tax_unit_head_or_spouse", year))
++        several = person.tax_unit.sum(without_ids) > 1
++        unclear = person.tax_unit.any(support) | (~adults & several)
++        able_couple = able_couple & ~(person.tax_unit.any(without_ids) & unclear)
+         entered_as_parent = any_(person, year, ["is_parent", "is_mother", "is_father"])
+         young_parent = person.tax_unit.any(~is_caretaker & entered_as_parent)
+ 
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_minor_caretaker_may_live_apart.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_minor_caretaker_may_live_apart.py
+new file mode 100644
+index 00000000000..01af741b77f
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_minor_caretaker_may_live_apart.py
+@@ -0,0 +1,24 @@
++from policyengine_us.model_api import *
++
++
++class nd_tanf_minor_caretaker_may_live_apart(Variable):
++    value_type = bool
++    entity = Person
++    label = "May live without an adult as a minor caretaker for North Dakota TANF"
++    documentation = (
++        "Whether the state allows a parent or a pregnant woman under 18 to live "
++        "without a parent, guardian or other adult relative: she has good cause, or "
++        "lives in a supervised arrangement that the state approved. She then counts "
++        "as the caretaker. Without this entry the model counts her need as a "
++        "child's and doesn't deduct the support that she pays. An entry for one "
++        "person sets everybody without an entry to false, so enter it for each "
++        "person in the run."
++    )
++    definition_period = MONTH
++    defined_for = StateCode.ND
++    # N.D.A.C. 75-02-01.2-31(9) and (10), PDF page 24
++    reference = "https://ndlegis.gov/information/acdata/pdf/75-02-01.2.pdf#page=24"
++
++    def formula(person, period, parameters):
++        # Without a formula, an entry would carry over to later months.
++        return person.filled_array(False)
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_resources_eligible.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_resources_eligible.py
+index 26868fe5e5e..a81c1ee0597 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_resources_eligible.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_resources_eligible.py
+@@ -14,7 +14,8 @@ class nd_tanf_resources_eligible(Variable):
+         # SSI recipients and their own assets stay out of the household
+         # (N.D.A.C. 75-02-01.2-37 and -40), and so does a left-out child. The
+         # model doesn't know who owns the real estate, or assets entered only for
+-        # the unit, so those still count.
++        # the unit, so those still count. A stepparent's assets count too
++        # (400-19-55-05-20).
+         person = spm_unit.members
+         outside = person("nd_tanf_receives_ssi", period) | person(
+             "nd_tanf_is_left_out_child", period
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_child_support_received.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_child_support_received.py
+index 64c328ec9ce..5bf46890e2d 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_child_support_received.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_child_support_received.py
+@@ -7,15 +7,17 @@ class nd_tanf_child_support_received(Variable):
+     label = "Child support received for North Dakota TANF"
+     documentation = (
+         "Child support for the month. It is the income of the child it is for, so "
+-        "enter each child's support for that child. An amount entered for a "
+-        "caretaker counts unless every child in the home receives SSI. So enter "
+-        "support for a child on SSI for that child, and support for a child who "
+-        "lives elsewhere in nd_tanf_excluded_child_support as well. Enter "
++        "enter each child's support for that child. What is entered for a person on "
++        "SSI stays out, and what is entered for a caretaker without SSI counts. "
++        "Support for a child who lives elsewhere is the income of the person who "
++        "receives it, so enter it for that person. Enter "
+         "actual receipts when known. Otherwise it is the monthly share of annual "
+         "child support. "
+         "An entry for one person sets everybody without an "
+         "entry to 0, so enter it for each person in the run. "
+-        "It counts unless nd_tanf_excluded_child_support covers it."
++        "It counts from April 2026 unless nd_tanf_excluded_child_support covers "
++        "it. Before then the model leaves out all child support. For those months "
++        "enter what the family got directly as financial_assistance instead."
+     )
+     unit = USD
+     definition_period = MONTH
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_countable_earned_income.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_countable_earned_income.py
+index 717ece18966..a45f0d4cb54 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_countable_earned_income.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_countable_earned_income.py
+@@ -17,6 +17,10 @@ class nd_tanf_countable_earned_income(Variable):
+     def formula(spm_unit, period, parameters):
+         person = spm_unit.members
+         earnings = person("nd_tanf_countable_earned_income_person", period)
+-        ssi = person("nd_tanf_receives_ssi", period)
+-        left_out = ssi | person("nd_tanf_is_left_out_child", period)
++        # A stepparent's wages count in nd_tanf_stepparent_income.
++        left_out = (
++            person("nd_tanf_receives_ssi", period)
++            | person("nd_tanf_is_left_out_child", period)
++            | person("nd_tanf_is_stepparent", period)
++        )
+         return spm_unit.sum(where(left_out, 0, earnings))
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_countable_unearned_income.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_countable_unearned_income.py
+index f2263b23fd1..19c5f192e0d 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_countable_unearned_income.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_countable_unearned_income.py
+@@ -1,6 +1,21 @@
+ from policyengine_us.model_api import *
+ 
+ 
++def _unearned_income(spm_unit, period, counted_support):
++    person = spm_unit.members
++    gross = person("nd_tanf_gross_unearned_income", period)
++    support = person("nd_tanf_child_support_received", period)
++    # The income of an SSI recipient or a left-out child stays out. A
++    # stepparent's counts only in part.
++    outside = (
++        person("nd_tanf_receives_ssi", period)
++        | person("nd_tanf_is_left_out_child", period)
++        | person("nd_tanf_is_stepparent", period)
++    )
++    own_income = where(outside, 0, gross - support + counted_support)
++    return spm_unit.sum(own_income + person("nd_tanf_stepparent_income", period))
++
++
+ class nd_tanf_countable_unearned_income(Variable):
+     value_type = float
+     entity = SPMUnit
+@@ -11,31 +26,18 @@ class nd_tanf_countable_unearned_income(Variable):
+         "https://ndlegis.gov/admcode/arc202604399.pdf#page=242",
+         "https://www.nd.gov/dhs/policymanuals/40019/400_19_55_20_15.htm",
+         "https://www.nd.gov/dhs/policymanuals/40019/400_19_55_20_15_02.htm",
+-        # Edition of October 2023, in force until March 2026
+-        "https://www.nd.gov/dhs/policymanuals/40019/Archive%20Documents/2026/26.1/400_19_55_20_15_02.htm",
+         "https://www.nd.gov/dhs/policymanuals/40019/400_19_55_25.htm",
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_105_40_55.htm",
+     )
+     defined_for = StateCode.ND
+ 
+     def formula(spm_unit, period, parameters):
++        # All child support is treated as assigned to the Child Support Division.
++        # Enter what the family got directly as financial_assistance.
++        return _unearned_income(spm_unit, period, 0)
++
++    def formula_2026_04_01(spm_unit, period, parameters):
+         person = spm_unit.members
+-        gross = person("nd_tanf_gross_unearned_income", period)
+-        support = person("nd_tanf_child_support_received", period)
++        support = max_(person("nd_tanf_child_support_received", period), 0)
+         excluded = max_(person("nd_tanf_excluded_child_support", period), 0)
+-        counted_support = max_(max_(support, 0) - excluded, 0)
+-        # Neither is in the household: an SSI recipient and a left-out child.
+-        outside = person("nd_tanf_receives_ssi", period) | person(
+-            "nd_tanf_is_left_out_child", period
+-        )
+-        # Child support is the income of the child it is for (400-19-55-20-15-02).
+-        # So an amount entered for a caretaker stays out if every child gets SSI,
+-        # and counts if another child is there, even if the caretaker gets SSI.
+-        is_caretaker = person("nd_tanf_is_caretaker", period)
+-        qualifies = person("is_person_demographic_tanf_eligible", period)
+-        is_child = qualifies & ~is_caretaker
+-        for_children = is_caretaker & person.spm_unit.any(is_child)
+-        left_out = where(
+-            for_children, ~person.spm_unit.any(is_child & ~outside), outside
+-        )
+-        own_income = where(outside, 0, gross - support)
+-        return spm_unit.sum(own_income + where(left_out, 0, counted_support))
++        return _unearned_income(spm_unit, period, max_(support - excluded, 0))
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_excluded_child_support.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_excluded_child_support.py
+index 5ef3538f7c4..4dd43ebc1a6 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_excluded_child_support.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_excluded_child_support.py
+@@ -10,10 +10,10 @@ class nd_tanf_excluded_child_support(Variable):
+         "agency disbursed, that is assigned to the Child Support Division, or "
+         "that was used for a child outside the household, such as a grown child who "
+         "isn't at school. Count each dollar once, "
+-        "even if more than one reason applies. The model takes support as paid "
+-        "directly to the family unless it is entered here. Before April 2026, "
+-        "support received before the case was authorized counted even if an agency "
+-        "disbursed it, so leave it out here."
++        "even if more than one reason applies. From April 2026 the model takes "
++        "support as paid directly to the family unless it is entered here. Before "
++        "then it counts no support, but it deducts the support that a family pays "
++        "only if every dollar received is entered here."
+     )
+     unit = USD
+     definition_period = MONTH
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_stepparent_income.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_stepparent_income.py
+new file mode 100644
+index 00000000000..d97223ba0db
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_stepparent_income.py
+@@ -0,0 +1,58 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    linked_child_count,
++)
++
++
++class nd_tanf_stepparent_income(Variable):
++    value_type = float
++    entity = Person
++    label = "Stepparent income that counts for North Dakota TANF"
++    documentation = (
++        "What is left of a stepparent's income after the employment expense, the "
++        "standard of need for the stepparent and their own dependents at home, and "
++        "the child or spousal support that they pay. It counts as unearned income of "
++        "the parent and children. The state also takes off health insurance "
++        "premiums, child care that nobody else pays and support for tax dependents "
++        "who live elsewhere. If a parent marries while the family gets TANF, it "
++        "counts nothing for six months. The model does neither: enter what is left, "
++        "or 0. An entry for one person sets everybody without an entry to 0, so "
++        "enter it for each stepparent in the run."
++    )
++    unit = USD
++    definition_period = MONTH
++    defined_for = "nd_tanf_is_stepparent"
++    reference = (
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_105_40_55.htm",
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_55_30_20.htm",
++        # N.D.A.C. 75-02-01.2-44(5)(a) and -60, PDF pages 33, 41
++        "https://ndlegis.gov/information/acdata/pdf/75-02-01.2.pdf#page=33",
++    )
++
++    def formula(person, period, parameters):
++        year = period.this_year
++        p = parameters(period).gov.states.nd.dhs.tanf
++        # The time-limited share of wages isn't for stepparents (400-19-105-25).
++        wages = person("tanf_gross_earned_income", period)
++        expense = p.income.deductions.standard_employment_expense
++        earned = max_(wages - max_(wages * expense.rate, expense.minimum), 0)
++
++        # None of the stepparent's own dependents is in the TANF household.
++        dependents = linked_child_count(
++            person, year, person("is_tax_unit_dependent", year)
++        )
++        size = min_(dependents, p.benefit.max_children).astype(int)
++        own_needs = p.benefit.standard_of_need[np.ones_like(size)][size]
++
++        # Support is the income of the child it is for. For a child who lives
++        # elsewhere it is the income of the member who receives it
++        # (400-19-55-20-15-02).
++        support = person("nd_tanf_child_support_received", period)
++        excluded = max_(person("nd_tanf_excluded_child_support", period), 0)
++        counted_support = where(dependents > 0, 0, max_(max_(support, 0) - excluded, 0))
++        unearned = person("nd_tanf_gross_unearned_income", period) - support
++
++        paid = add(person, period, ["child_support_expense", "alimony_expense"])
++        income = earned + unearned + counted_support - own_needs - max_(paid, 0)
++        ssi = person("nd_tanf_receives_ssi", period)
++        return where(ssi, 0, max_(income, 0))
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_unsettled_child_support.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_unsettled_child_support.py
+new file mode 100644
+index 00000000000..76236891def
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_unsettled_child_support.py
+@@ -0,0 +1,44 @@
++from policyengine_us.model_api import *
++
++
++def _support_left(spm_unit, period, counts):
++    person = spm_unit.members
++    support = max_(person("nd_tanf_child_support_received", period), 0)
++    excluded = max_(person("nd_tanf_excluded_child_support", period), 0)
++    return spm_unit.sum(where(counts, max_(support - excluded, 0), 0))
++
++
++class nd_tanf_unsettled_child_support(Variable):
++    value_type = float
++    entity = SPMUnit
++    label = "Child support that may or may not count for North Dakota TANF"
++    documentation = (
++        "Support received that the entries don't settle. The model leaves it out "
++        "of income, and then it doesn't deduct the support that the family pays "
++        "either. An amount entered for a caretaker on SSI can be for a child at "
++        "home, for a child elsewhere or for the caretaker. Enter it for the child "
++        "it is for, or in nd_tanf_excluded_child_support. Before April 2026 the "
++        "state counted what the other parent paid directly to the family, but not "
++        "what an agency collected. Enter the first as financial_assistance instead "
++        "of child support, and the second in nd_tanf_excluded_child_support."
++    )
++    unit = USD
++    definition_period = MONTH
++    defined_for = StateCode.ND
++    reference = (
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_55_20_15_02.htm",
++        # Edition of October 2023, in force until March 2026
++        "https://www.nd.gov/dhs/policymanuals/40019/Archive%20Documents/2026/26.1/400_19_55_20_15_02.htm",
++    )
++
++    def formula(spm_unit, period, parameters):
++        person = spm_unit.members
++        ssi = person("nd_tanf_receives_ssi", period)
++        is_caretaker = person("nd_tanf_is_caretaker", period)
++        return _support_left(spm_unit, period, is_caretaker | ~ssi)
++
++    def formula_2026_04_01(spm_unit, period, parameters):
++        person = spm_unit.members
++        ssi = person("nd_tanf_receives_ssi", period)
++        is_caretaker = person("nd_tanf_is_caretaker", period)
++        return _support_left(spm_unit, period, is_caretaker & ssi)
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf.py
+index 87aa7b48642..f943025d5ea 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf.py
+@@ -1,8 +1,4 @@
+ from policyengine_us.model_api import *
+-from policyengine_us.variables.household.demographic.person._parent_links import (
+-    co_resident_parent_indices,
+-    linked_child_count,
+-)
+ 
+ 
+ # Amounts are stored in single precision, so an exact dollar can land a few
+@@ -11,69 +7,65 @@ MAX_STORAGE_STEPS = 4
+ MAX_STORAGE_ERROR = 0.005
+ 
+ 
+-def _is_stepparent_or_grown_child(person, period):
+-    # Stepparents may not deduct support here (400-19-55-30-05), and a parent's
+-    # grown child isn't in the household (400-19-45-05). Only parent ids show a
+-    # stepparent or a grown child with their own tax return. A grown dependent
+-    # shows without ids.
+-    year = period.this_year
++def _household_is_known(spm_unit, period, parameters):
++    # Only the TANF household deducts support here, not a stepparent, a partner or
++    # a grown child (400-19-55-30-05 and 400-19-45-05). Where two caretakers live
++    # with a child, parent ids have to show who they are. Otherwise the model
++    # deducts nothing.
++    person = spm_unit.members
+     is_caretaker = person("nd_tanf_is_caretaker", period)
+     qualifies = person("is_person_demographic_tanf_eligible", period)
+-    left_out_child = person("nd_tanf_is_left_out_child", period)
+-    is_child = qualifies & ~is_caretaker & ~left_out_child
+-    # Pregnancy qualifies a caretaker of any age.
+-    pregnant_caretaker = is_caretaker & person("is_pregnant", period)
+-    grown = ~qualifies | pregnant_caretaker
+-    first, second = co_resident_parent_indices(person, year)
+-    lives_with_parent = (first >= 0) | (second >= 0)
+-    unlinked_child = is_child & ~lives_with_parent
+-    is_parent_of_child = linked_child_count(person, year, is_child) > 0
+-    # Every child's ids name a parent in the home, and none names this person.
+-    others_are_parents = person.spm_unit.any(is_child) & ~person.spm_unit.any(
+-        unlinked_child
+-    )
+-    separate_grown_child = (
+-        lives_with_parent
+-        & person("is_tax_unit_head_or_spouse", year)
+-        & ~person("is_parent", year)
+-        & ~person.tax_unit.any(unlinked_child)
+-    )
+-    # Neither a caretaker nor a child of the household by age, school or pregnancy,
+-    # so also a dependent of 18 who isn't entered as a secondary school student.
+-    grown_dependent = ~is_caretaker & ~qualifies
+-    # A pregnant woman is a household of her own, also in her parent's home
+-    # (N.D.A.C. 75-02-01.2-30 and -31(3)). One who files with the parent of a
+-    # child at home is a stepparent.
++    is_child = qualifies & ~is_caretaker
++    # An SSI recipient has no part in a case without a child.
+     ssi = person("nd_tanf_receives_ssi", period)
+-    own_household = (
+-        pregnant_caretaker
+-        & person("is_adult", year)
+-        & (person.spm_unit.sum(is_caretaker & ~ssi) == 1)
+-        & ~person.tax_unit.any(is_parent_of_child)
++    caretaker = is_caretaker & (person.spm_unit.any(is_child) | ~ssi)
++    count = spm_unit.sum(caretaker)
++    unknown = (
++        caretaker
++        & ~person("nd_tanf_is_known_parent", period)
++        & ~person("nd_tanf_is_stepparent", period)
+     )
+-    left_out = others_are_parents | separate_grown_child | grown_dependent
+-    return grown & ~is_parent_of_child & ~own_household & left_out
++    with_child = (count == 1) | ((count > 1) & ~spm_unit.any(unknown))
++    # Without a child: a pregnant woman, alone or with the husband who shares her
++    # return, from the month of pregnancy that the state pays for (400-19-45-30).
++    p = parameters(period).gov.states.nd.dhs.tanf.pregnancy
++    month_counts = person("current_pregnancy_month", period) >= p.minimum_month
++    pregnant = caretaker & person("is_pregnant", period) & month_counts
++    share_return = caretaker & (person.tax_unit.sum(caretaker) == 2)
++    couple = (count == 2) & spm_unit.any(share_return)
++    without_child = spm_unit.any(pregnant) & ((count == 1) | couple)
++    known = where(spm_unit.any(is_child), with_child, without_child)
++    unapproved = person("nd_tanf_is_unapproved_minor_caretaker", period)
++    return known & ~spm_unit.any(unapproved)
+ 
+ 
+-def _support_paid(spm_unit, period):
++def _support_paid(spm_unit, period, parameters):
+     # Child or spousal support that a household member pays lowers the income
+     # used for the grant, not for the income test (400-19-110-20, step 6).
+     person = spm_unit.members
+     paid = add(person, period, ["child_support_expense", "alimony_expense"])
+-    ssi = person("nd_tanf_receives_ssi", period)
++    is_caretaker = person("nd_tanf_is_caretaker", period)
++    qualifies = person("is_person_demographic_tanf_eligible", period)
+     left_out = (
+-        ssi
++        person("nd_tanf_receives_ssi", period)
+         | person("nd_tanf_is_left_out_child", period)
+-        | _is_stepparent_or_grown_child(person, period)
++        # nd_tanf_stepparent_income takes off what a stepparent pays.
++        | person("nd_tanf_is_stepparent", period)
++        # A grown dependent isn't in the household, nor is a dependent of 18 who
++        # isn't entered as a secondary school student.
++        | (~is_caretaker & ~qualifies)
++    )
++    deductible = _household_is_known(spm_unit, period, parameters) & (
++        spm_unit("nd_tanf_unsettled_child_support", period) <= 0
+     )
+-    return spm_unit.sum(where(left_out, 0, max_(paid, 0)))
++    return spm_unit.sum(where(left_out, 0, max_(paid, 0))) * deductible
+ 
+ 
+ def _payment(spm_unit, period, parameters, child_care=0):
+     minimum = parameters(period).gov.states.nd.dhs.tanf.benefit.minimum
+     standard = spm_unit("nd_tanf_standard_of_need", period)
+     income = spm_unit("nd_tanf_countable_income", period).astype(np.float64)
+-    expenses = _support_paid(spm_unit, period) + child_care
++    expenses = _support_paid(spm_unit, period, parameters) + child_care
+     grant = standard - max_(income - expenses, 0)
+     steps = MAX_STORAGE_STEPS * np.spacing(standard).astype(np.float64)
+     payment = np.floor(grant + min_(steps, MAX_STORAGE_ERROR))
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf_is_caretaker.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf_is_caretaker.py
+index e99434a92e3..e34f77be5fc 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf_is_caretaker.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf_is_caretaker.py
+@@ -10,8 +10,8 @@ class nd_tanf_is_caretaker(Variable):
+         "parent who lives with their child, and a pregnant minor who lives alone. "
+         "Enter is_mother, is_father or own_children_in_household for a minor "
+         "parent: from ages alone, the model takes minors without an adult as a "
+-        "child-only case. It takes a minor caretaker as allowed to live without an "
+-        "adult. An entry for one person sets everybody without an entry to false, "
++        "child-only case. A minor needs approval to live without an adult: see "
++        "nd_tanf_minor_caretaker_may_live_apart. An entry for one person sets everybody without an entry to false, "
+         "so enter it for each person in the run."
+     )
+     definition_period = MONTH
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf_standard_of_need.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf_standard_of_need.py
+index dd3f9503a81..0c276e40fc7 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf_standard_of_need.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf_standard_of_need.py
+@@ -19,20 +19,25 @@ class nd_tanf_standard_of_need(Variable):
+         person = spm_unit.members
+ 
+         # SSI recipients may not be included in the household, nor a child who
+-        # isn't deprived when another child is.
++        # isn't deprived when another child is. A stepparent without an eligible
++        # child of their own isn't an eligible caretaker.
+         included = ~(
+             person("nd_tanf_receives_ssi", period)
+             | person("nd_tanf_is_left_out_child", period)
++            | person("nd_tanf_is_stepparent", period)
+         )
+ 
+         # Caretakers: head or spouse of tax unit, or a minor parent without an adult
+         is_caretaker = person("nd_tanf_is_caretaker", period)
+-        caretaker_count = spm_unit.sum(is_caretaker & included)
++        # A minor who isn't known to have approval to live without an adult
++        # counts as a child.
++        unapproved = person("nd_tanf_is_unapproved_minor_caretaker", period)
++        caretaker_count = spm_unit.sum(is_caretaker & ~unapproved & included)
+ 
+         # Children: dependents who meet TANF demographic eligibility
+         is_dependent = person("is_tax_unit_dependent", period)
+         is_tanf_eligible = person("is_person_demographic_tanf_eligible", period)
+-        is_child = is_dependent & is_tanf_eligible & ~is_caretaker
++        is_child = is_dependent & is_tanf_eligible & (~is_caretaker | unapproved)
+         child_count = spm_unit.sum(is_child & included)
+ 
+         # Cap to match 400-19-110-05 table structure (0-2 caretakers, 0-10 children)
