@@ -1,0 +1,323 @@
+diff --git a/changelog.d/ui-claim-from-last-year.fixed.md b/changelog.d/ui-claim-from-last-year.fixed.md
+index e5c1083695ff..cb0251b3c99b 100644
+--- a/changelog.d/ui-claim-from-last-year.fixed.md
++++ b/changelog.d/ui-claim-from-last-year.fixed.md
+@@ -1 +1 @@
+-Fixed unemployment insurance in Hawaii, Louisiana, Connecticut, Maine and Rhode Island for a returning claimant whose claim began last year. If you enter the claim's start day, the test for a later benefit year uses the amounts in force when the claim began. Two kinds of claims keep the January 1 result: claims that can have been filed before or after a change in Louisiana's or Maine's maximum, where that decides the test, and some claims with weekly earnings. Those are claims for which this year's higher rate would pay more than twice the amount due and, in Rhode Island, claims with earnings at or above their own weekly amount. Weekly payments still use the modeled year's rates. No input holds what is left of the claim's yearly maximum (PolicyEngine/policyengine-us#12887). A claimant whose last payment is cut short by that maximum can get up to $1,766 a year too much.
++Fixed unemployment insurance in Hawaii, Louisiana, Connecticut, Maine and Rhode Island for a returning claimant whose claim began last year. If you enter the claim's start day, the test for a later benefit year uses the amounts in force when the claim began. Two kinds of claims keep the January 1 result: claims that can have been filed before or after a change in Louisiana's or Maine's maximum, where that decides the test, and some claims with weekly earnings. Those are claims for which this year's higher rate would pay more than twice the amount due and, in Rhode Island, claims with weekly earnings at or above their own weekly amount, the one at the maximum in force when the claim began. Weekly payments still use the modeled year's rates. No input holds what is left of the claim's yearly maximum (PolicyEngine/policyengine-us#12887). A claim whose last payment is cut short by that maximum can end up as much as $1,766 from the law, and further from it than before. Overpayments that still come nearer to the law can be larger, over $3,600 in Hawaii in 2023.
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ct/dol/unemployment_insurance/ct_ui.yaml b/policyengine_us/tests/policy/baseline/gov/states/ct/dol/unemployment_insurance/ct_ui.yaml
+index 7034a832f564..c54083b415c0 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ct/dol/unemployment_insurance/ct_ui.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ct/dol/unemployment_insurance/ct_ui.yaml
+@@ -322,7 +322,8 @@
+     unemployment_insurance_insured_wages_since_prior_benefit_year: 3_590
+   output:
+     # The same entries as in the case before. 24 x 703 + 653 = 17,525 is paid, so
+-    # 753 is left and the law pays 703 for the week.
++    # 753 is left and the law pays 703 for the week. The model still pays this year's
++    # 721, an older gap (PolicyEngine/policyengine-us#12887).
+     ct_ui_meets_requalifying_test: true
+     ct_ui: 721
+ 
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/me/dol/unemployment_insurance/me_ui.yaml b/policyengine_us/tests/policy/baseline/gov/states/me/dol/unemployment_insurance/me_ui.yaml
+index df466b2d97a4..dd70b3b41b3e 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/me/dol/unemployment_insurance/me_ui.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/me/dol/unemployment_insurance/me_ui.yaml
+@@ -227,7 +227,25 @@
+     me_ui_meets_requalifying_test: false
+     me_ui: 0
+ 
+-- name: Benefit year start day -229 in 2027, every filing day before June 1
++- name: Benefit year start day -250 in 2027, every filing day before June 1
++  period: 2027
++  input:
++    state_code: ME
++    me_ui_high_quarter_wages: 14300
++    me_ui_second_high_quarter_wages: 14300
++    me_ui_base_period_wages: 29700
++    weeks_unemployed: 17
++    unemployment_insurance_benefit_year_start_day: -250
++    unemployment_insurance_received_in_prior_benefit_year: true
++    unemployment_insurance_insured_wages_since_prior_benefit_year: 5100
++  output:
++    # April 26, 2026 is a Sunday, 250 days before 2027. The last filing day is May 30.
++    # 5,100 >= 8 x 623 = 4,984. The yearly maximum is 29,700 / 3 = 9,900. The 16
++    # payable weeks reach it at the claim's own 623 and at 649.
++    me_ui_meets_requalifying_test: true
++    me_ui: 9900
++
++- name: Benefit year start day -229 in 2027, an employer's form can come in June
+   period: 2027
+   input:
+     state_code: ME
+@@ -239,11 +257,12 @@
+     unemployment_insurance_received_in_prior_benefit_year: true
+     unemployment_insurance_insured_wages_since_prior_benefit_year: 5100
+   output:
+-    # May 17, 2026 is a Sunday, 229 days before 2027. The last filing day is May 30.
+-    # 5,100 >= 8 x 623 = 4,984. The yearly maximum is 30,900 / 3 = 10,300. The 17
+-    # payable weeks reach it at the claim's own 623 and at 649.
+-    me_ui_meets_requalifying_test: true
+-    me_ui: 10300
++    # May 17, 2026 is a Sunday, 229 days before 2027. Filed in May, the claim needs
++    # 8 x 623 = 4,984. A claim for partial unemployment on an employer's form can come
++    # up to four weeks after Saturday, May 23, which is June 20. From June 1 it needs
++    # 8 x 649 = 5,192. The inputs do not show the day.
++    me_ui_meets_requalifying_test: false
++    me_ui: 0
+ 
+ - name: Benefit year start day -222 in 2027 with 21 weeks claimed
+   period: 2027
+diff --git a/policyengine_us/tests/test_own_count_maine.py b/policyengine_us/tests/test_own_count_maine.py
+new file mode 100644
+index 000000000000..dd05858747f7
+--- /dev/null
++++ b/policyengine_us/tests/test_own_count_maine.py
+@@ -0,0 +1,163 @@
++"""Maine claims for a later benefit year: a sweep over every start and filing day, and a draw with lawful amounts in whole cents."""
++
++import datetime
++import random
++from collections import Counter
++
++import numpy as np
++from policyengine_core.simulations import SimulationBuilder
++
++from policyengine_us.system import system
++
++D = datetime.date
++ONE = datetime.timedelta(days=1)
++# From June 1: maximum and minimum weekly amount, wages in each of two quarters and
++# in the base period (cents), from the state's table of 1938-2026.
++TABLE = {
++    2023: (573, 100, 220742, 662226),
++    2024: (595, 104, 228934, 686802),
++    2025: (623, 108, 239768, 719304),
++    2026: (649, 113, 249824, 749472),
++}
++DISREGARD = [(D(2023, 6, 4), 114), (D(2024, 6, 2), 118), (D(2025, 6, 1), 123), (D(2026, 6, 7), 128)]
++
++
++def table(day):
++    year = day.year if day >= D(day.year, 6, 1) else day.year - 1
++    return TABLE[min(max(year, 2023), 2026)]
++
++
++def weekly(two, day):
++    top, low, _, _ = table(day)
++    return min(max(two // 4400, low), top)
++
++
++def lawful(c):
++    day = c["start"] + c["late"] * ONE
++    amount = weekly(c["q1"] + c["q2"], day)
++    _, _, quarter, base = table(day)
++    if min(c["q1"], c["q2"]) < quarter or c["base"] < base:
++        return 0
++    if c["prior"] and c["pay"] < 800 * amount:
++        return 0
++    most = max(min(26 * amount, (c["base"] + 150) // 300), 300)
++    total, week, waited = 0, c["first"], False
++    for _ in range(c["weeks"]):
++        free = [v for s, v in DISREGARD if s <= week][-1]
++        over = max(c["earns"] - 100 * free, 0)
++        due = max(100 * amount - over, 0) // 100
++        if not waited:
++            waited = due > 0
++        else:
++            total += due
++        week += 7 * ONE
++    return min(total, most)
++
++
++def model(claims, dated):
++    out = [0.0] * len(claims)
++    for year in sorted({c["year"] for c in claims}):
++        rows = [i for i, c in enumerate(claims) if c["year"] == year]
++        cs = [claims[i] for i in rows]
++        sim = SimulationBuilder().build_default_simulation(system, len(cs))
++
++        def put(name, values):
++            sim.set_input(name, year, np.array(values))
++
++        def day(c):
++            n = (c["start"] - D(year, 1, 1)).days
++            return n if n < 0 else n + 1
++
++        prefix = "unemployment_insurance_"
++        put("state_code", ["ME"] * len(cs))
++        put("weeks_unemployed", [c["weeks"] for c in cs])
++        put(prefix + "benefit_year_start_day", [day(c) if dated else 0 for c in cs])
++        put(prefix + "received_in_prior_benefit_year", [c["prior"] for c in cs])
++        put(prefix + "insured_wages_since_prior_benefit_year", [c["pay"] / 100 for c in cs])
++        put("me_ui_high_quarter_wages", [max(c["q1"], c["q2"]) / 100 for c in cs])
++        put("me_ui_second_high_quarter_wages", [min(c["q1"], c["q2"]) / 100 for c in cs])
++        put("me_ui_base_period_wages", [c["base"] / 100 for c in cs])
++        put("me_ui_gross_weekly_earnings", [c["earns"] / 100 for c in cs])
++        for i, v in zip(rows, sim.calculate("me_ui", year)):
++            out[i] = round(float(v), 2)
++    return out
++
++
++def sundays(a, b):
++    a += ((6 - a.weekday()) % 7) * ONE
++    while a <= b:
++        yield a
++        a += 7 * ONE
++
++
++def show(c):
++    return {k: str(v) for k, v in c.items()}
++
++
++def test_own_count(capsys):
++    with capsys.disabled():
++        # 1. Every Sunday, five wage levels, pay at and one cent below each test.
++        cs = []
++        for year in range(2024, 2028):
++            for start in sundays(max(D(year - 1, 1, 1), D(2023, 6, 4)), D(year, 12, 5)):
++                for raw in (500, 585, 610, 640, 700):
++                    for pay in {800 * min(raw, t[0]) - x for t in TABLE.values() for x in (0, 1)}:
++                        first = max(start, next(sundays(D(year, 1, 1), D(year, 1, 9))))
++                        cs.append(dict(year=year, start=start, late=0, prior=True, pay=pay, q1=2200 * raw, q2=2200 * raw, base=8800 * raw, earns=0, weeks=3, first=first))
++        a, b = model(cs, False), model(cs, True)
++        t = Counter()
++        decides = set()
++        for c, m, n in zip(cs, a, b):
++            results = {lawful({**c, "late": late}) > 0 for late in range(35)}
++            if len(results) == 1:
++                want, kind = results.pop(), "one answer"
++            else:
++                want, kind = m > 0, "the filing day decides"
++                decides.add(str(c["start"]))
++            t[kind] += 1
++            t[kind + (": as it should be" if (n > 0) == want else ": WRONG")] += 1
++            if kind == "one answer" and (m > 0) != want:
++                t["one answer: main differs"] += 1
++            if (n > 0) != want and t["shown"] < 10:
++                t["shown"] += 1
++                print("WRONG", show(c), m, n)
++        print("\n##### OWN SWEEP", len(cs), dict(t), sorted(decides))
++        # 2. A draw with random wages, earnings, weeks and filing days.
++        r = random.Random(26122026)
++        cs = []
++        while len(cs) < 9000:
++            year = r.choice(range(2024, 2028))
++            near = r.random() < 0.5
++            starts = list(sundays(max(D(year - 1, 1, 1), D(2023, 6, 4)), D(year, 12, 1)))
++            if near:
++                starts = [s for s in starts if s.month in (4, 5, 6)]
++            start = r.choice(starts)
++            raw = r.uniform(560, 760) if r.random() < 0.8 else r.uniform(105, 560)
++            two = round(raw * 4400)
++            q1 = round(two * r.uniform(0.5, 0.6))
++            base = r.randint(two, two + 2 * (two - q1))
++            c = dict(year=year, start=start, prior=r.random() < 0.92, q1=q1, q2=two - q1, base=base)
++            c["late"] = r.choice((r.randint(0, 6), r.randint(0, 13), r.randint(0, 34), r.randint(14, 34)))
++            tests = [800 * weekly(two, start + n * ONE) for n in (0, 34)] + [800 * weekly(two, D(year, 1, 1))]
++            c["pay"] = r.choice((r.choice(tests) - 1, r.choice(tests), r.randint(min(tests) - 5000, max(tests) + 5000), r.randint(0, 900000)))
++            c["earns"] = 0 if r.random() < 0.65 else r.randint(0, 80000)
++            c["first"] = max(start, next(sundays(D(year, 1, 1), D(year, 1, 9))))
++            room = min((D(year, 12, 31) - c["first"]).days // 7, 51 - max((c["first"] - start).days // 7, 0))
++            c["weeks"] = r.randint(1, max(min(room, 35), 1))
++            cs.append(c)
++        a, b = model(cs, False), model(cs, True)
++        t = Counter()
++        for c, m, n in zip(cs, a, b):
++            w = lawful(c)
++            right = m == w, n == w
++            t[{(True, True): "right in both", (False, True): "only now", (True, False): "only on main", (False, False): "in neither"}[right]] += 1
++            if m != n:
++                t["moved"] += 1
++                gap = abs(n - w) - abs(m - w)
++                t["nearer" if gap < 0 else "further" if gap > 0 else "same"] += 1
++                t["up" if n > m else "down"] += 1
++                t["moved, filed 14 to 34 days late"] += c["late"] > 13
++                if gap >= 0 and t["shown"] < 20:
++                    t["shown"] += 1
++                    print("LOSER", show(c), m, n, w)
++        print("\n##### OWN DRAW", len(cs), dict(t))
+diff --git a/policyengine_us/tests/test_unemployment_insurance_benefit_year_start_day.py b/policyengine_us/tests/test_unemployment_insurance_benefit_year_start_day.py
+index 2397b4edf7d7..4b5e5481aca1 100644
+--- a/policyengine_us/tests/test_unemployment_insurance_benefit_year_start_day.py
++++ b/policyengine_us/tests/test_unemployment_insurance_benefit_year_start_day.py
+@@ -404,7 +404,7 @@ _WINTER = st.dates(datetime.date(2025, 11, 2), datetime.date(2026, 3, 31))
+ @given(
+     days=st.lists(st.integers(-60, 60), min_size=1, max_size=20),
+     values=st.dictionaries(_WINTER, st.sampled_from([275, 282]), max_size=4),
+-    last_filing_day=st.sampled_from([0, 6, 13, 20]),
++    last_filing_day=st.sampled_from([0, 6, 20, 34]),
+ )
+ @example(  # The maximum falls for three days inside the span of the second claim.
+     days=[-60, -20, 0],
+diff --git a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py
+index fec91a85e79f..b6574a39f308 100644
+--- a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py
++++ b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py
+@@ -174,10 +174,12 @@ class me_ui(Variable):
+     at most 8 x $623 = $4,984. A June 1, 2026 start entered in 2026 can
+     require 8 x $649 = $5,192. The benefit year begins on the Sunday of the
+     week of filing, or of the week before for some mailed claims (see "Pay to
+-    count" above). So a claim with a start on Sunday, May 24 or 31, 2026 can
+-    have been filed before June 1 or from then on. The inputs don't show
+-    which, and where it matters the claim keeps the January 1 result. So do
+-    the claims with weekly earnings described above.
++    count" above). A claim for partial unemployment on an employer's form can
++    be filed within 4 weeks from the week it covers (§ 2(D) of the same rule).
++    So a claim with a start on a Sunday from May 3 to May 31, 2026 can have
++    been filed before June 1 or from then on. The inputs don't show which, and
++    where it matters the claim keeps the January 1 result. So do the claims
++    with weekly earnings described above.
+ 
+     Not modeled: alternate and extended base periods; nonmonetary eligibility
+     and disqualifications; seasonal-employer limits; denials of benefits based
+diff --git a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_meets_requalifying_test.py b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_meets_requalifying_test.py
+index 55a4af1131fa..0dcfafc6ab1a 100644
+--- a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_meets_requalifying_test.py
++++ b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_meets_requalifying_test.py
+@@ -73,11 +73,13 @@ class me_ui_meets_requalifying_test(Variable):
+             parameters,
+             "2023-06-01",
+             meets_requirement,
+-            # A benefit year begins on the Sunday of the filing week or, for a
+-            # mailed claim, on "The Sunday of the week prior to the week in which
+-            # the envelope containing his initial claim is postmarked if the
+-            # claimant last worked during that prior week" (Rules 12-172, ch. 3,
+-            # § 1(G)(3)). The postmark week ends 13 days after the start.
+-            last_filing_day=13,
++            # An employer's form for a week of partial unemployment counts as the
++            # claim if it is "filed within 4 weeks from the week covered by such
++            # claim" (Rules 12-172, ch. 3, § 2(D)). Four weeks after that week's
++            # Saturday are 34 days after the start. A mailed claim has less time:
++            # the week of the postmark ends 13 days after the start (§ 1(G)(3)).
++            # A form can come later still within 14 days of pay day (§ 2(D)) or
++            # with good cause (§ 2(D)(1)). Those days are not covered here.
++            last_filing_day=34,
+             maximum="gov.states.me.dol.unemployment_insurance.wba.max_amount",
+         )
+diff --git a/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py b/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py
+index 1d413b5be3b3..e805810cb1c0 100644
+--- a/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py
++++ b/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py
+@@ -23,16 +23,17 @@ class unemployment_insurance_benefit_year_start_day(Variable):
+         "negative days as zero. In these five states only the requalification "
+         "test uses this date. Payments still use the modeled year's rates. "
+         "Louisiana and Maine set the maximum by the day of filing, which can "
+-        "be up to 20 days after the start in Louisiana and 13 in Maine. If it "
++        "be up to 20 days after the start in Louisiana and 34 in Maine. If it "
+         "changes within those days and that decides the test, the claim keeps "
+         "the January 1 result. "
+         "In Hawaii, Connecticut, Louisiana and Maine a continuing partial claim "
+         "keeps a January 1 refusal if paying at the annual rate could more "
+         "than double the regular weekly benefit. In Rhode Island a claim keeps "
+         "the January 1 result if weekly earnings are at or above its own weekly "
+-        "benefit amount. Enter weeks_unemployed for "
+-        "the remaining weeks in this period, "
+-        "including the modeled waiting week where applicable. Enter zero "
++        "benefit amount, the one at the start day's maximum. Enter "
++        "weeks_unemployed for the remaining weeks in this period, "
++        "including the modeled waiting week where applicable. Weeks after the "
++        "end of the benefit year don't count. Enter zero "
+         "when benefits are exhausted. No balance carries over, so a last "
+         "payment that the yearly maximum cuts short is paid in full. A value "
+         "set for one year does not carry over to later years. It is the "
