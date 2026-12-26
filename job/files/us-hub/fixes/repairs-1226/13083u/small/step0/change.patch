@@ -1,0 +1,326 @@
+diff --git a/policyengine_us/tests/policy/test_ineligible_member_bills_probe.py b/policyengine_us/tests/policy/test_ineligible_member_bills_probe.py
+new file mode 100644
+index 00000000000..2b18c45393e
+--- /dev/null
++++ b/policyengine_us/tests/policy/test_ineligible_member_bills_probe.py
+@@ -0,0 +1,320 @@
++"""Run invented SNAP households with an ineligible member at two commits and print the amounts."""
++
++import base64
++import json
++import os
++import pathlib
++import random
++import subprocess
++import sys
++import tempfile
++import zlib
++
++MAIN = "2da47235409721651cc6bdd3bf6c3c46d9f05461"
++TREE = os.getcwd()
++CORE = next((p for p in sys.path if "/runtime/core-" in p), "")
++
++WORKER = r'''
++import gc, json, os, sys
++core, tree, source, target = sys.argv[1:]
++sys.path[:0] = [core, tree]
++os.chdir(tree)
++import numpy as np
++from policyengine_us import CountryTaxBenefitSystem, Simulation
++
++known = CountryTaxBenefitSystem().variables
++
++def situation(homes, year):
++    y = str(year)
++    s = {k: {} for k in ("people", "families", "marital_units", "tax_units", "spm_units", "households")}
++    for h in homes:
++        i = h["id"]
++        names = []
++        for n, p in enumerate(h["people"]):
++            names.append(f"p{i}_{n}")
++            s["people"][names[-1]] = {k: {y: v} for k, v in p.items()}
++            s["marital_units"][f"m{i}_{n}"] = {"members": [names[-1]]}
++        s["families"][f"f{i}"] = {"members": names}
++        s["tax_units"][f"t{i}"] = {"members": names}
++        s["spm_units"][f"s{i}"] = {"members": names, **{k: {y: v} for k, v in h["spm"].items()}}
++        s["households"][f"h{i}"] = {"members": names, "state_code": {y: h["state"]}, **{k: {y: v} for k, v in h.get("home", {}).items()}}
++    return s
++
++def entries(home):
++    """An entry for one home sets the default for the others in the same simulation, so only like homes run together."""
++    return tuple(sorted({k for k in home["spm"] if k in ("housing_cost",)} | {k for p in home["people"] for k in p if k in ("ssi", "takes_up_ssi_if_eligible")}))
++
++out = {}
++for job in json.load(open(source)):
++    got = {}
++    homes, size = job["homes"], job["size"]
++    alike = {}
++    for n, home in enumerate(homes):
++        alike.setdefault(entries(home), []).append(n)
++    for group in alike.values():
++        for start in range(0, len(group), size):
++            part = group[start:start + size]
++            sim = Simulation(situation=situation([homes[n] for n in part], job["year"]))
++            for var, periods in job["vars"].items():
++                if var not in known:
++                    continue
++                for period in periods:
++                    a = np.asarray(sim.calculate(var, period), dtype=float).round(4).tolist()
++                    a = [int(x) if x == int(x) else x for x in a]
++                    into = got.setdefault(f"{var}@{period}", [None] * len(homes))
++                    if known[var].entity.key == "person":
++                        at = 0
++                        for n in part:
++                            into[n] = a[at:at + len(homes[n]["people"])]
++                            at += len(homes[n]["people"])
++                    else:
++                        for n, x in zip(part, a):
++                            into[n] = x
++            del sim
++            gc.collect()
++    out[job["name"]] = got
++    print("done", job["name"], flush=True)
++json.dump(out, open(target, "w"))
++'''
++
++
++def pay(monthly):
++    return {"employment_income": monthly * 12, "employment_income_before_lsr": monthly * 12}
++
++
++def named():
++    """The review's households and those of the description."""
++    kid = {"age": 7}
++
++    def parents(state, status, own=0, other=0, rent=(0, 0), kids=(kid,), hours=None, **spm):
++        one = {"age": 36, "immigration_status": status, **pay(own), "rent": rent[0] * 12}
++        two = {"age": 34, "immigration_status": "CITIZEN", **pay(other), "rent": rent[1] * 12}
++        if hours:
++            two["weekly_hours_worked_before_lsr"] = hours
++        return {"state": state, "people": [one, two, *kids], "spm": {"tanf": 0, **spm}}
++
++    U = "UNDOCUMENTED"
++    family = lambda a, b, **spm: {
++        "state": "TX",
++        "spm": {"tanf": 0, **spm},
++        "people": [
++            {"age": 35, **pay(0), "rent": a},
++            {"age": 37, "immigration_status": U, **pay(3600), "rent": b},
++            {"age": 57, "immigration_status": U, **pay(0)},
++            {"age": 5},
++        ],
++    }
++    couple = lambda own, state="TX", **spm: {
++        "state": state,
++        "spm": {"tanf": 0, **spm},
++        "people": [
++            {"age": 42, **pay(1200), "weekly_hours_worked_before_lsr": 35},
++            {"age": 43, "immigration_status": U, **pay(own)},
++        ],
++    }
++    older = lambda a, b: {
++        "state": "TX",
++        "spm": {"tanf": 0},
++        "people": [
++            {"age": 68, "takes_up_ssi_if_eligible": False, "rent": a},
++            {"age": 43, "immigration_status": U, **pay(3150), "rent": b},
++        ],
++    }
++    student = lambda state, a, b, hours=40: {
++        "state": state,
++        "spm": {"tanf": 0},
++        "people": [
++            {"age": 40, **pay(1000), "weekly_hours_worked_before_lsr": hours, "rent": a * 12},
++            {"age": 20, "is_full_time_college_student": True, "weekly_hours_worked_before_lsr": 0, "rent": b * 12},
++        ],
++    }
++    two = [{"age": 7}, {"age": 9}]
++    homes = {
++        "review 1a: Texas, four people, rent for the citizen": family(15840, 0),
++        "review 1a: the same, rent for the worker": family(0, 15840),
++        "review 1a: the same, rent as a total": family(0, 0, housing_cost=15840),
++        "review 1a: the same, a mortgage": family(0, 0, mortgage_payments=15840),
++        "review 1b: Texas, 68 and 43, rent for the citizen": older(16320, 0),
++        "review 1b: the same, rent for the worker": older(0, 16320),
++        "review 2: Texas couple, $5,400, mortgage": couple(450, mortgage_payments=9600),
++        "review 2: Texas couple, $7,200, mortgage": couple(600, mortgage_payments=9600),
++        "table 1: KS TPS": parents("KS", "TPS", 0, 1950, (0, 1080)),
++        "table 2: KS DACA": parents("KS", "DACA", 0, 1950, (0, 1080)),
++        "table 3: KS TPS mortgage": parents("KS", "TPS", 0, 1950, mortgage_payments=12960),
++        "table 4: KS TPS billed": parents("KS", "TPS", 0, 1950, (1080, 0)),
++        "table 5: KS half each": parents("KS", "TPS", 0, 1950, (540, 540)),
++        "table 6: KS TPS earns and pays": parents("KS", "TPS", 1950, 0, (1080, 0)),
++        "table 7: TN": parents("TN", U, 0, 1800, (0, 900)),
++        "table 8: TN no child": parents("TN", U, 0, 1500, (0, 1240), kids=(), hours=40),
++        "table 9: ME": parents("ME", U, 0, 1950, (0, 1080)),
++        "table 10: IN": parents("IN", U, 0, 1950, (0, 1080)),
++        "table 11: TX": parents("TX", U, 0, 1950, (0, 1080)),
++        "table 12: TX earns and pays": parents("TX", U, 1950, 0, (1080, 0)),
++        "table 13: TX student": student("TX", 600, 0),
++        "moves: TX $450 and $1,350, mortgage": parents("TX", U, 450, 1350, mortgage_payments=12960),
++        "moves: AZ refugee": parents("AZ", "REFUGEE", 0, 1950, (0, 1080)),
++        "moves: AZ student": student("AZ", 600, 0),
++        "moves: UT student": student("UT", 600, 0),
++        "moves: AZ student pays 1,200": student("AZ", 0, 1200),
++        "open 1: TX only the undocumented parent earns, rent for the citizen": parents("TX", U, 1950, 0, (0, 1080)),
++        "open 2: TX two undocumented parents, one income, total": {
++            "state": "TX",
++            "spm": {"tanf": 0, "housing_cost": 14400},
++            "people": [{"age": 36, "immigration_status": U, **pay(2500)}, {"age": 34, "immigration_status": U}, *two],
++        },
++        "open 2: the same, both earn $1,250": {
++            "state": "TX",
++            "spm": {"tanf": 0, "housing_cost": 14400},
++            "people": [{"age": 36, "immigration_status": U, **pay(1250)}, {"age": 34, "immigration_status": U, **pay(1250)}, *two],
++        },
++        "KY: undocumented, citizen earns and pays": parents("KY", U, 0, 1950, (0, 1080)),
++        "KY: undocumented earns and pays": parents("KY", U, 1950, 0, (1080, 0)),
++        "TX child care, only the undocumented parent earns": parents("TX", U, 1950, 0, childcare_expenses=2400),
++        "KS TPS earns, rent for the citizen": parents("KS", "TPS", 1950, 0, (0, 1080)),
++        "TX cash aid $100, undocumented parent earns, rent for the citizen": parents("TX", U, 1950, 0, (0, 1080), tanf=1200),
++        "TX child support $200, undocumented parent earns, rent for the citizen": parents(
++            "TX", U, 1950, 0, (0, 1080), kids=({"age": 7, "child_support_received": 2400},)
++        ),
++    }
++    pair = lambda **spm_and: {
++        "state": "MD",
++        "home": {"household_vehicles_value": 17000},
++        "spm": {"tanf": 0, **{k: v for k, v in spm_and.items() if k != "tax" and k != "rent"}},
++        "people": [
++            {
++                "age": 67, **pay(600), "weekly_hours_worked_before_lsr": 35, "ssi": 4200, "bank_account_assets": 0,
++                "real_estate_taxes": spm_and.get("tax", 0), "rent": spm_and.get("rent", 0),
++            },
++            {"age": 39, "immigration_status": "DACA", **pay(900), "weekly_hours_worked_before_lsr": 35},
++        ],
++    }
++    maryland = {
++        "review 3: Maryland pair, mortgage": pair(mortgage_payments=15600),
++        "Maryland pair, mortgage and the citizen's property tax": pair(mortgage_payments=15216, tax=384),
++        "Maryland pair, the citizen's rent": pair(rent=15600),
++    }
++    numbered = lambda homes: [{"id": n, "name": k, **h} for n, (k, h) in enumerate(homes.items())]
++    return numbered(homes), numbered(maryland)
++
++
++def sample(count=6400, seed=13247):
++    """Low and middle wage households in eight states, with one or two ineligible adults."""
++    rng = random.Random(seed)
++    homes = []
++    states = ("TX", "KS", "TN", "ME", "IN", "KY", "AZ", "UT")
++    for i in range(count):
++        state = states[i % 8]
++        kids = rng.choice((0, 1, 1, 2, 2, 3))
++        full = rng.choice((0, 1, 1, 1, 1, 1, 2)) if kids else rng.choice((1, 1, 2))
++        aliens = rng.choice((1, 1, 2))
++        people, kinds = [], []
++        for n in range(full):
++            old = rng.random() < 0.12
++            wage = 50 * rng.randint(6, 56) if rng.random() < (0.3 if old else 0.62) else 0
++            if not kids and not old and not wage:
++                wage = 50 * rng.randint(16, 44)
++            p = {"age": rng.randint(66, 74) if old else rng.randint(24, 52), "immigration_status": "CITIZEN", **pay(wage)}
++            if wage:
++                p["weekly_hours_worked_before_lsr"] = 40
++            if old:
++                p["ssi"] = 0
++                if rng.random() < 0.6:
++                    p["social_security"] = 12 * 25 * rng.randint(20, 52)
++            people.append(p)
++            kinds.append("full")
++        for n in range(aliens):
++            wage = 50 * rng.randint(4, 60) if rng.random() < 0.55 else 0
++            status = rng.choice(("UNDOCUMENTED", "DACA", "TPS") if state != "KS" else ("TPS", "TPS", "DACA", "UNDOCUMENTED"))
++            people.append({"age": rng.randint(24, 52), "immigration_status": status, **pay(wage)})
++            kinds.append("alien")
++        for n in range(kids):
++            p = {"age": rng.randint(2, 12)}
++            if rng.random() < 0.07:
++                p["child_support_received"] = 12 * 25 * rng.randint(4, 16)
++            people.append(p)
++            kinds.append("kid")
++        if rng.random() < 0.07 and full:
++            wage = 50 * rng.randint(2, 7) if rng.random() < 0.4 else 0
++            people.append(
++                {"age": rng.randint(19, 22), "is_full_time_college_student": True, "immigration_status": "CITIZEN",
++                 **pay(wage), "weekly_hours_worked_before_lsr": 8 if wage else 0}
++            )
++            kinds.append("student")
++        spm = {"tanf": 12 * 25 * rng.randint(4, 12) if kids and rng.random() < 0.08 else 0}
++        bill = 10 * rng.randint(30, 170)
++        at = lambda kind: rng.choice([n for n, k in enumerate(kinds) if k == kind])
++        ways = ["alien", "alien", "total", "mortgage", "mortgage and tax"] + (["full"] * 3 + ["split", "split"] if full else [])
++        way = rng.choice(ways + (["student"] * 4 if "student" in kinds else []) + (["both aliens"] * 2 if aliens == 2 else []))
++        for p in people:
++            p["rent"] = 0
++        if way in ("full", "alien", "student"):
++            people[at(way)]["rent"] = 12 * bill
++        elif way == "split":
++            part = rng.choice((0.5, 0.5, 0.3, 0.8))
++            people[at("full")]["rent"] = round(12 * bill * part)
++            people[at("alien")]["rent"] = 12 * bill - round(12 * bill * part)
++        elif way == "both aliens":
++            for n, k in enumerate(kinds):
++                if k == "alien":
++                    people[n]["rent"] = 6 * bill
++        elif way == "total":
++            spm["housing_cost"] = 12 * bill
++        elif way == "mortgage":
++            spm["mortgage_payments"] = 12 * bill
++        else:
++            tax = 10 * rng.randint(5, 30)
++            spm["mortgage_payments"] = 12 * bill
++            people[at("full" if full and rng.random() < 0.5 else "alien")]["real_estate_taxes"] = 12 * tax
++        if kids and rng.random() < 0.2:
++            spm["childcare_expenses"] = 12 * 10 * rng.randint(5, 45)
++        homes.append({"id": i, "state": state, "people": people, "spm": spm, "kinds": kinds, "way": way})
++    return homes
++
++
++def test_print_amounts(capsys):
++    months = [f"2026-{m:02}" for m in range(1, 13)]
++    some = ["2026-01", "2026-05", "2026-11"]
++    homes, maryland = named()
++    big = sample()
++    unit = ["snap_unit_size", "snap_earned_income", "snap_unearned_income", "snap_utility_allowance", "snap_net_income",
++            "snap_excess_shelter_expense_deduction", "snap_dependent_care_deduction", "snap_expense_counted_share",
++            "snap_counted_housing_cost", "has_snap_elderly_disabled_member", "meets_snap_asset_test"]
++    person = ["is_snap_prorated_income_member", "is_snap_ineligible_student", "snap_income_counted_share", "snap_unearned_income_person"]
++    jobs = [
++        {"name": "named", "year": 2026, "size": 100, "homes": homes,
++         "vars": {"snap": months, "household_net_income": ["2026"], **{v: ["2026-01"] for v in unit + person}}},
++        {"name": "maryland", "year": 2020, "size": 100, "homes": maryland,
++         "vars": {"snap": [f"2020-{m:02}" for m in range(1, 13)], "snap_normal_allotment": ["2020-03"], "snap_emergency_allotment": ["2020-03"],
++                  **{v: ["2020-03"] for v in unit}}},
++        {"name": "sample", "year": 2026, "size": 800, "homes": big,
++         "vars": {"snap": months, "meets_snap_gross_income_test": months, "meets_snap_categorical_eligibility": months,
++                  **{v: some for v in unit + person}}},
++    ]
++    with tempfile.TemporaryDirectory() as tmp:
++        tmp = pathlib.Path(tmp)
++        (tmp / "worker.py").write_text(WORKER)
++        (tmp / "jobs.json").write_text(json.dumps(jobs))
++        main = tmp / "main"
++        subprocess.run(["git", "init", "-q", str(main)], check=True)
++        subprocess.run(["git", "-C", str(main), "fetch", "-q", "--depth", "1", "https://github.com/PolicyEngine/policyengine-us", MAIN], check=True)
++        subprocess.run(["git", "-C", str(main), "checkout", "-q", "FETCH_HEAD"], check=True)
++        runs = {
++            name: subprocess.Popen(
++                [sys.executable, "-I", "-B", str(tmp / "worker.py"), CORE, str(tree), str(tmp / "jobs.json"), str(tmp / f"{name}.json")],
++                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
++            for name, tree in (("main", main), ("change", TREE))
++        }
++        ends = {name: (run.communicate()[0], run.returncode) for name, run in runs.items()}
++        with capsys.disabled():
++            print()
++            for name, (text, code) in ends.items():
++                print("WORKER", name, code, text[-1500:] if code else "")
++                if code:
++                    continue
++                packed = base64.b85encode(zlib.compress((tmp / f"{name}.json").read_bytes(), 9)).decode()
++                for n in range(0, len(packed), 4000):
++                    print(f"@@{name}@@{packed[n : n + 4000]}")
++            packed = base64.b85encode(zlib.compress(json.dumps(jobs).encode(), 9)).decode()
++            for n in range(0, len(packed), 4000):
++                print(f"@@jobs@@{packed[n : n + 4000]}")
++        assert not any(code for _, code in ends.values())
