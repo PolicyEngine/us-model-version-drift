@@ -1,0 +1,1176 @@
+diff --git a/policyengine_us/tests/test_probe_dc_ssi.py b/policyengine_us/tests/test_probe_dc_ssi.py
+new file mode 100644
+index 00000000000..c5f76942db1
+--- /dev/null
++++ b/policyengine_us/tests/test_probe_dc_ssi.py
+@@ -0,0 +1,1170 @@
++"""Compare D.C. TANF, POWER and GAC with a calculation by hand, on made-up families, at two commits."""
++
++import json
++import os
++import pathlib
++import random
++import subprocess
++import sys
++import tempfile
++from collections import defaultdict
++
++import pytest
++
++MAIN = "2da47235409721651cc6bdd3bf6c3c46d9f05461"
++TREE = os.getcwd()
++CORE = next((p for p in sys.path if "/runtime/core-" in p), "")
++
++WORKER = r"""
++import gc, json, sys
++core, tree, source, target = sys.argv[1:]
++sys.path[:0] = [core, tree]
++import os
++os.chdir(tree)
++import numpy as np
++from policyengine_us import Simulation
++
++def situation(families, year):
++    y = str(year)
++    s = {k: {} for k in ("people", "families", "marital_units", "tax_units", "spm_units", "households")}
++    for f in families:
++        i = f["id"]
++        names = []
++        tax, marital = {}, {}
++        for n, p in enumerate(f["people"]):
++            name = f"{i}_{n}"
++            names.append(name)
++            s["people"][name] = {k: {y: v} for k, v in p["in"].items()}
++            tax.setdefault(p.get("tu", 0), []).append(name)
++            marital.setdefault(p.get("mu", 100 + n), []).append(name)
++        s["families"][f"f{i}"] = {"members": names}
++        s["spm_units"][f"s{i}"] = {"members": names, **{k: {y: v} for k, v in f.get("spm", {}).items()}}
++        s["households"][f"h{i}"] = {"members": names, "state_code": {y: "DC"}}
++        for k, m in tax.items():
++            s["tax_units"][f"t{i}_{k}"] = {"members": m}
++        for k, m in marital.items():
++            s["marital_units"][f"m{i}_{k}"] = {"members": m}
++    return s
++
++jobs = json.load(open(source))
++out = {}
++for job in jobs:
++    res = {}
++    for year in job["years"]:
++        groups = [[f] for f in job["families"]] if job.get("alone") else [job["families"]]
++        got = {}
++        for group in groups:
++            sim = Simulation(situation=situation(group, year))
++            for var in job["vars"]:
++                for period in job["periods"]:
++                    period = period.replace("Y", str(year))
++                    if len(period) == 4 and var in job.get("month_only", []):
++                        continue
++                    if len(period) > 4 and var in job.get("year_only", []):
++                        continue
++                    a = np.asarray(sim.calculate(var, period), dtype=float).round(6).tolist()
++                    got.setdefault(f"{var}@{period}", []).extend(a)
++            del sim
++            gc.collect()
++        res[str(year)] = got
++    out[job["name"]] = res
++    print("done", job["name"], flush=True)
++json.dump(out, open(target, "w"))
++"""
++
++PAY = {
++    2024: [0, 450, 560, 712, 870, 1002, 1178, 1352, 1494],
++    2025: [0, 490, 612, 781, 956, 1104, 1298, 1489, 1644],
++    2026: [0, 504, 629, 803, 983, 1136, 1335, 1532, 1691],
++    2027: [0, 504, 629, 803, 983, 1136, 1335, 1532, 1691],
++}
++LIMIT = {2024: (2750, 4250), 2025: (3000, 4500), 2026: (3000, 4500), 2027: (3000, 4750)}
++
++
++def law(f, year, month, ssi=None):
++    """TANF, POWER and GAC for one month by the D.C. Code, by hand. ssi: who gets SSI, if the run worked it out."""
++    fy = year + (month >= 10)
++    pay, (low, high) = PAY[fy], LIMIT[fy]
++    people = f["people"]
++    enrolled = f.get("spm", {}).get("is_tanf_enrolled", False)
++    P = []
++    for n, p in enumerate(people):
++        v = p["in"]
++        dep = v.get("is_tax_unit_dependent", False)
++        child = dep and v["age"] < (19 if v.get("is_in_secondary_school") else 18)
++        related = v.get("is_related_to_head_or_spouse", True)
++        on = (
++            ssi[n]
++            if ssi is not None
++            else bool(v.get("receives_ssi") or v.get("ssi", 0) > 0)
++        )
++        P.append(
++            dict(
++                v=v,
++                child=child,
++                gac=child and not related,
++                kid=child and related,
++                ssi=on,
++                stranger=not related and not child,
++                adult=not dep,
++                case=not on and not (child and not related),
++            )
++        )
++    own = lambda q: round(
++        sum(
++            q["v"].get(k, 0)
++            for k in ("bank_account_assets", "stock_assets", "bond_assets")
++        ),
++        2,
++    )
++    old = lambda q: q["v"]["age"] >= 60 or q["v"].get("is_disabled", False)
++    case = [q for q in P if q["case"] and not q["stranger"]]
++    # GAC: unrelated children who don't get SSI, with their own savings and income.
++    gac = [q for q in P if q["gac"] and not q["ssi"]]
++    g = 0
++    if gac and round(sum(map(own, gac)), 2) <= (high if any(map(old, gac)) else low):
++        income = (
++            sum(
++                q["v"].get("child_support_received", 0)
++                + q["v"].get("veterans_benefits", 0)
++                for q in gac
++            )
++            / 12
++        )
++        g = max(pay[len(gac)] - income, 0)
++    qualifies = any(q["kid"] for q in P) or any(q["v"].get("is_pregnant") for q in case)
++    if not case or not qualifies:
++        return 0, 0, g
++    total = f.get("spm", {}).get("spm_unit_cash_assets")
++    if total is not None:
++        savings = round(total - sum(own(q) for q in P if q not in case), 2)
++    else:
++        savings = round(sum(map(own, case)), 2)
++    if savings > (high if any(map(old, case)) else low):
++        return 0, 0, g
++    earned = 0
++    for q in case:
++        left = max(q["v"].get("employment_income", 0) / 12 - 160, 0)
++        earned += left / 3 if enrolled else left
++    unearned = sum(q["v"].get("veterans_benefits", 0) for q in case) / 12
++    kids = [q for q in P if q["kid"]]
++    share = (
++        sum(not q["ssi"] for q in kids) / len(kids)
++        if any(q["ssi"] for q in kids)
++        else 1
++    )
++    support = sum(q["v"].get("child_support_received", 0) for q in case) / 12
++    support += (
++        share
++        * sum(
++            q["v"].get("child_support_received", 0)
++            for q in P
++            if q["ssi"] and q["adult"]
++        )
++        / 12
++    )
++    support = 0 if (year, month) >= (2025, 10) else max(support - 150, 0)
++    grant = pay[len(case)] - earned - unearned - support
++    if grant < 0:
++        return 0, 0, g
++    if f.get("spm", {}).get("dc_tanf_meets_work_requirements"):
++        works = True
++    else:
++        adults = [q for q in case if q["adult"]]
++        youngest = min(q["v"]["age"] for q in P if q["case"] or q["ssi"] or q["gac"])
++        hours = [q["v"].get("weekly_hours_worked", 0) for q in adults]
++        ok = (
++            lambda q: q["child"]
++            or q["v"]["age"] > 60
++            or q["v"].get("is_full_time_college_student", False)
++        )
++        if len(adults) > 1:
++            works = sum(hours) >= 35 or all(ok(q) for q in case)
++        else:
++            infant = youngest < 1
++            works = all(
++                ok(q)
++                or q["v"].get("weekly_hours_worked", 0) >= (20 if youngest < 6 else 30)
++                or (q["adult"] and infant)
++                for q in case
++            )
++    if works:
++        return grant, 0, g
++    if enrolled:
++        return grant * (1 - (0.25 if fy >= 2027 else 0.06)), 0, g
++    if any(q["adult"] and q["v"]["age"] >= 60 for q in case):
++        return 0, grant, g
++    return 0, 0, g
++
++
++def person(age, role="child", **k):
++    v = {"age": age, **k}
++    if role == "head":
++        v["is_tax_unit_head"] = True
++    elif role == "spouse":
++        v["is_tax_unit_spouse"] = True
++    else:
++        v["is_tax_unit_dependent"] = True
++        if role == "unrelated":
++            v["is_related_to_head_or_spouse"] = False
++    return {"in": v}
++
++
++def ssi(p, monthly=800, flag=True):
++    if monthly:
++        p["in"]["ssi"] = monthly * 12
++    if flag:
++        p["in"]["receives_ssi"] = True
++    return p
++
++
++def sample(rng, count, start, work=True, totals=False, computed=False):
++    families = []
++    while len(families) < count:
++        kind = rng.choices(
++            [
++                "parent",
++                "couple",
++                "unmarried",
++                "grandparent",
++                "unrelated",
++                "three",
++                "unrelated pregnant",
++                "pregnant",
++                "stranger",
++            ],
++            [22, 12, 5, 16, 20, 0, 8, 0, 3]
++            if computed
++            else [22, 12, 5, 16, 20, 7, 8, 7, 3],
++        )[0]
++        kid = lambda role="child", lo=0, hi=17: person(
++            a := rng.randint(lo, hi),
++            role,
++            **({"is_in_secondary_school": True} if a >= 14 else {}),
++        )
++        kids = [kid() for _ in range(rng.choice([1, 1, 2, 2, 3]))]
++        if rng.random() < 0.06:
++            kids[0] = person(18, is_in_secondary_school=True)
++        parent = person(rng.randint(22, 58), "head")
++        if kind == "parent":
++            people = [parent, *kids]
++        elif kind in ("couple", "unmarried"):
++            people = [
++                parent,
++                person(rng.randint(22, 64), "spouse" if kind == "couple" else "head"),
++                *kids,
++            ]
++            if kind == "couple":
++                people[0]["mu"] = people[1]["mu"] = 1
++            else:
++                people[1]["tu"] = 1
++        elif kind == "grandparent":
++            people = [
++                person(rng.choice([55, 60, 61, 64, 65, 67, 70, 75]), "head"),
++                *kids,
++            ]
++        elif kind == "unrelated":
++            head = person(rng.choice([30, 45, 60, 61, 66, 72]), "head")
++            people = [
++                head,
++                *(kids if rng.random() < 0.65 else []),
++                *[kid("unrelated") for _ in range(rng.choice([1, 1, 2]))],
++            ]
++        elif (
++            kind == "three"
++        ):  # the grandparent gets SSI, so only the parent and the children are in the case
++            old = person(rng.choice([62, 66, 71, 80]), "head")
++            old["tu"] = 1
++            people = [parent, *kids, ssi(old)]
++        elif kind == "unrelated pregnant":
++            teen = kid("unrelated", 15, 17)
++            teen["in"]["is_pregnant"] = True
++            people = [person(rng.choice([40, 60, 61, 65, 70]), "head"), teen]
++        elif kind == "pregnant":
++            woman = person(rng.randint(20, 40), "head", is_pregnant=True)
++            people = [woman]
++            if rng.random() < 0.4:
++                people.append(person(rng.randint(22, 45), "spouse"))
++                people[0]["mu"] = people[1]["mu"] = 1
++                # Before the birth the father isn't in the case, but the model counts him: keep only couples with SSI.
++                ssi(woman)
++            elif rng.random() < 0.4:
++                people.append(kid("unrelated"))
++        else:
++            people = [
++                person(rng.choice([61, 66]), "head"),
++                person(18, "unrelated", is_pregnant=True),
++            ]
++        adults = [p for p in people if not p["in"].get("is_tax_unit_dependent")]
++        minors = [p for p in people if p["in"].get("is_tax_unit_dependent")]
++        for p in adults:
++            if computed:
++                if p["in"]["age"] < 65 and rng.random() < 0.4:
++                    p["in"]["is_disabled"] = True
++            elif rng.random() < 0.33 and "ssi" not in p["in"]:
++                ssi(p, *rng.choice([(800, True), (994, False), (120, True), (0, True)]))
++                if rng.random() < 0.5:
++                    p["in"]["is_disabled"] = True
++            elif rng.random() < 0.08:
++                p["in"]["is_disabled"] = True
++        for p in minors:
++            if computed and rng.random() < 0.3:
++                p["in"]["is_disabled"] = True
++            if not computed and rng.random() < 0.18:
++                ssi(p, *rng.choice([(800, True), (994, False), (0, True)]))
++        gets = lambda p: "ssi" in p["in"] or "receives_ssi" in p["in"]
++        inside = [
++            p
++            for p in people
++            if not gets(p) and p["in"].get("is_related_to_head_or_spouse", True)
++        ]
++        # Savings at the limits for the case, small for people on SSI, any size for unrelated children.
++        draw = rng.random()
++        if draw < 0.62 and inside:
++            top = rng.choice([3000, 3000, 4500, 4750]) + rng.choice(
++                [-1, -0.01, 0, 0, 0.01, 0.01, 1]
++            )
++            holder = rng.choice(inside)
++            if len(inside) > 1 and rng.random() < 0.4:
++                other = rng.choice([p for p in inside if p is not holder])
++                part = round(rng.uniform(1, top - 1), 2)
++                other["in"]["bank_account_assets"] = part
++                top = round(top - part, 2)
++            if rng.random() < 0.3:
++                part = round(top * rng.uniform(0.1, 0.9), 2)
++                holder["in"]["stock_assets"] = part
++                top = round(top - part, 2)
++            holder["in"]["bank_account_assets"] = round(top, 2)
++        elif draw < 0.8:
++            rng.choice(people)["in"]["bank_account_assets"] = round(
++                rng.uniform(1, 6000), 2
++            )
++        for p in people:
++            if gets(p) and rng.random() < 0.6:
++                p["in"]["bank_account_assets"] = rng.choice(
++                    [500, 1000, 1500, 1750, 1999.99, 2000, 3000]
++                )
++            if (
++                p["in"].get("is_related_to_head_or_spouse") is False
++                and rng.random() < 0.7
++            ):
++                p["in"]["bank_account_assets"] = rng.choice(
++                    [500, 2999.99, 3000, 3000.01, 9000, 129000.02, 262144, 1234567.89]
++                )
++        for p in people:
++            if rng.random() < 0.16:
++                p["in"]["child_support_received"] = 12 * rng.choice(
++                    [75, 100, 150, 200, 300, 450, 613.5]
++                )
++        for p in adults:
++            if rng.random() < 0.3:
++                p["in"]["employment_income"] = 12 * rng.choice(
++                    [100, 160, 161, 250, 400, 640, 700, 789, 900, 1200, 1500]
++                )
++                p["in"]["weekly_hours_worked"] = rng.choice([10, 20, 30, 40])
++            if rng.random() < 0.1:
++                p["in"]["veterans_benefits"] = 12 * rng.choice([50, 90, 200, 350])
++        for p in minors:
++            if (
++                p["in"].get("is_related_to_head_or_spouse") is False
++                and p["in"]["age"] >= 16
++                and rng.random() < 0.3
++            ):
++                p["in"]["employment_income"] = 12 * rng.choice([150, 300, 600, 1000])
++                p["in"]["is_full_time_student"] = True
++        spm = {}
++        if rng.random() < 0.5:
++            spm["is_tanf_enrolled"] = True
++        if work:
++            spm["dc_tanf_meets_work_requirements"] = True
++        if totals:
++            spm["spm_unit_cash_assets"] = rng.choice(
++                [1, 500, 2999.99, 3000, 3000.01, 4500, 4500.01, 4750, 4750.01, 6000]
++            )
++            for p in people:
++                if p["in"].get("bank_account_assets", 0) > 5000:
++                    p["in"]["bank_account_assets"] = 1000
++        families.append(
++            {"id": start + len(families), "kind": kind, "people": people, "spm": spm}
++        )
++    return families
++
++
++def label(f, on):
++    who = set()
++    for p, s in zip(f["people"], on):
++        v = p["in"]
++        if s:
++            who.add("child" if v.get("is_tax_unit_dependent") else "adult")
++    text = " and ".join(sorted(who)) + " on SSI" if who else "nobody on SSI"
++    if f["kind"] == "three":
++        text = "grandparent on SSI beside a parent"
++    if f["kind"] == "stranger":
++        text += ", unrelated pregnant 18-year-old"
++    if f["kind"] == "unrelated pregnant":
++        text += ", unrelated pregnant child"
++    if any(
++        p["in"].get("is_related_to_head_or_spouse") is False
++        and p["in"].get("employment_income")
++        for p in f["people"]
++    ):
++        text += ", unrelated child with wages"
++    return text
++
++
++def run(tree, jobs):
++    with tempfile.TemporaryDirectory() as tmp:
++        d = pathlib.Path(tmp)
++        (d / "worker.py").write_text(WORKER)
++        (d / "in.json").write_text(json.dumps(jobs))
++        done = subprocess.run(
++            [
++                sys.executable,
++                "-I",
++                "-B",
++                str(d / "worker.py"),
++                CORE,
++                tree,
++                str(d / "in.json"),
++                str(d / "out.json"),
++            ],
++            capture_output=True,
++            text=True,
++        )
++        if done.returncode:
++            raise RuntimeError(done.stdout[-1500:] + done.stderr[-5000:])
++        return json.loads((d / "out.json").read_text())
++
++
++def main_tree():
++    path = "/w/tree-main"
++    if not os.path.exists(path):
++        subprocess.run(["git", "init", "-q", path], check=True)
++        subprocess.run(
++            [
++                "git",
++                "-C",
++                path,
++                "fetch",
++                "-q",
++                "--depth",
++                "1",
++                "https://github.com/PolicyEngine/policyengine-us",
++                MAIN,
++            ],
++            check=True,
++        )
++        subprocess.run(["git", "-C", path, "checkout", "-q", "FETCH_HEAD"], check=True)
++    return path
++
++
++def small():
++    """The households of the three findings, and ordinary families."""
++    f = []
++
++    def add(name, *people, **spm):
++        f.append({"id": len(f), "kind": name, "people": list(people), "spm": spm})
++
++    add(
++        "finding 1",
++        ssi(person(65, "head", bank_account_assets=1000)),
++        person(8, bank_account_assets=3500),
++        person(10, "unrelated", bank_account_assets=129000.02),
++    )
++    add(
++        "finding 2",
++        ssi(person(65, "head", bank_account_assets=1750)),
++        person(8, bank_account_assets=2750.01),
++        person(10, "unrelated", bank_account_assets=262144),
++    )
++    add(
++        "finding 3, support on the parent",
++        ssi(person(65, "head", child_support_received=3600)),
++        person(8),
++    )
++    add(
++        "finding 3, support on the child",
++        ssi(person(65, "head")),
++        person(8, child_support_received=3600),
++    )
++    add("parent 65 on SSI, child 8", ssi(person(65, "head")), person(8))
++    add("parent 65 on SSI, two children", ssi(person(65, "head")), person(8), person(5))
++    add(
++        "parent 40 on SSI, child 8, not enrolled",
++        ssi(person(40, "head", is_disabled=True)),
++        person(8),
++    )
++    add(
++        "parent 40 on SSI, child 8, enrolled",
++        ssi(person(40, "head", is_disabled=True)),
++        person(8),
++        is_tanf_enrolled=True,
++    )
++    add(
++        "parent 30 working 30 hours for $400, child 8 on SSI",
++        person(30, "head", employment_income=4800, weekly_hours_worked=30),
++        ssi(person(8)),
++    )
++    add(
++        "parent 30 working 30 hours for $400, child 8 on SSI, child 6",
++        person(30, "head", employment_income=4800, weekly_hours_worked=30),
++        ssi(person(8)),
++        person(6),
++    )
++    couple = [ssi(person(66, "head")), person(62, "spouse"), person(12)]
++    couple[0]["mu"] = couple[1]["mu"] = 1
++    add("couple 66 on SSI and 62, child 12", *couple)
++    add("parent 65 on SSI, child 8 on SSI", ssi(person(65, "head")), ssi(person(8)))
++    add(
++        "caretaker 65 on SSI, unrelated child 9",
++        ssi(person(65, "head")),
++        person(9, "unrelated"),
++    )
++    add(
++        "caretaker 65 on SSI, unrelated child 9 on SSI",
++        ssi(person(65, "head")),
++        ssi(person(9, "unrelated")),
++    )
++    add("caretaker 60, grandchild 9 on SSI, POWER", person(60, "head"), ssi(person(9)))
++    add("caretaker 60, grandchild 9, POWER", person(60, "head"), person(9))
++    add(
++        "parent 65 on SSI with $300 support, child 8 on SSI, child 6",
++        ssi(person(65, "head", child_support_received=3600)),
++        ssi(person(8)),
++        person(6),
++    )
++    add(
++        "parent 65 on SSI, $700 wages, child 3 in care",
++        ssi(person(65, "head", employment_income=8400, weekly_hours_worked=20), 300),
++        person(3, childcare_attending_days_per_month=10),
++        spm_unit_pre_subsidy_childcare_expenses=6000,
++    )
++    add(
++        "caretaker 61, unrelated pregnant 18-year-old",
++        person(61, "head"),
++        person(18, "unrelated", is_pregnant=True),
++    )
++    add(
++        "caretaker 60, unrelated pregnant 18-year-old",
++        person(60, "head"),
++        person(18, "unrelated", is_pregnant=True),
++    )
++    add(
++        "caretaker 61, grandchild 8, unrelated student 17 with $500 wages",
++        person(61, "head"),
++        person(8),
++        person(
++            17,
++            "unrelated",
++            is_in_secondary_school=True,
++            is_full_time_student=True,
++            employment_income=6000,
++        ),
++    )
++    return f
++
++
++SMALL_VARS = [
++    "ssi",
++    "dc_tanf_assistance_unit_size",
++    "dc_tanf_countable_resources",
++    "dc_tanf_countable_income",
++    "dc_tanf_eligible",
++    "dc_tanf",
++    "dc_power",
++    "dc_gac",
++    "snap",
++    "dc_child_care_subsidies",
++    "dc_liheap_countable_income",
++    "household_net_income",
++]
++YEARLY = [
++    "dc_tanf",
++    "dc_power",
++    "dc_gac",
++    "snap",
++    "dc_child_care_subsidies",
++    "dc_liheap_countable_income",
++    "household_net_income",
++]
++
++
++def sweep(kind, wages, number):
++    v = {"employment_income": round(12 * wages, 2)}
++    spm = {"dc_tanf_meets_work_requirements": True}
++    if kind == "SSI entered: parent on SSI, child; the parent's wages":
++        people = [ssi(person(40, "head", **v)), person(8)]
++    elif kind == "SSI entered: applicant parent, child; the parent's wages":
++        people = [person(35, "head", **v), person(8)]
++    elif (
++        kind == "SSI entered: enrolled parent, child on SSI, child; the parent's wages"
++    ):
++        people, spm = (
++            [person(35, "head", **v), ssi(person(8)), person(5)],
++            {**spm, "is_tanf_enrolled": True},
++        )
++    elif (
++        kind
++        == "SSI entered: caretaker, grandchild, unrelated student; the student's wages"
++    ):
++        people = [
++            person(61, "head"),
++            person(8),
++            person(
++                17,
++                "unrelated",
++                is_in_secondary_school=True,
++                is_full_time_student=True,
++                **v,
++            ),
++        ]
++    else:  # the model works SSI out
++        people = [person(68, "head", **v), person(8)]
++    return {"id": number, "kind": kind, "people": people, "spm": spm}
++
++
++SWEEPS = [
++    "SSI entered: parent on SSI, child; the parent's wages",
++    "SSI entered: applicant parent, child; the parent's wages",
++    "SSI entered: enrolled parent, child on SSI, child; the parent's wages",
++    "SSI entered: caretaker, grandchild, unrelated student; the student's wages",
++    "SSI worked out: grandparent aged 68, grandchild; the grandparent's wages",
++]
++
++
++def by_hand_totals():
++    f = []
++
++    def add(name, *people, **spm):
++        f.append(
++            {
++                "id": len(f),
++                "kind": name,
++                "people": list(people),
++                "spm": {"dc_tanf_meets_work_requirements": True, **spm},
++            }
++        )
++
++    pair = lambda **k: (person(35, "head", **k), person(8))
++    add("total savings $3,000, $629", *pair(), spm_unit_cash_assets=3000)
++    add("total savings $3,000.01, $0", *pair(), spm_unit_cash_assets=3000.01)
++    add(
++        "total $5,000, the parent on SSI owns $2,500 of it, $504",
++        ssi(person(40, "head", bank_account_assets=2500)),
++        person(8),
++        spm_unit_cash_assets=5000,
++    )
++    add(
++        "total $5,000, parent on SSI with no accounts listed, $0",
++        ssi(person(40, "head")),
++        person(8),
++        spm_unit_cash_assets=5000,
++    )
++    add(
++        "countable earned income $100 entered, $529",
++        *pair(),
++        dc_tanf_countable_earned_income=1200,
++    )
++    add(
++        "countable unearned income $100 entered, $529",
++        *pair(),
++        dc_tanf_countable_unearned_income=1200,
++    )
++    add("countable income $100 entered, $529", *pair(), dc_tanf_countable_income=1200)
++    add(
++        "gross earned income $300 entered for the parent, $489",
++        *pair(dc_tanf_gross_earned_income=3600),
++    )
++    add(
++        "gross unearned income $100 entered for the parent, $529",
++        *pair(dc_tanf_gross_unearned_income=1200),
++    )
++    add(
++        "gross unearned income $100 entered for a parent on SSI, $504",
++        ssi(person(40, "head", dc_tanf_gross_unearned_income=1200)),
++        person(8),
++    )
++    add("SPM unit size 3 entered, two people listed, $803", *pair(), spm_unit_size=3)
++    return f
++
++
++@pytest.mark.parametrize("nothing", [0])
++def test_probe(capsys, nothing):
++    rng = random.Random(1297813248)
++    sets = {
++        "A work rule met, SSI entered": sample(rng, 5600, 0),
++        "B work rule left to the model, SSI entered": sample(
++            rng, 1200, 10000, work=False
++        ),
++        "C totals entered for the unit": sample(rng, 700, 20000, totals=True),
++        "D SSI worked out by the model": sample(rng, 500, 30000, computed=True),
++    }
++    monthly = ["Y-09", "Y-10", "Y"]
++    jobs = [
++        {
++            "name": n,
++            "years": [2025, 2026],
++            "families": f,
++            "vars": [
++                "dc_tanf",
++                "dc_power",
++                "dc_gac",
++                *(["ssi"] if n[0] == "D" else []),
++            ],
++            "periods": monthly,
++        }
++        for n, f in sets.items()
++    ]
++    first = small()
++    jobs.append(
++        {
++            "name": "small",
++            "years": [2024, 2025, 2026],
++            "families": first,
++            "vars": SMALL_VARS,
++            "year_only": [
++                "dc_child_care_subsidies",
++                "dc_liheap_countable_income",
++                "household_net_income",
++            ],
++            "month_only": [
++                "dc_tanf_assistance_unit_size",
++                "dc_tanf_countable_resources",
++                "dc_tanf_countable_income",
++                "dc_tanf_eligible",
++            ],
++            "periods": monthly,
++        }
++    )
++    old = [
++        {"id": n, "kind": k, "people": p, "spm": {}}
++        for n, (k, p) in enumerate(
++            [
++                (
++                    "no SSI entered: grandparent 68, grandchild 8",
++                    [person(68, "head"), person(8)],
++                ),
++                (
++                    "no SSI entered: the same, takes_up_ssi_if_eligible false",
++                    [person(68, "head", takes_up_ssi_if_eligible=False), person(8)],
++                ),
++                (
++                    "no SSI entered: grandparent 68 with $2,500, grandchild 8",
++                    [person(68, "head", bank_account_assets=2500), person(8)],
++                ),
++                (
++                    "no SSI entered: grandparent 64, grandchild 8",
++                    [person(64, "head"), person(8)],
++                ),
++                (
++                    "no SSI entered: grandparent 68, grandchild 8 with $3,500",
++                    [person(68, "head"), person(8, bank_account_assets=3500)],
++                ),
++            ]
++        )
++    ]
++    for f in old:  # a value for one person fills in the others, so enter it for all
++        for p in f["people"]:
++            p["in"].setdefault("takes_up_ssi_if_eligible", True)
++    jobs.append(
++        {
++            "name": "worked out",
++            "years": [2025, 2026],
++            "families": old,
++            "vars": SMALL_VARS,
++            "year_only": jobs[-1]["year_only"],
++            "month_only": jobs[-1]["month_only"],
++            "periods": monthly,
++        }
++    )
++    ten = [first[n] for n in (0, 1, 2, 3, 7, 9, 10, 14, 16, 20)]
++    for name, alone in (("ten together", False), ("ten alone", True)):
++        jobs.append(
++            {
++                "name": name,
++                "years": [2025, 2026],
++                "families": ten,
++                "vars": ["dc_tanf", "dc_power", "dc_gac", "snap"],
++                "periods": monthly,
++                "alone": alone,
++            }
++        )
++    entered = by_hand_totals()
++    jobs.append(
++        {
++            "name": "entered",
++            "years": [2026],
++            "families": entered,
++            "vars": ["dc_tanf"],
++            "periods": ["Y-10"],
++            "alone": True,
++        }
++    )
++    steps = range(0, 2401)
++    for name, kinds in (
++        ("sweep entered", SWEEPS[:4]),
++        ("sweep worked out", SWEEPS[4:]),
++    ):
++        jobs.append(
++            {
++                "name": name,
++                "years": [2026],
++                "families": [
++                    sweep(k, w, 10000 * i + w)
++                    for i, k in enumerate(kinds)
++                    for w in steps
++                ],
++                "vars": ["dc_tanf", "dc_power", "dc_gac"],
++                "periods": ["Y-10"],
++            }
++        )
++    trees = {"main": main_tree(), "here": TREE}
++    got = {t: run(path, jobs) for t, path in trees.items()}
++
++    lines = []
++    say = lambda *a: lines.append(" ".join(str(x) for x in a))
++    money = (
++        lambda x: f"{x:,.2f}".rstrip("0").rstrip(".")
++        if abs(x - round(x)) > 0.004
++        else f"{round(x):,}"
++    )
++    # 1. The small households.
++    for name, fams in (("small", first), ("worked out", old)):
++        for i, f in enumerate(fams):
++            say("==", f["kind"])
++            for year in got["main"][name]:
++                parts = []
++                for var in YEARLY:
++                    a, b = (
++                        got[t][name][year][f"{var}@{year}"][i] for t in ("main", "here")
++                    )
++                    if a or b:
++                        parts.append(
++                            f"{var} {money(a)} -> {money(b)}"
++                            if abs(a - b) > 0.02
++                            else f"{var} {money(a)} same"
++                        )
++                size = [
++                    got[t][name][year][f"dc_tanf_assistance_unit_size@{year}-10"][i]
++                    for t in ("main", "here")
++                ]
++                res = [
++                    got[t][name][year][f"dc_tanf_countable_resources@{year}-10"][i]
++                    for t in ("main", "here")
++                ]
++                eli = [
++                    got[t][name][year][f"dc_tanf_eligible@{year}-10"][i]
++                    for t in ("main", "here")
++                ]
++                start = sum(len(g["people"]) for g in fams[:i])
++                pays = [
++                    got["here"][name][year][f"ssi@{year}-10"][start + n]
++                    for n in range(len(f["people"]))
++                ]
++                on = [
++                    bool(p["in"].get("receives_ssi")) or s > 0
++                    for p, s in zip(f["people"], pays)
++                ]
++                hand = [law(f, int(year), m, on) for m in (9, 10)]
++                by = [round(9 * hand[0][n] + 3 * hand[1][n], 2) for n in range(3)]
++                say(
++                    "  ",
++                    year,
++                    "|",
++                    "; ".join(parts),
++                    "| size",
++                    size,
++                    "savings",
++                    res,
++                    "eligible",
++                    eli,
++                    "SSI a month",
++                    pays,
++                    "| by hand TANF, POWER, GAC",
++                    by,
++                )
++    # 2. The samples.
++    for name, fams in sets.items():
++        table = defaultdict(lambda: defaultdict(list))
++        worst = 0
++        for year in (2025, 2026):
++            y = str(year)
++            at = 0
++            for i, f in enumerate(fams):
++                n = len(f["people"])
++                hands = []
++                for m in (9, 10):
++                    on = None
++                    if name[0] == "D":
++                        on = [
++                            s > 0
++                            for s in got["here"][name][y][f"ssi@{y}-{m:02d}"][
++                                at : at + n
++                            ]
++                        ]
++                    hands.append(law(f, year, m, on))
++                at += n
++                who = (
++                    on
++                    if on is not None
++                    else [
++                        bool(p["in"].get("ssi") or p["in"].get("receives_ssi"))
++                        for p in f["people"]
++                    ]
++                )
++                want = 9 * sum(hands[0][:2]) + 3 * sum(hands[1][:2])
++                want_gac = 9 * hands[0][2] + 3 * hands[1][2]
++                val, right, gac = {}, {}, {}
++                for t in ("main", "here"):
++                    g = got[t][name][y]
++                    cash = [
++                        g[f"dc_tanf@{y}-{m}"][i] + g[f"dc_power@{y}-{m}"][i]
++                        for m in ("09", "10")
++                    ]
++                    val[t] = 9 * cash[0] + 3 * cash[1]
++                    right[t] = all(
++                        abs(c - sum(h[:2])) < 0.02 for c, h in zip(cash, hands)
++                    )
++                    worst = max(
++                        worst,
++                        abs(g[f"dc_tanf@{y}"][i] + g[f"dc_power@{y}"][i] - val[t]),
++                    )
++                    gac[t] = g[f"dc_gac@{y}"][i]
++                key = (year, label(f, who))
++                group = table[key]
++                group["n"].append(1)
++                verdict = (
++                    ("right" if right["main"] else "wrong")
++                    + " -> "
++                    + ("right" if right["here"] else "wrong")
++                )
++                group[verdict].append(
++                    (
++                        val["here"] - val["main"],
++                        val["main"],
++                        val["here"],
++                        want,
++                        f,
++                        hands,
++                    )
++                )
++                if verdict == "wrong -> wrong":
++                    far = abs(val["here"] - want) - abs(val["main"] - want)
++                    group[
++                        "further"
++                        if far > 0.05
++                        else "nearer"
++                        if far < -0.05
++                        else "as far"
++                    ].append((far, val["main"], val["here"], want, f, hands))
++                if abs(gac["main"] - gac["here"]) > 0.02:
++                    group["GAC moved"].append(
++                        (
++                            gac["here"] - gac["main"],
++                            gac["main"],
++                            gac["here"],
++                            want_gac,
++                            f,
++                            hands,
++                        )
++                    )
++                if abs(gac["here"] - want_gac) > 0.05:
++                    group["GAC not as by hand"].append(
++                        (
++                            gac["here"] - want_gac,
++                            gac["main"],
++                            gac["here"],
++                            want_gac,
++                            f,
++                            hands,
++                        )
++                    )
++        say(
++            "== SET",
++            name,
++            len(fams),
++            "families in 2025 and in 2026; largest gap between the year and nine Septembers plus three Octobers",
++            round(worst, 3),
++        )
++        whole = defaultdict(int)
++        for key in sorted(table):
++            group = table[key]
++            cells = []
++            for verdict in (
++                "right -> right",
++                "wrong -> right",
++                "right -> wrong",
++                "wrong -> wrong",
++                "nearer",
++                "further",
++                "as far",
++                "GAC moved",
++                "GAC not as by hand",
++            ):
++                rows = group.get(verdict, [])
++                whole[verdict] += len(rows)
++                if rows:
++                    change = [r[0] for r in rows]
++                    cells.append(
++                        f"{verdict} {len(rows)}"
++                        + (
++                            ""
++                            if verdict == "right -> right"
++                            else f" (mean {money(sum(change) / len(change))}, from {money(min(change))} to {money(max(change))})"
++                        )
++                    )
++            say("  ", key[0], key[1], f"n {len(group['n'])}:", "; ".join(cells))
++        say("   ALL", dict(whole))
++        shown = defaultdict(int)
++        for verdict in (
++            "right -> wrong",
++            "further",
++            "nearer",
++            "as far",
++            "GAC moved",
++            "GAC not as by hand",
++        ):
++            for key in sorted(table):
++                rows = sorted(table[key].get(verdict, []), key=lambda r: -abs(r[0]))
++                for r in rows[: 4 if verdict in ("right -> wrong", "further") else 1]:
++                    if shown[verdict] < (
++                        24 if verdict in ("right -> wrong", "further") else 8
++                    ):
++                        shown[verdict] += 1
++                        say(
++                            "   EXAMPLE",
++                            verdict,
++                            key,
++                            "change or gap",
++                            money(r[0]),
++                            "main",
++                            money(r[1]),
++                            "here",
++                            money(r[2]),
++                            "by hand",
++                            money(r[3]),
++                            "months",
++                            [[round(x, 2) for x in h] for h in r[5]],
++                            json.dumps(
++                                {
++                                    "kind": r[4]["kind"],
++                                    "people": [p["in"] for p in r[4]["people"]],
++                                    "spm": r[4]["spm"],
++                                }
++                            ),
++                        )
++    # 3. Alone and together.
++    for t in trees:
++        gap = 0
++        for y in ("2025", "2026"):
++            for var, a in got[t]["ten together"][y].items():
++                gap = max(
++                    gap, max(abs(p - q) for p, q in zip(a, got[t]["ten alone"][y][var]))
++                )
++        say("== TEN FAMILIES alone and together,", t, "largest gap", gap)
++    for i, f in enumerate(entered):
++        say(
++            "== ENTERED",
++            f["kind"],
++            "| main",
++            got["main"]["entered"]["2026"]["dc_tanf@2026-10"][i],
++            "here",
++            got["here"]["entered"]["2026"]["dc_tanf@2026-10"][i],
++        )
++    # 4. Wages in steps of a dollar a month, then of a cent wherever a dollar takes more than a dollar.
++    cents = []
++    for t in trees:
++        for i, k in enumerate(SWEEPS):
++            name, at = ("sweep entered", i) if i < 4 else ("sweep worked out", 0)
++            g = got[t][name]["2026"]
++            row = [
++                sum(
++                    g[f"{v}@2026-10"][at * 2401 + w]
++                    for v in ("dc_tanf", "dc_power", "dc_gac")
++                )
++                for w in steps
++            ]
++            jumps = [
++                (w, round(row[w], 2), round(row[w + 1], 2))
++                for w in range(2400)
++                if abs(row[w] - row[w + 1]) > 1.01
++            ]
++            say(
++                "== WAGES",
++                t,
++                "|",
++                k,
++                "| at $0",
++                round(row[0], 2),
++                "at $400",
++                round(row[400], 2),
++                "at $800",
++                round(row[800], 2),
++                "at $2,400",
++                round(row[2400], 2),
++                "| dollar steps that move the payment by more than $1.01:",
++                jumps[:6],
++                len(jumps),
++            )
++            cents += [(k, w) for w, _, _ in jumps[:2] if t == "here"]
++    limits = [
++        (SWEEPS[0], 160),
++        (SWEEPS[1], 160),
++        (SWEEPS[1], 788),
++        (SWEEPS[1], 789),
++        (SWEEPS[2], 160),
++        (SWEEPS[2], 2046),
++        (SWEEPS[2], 2047),
++        (SWEEPS[3], 160),
++        (SWEEPS[3], 663),
++    ]
++    fine = {
++        "cents entered": [c for c in cents + limits if c[0] != SWEEPS[4]],
++        "cents worked out": [c for c in cents if c[0] == SWEEPS[4]],
++    }
++    again = [
++        {
++            "name": n,
++            "years": [2026],
++            "families": [
++                sweep(k, w + c / 100, 1000 * j + c)
++                for j, (k, w) in enumerate(cs)
++                for c in range(101)
++            ],
++            "vars": ["dc_tanf", "dc_power", "dc_gac"],
++            "periods": ["2026-10"],
++        }
++        for n, cs in fine.items()
++        if cs
++    ]
++    if again:
++        more = run(TREE, again)
++        for n, cs in fine.items():
++            for j, (k, w) in enumerate(cs):
++                g = more[n]["2026"]
++                row = [
++                    sum(
++                        g[f"{v}@2026-10"][j * 101 + c]
++                        for v in ("dc_tanf", "dc_power", "dc_gac")
++                    )
++                    for c in range(101)
++                ]
++                big = [
++                    (round(w + c / 100, 2), round(row[c], 2), round(row[c + 1], 2))
++                    for c in range(100)
++                    if abs(row[c] - row[c + 1]) > 0.02
++                ]
++                say(
++                    "== CENTS here |",
++                    k,
++                    f"| ${w} to ${w + 1}: from",
++                    round(row[0], 2),
++                    "to",
++                    round(row[100], 2),
++                    "| cents that move the payment by more than 2 cents:",
++                    big,
++                )
++    with capsys.disabled():
++        print("\n@@@ PROBE")
++        print("\n".join(lines))
++        print("@@@ END", flush=True)
