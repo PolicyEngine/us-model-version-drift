@@ -1,0 +1,121 @@
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/hi/dlir/unemployment_insurance/hi_ui.yaml b/policyengine_us/tests/policy/baseline/gov/states/hi/dlir/unemployment_insurance/hi_ui.yaml
+index 87570bd16c50..c157dd9f882f 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/hi/dlir/unemployment_insurance/hi_ui.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/hi/dlir/unemployment_insurance/hi_ui.yaml
+@@ -206,3 +206,52 @@
+     # 5 x 835 = 4,175. Payment still uses 26 x ceil(17,550 / 21) = 21,736.
+     hi_ui_meets_requalifying_test: true
+     hi_ui: 21736
++
++- name: Continuing partial claim keeps annual refusal when opening it would increase the error
++  period: 2026
++  input:
++    state_code: HI
++    hi_ui_high_quarter_wages: 20_000
++    hi_ui_quarters_with_wages: 4
++    hi_ui_base_period_wages: 40_000
++    hi_ui_gross_weekly_earnings: 850
++    weeks_unemployed: 27
++    unemployment_insurance_benefit_year_start_day: -4
++    unemployment_insurance_has_prior_benefit_year: true
++    unemployment_insurance_insured_wages_since_prior_benefit_year: 4_200
++  output:
++    # 4,200 reaches 5 x 835 = 4,175, but 850 is not less than 835, so nothing is due.
++    # At 868 the model would pay 868 - (850 - 150) = 168 a week.
++    hi_ui_meets_requalifying_test: false
++    hi_ui: 0
++
++- name: Two claimants in one family, of whom only one enters a start day
++  period: 2026
++  input:
++    people:
++      person1:
++        hi_ui_high_quarter_wages: 17_550
++        hi_ui_quarters_with_wages: 2
++        hi_ui_base_period_wages: 32_000
++        hi_ui_gross_weekly_earnings: 500
++        weeks_unemployed: 27
++        unemployment_insurance_benefit_year_start_day: -4
++        unemployment_insurance_has_prior_benefit_year: true
++        unemployment_insurance_insured_wages_since_prior_benefit_year: 4_179
++      person2:
++        hi_ui_high_quarter_wages: 17_550
++        hi_ui_quarters_with_wages: 2
++        hi_ui_base_period_wages: 32_000
++        hi_ui_gross_weekly_earnings: 500
++        weeks_unemployed: 27
++        unemployment_insurance_has_prior_benefit_year: true
++        unemployment_insurance_insured_wages_since_prior_benefit_year: 4_179
++    households:
++      household:
++        members: [person1, person2]
++        state_code: HI
++  output:
++    # Person 1 needs 5 x 835 = 4,175, and person 2 needs 5 x 836 = 4,180.
++    # 836 - (500 - 150) = 486 a week for 26 weeks.
++    hi_ui_meets_requalifying_test: [true, false]
++    hi_ui: [12_636, 0]
+diff --git a/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui.py b/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui.py
+index a316429fd3df..c4c8f15e6649 100644
+--- a/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui.py
++++ b/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui.py
+@@ -143,6 +143,10 @@ class hi_ui(Variable):
+     January 1. Payment still uses this year's weekly rate, which can be
+     too high. Enter only the remaining weeks in weeks_unemployed, including
+     any modeled waiting week. Enter zero if the claim is exhausted.
++    For a continuing partial claim the model keeps a January 1 refusal
++    if opening the claim at the annual rate would more than double the
++    weekly benefit due after the earnings deduction. This limits payment
++    error until the model can pay at the claim rate.
+ 
+     Claims that continue past January 1, and later claims. Each calendar year
+     is worked out on its own: a remaining balance, benefits already paid or a
+diff --git a/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_meets_requalifying_test.py b/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_meets_requalifying_test.py
+index e6ed7c575b00..4e3a026c8b9a 100644
+--- a/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_meets_requalifying_test.py
++++ b/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_meets_requalifying_test.py
+@@ -52,15 +52,25 @@ class hi_ui_meets_requalifying_test(Variable):
+             )
+         )
+ 
++        earnings = whole_cents(max_(person("hi_ui_gross_weekly_earnings", period), 0))
++        annual = whole_cents(person("hi_ui_weekly_benefit_amount", period))
++        partial = parameters(period).gov.states.hi.dlir.unemployment_insurance.partial
++        excess_earnings = max_(earnings - whole_cents(partial.disregard), 0)
++
++        def payable(cents):
++            # As in hi_ui_weekly_payable, in cents.
++            benefit = np.ceil((cents - excess_earnings) / 100) * 100
++            return where(earnings < cents, benefit, 0)
++
+         def meets_requirement(tree, undated):
+             ui = tree.gov.states.hi.dlir.unemployment_insurance
+             p = ui.eligibility
+-            amount = (
+-                person("hi_ui_weekly_benefit_amount", period)
+-                if undated
+-                else weekly_amount(person, period, ui.wba)
+-            )
+-            cents = whole_cents(amount)
++            cents = annual
++            if not undated:
++                claim = whole_cents(weekly_amount(person, period, ui.wba))
++                # Keep an annual denial if opening the claim would more
++                # than double the partial benefit.
++                cents = where(payable(annual) > 2 * payable(claim), annual, claim)
+             meets_multiple = reaches_multiple(wages, p.requalifying_wba_multiple, cents)
+             return (cents > 0) & meets_multiple
+ 
+diff --git a/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py b/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py
+index 98a2d8bf7469..4f048223e587 100644
+--- a/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py
++++ b/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py
+@@ -25,7 +25,7 @@ class unemployment_insurance_benefit_year_start_day(Variable):
+         "Louisiana and Maine set the maximum by the day of filing. If it "
+         "changes within the first week of the claim and that decides the "
+         "test, the claim keeps the January 1 result. "
+-        "In Connecticut, Louisiana and Maine a continuing partial claim "
++        "In Hawaii, Connecticut, Louisiana and Maine a continuing partial claim "
+         "keeps a January 1 refusal if paying at the annual rate could more "
+         "than double the regular weekly benefit. Enter weeks_unemployed for "
+         "the remaining weeks in this period, "
