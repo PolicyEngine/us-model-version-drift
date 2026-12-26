@@ -1,0 +1,83 @@
+diff --git a/policyengine_us/tests/core/test_count_survey_water.py b/policyengine_us/tests/core/test_count_survey_water.py
+new file mode 100644
+index 000000000000..1b9e8bce0ba4
+--- /dev/null
++++ b/policyengine_us/tests/core/test_count_survey_water.py
+@@ -0,0 +1,77 @@
++"""Renter households on SNAP in the 2024 American Community Survey: who pays for water, gas or another fuel. Prints counts only."""
++import io, json, time, urllib.request, zipfile
++import numpy as np
++import pandas as pd
++
++URL = "https://www2.census.gov/programs-surveys/acs/data/pums/2024/1-Year/csv_h{}.zip"
++S14 = "co ct dc ma md me mi mt ny or pa ri vt wa".split()
++MORE = "ia ut tx".split()
++W = ["WGTP"] + [f"WGTP{i}" for i in range(1, 81)]
++COLS = "TYPEHUGQ TEN FS R60 ELEFP GASFP FULFP WATFP HFL ELEP GASP WATP FULP".split() + W
++
++
++def load(st):
++    for k in range(5):
++        try:
++            q = urllib.request.Request(URL.format(st), headers={"User-Agent": "Mozilla/5.0"})
++            z = zipfile.ZipFile(io.BytesIO(urllib.request.urlopen(q, timeout=120).read()))
++            break
++        except Exception as e:
++            err = e
++            time.sleep(10)
++    else:
++        raise err
++    parts = [pd.read_csv(z.open(n), usecols=COLS) for n in z.namelist() if n.endswith(".csv")]
++    d = pd.concat(parts)
++    d = d[(d.TYPEHUGQ == 1) & (d.TEN == 3) & (d.FS == 1) & (d.R60 == 0)].fillna(0)
++    d["st"] = st
++    return d
++
++
++def test_count(capsys):
++    def say(*a):
++        with capsys.disabled():
++            print(*a, flush=True)
++
++    d = pd.concat([load(s) for s in S14 + MORE])
++    gas, fuel, water, elec = d.GASFP == 4, d.FULFP == 3, d.WATFP == 3, d.ELEFP == 3
++    assert ((d.WATP > 0) == water).all() and ((d.GASP > 0) == gas).all() and ((d.ELEP > 0) == elec).all()
++    noelec = ~elec
++    other = d.HFL.isin([2, 4, 5, 6, 8])
++    own = (d.HFL.isin([1, 2]) & gas) | ((d.HFL == 3) & elec) | (other & fuel)
++    in_rent = ((d.HFL == 1) & (d.GASFP == 1)) | ((d.HFL == 3) & (d.ELEFP == 1)) | (other & (d.FULFP == 1))
++    in_rent2 = in_rent | ((d.HFL == 2) & (d.GASFP == 1))
++    groups = {
++        "no electricity bill": noelec,
++        "no electricity bill, own heat paid": noelec & own,
++        "no electricity or gas bill": noelec & ~gas,
++        "A heat in the rent (its fuel's cost is in the rent), no electricity bill": noelec & in_rent,
++        "A2 the same, and propane heat whose gas cost is in the rent": noelec & in_rent2,
++        "B heat not paid (rent or no charge), no electricity bill": noelec & ~own,
++        "C all utilities in the rent: electricity in the rent, heat not paid": (d.ELEFP == 1) & ~own,
++        "D no electricity, gas or other fuel bill": noelec & ~gas & ~fuel,
++        "E utilities in the rent: electricity and heat in the rent": (d.ELEFP == 1) & in_rent2,
++    }
++    places = {"14": S14, "MA": ["ma"], "NY": ["ny"], "MA+NY": ["ma", "ny"], "IA UT TX": MORE}
++    w = d[W].to_numpy(float)
++    for p, sts in places.items():
++        here = d.st.isin(sts).to_numpy()
++        say("PLACE", p, "renters on SNAP, nobody 60+", int(here.sum()), int(w[here, 0].sum()))
++        for g, m in groups.items():
++            m = m.to_numpy() & here
++            out = {}
++            for k, x in {
++                "all": m, "gas": m & gas, "fuel": m & fuel, "water": m & water, "gas or fuel": m & (gas | fuel),
++                "water or gas": m & (water | gas), "water and gas": m & water & gas, "water, gas or fuel": m & (water | gas | fuel),
++                "one of them only": m & ((water.astype(int) + gas + fuel) == 1),
++            }.items():
++                x = np.asarray(x)
++                out[k] = [int(x.sum()), int(w[x, 0].sum())]
++            x, y = np.asarray(m & (water | gas)), np.asarray(m & ~(water | gas))
++            r = w[x].sum(0) / np.maximum(w[m].sum(0), 1)
++            se = float(np.sqrt(4 / 80 * ((r[1:] - r[0]) ** 2).sum()))
++            say(" ", g, json.dumps(out), "neither", int(y.sum()), int(w[y, 0].sum()), "share water or gas %.4f se %.4f" % (r[0], se))
++    n = d[noelec & d.st.isin(S14)]
++    t = n.groupby(["ELEFP", "HFL", "GASFP", "FULFP"]).WGTP.agg(["size", "sum"]).reset_index().astype(int)
++    say("CELLS 14 states, no electricity bill: ELEFP HFL GASFP FULFP sample weighted")
++    say("; ".join(" ".join(map(str, r)) for r in t.to_numpy()))
