@@ -1,0 +1,123 @@
+"""Keeps one version of policyengine-us loaded and answers questions about households: one JSON line in, one JSON line out."""
+import inspect, json, re, sys, time, traceback, warnings
+
+warnings.filterwarnings("ignore")
+repo = sys.argv[1]
+talk = sys.stdout
+sys.stdout = sys.stderr
+import numpy as np  # noqa: E402
+import policyengine_us  # noqa: E402
+from policyengine_us import Simulation  # noqa: E402
+
+assert policyengine_us.__file__.startswith(repo + "/"), policyengine_us.__file__
+SYSTEM = Simulation.default_tax_benefit_system_instance
+PLURAL = {"person": "people", "tax_unit": "tax_units", "spm_unit": "spm_units", "family": "families", "marital_unit": "marital_units", "household": "households"}
+LISTS = "household_benefits household_state_benefits household_local_benefits household_health_benefits household_health_costs household_refundable_state_credits household_head_start_benefits spm_unit_benefits".split()
+
+
+def meta():
+    found = {}
+    for name, v in SYSTEM.variables.items():
+        kind = v.value_type.__name__ if v.value_type.__name__ in ("bool", "int", "float", "str", "date") else "Enum"
+        try:
+            where = inspect.getfile(type(v)).replace(repo + "/", "")
+        except Exception:
+            where = ""
+        found[name] = dict(entity=v.entity.key, type=kind, period=v.definition_period, unit=str(v.unit), file=where, adds=v.adds if isinstance(v.adds, list) else [],
+                           input=not v.formulas and not v.adds and not v.subtracts, options=[o.name for o in v.possible_values] if kind == "Enum" else None,
+                           default=v.default_value.name if kind == "Enum" else (v.default_value if kind != "date" else None))
+    lists = {}
+    for name in LISTS:
+        try:
+            lists[name] = sorted({x for year in (2026, 2027) for x in getattr(SYSTEM.parameters(f"{year}-07-01").gov.household, name)})
+        except Exception as error:
+            lists[name] = []
+    return dict(variables=found, lists=lists, parameters=sorted({p.name for p in SYSTEM.parameters.get_descendants() if type(p).__name__ in ("Parameter", "ParameterScale")}))
+
+
+def situation(homes, year):
+    s = {p: {} for p in PLURAL.values()}
+    for h, home in enumerate(homes):
+        names = [f"h{h}p{i}" for i in range(len(home["people"]))]
+        for name, person in zip(names, home["people"]):
+            s["people"][name] = {k: {year: v} for k, v in person.items()}
+        given = home["given"]
+        for entity in ("tax_unit", "marital_unit"):
+            for u, members in enumerate(home[entity]):
+                s[PLURAL[entity]][f"h{h}{entity}{u}"] = {"members": [names[i] for i in members], **({k: {year: v} for k, v in given.get(entity, {}).items()} if u == 0 else {})}
+        for entity in ("spm_unit", "family", "household"):
+            s[PLURAL[entity]][f"h{h}{entity}"] = {"members": names, **{k: {year: v} for k, v in given.get(entity, {}).items()}}
+    return s
+
+
+def answer(homes, year, outputs, months=(1, 7, 10)):
+    sim = Simulation(situation=situation(homes, year), start_instant=f"{min(year, 2024)}-01-01")
+    owner = {key: np.array([int(re.match(r"h(\d+)", str(i))[1]) for i in population.ids]) for key, population in sim.populations.items()}
+    result = {}
+    for name in outputs:
+        v = sim.tax_benefit_system.variables.get(name)
+        if v is None:
+            result[name] = "ABSENT"
+            continue
+        monthly = v.definition_period == "month"
+        for period in [f"{year}-{k:02d}" for k in months] if monthly else [str(year)]:
+            key = f"{name}@{period[5:]}" if monthly else name
+            try:
+                values = np.asarray(sim.calculate(name, period, decode_enums=True)).tolist()
+                rows = [[] for _ in homes]
+                for o, x in zip(owner[v.entity.key], values):
+                    rows[o].append(round(x, 3) if isinstance(x, float) else x)
+                result[key] = rows
+            except Exception as error:
+                result[key] = "ERROR " + type(error).__name__ + ": " + re.sub(r"\s+", " ", str(error))[:300]
+    return result
+
+
+def exact(cases):
+    """Test cases as they are written: any period, any input. Returns the amount of each expected result."""
+    from policyengine_core.simulations import SimulationBuilder
+    out = []
+    for case in cases:
+        got = {}
+        try:
+            builder = SimulationBuilder(); builder.set_default_period(str(case["period"]))
+            sim = builder.build_from_dict(SYSTEM, json.loads(json.dumps(case["input"])))
+            def read(name, period):
+                v = SYSTEM.variables[name]
+                x = np.asarray(sim.calculate(name, period, decode_enums=True) if v.definition_period != "year" or len(str(period)) < 6 else sim.calculate_divide(name, period)).tolist()
+                return [round(y, 4) if isinstance(y, float) else y for y in x]
+            def walk(expected, at=""):
+                for key, value in expected.items():
+                    if key in SYSTEM.variables:
+                        for period, want in value.items() if isinstance(value, dict) else [(str(case["period"]), value)]:
+                            try:
+                                v = SYSTEM.variables[key]
+                                x = read(key, period) if v.definition_period != "month" or len(str(period)) > 4 else [round(float(y), 4) for y in np.asarray(sim.calculate_add(key, period)).tolist()]
+                                if at:
+                                    ids = [str(i) for i in sim.populations[v.entity.key].ids]
+                                    x = [x[ids.index(at)]] if at in ids else x
+                                got[f"{at}.{key}@{period}"] = [want, x]
+                            except Exception as error:
+                                got[f"{at}.{key}@{period}"] = [want, "ERROR " + type(error).__name__ + ": " + str(error)[:200]]
+                    elif isinstance(value, dict):
+                        walk(value, "" if key in PLURAL.values() or key in PLURAL else key)
+            walk(case["output"])
+        except Exception as error:
+            got = "ERROR " + type(error).__name__ + ": " + re.sub(r"\s+", " ", str(error))[:300]
+        out.append(got)
+    return out
+
+
+def main():
+    for line in sys.stdin:
+        ask = json.loads(line)
+        try:
+            began = time.time()
+            got = {"meta": meta, "run": lambda: answer(ask["homes"], ask["year"], ask["outputs"], ask.get("months", (1, 7, 10))), "exact": lambda: exact(ask["cases"])}[ask["do"]]()
+            reply = {"ok": got, "seconds": round(time.time() - began, 1)}
+        except Exception:
+            reply = {"error": traceback.format_exc()[-1500:]}
+        talk.write(json.dumps(reply) + "\n"); talk.flush()
+
+
+main()
