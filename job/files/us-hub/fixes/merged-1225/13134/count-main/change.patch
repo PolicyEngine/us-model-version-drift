@@ -1,0 +1,214 @@
+diff --git a/policyengine_us/tests/test_scratch_count.py b/policyengine_us/tests/test_scratch_count.py
+new file mode 100644
+index 00000000000..85483570c81
+--- /dev/null
++++ b/policyengine_us/tests/test_scratch_count.py
+@@ -0,0 +1,208 @@
++"""Counts made-up households against amounts worked out from the statutes. Prints one line of JSON a sample. Not part of the change."""
++
++import hashlib
++import json
++import random
++
++import numpy as np
++
++from policyengine_us import CountryTaxBenefitSystem, Simulation
++
++MONTHS = "eitc_specified_student_months"
++HAS_MONTHS = MONTHS in CountryTaxBenefitSystem().variables
++
++
++def simulation(units, year, person_keys):
++    s = {k: {} for k in ("people", "tax_units", "spm_units", "families", "households", "marital_units")}
++    for i, (state, people) in enumerate(units):
++        names = [f"p{i}_{j}" for j in range(len(people))]
++        for name, person in zip(names, people):
++            s["people"][name] = {k: {year: person[k]} for k in person_keys}
++        s["tax_units"][f"t{i}"] = {"members": names, "would_file_taxes_voluntarily": {year: True}, "takes_up_eitc": {year: True}}
++        s["spm_units"][f"s{i}"] = {"members": names}
++        s["families"][f"f{i}"] = {"members": names}
++        s["households"][f"h{i}"] = {"members": names, "state_code": {year: state}}
++        couple = [n for n, p in zip(names, people) if p["tax_unit_role_input"] != "DEPENDENT"]
++        for g, members in enumerate([couple] + [[n] for n in names if n not in couple]):
++            s["marital_units"][f"m{i}_{g}"] = {"members": members}
++    return Simulation(situation=s)
++
++
++def bits(right):
++    return np.packbits(np.asarray(right, dtype=bool)).tobytes().hex()
++
++
++def digest(values):
++    cents = np.round(np.asarray(values, dtype=np.float64) * 100).astype(np.int64)
++    return hashlib.sha256(cents.tobytes()).hexdigest()[:16]
++
++
++def compare(name, got, law):
++    got = np.asarray(got, dtype=np.float64)
++    law = np.asarray(law, dtype=np.float64)
++    gap = np.abs(got - law)
++    right = gap <= 0.01
++    return {
++        "name": name,
++        "n": len(got),
++        "right": int(right.sum()),
++        "largest_gap": round(float(gap.max()), 2),
++        "largest_gap_when_right": round(float(gap[right].max()), 6) if right.any() else None,
++        "paid": int((got > 0.005).sum()),
++        "digest": digest(got),
++        "bits": bits(right),
++    }
++
++
++def show(capsys, row):
++    with capsys.disabled():
++        print("\nCOUNT " + json.dumps(row), flush=True)
++
++
++# ---------------------------------------------------------------- students
++STUDENT_KEYS = ("is_full_time_college_student", "is_part_time_college_student", "is_in_secondary_school", "is_in_k12_school", "is_full_time_student")
++KINDS = ["none", "high", "half", "full", "unknown", "both_all_year", "both_then_college", "one_after_other"]
++
++
++def student(r):
++    kind = r.choice(KINDS)
++    age = r.choice([30, 45, 66]) if r.random() < 0.1 else r.randint(18, 26)
++    flags = dict.fromkeys(STUDENT_KEYS, False)
++    counted, entered = 0, 12
++    if kind == "high":
++        flags["is_in_k12_school"] = flags["is_full_time_student"] = True
++    elif kind == "half":
++        flags["is_part_time_college_student"] = True
++        counted = entered = r.randint(1, 12)
++    elif kind == "full":
++        flags["is_full_time_college_student"] = flags["is_full_time_student"] = True
++        counted = entered = r.randint(1, 12)
++    elif kind == "unknown":
++        flags["is_full_time_student"] = True
++        counted = entered = r.randint(1, 12)
++    elif kind != "none":
++        flags["is_in_secondary_school"] = flags["is_part_time_college_student"] = True
++        # College months without secondary school: none, or June or later.
++        counted = entered = 0 if kind == "both_all_year" else r.randint(1, 5) if kind == "both_then_college" else r.randint(4, 6)
++    wages = r.choice([0, 9_816, 9_817, 11_610, 11_611]) if r.random() < 0.05 else 25 * r.randint(0, 1_000)
++    interest = r.choice([10_000, 10_001]) if r.random() < 0.06 else 0
++    return {"age": age, "employment_income": wages, "taxable_interest_income": interest, "is_eitc_qualified_youth": r.random() < 0.05, **flags, "kind": kind, "counted": counted, MONTHS: entered}
++
++
++def students(n):
++    r, units = random.Random(13134), []
++    while len(units) < n:
++        people = [student(r) for _ in range(2 if r.random() < 0.35 else 1)]
++        for person, role in zip(people, ("HEAD", "SPOUSE")):
++            person["tax_unit_role_input"] = role
++        income = sum(p["employment_income"] + p["taxable_interest_income"] for p in people)
++        # New Jersey's age path ends at the end of the IRS table, a few dollars from the end of the formula.
++        if 21_350 <= income <= 21_450 or 27_300 <= income <= 27_400:
++            continue
++        units.append(("NJ" if len(units) % 2 else "TX", people))
++    return units
++
++
++def student_law(people):
++    """IRC 32(n) for 2021 with Rev. Proc. 2021-23; N.J. P.L. 2021, c.130, section 1a."""
++    joint = len(people) == 2
++    earned = sum(p["employment_income"] for p in people)
++    interest = sum(p["taxable_interest_income"] for p in people)
++    income = max(earned, earned + interest)
++    start = 17_560 if joint else 11_610
++    amount = max(0, min(0.153 * earned, 1_502 - 0.153 * max(0, income - start))) if interest <= 10_000 else 0
++    age_met = any(p["age"] >= (18 if p["is_eitc_qualified_youth"] else 24 if p["counted"] >= 5 else 19) for p in people)
++    federal = amount if age_met else 0
++    under_limit = interest <= 10_000 and earned >= 1 and income < (27_380 if joint else 21_430)
++    state = 0.4 * federal if age_met else 0.4 * 1_502 * under_limit
++    return federal, state
++
++
++def test_students(capsys):
++    units = students(4_000)
++    law = [student_law(people) for _, people in units]
++    nj = np.array([state == "NJ" for state, _ in units])
++    keys = ("age", "employment_income", "taxable_interest_income", "tax_unit_role_input", "is_eitc_qualified_youth", *STUDENT_KEYS)
++    for label, more in [("months not entered", ())] + ([("months entered", (MONTHS,))] if HAS_MONTHS else []):
++        sim = simulation(units, 2021, (*keys, *more))
++        eitc = np.array(sim.calculate("eitc", 2021))
++        nj_eitc = np.array(sim.calculate("nj_eitc", 2021))[nj]
++        show(capsys, compare(f"federal | {label}", eitc, [a for a, _ in law]))
++        show(capsys, compare(f"nj | {label}", nj_eitc, [b for (_, b), here in zip(law, nj) if here]))
++
++
++# ---------------------------------------------------------- state matches
++# Rev. Proc. 2021-45, 2022-38, 2023-34 and 2024-40: maximum by children, start of the phase-out without and with children, more for a joint return.
++TABLE = {
++    2022: ((560, 3_733, 6_164, 6_935), (9_160, 20_130), (15_290, 26_260), 10_300),
++    2023: ((600, 3_995, 6_604, 7_430), (9_800, 21_560), (16_370, 28_120), 11_000),
++    2024: ((632, 4_213, 6_960, 7_830), (10_330, 22_720), (17_250, 29_640), 11_600),
++    2025: ((649, 4_328, 7_152, 8_046), (10_620, 23_350), (17_730, 30_470), 11_950),
++}
++RATE = {
++    "PA": {2025: 0.1},
++    "MO": {2023: 0.1, 2024: 0.2, 2025: 0.2},
++    "UT": {2022: 0.15, 2023: 0.2, 2024: 0.2, 2025: 0.2},
++}
++MO_INTEREST = {2023: 4_050, 2024: 4_300, 2025: 4_400}
++OUTPUTS = {
++    "PA": ("pa_eitc", None, "pa_income_tax"),
++    "MO": ("mo_wftc_potential", "mo_wftc", "mo_income_tax"),
++    "UT": ("ut_eitc_potential", "ut_eitc", "ut_income_tax"),
++}
++
++
++def family(r):
++    joint, children = r.random() < 0.4, r.choice([0, 0, 1, 1, 2, 2, 3])
++    top = 28_000 if not children else 72_000
++    people = []
++    for role in ("HEAD", "SPOUSE")[: 2 if joint else 1]:
++        wages = 0 if r.random() < 0.05 else r.randint(100, (top if not joint else top // 2) * 100) / 100
++        interest = 0 if r.random() < 0.85 else r.choice([500, 12_500])
++        people.append({"age": r.randint(19, 70), "employment_income": wages, "taxable_interest_income": interest, "tax_unit_role_input": role})
++    for _ in range(children):
++        people.append({"age": r.randint(1, 16), "employment_income": 0, "taxable_interest_income": 0, "tax_unit_role_input": "DEPENDENT"})
++    return people
++
++
++def match_law(state, year, people):
++    """The state's rate times the federal credit from the state's first year, and nothing before."""
++    rate = RATE[state].get(year)
++    if rate is None:
++        return 0
++    adults = [p for p in people if p["tax_unit_role_input"] != "DEPENDENT"]
++    children, joint = len(people) - len(adults), len(adults) == 2
++    earned = sum(p["employment_income"] for p in adults)
++    interest = sum(p["taxable_interest_income"] for p in adults)
++    maximum, single, married, limit = TABLE[year]
++    phase_in = (0.0765, 0.34, 0.4, 0.45)[children]
++    phase_out = (0.0765, 0.1598, 0.2106, 0.2106)[children]
++    start = (married if joint else single)[bool(children)]
++    if interest > limit or (state == "MO" and interest > MO_INTEREST[year]):
++        return 0
++    if not children and not any(25 <= p["age"] <= 64 for p in adults):
++        return 0
++    federal = max(0, min(phase_in * earned, maximum[children], maximum[children] - phase_out * max(0, earned + interest - start)))
++    return rate * federal
++
++
++def test_state_matches(capsys):
++    r = random.Random(20260)
++    for year in range(2020, 2026):
++        units = [(state, family(r)) for state in ("PA", "MO", "UT") for _ in range(700)]
++        sim = simulation(units, year, ("age", "employment_income", "taxable_interest_income", "tax_unit_role_input"))
++        for state, (match, applied, tax) in OUTPUTS.items():
++            here = np.array([s == state for s, _ in units])
++            law = np.array([match_law(s, year, people) for s, people in units])[here]
++            show(capsys, compare(f"{state} {year} {match}", np.array(sim.calculate(match, year))[here], law))
++            if applied:
++                values = np.array(sim.calculate(applied, year))[here]
++                if year < min(RATE[state]):
++                    show(capsys, compare(f"{state} {year} {applied}", values, 0 * law))
++                else:
++                    show(capsys, {"name": f"{state} {year} {applied} not judged", "digest": digest(values)})
++            for total in (tax, "state_eitc", "eitc"):
++                show(capsys, {"name": f"{state} {year} {total} total", "digest": digest(np.array(sim.calculate(total, year))[here])})
++            if state == "MO":
++                eligible = np.array(sim.calculate("mo_wftc_eligible", year))[here]
++                show(capsys, {"name": f"MO {year} mo_wftc_eligible", "true": int(eligible.sum())})
