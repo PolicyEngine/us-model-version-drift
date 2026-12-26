@@ -1,0 +1,505 @@
+diff --git a/policyengine_us/tests/test_de_check.py b/policyengine_us/tests/test_de_check.py
+new file mode 100644
+index 000000000000..8af7d0513125
+--- /dev/null
++++ b/policyengine_us/tests/test_de_check.py
+@@ -0,0 +1,499 @@
++"""Invented Delaware families: print the October 2026 TANF grant of each one."""
++
++import concurrent.futures
++import json
++import os
++import pathlib
++import random
++import re
++import subprocess
++import sys
++
++COUNT = 4_000
++CHUNK = 500
++YEAR, SEPTEMBER, OCTOBER = "2026", "2026-09", "2026-10"
++TANF = "policyengine_us/variables/gov/states/de/dhss/tanf"
++CASES = "policyengine_us/tests/policy/baseline/gov/states/de/dhss/tanf"
++
++
++def draw(count=COUNT, seed=271828):
++    r = random.Random(seed)
++    out = []
++    while len(out) < count:
++        people = []
++
++        def add(age, parents=(), role="child", on="head"):
++            people.append(
++                dict(
++                    age=age,
++                    parents=list(parents),
++                    role=role,
++                    on=on,
++                    wages=0,
++                    september=0,
++                    month=0,
++                    benefits=0,
++                    support=0,
++                    ssi=0,
++                    school=False,
++                    rule=True,
++                    cost=0,
++                    incapable=False,
++                )
++            )
++            return len(people) - 1
++
++        kind = r.choices(
++            [
++                "one parent",
++                "two parents",
++                "parent and other adult",
++                "three generations",
++            ],
++            [30, 20, 30, 20],
++        )[0]
++        married = False
++        if kind == "three generations":
++            mother_age = r.choice([18, 18, 19, 20, 21, 22, 24, 26, 28, 30])
++            top = add(mother_age + r.randint(16, 35), role="grandparent")
++            mother = add(mother_age, [top], role="parent", on=r.choice(["head", "own"]))
++            for _ in range(r.choice([1, 1, 2])):
++                child = add(r.randint(0, min(17, mother_age - 15)), [mother])
++                people[child]["on"] = people[mother]["on"]
++            parents = [mother]
++        else:
++            age = r.randint(30, 55)
++            parents = [add(age, role="parent")]
++            if kind == "two parents":
++                married = r.random() < 0.5
++                other = max(age + r.randint(-9, 9), 28)
++                where = "head" if married or r.random() < 0.3 else "own"
++                parents.append(add(other, role="parent", on=where))
++            if kind == "parent and other adult":
++                other = max(age + r.randint(-20, 12), 19)
++                role = r.choice(["partner", "aunt"])
++                add(other, role=role, on=r.choice(["head", "own"]))
++            limit = min(people[i]["age"] for i in parents) - 16
++            for _ in range(r.choice([1, 1, 2, 3])):
++                add(r.randint(0, min(17, limit)), parents)
++            if limit >= 18 and r.random() < 0.45:
++                child = add(18, parents, role="child of 18")
++                if r.random() < 0.3:
++                    people[child]["school"] = True
++                    people[child]["rule"] = r.random() < 0.7
++            if limit >= 19 and r.random() < 0.3:
++                where = r.choice(["head", "own"])
++                add(r.randint(19, min(28, limit)), parents, "grown child", where)
++
++        for person in people:
++            if person["age"] >= 18:
++                if r.random() < 0.6:
++                    person["wages"] = person["september"] = 10 * r.randint(3, 260)
++                elif r.random() < 0.15:
++                    person["benefits"] = 10 * r.randint(5, 80)
++            elif r.random() < 0.08:
++                person["support"] = 10 * r.randint(2, 40)
++        if r.random() < 0.35:
++            person = r.choice(people)
++            person["ssi"] = 10 * r.randint(5, 99)
++            if r.random() < 0.4:
++                person["benefits"] = 10 * r.randint(5, 60)
++        enters = True
++        earners = [p for p in people if p["wages"] and not p["ssi"] and not p["school"]]
++        if earners and r.random() < 0.45:
++            earner = r.choice(earners)
++            earner["month"] = r.choice([1, 2, 3, 4, 4, 4, 5, 8, 12])
++            earner["september"] = r.choice(
++                [0, 10, 75, 89.99, 90, 90.01, 100, earner["wages"], earner["wages"]]
++            )
++            enters = r.random() < 0.8
++        costs = False
++        if earners and r.random() < 0.35:
++            costs = r.random() < 0.6
++            young = [p for p in people if p["age"] < 13]
++            for person in r.sample(young, min(len(young), r.choice([1, 1, 2]))):
++                person["cost"] = 5 * r.randint(5, 45)
++        adults = [p for p in people if p["age"] >= 19 and not p["wages"]]
++        if adults and r.random() < 0.08:
++            person = r.choice(adults)
++            person["incapable"] = True
++            person["cost"] = 5 * r.randint(5, 40)
++        out.append(
++            dict(
++                kind=kind,
++                people=people,
++                married=married,
++                enters=enters,
++                costs=costs,
++                recipient=any(p["month"] for p in people) or r.random() < 0.45,
++                entries=r.choices(
++                    ["none", "ids", "both ids", "counts", "ids under 18", "partner"],
++                    [35, 15, 15, 15, 10, 10],
++                )[0],
++                roles=r.random() < 0.5,
++                marital=r.random() < 0.8,
++            )
++        )
++    return out
++
++
++def situation(families, known):
++    groups = ("tax_units", "spm_units", "families", "marital_units", "households")
++    out = {"people": {}, **{g: {} for g in groups}}
++    first = 1
++    for n, family in enumerate(families):
++        people = family["people"]
++        names = [f"p{n}_{i}" for i in range(len(people))]
++        entries = family["entries"]
++        returns = {}
++        for i, p in enumerate(people):
++            head = 1 if family["kind"] == "three generations" else 0
++            key = {"head": 0}.get(p["on"], head if p["role"] == "child" else i)
++            returns.setdefault(key, []).append(i)
++            row = {
++                "person_id": {YEAR: first + i},
++                "age": {YEAR: p["age"]},
++                "employment_income_before_lsr": {YEAR: 12 * p["wages"]},
++                "ssi": {SEPTEMBER: p["ssi"], OCTOBER: p["ssi"]},
++                "child_support_received": {YEAR: 12 * p["support"]},
++                "is_in_secondary_school": {YEAR: p["school"]},
++                "is_incapable_of_self_care": {YEAR: p["incapable"]},
++                "de_tanf_earned_income_disregard_month": {SEPTEMBER: p["month"]},
++            }
++            name = "unemployment_compensation"
++            if p["ssi"]:
++                name = "social_security_survivors"
++            row[name] = {YEAR: 12 * p["benefits"]}
++            if "de_tanf_meets_student_rule" in known:
++                row["de_tanf_meets_student_rule"] = {
++                    SEPTEMBER: p["rule"],
++                    OCTOBER: p["rule"],
++                }
++            if family["enters"]:
++                row["tanf_gross_earned_income"] = {SEPTEMBER: p["september"]}
++            if family["costs"] and p["age"] < 18:
++                row["pre_subsidy_childcare_expenses"] = {YEAR: 12 * p["cost"]}
++            if p["incapable"]:
++                row["care_expenses"] = {YEAR: 12 * p["cost"]}
++            if entries in ("ids", "both ids") or (
++                entries == "ids under 18" and p["age"] < 18
++            ):
++                ids = [first + q for q in p["parents"]]
++                if entries == "both ids" and len(ids) == 1:
++                    ids.append(900_000 + n)
++                for slot, value in enumerate(ids, 1):
++                    row[f"parent_{slot}_id"] = {YEAR: value}
++            if entries == "counts":
++                row["own_children_in_household"] = {
++                    YEAR: sum(i in q["parents"] for q in people)
++                }
++            if entries == "partner" and p["role"] == "partner":
++                row["is_unmarried_partner_of_household_head"] = {YEAR: True}
++            out["people"][names[i]] = row
++        for key, members in returns.items():
++            out["tax_units"][f"t{n}_{key}"] = {"members": [names[i] for i in members]}
++            if family["roles"]:
++                filers = {members[0], *([1] if family["married"] else [])}
++                for i in members:
++                    out["people"][names[i]]["is_tax_unit_dependent"] = {
++                        YEAR: i not in filers
++                    }
++        first += len(people)
++        care = sum(p["cost"] for p in people if p["age"] < 18)
++        out["spm_units"][f"s{n}"] = {
++            "members": names,
++            "receives_tanf": {SEPTEMBER: family["recipient"]},
++            "childcare_expenses": {YEAR: 12 * care},
++        }
++        out["families"][f"f{n}"] = {"members": names}
++        out["households"][f"h{n}"] = {"members": names, "state_code": {YEAR: "DE"}}
++        couple = (0, 1) if family["married"] else ()
++        if couple:
++            out["marital_units"][f"m{n}"] = {"members": names[:2]}
++        for i, name in enumerate(names):
++            if i not in couple:
++                out["marital_units"][f"m{n}_{i}"] = {"members": [name]}
++    if not families[0]["marital"]:
++        del out["marital_units"]
++    return out
++
++
++def amounts(families):
++    from policyengine_us import CountryTaxBenefitSystem, Simulation
++
++    known = CountryTaxBenefitSystem().variables
++    grants = [None] * len(families)
++    for roles in (True, False):
++        for marital in (True, False):
++            chosen = [
++                i
++                for i, f in enumerate(families)
++                if f["roles"] == roles and f["marital"] == marital
++            ]
++            for start in range(0, len(chosen), CHUNK):
++                part = chosen[start : start + CHUNK]
++                run = Simulation(
++                    situation=situation([families[i] for i in part], known)
++                )
++                for i, a in zip(part, run.calculate("de_tanf", OCTOBER)):
++                    grants[i] = int(a)
++    return grants
++
++
++def test_print_families(capsys):
++    grants = amounts(draw())
++    with capsys.disabled():
++        print()
++        for start in range(0, len(grants), 250):
++            part = json.dumps(grants[start : start + 250]).replace(" ", "")
++            print("CHECK", start, part)
++    assert None not in grants
++
++
++def low_month(wages=2_151, count=None):
++    parent = {
++        "age": {YEAR: 40},
++        "tanf_gross_earned_income": {SEPTEMBER: 90, OCTOBER: wages},
++        "de_tanf_earned_income_disregard_month": {SEPTEMBER: 4},
++    }
++    other = {"age": {YEAR: 38}}
++    if count:
++        parent["own_children_in_household"] = {YEAR: 1}
++        other["own_children_in_household"] = {YEAR: 1}
++    unit = {"is_tanf_enrolled": {SEPTEMBER: True}}
++    return [parent, other, {"age": {YEAR: 10}}], unit
++
++
++def together(families):
++    groups = ("tax_units", "spm_units", "families", "marital_units", "households")
++    out = {"people": {}, **{g: {} for g in groups}}
++    for n, (people, unit) in enumerate(families):
++        names = [f"p{n}_{i}" for i in range(len(people))]
++        out["people"].update(zip(names, people))
++        adult = [names[1]] if len(people) == 3 else []
++        out["tax_units"][f"t{n}"] = {"members": [x for x in names if x not in adult]}
++        if adult:
++            out["tax_units"][f"o{n}"] = {"members": adult}
++        for i, name in enumerate(names):
++            out["marital_units"][f"m{n}_{i}"] = {"members": [name]}
++        out["spm_units"][f"s{n}"] = {"members": names, **unit}
++        out["families"][f"f{n}"] = {"members": names}
++        out["households"][f"h{n}"] = {"members": names, "state_code": {YEAR: "DE"}}
++    return out
++
++
++def test_print_runs_of_several_families(capsys):
++    from policyengine_us import CountryTaxBenefitSystem, Simulation
++
++    known = CountryTaxBenefitSystem().variables
++    people, unit = low_month(2_025)
++    if "de_tanf_unit_is_unsettled" in known:
++        for person, member in zip(people, (True, False, True)):
++            person["de_tanf_is_assistance_unit_member"] = {
++                SEPTEMBER: member,
++                OCTOBER: member,
++            }
++        unit["de_tanf_unit_is_unsettled"] = {OCTOBER: False}
++    entered = (people, unit)
++    runs = {
++        "open 2151, alone": [low_month()],
++        "open 2025, alone": [low_month(2_025)],
++        "two parents 2151, alone": [low_month(count=1)],
++        "unit entered 2025, alone": [entered],
++        "unit entered 2025 | open 2151 | open 2025 | two parents 2151": [
++            entered,
++            low_month(),
++            low_month(2_025),
++            low_month(count=1),
++        ],
++    }
++    with capsys.disabled():
++        print()
++        for name, families in runs.items():
++            run = Simulation(situation=together(families))
++            months = "de_tanf_earned_income_disregard_month"
++            row = [
++                run.calculate("de_tanf", OCTOBER).tolist(),
++                run.calculate("de_tanf_assistance_unit_size", OCTOBER).tolist()
++                if "de_tanf_assistance_unit_size" in known
++                else None,
++                run.calculate(months, OCTOBER).tolist(),
++            ]
++            print("RUN", json.dumps([name, row]))
++
++
++def test_print_head_start(capsys):
++    from policyengine_us import CountryTaxBenefitSystem, Simulation
++
++    known = CountryTaxBenefitSystem().variables
++    with capsys.disabled():
++        print()
++        for year, wages in (("2025", 2_610), ("2026", 2_670)):
++            for name in ("open", "two parents", "partner entered as outside"):
++                months = [f"{year}-{m:02d}" for m in range(1, 13)]
++                rows = [
++                    {"age": 40, "employment_income_before_lsr": 12 * wages},
++                    {"age": 38},
++                    {"age": 4},
++                ]
++                if name == "two parents":
++                    rows[0]["own_children_in_household"] = 1
++                    rows[1]["own_children_in_household"] = 1
++                if name.startswith("partner") and "de_tanf_unit_is_unsettled" in known:
++                    for row, member in zip(rows, (True, False, True)):
++                        row["de_tanf_is_assistance_unit_member"] = dict.fromkeys(
++                            months, member
++                        )
++                people = {
++                    f"p{i}": {
++                        k: v if isinstance(v, dict) else {year: v}
++                        for k, v in row.items()
++                    }
++                    for i, row in enumerate(rows)
++                }
++                everyone = list(people)
++                run = Simulation(
++                    situation={
++                        "people": people,
++                        "tax_units": {
++                            "a": {"members": ["p0", "p2"]},
++                            "b": {"members": ["p1"]},
++                        },
++                        "marital_units": {p: {"members": [p]} for p in everyone},
++                        "families": {"f": {"members": everyone}},
++                        "spm_units": {
++                            "s": {
++                                "members": everyone,
++                                "is_tanf_enrolled": {f"{year}-12": True},
++                                "takes_up_snap_if_eligible": {year: False},
++                            }
++                        },
++                        "households": {
++                            "h": {"members": everyone, "state_code": {year: "DE"}}
++                        },
++                    }
++                )
++                december = f"{year}-12"
++                print(
++                    "HEAD",
++                    json.dumps(
++                        [
++                            year,
++                            name,
++                            run.calculate("de_tanf_eligible", december).tolist(),
++                            run.calculate("de_tanf", december).tolist(),
++                            [
++                                run.calculate(v, year).tolist()
++                                for v in (
++                                    "tanf",
++                                    "snap",
++                                    "is_head_start_categorically_eligible",
++                                    "is_head_start_income_eligible",
++                                    "is_head_start_eligible",
++                                    "head_start_qualifying_months",
++                                    "head_start",
++                                )
++                            ],
++                        ]
++                    ),
++                )
++
++
++MEMBER = f"{TANF}/eligibility/de_tanf_is_assistance_unit_member.py"
++COUNTER = f"{TANF}/income/earned/de_tanf_earned_income_disregard_month.py"
++CARE = f"{TANF}/income/earned/de_tanf_dependent_care_deduction.py"
++CHANGES = {
++    "nothing": (CARE, "", ""),
++    "nobody else counts": (
++        MEMBER,
++        "return ~left_out | everybody_counts",
++        "return ~left_out",
++    ),
++    "no main result after an entered month": (
++        MEMBER,
++        "unit.any(is_open) & unit.any(has_month)",
++        "unit.any(is_open) & False",
++    ),
++    "open place without income too": (
++        MEMBER,
++        "(unit.any(may_mislead) & unit.any(has_income))",
++        "unit.any(may_mislead)",
++    ),
++    "only child on SSI left out": (MEMBER, "~has_child | (", "False & ~has_child | ("),
++    "two ids ignored": (
++        MEMBER,
++        "(could_be_grown_child | is_no_parent)",
++        "could_be_grown_child",
++    ),
++    "nobody of 19 who could be a grown child": (
++        MEMBER,
++        "(could_be_grown_child | is_no_parent)",
++        "is_no_parent",
++    ),
++    "a spouse of any age settles": (
++        MEMBER,
++        "is_married & (couple.max(age) - couple.min(age) < PARENT_AGE_GAP)",
++        "is_married",
++    ),
++    "open place starts new months": (
++        COUNTER,
++        "first_phase & ~unsettled",
++        "first_phase",
++    ),
++    "zero wages start new months": (COUNTER, "(earnings > 0) & ", ""),
++    "cost of each child ignored": (
++        CARE,
++        "spm_unit.any(~is_member) & (total_cost > 0)",
++        "spm_unit.any(~is_member) & False",
++    ),
++    "care of every adult": (
++        CARE,
++        'person("care_expenses", period) * is_member',
++        'person("care_expenses", period)',
++    ),
++}
++
++
++def failing(name):
++    path, old, new = CHANGES[name]
++    tree = pathlib.Path.cwd()
++    copy = tree.parent / ("copy-" + re.sub(r"\W+", "-", name))
++    subprocess.run(["cp", "-al", str(tree), str(copy)], check=True)
++    text = (tree / path).read_text()
++    if old:
++        assert text.count(old) == 1, (name, text.count(old))
++        (copy / path).unlink()
++        (copy / path).write_text(text.replace(old, new))
++    core = next(p for p in sys.path if "/runtime/core-" in p)
++    files = [
++        f"{CASES}/eligibility/de_tanf_assistance_unit_size.yaml",
++        f"{CASES}/eligibility/de_tanf_unit_is_unsettled.yaml",
++        f"{CASES}/income/earned",
++        f"{CASES}/integration.yaml",
++    ]
++    code = (
++        f"import os, sys\nsys.path[:0] = [{core!r}, {str(copy)!r}]\n"
++        f"os.chdir({str(copy)!r})\n"
++        "from policyengine_core.tools.test_runner import run_tests\n"
++        "from policyengine_us import CountryTaxBenefitSystem\n"
++        f"files = [os.path.join({str(copy)!r}, f) for f in {files!r}]\n"
++        "run_tests(CountryTaxBenefitSystem(), files, {'verbose': False})"
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code], capture_output=True, text=True
++    )
++    text = done.stdout + done.stderr
++    found = re.findall(r"Test '(.*?)[,.'].*?:$", text, re.M)
++    where = re.findall(r"^FAILED .*/(\w+)\.yaml", text, re.M)
++    last = [x for x in text.splitlines() if " passed" in x or " failed" in x][-1:]
++    return name, found, where, last or text[-1500:]
++
++
++def test_print_changes(capsys):
++    if not pathlib.Path(COUNTER).exists() or "unsettled" not in open(COUNTER).read():
++        return
++    with concurrent.futures.ThreadPoolExecutor(3) as pool, capsys.disabled():
++        print()
++        for row in pool.map(failing, CHANGES):
++            print("CHANGE", json.dumps(row))
++    assert os.getcwd()
