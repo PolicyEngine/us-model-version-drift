@@ -1,0 +1,399 @@
+diff --git a/changelog.d/entered-snap-keeps-state-supplement.fixed.md b/changelog.d/entered-snap-keeps-state-supplement.fixed.md
+new file mode 100644
+index 00000000000..833bec0f238
+--- /dev/null
++++ b/changelog.d/entered-snap-keeps-state-supplement.fixed.md
+@@ -0,0 +1 @@
++Under a reform that starts Medicaid's work rules early in a state whose supplement requires Medicaid, a person whose January SNAP is entered keeps the ordinary Medicaid enrollment for that supplement, as before the circular definition fix.
+diff --git a/policyengine_us/tests/core/test_probe_circle.py b/policyengine_us/tests/core/test_probe_circle.py
+new file mode 100644
+index 00000000000..d8a9ddd041d
+--- /dev/null
++++ b/policyengine_us/tests/core/test_probe_circle.py
+@@ -0,0 +1,161 @@
++"""Prints what each situation gives at this commit. Not part of any pull request."""
++import itertools
++
++import numpy as np
++
++from policyengine_us import Simulation
++
++START = "gov.hhs.medicaid.eligibility.work_requirements.early_enforcement_start_month.application."
++
++
++def early(*states):
++    return {START + s: {"2026-01-01.2026-12-31": 7} for s in states}
++
++
++def one(state, person, unit=None, year=2026):
++    return {
++        "people": {"p": {k: v if isinstance(v, dict) else {year: v} for k, v in person.items()}},
++        **{e: {"u": {"members": ["p"]}} for e in ("tax_units", "marital_units", "families")},
++        "spm_units": {"u": {"members": ["p"], **{k: v if isinstance(v, dict) else {year: v} for k, v in (unit or {}).items()}}},
++        "households": {"u": {"members": ["p"], "state_code": {year: state}}},
++    }
++
++
++def beside(*situations):
++    merged = {}
++    for n, data in enumerate(situations):
++        for entity, members in data.items():
++            for key, values in members.items():
++                values = dict(values)
++                if "members" in values:
++                    values["members"] = [f"{n}_{m}" for m in values["members"]]
++                merged.setdefault(entity, {})[f"{n}_{key}"] = values
++    return merged
++
++
++TANF = dict(receives_tanf=True, meets_tanf_work_requirements=True)
++
++
++def resident(state="IN", snap=None, tanf=True, review="APPLICATION", year=2026, **extra):
++    person = dict(
++        age=40, receives_ssi=True, ssi=360, is_ssi_recipient_for_medicaid=False,
++        ssi_lives_in_medical_treatment_facility=True, ssi_medicaid_pays_majority_of_care=True,
++    )
++    if review:
++        person["medicaid_community_engagement_review"] = {f"{year}-07": review}
++    unit = {**(TANF if tanf else {}), **extra}
++    if snap is not None:
++        unit["snap"] = snap
++    return one(state, person, unit, year)
++
++
++JAN0 = {"2026-01": 0}
++
++
++def nebraska(snap=None, state="NE", review="RENEWAL", month=12):
++    return one(state, dict(age=40, employment_income=5_000, is_snap_workfare_participant=True,
++                           medicaid_community_engagement_review={f"2026-{month}": review}),
++               {} if snap is None else {"snap": snap})
++
++
++def couple(snap=None, tanf=False, review=False, decline=False, age=62):
++    unit = {"u": {"members": ["c", "s"]}}
++    spouse = {"age": {2026: 40}, "employment_income": {2026: 5_000}, "is_snap_workfare_participant": {2026: True}}
++    if review:
++        spouse["medicaid_community_engagement_review"] = {"2026-07": "APPLICATION"}
++    if decline:
++        spouse["takes_up_medicaid_if_eligible"] = {2026: False}
++    client = {"age": {2026: age}}
++    if age < 60:
++        client |= {"is_disabled": {2026: True}, "meets_ssi_disability_criteria": {2026: True}}
++    spm = {"members": ["c", "s"], **({k: {2026: v} for k, v in TANF.items()} if tanf else {})}
++    if snap is not None:
++        spm["snap"] = snap
++    return {"people": {"c": client, "s": spouse}, "tax_units": unit, "marital_units": unit, "families": unit,
++            "spm_units": {"u": spm}, "households": {"u": {"members": ["c", "s"], "state_code": {2026: "CO"}}}}
++
++
++def facility(state, snap=None):
++    return one(state, dict(age=45, meets_ssi_disability_criteria=True, ssi_lives_in_medical_treatment_facility=True,
++                           ssi_medicaid_pays_majority_of_care=True), {} if snap is None else {"snap": snap})
++
++
++def ohio(snap=None):
++    return one("OH", dict(age=65, oh_rss_certified=True), {} if snap is None else {"snap": snap})
++
++
++def values(data, names, year=2026, reform=None, later=None):
++    try:
++        sim = Simulation(situation=data, **({"reform": reform} if reform else {}))
++        if later:
++            sim.set_input(*later)
++        out = {n: np.round(sim.calculate(n, p).astype(float), 2).tolist() for n, p in names}
++        left = [b for b in sim.branches if "_medicaid_" in b]
++        return {**out, **({"BRANCH LEFT": left} if left else {})}
++    except Exception as e:
++        return f"{type(e).__name__}: {str(e).splitlines()[0][:90]}"
++
++
++def test_probe_reform(capsys):
++    say = lambda *a: print("PROBE", *a, flush=True)
++    A = lambda b, y=2026: [(b, f"{y}-01"), (b, f"{y}-08"), ("medicaid_enrolled_for_ssi_state_supplement", y), ("medicaid_enrolled", y), ("is_medicaid_work_requirement_in_effect", y)]
++    cases = {
++        "1 IN, January SNAP entered 0, TANF": (resident(snap=JAN0), "in_ssp", early("IN")),
++        "2 IN, SNAP entered 0 for the year, TANF": (resident(snap=0), "in_ssp", early("IN")),
++        "3 IN, SNAP not entered, TANF": (resident(), "in_ssp", early("IN")),
++        "4 IN, January SNAP entered 100, no TANF": (resident(snap={"2026-01": 100}, tanf=False), "in_ssp", early("IN")),
++        "5 IN, SNAP not entered, take-up false, TANF": (resident(takes_up_snap_if_eligible=False), "in_ssp", early("IN")),
++        "6 IN entered + IN not entered, both TANF": (beside(resident(snap=JAN0), resident()), "in_ssp", early("IN")),
++        "7 IN not entered + IN entered, both TANF": (beside(resident(), resident(snap=JAN0)), "in_ssp", early("IN")),
++        "8 IN entered no TANF + IN not entered TANF": (beside(resident(snap=JAN0, tanf=False), resident()), "in_ssp", early("IN")),
++        "9 IN entered + NE renewal, SNAP not entered": (beside(resident(snap=JAN0), nebraska()), "in_ssp", early("IN")),
++        "10 IN entered + NE renewal, SNAP entered 100": (beside(resident(snap=JAN0), nebraska({"2026-01": 100})), "in_ssp", early("IN")),
++        "11 IN not entered + NE renewal, SNAP entered 100": (beside(resident(), nebraska({"2026-01": 100})), "in_ssp", early("IN")),
++        "12 IN entered, no application": (resident(snap=JAN0, review=None), "in_ssp", early("IN")),
++        "13 UT, January SNAP entered 0, TANF": (resident("UT", snap=JAN0), "ut_dhhs_ssp", early("UT")),
++        "14 UT entered + UT not entered, both TANF": (beside(resident("UT", snap=JAN0), resident("UT")), "ut_dhhs_ssp", early("UT")),
++        "15 CO couple, January SNAP entered 0, TANF": (couple(JAN0, True, True), "co_oap", early("CO")),
++        "16 CO couple, SNAP not entered, TANF": (couple(None, True, True), "co_oap", early("CO")),
++        "17 CO entered + CO not entered, both TANF": (beside(couple(JAN0, True, True), couple(None, True, True)), "co_oap", early("CO")),
++        "18 IN no reform, no application, SNAP entered, TANF": (resident(snap=JAN0, review=None), "in_ssp", None),
++    }
++    with capsys.disabled():
++        print()
++        for name, (data, benefit, reform) in cases.items():
++            for order in (A(benefit), A(benefit)[::-1]):
++                say(name, "|", values(data, order, reform=reform))
++        two = beside(resident(), resident())
++        say("19 two IN, set_input January zeros for both |", values(two, A("in_ssp"), reform=early("IN"), later=("snap", "2026-01", np.zeros(2))))
++        say("20 IN 2027, today's law, January SNAP entered 0, TANF |", values(resident(snap={"2027-01": 0}, review=None, year=2027), A("in_ssp", 2027)))
++
++
++def test_probe_pairs(capsys):
++    """Today's law: an early review beside each supplement, SNAP entered for one."""
++    first = {"NE": lambda s=None: nebraska(s), "MT": lambda s=None: nebraska(s, "MT", "APPLICATION"), "IA": lambda s=None: nebraska(s, "IA", "APPLICATION")}
++    second = {"IN": (lambda s=None: facility("IN", s), "in_ssp"), "KS": (lambda s=None: facility("KS", s), "ks_sspp"),
++              "UT": (lambda s=None: facility("UT", s), "ut_dhhs_ssp"), "OH": (ohio, "oh_rss"),
++              "CO OAP": (lambda s=None: couple(s), "co_oap"), "CO AND-CS": (lambda s=None: couple(s, age=45), "co_state_supplement"),
++              "CO OAP declines": (lambda s=None: couple(s, decline=True), "co_oap")}
++    count = {"same": 0, "other amount": 0, "stopped": 0}
++    with capsys.disabled():
++        print()
++        for name, (make, benefit) in second.items():
++            for entered in ({"2026-01": 0}, {"2026-01": 100}):
++                alone = {who: values(make(entered if who == "supplement" else None), [(benefit, 2026)]) for who in ("supplement", "review")}
++                print("PROBE alone", name, entered, alone, flush=True)
++                for (state, early_review), who in itertools.product(first.items(), alone):
++                    a, b = early_review(entered if who == "review" else None), make(entered if who == "supplement" else None)
++                    for flip in (False, True):
++                        data = beside(b, a) if flip else beside(a, b)
++                        names = [(benefit, 2026), ("snap", 2026), ("medicaid_enrolled", 2026), ("is_medicaid_work_requirement_in_effect", 2026)]
++                        for order in (names, names[::-1]):
++                            got = values(data, order)
++                            if isinstance(got, str):
++                                kind = "stopped"
++                            else:
++                                mine = got[benefit][:-1] if flip else got[benefit][1:]
++                                kind = "same" if isinstance(alone[who], dict) and mine == alone[who][benefit] and sum(got["is_medicaid_work_requirement_in_effect"]) == 1 else "other amount"
++                            count[kind] += 1
++                            if kind != "same":
++                                print("PROBE", kind, state, name, "entered for", who, entered, "flip", flip, "first", order[0][0], got, flush=True)
++        print("PROBE PAIRS", count, flush=True)
+diff --git a/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py b/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
+index 6df622eee7b..7aa945753ab 100644
+--- a/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
++++ b/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
+@@ -507,14 +507,18 @@ def test_early_work_requirement_keeps_other_households_as_they_are_alone():
+     # Without Medicaid, the spouse's income is deemed and lowers the grant.
+     declines = co_oap_couple(2026)
+     declines["people"]["spouse"]["takes_up_medicaid_if_eligible"] = {2026: False}
++    facility_resident = dict(
++        age=45,
++        meets_ssi_disability_criteria=True,
++        ssi_lives_in_medical_treatment_facility=True,
++        ssi_medicaid_pays_majority_of_care=True,
++    )
+     households = [
+         *EARLY_REVIEWS,
+         co_couple(2026, snap_input=False),
+         co_oap_couple(2026),
+         declines,
+-        situation(2026, "IN"),
+-        situation(2026, "KS"),
+-        situation(2026, "UT"),
++        *(one_adult(2026, state, **facility_resident) for state in ("IN", "KS", "UT")),
+         one_adult(2026, "OH", age=65, oh_rss_certified=True),
+     ]
+     benefits = (
+@@ -546,3 +550,60 @@ def test_early_work_requirement_keeps_other_households_as_they_are_alone():
+         in_effect = together.calculate("is_medicaid_work_requirement_in_effect", 2026)
+         assert in_effect[:3].all() and not in_effect[3:].any()
+         assert not any("_medicaid_" in name for name in together.branches)
++
++
++def test_entered_snap_keeps_the_supplement_of_its_own_household():
++    """A reform starts Indiana's early rules in July 2026. Two residents in
++    Medicaid's adult group apply then, and TANF excludes both from the
++    requirement. One household enters January SNAP, which breaks the dependency
++    on SNAP, and gets 52 - 30 = 22 a month. Side by side, in either order, each
++    household gets what it gets alone. YAML cannot express that comparison."""
++    start = (
++        "gov.hhs.medicaid.eligibility.work_requirements.early_enforcement_start_month"
++    )
++    reform = {f"{start}.application.IN": {"2026-01-01.2026-12-31": 7}}
++    computed = one_adult(
++        2026,
++        "IN",
++        age=40,
++        receives_ssi=True,
++        ssi=360,
++        is_ssi_recipient_for_medicaid=False,
++        ssi_lives_in_medical_treatment_facility=True,
++        ssi_medicaid_pays_majority_of_care=True,
++        medicaid_community_engagement_review="APPLICATION",
++    )
++    computed["spm_units"] = {
++        "unit": {
++            "members": ["adult"],
++            "receives_tanf": {2026: True},
++            "meets_tanf_work_requirements": {2026: True},
++        }
++    }
++    entered = {
++        **computed,
++        "spm_units": {
++            "unit": {**computed["spm_units"]["unit"], "snap": {"2026-01": 0}}
++        },
++    }
++
++    def calculate(situation, variables):
++        simulation = Simulation(situation=situation, reform=reform)
++        results = {name: simulation.calculate(name, 2026) for name in variables}
++        assert not any("_medicaid_" in name for name in simulation.branches)
++        return results["in_ssp"].tolist()
++
++    variables = ("in_ssp", "snap", "medicaid_enrolled")
++    alone = {
++        "entered": calculate(entered, variables),
++        "computed": calculate(computed, variables),
++    }
++    assert alone["entered"] == [264]
++    assert calculate(side_by_side(entered, computed), variables) == [
++        *alone["entered"],
++        *alone["computed"],
++    ]
++    assert calculate(side_by_side(computed, entered), variables[::-1]) == [
++        *alone["computed"],
++        *alone["entered"],
++    ]
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.yaml
+index c19fb99e656..73571f38993 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.yaml
+@@ -123,3 +123,77 @@
+     medicaid_enrolled: [true, false]
+     # SAPN requires Medicaid.
+     in_ssp: {2026-08: [0, 0]}
++
++# A reform starts Indiana's rules in July 2026 for applications. The resident
++# is in Medicaid's adult group, so the requirement applies, and TANF excludes
++# the resident from it. The requirement reads January SNAP. Once that amount is
++# entered, Medicaid no longer depends on the supplement.
++
++- name: Case 6, Indiana SAPN under a reform when January SNAP is entered.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    gov.hhs.medicaid.eligibility.work_requirements.early_enforcement_start_month.application.IN: 7
++    people:
++      resident:
++        <<: &adult_group_resident
++          age: 40
++          receives_ssi: true
++          ssi: 360
++          is_ssi_recipient_for_medicaid: false
++          ssi_lives_in_medical_treatment_facility: true
++          ssi_medicaid_pays_majority_of_care: true
++          medicaid_community_engagement_review: {2026-07: APPLICATION}
++    tax_units: &resident_unit
++      unit: {members: [resident]}
++    families: *resident_unit
++    marital_units: *resident_unit
++    spm_units:
++      unit:
++        members: [resident]
++        receives_tanf: true
++        meets_tanf_work_requirements: true
++        snap: {2026-01: 0}
++    households:
++      unit: {members: [resident], state_code: IN}
++  output:
++    # 52 personal needs allowance - 30 SSI in a medical facility = 22.
++    in_ssp: {2026-01: 22, 2026-08: 22}
++    medicaid_category: ADULT
++    is_medicaid_work_requirement_in_effect: true
++    medicaid_enrolled: true
++
++- name: Case 7, the same resident beside a household that enters no SNAP.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    gov.hhs.medicaid.eligibility.work_requirements.early_enforcement_start_month.application.IN: 7
++    people:
++      resident:
++        <<: *adult_group_resident
++      neighbor:
++        <<: *adult_group_resident
++    tax_units: &neighbor_units
++      first: {members: [resident]}
++      second: {members: [neighbor]}
++    families: *neighbor_units
++    marital_units: *neighbor_units
++    spm_units:
++      first:
++        members: [resident]
++        receives_tanf: true
++        meets_tanf_work_requirements: true
++        snap: {2026-01: 0}
++      second:
++        members: [neighbor]
++        receives_tanf: true
++        meets_tanf_work_requirements: true
++    households:
++      first: {members: [resident], state_code: IN}
++      second: {members: [neighbor], state_code: IN}
++  output:
++    # The resident gets 52 - 30 = 22, as alone. The neighbor also gets what it
++    # gets alone: without an entered SNAP amount, the supplement's Medicaid
++    # test leaves out the SNAP and TANF exclusion, so SAPN is not paid.
++    in_ssp: {2026-01: [22, 0], 2026-08: [22, 0]}
++    is_medicaid_work_requirement_in_effect: [true, true]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml b/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml
+index c2ca8684433..a5f0f645055 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml
+@@ -61,6 +61,6 @@
+   output:
+     is_medicaid_work_requirement_in_effect: [true, false, false]
+     co_adult_financial_medicaid_enrolled: [true, true, false]
+-    # 9 CCR 2503-5 3.534(A): (416.67 - 65) / 2 = 175.83 is deemed from the
+-    # spouse, and 1,032 - 175.83 = 856.17 is paid without its cents.
++    # 9 CCR 2503-5 3.534(A): (416.67 - 65) / 2 = 175.835 is deemed from the
++    # spouse, and 1,032 - 175.835 = 856.165 is paid without its cents.
+     co_oap: {2026-08: [0, 856, 0]}
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py b/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
+index ced1f773dfa..9449cf94f56 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.md.msde.ccs.md_ccs_countable_income import (
++    reported_amount,
++)
+ 
+ 
+ class medicaid_enrolled_for_ssi_state_supplement(Variable):
+@@ -18,6 +21,8 @@ class medicaid_enrolled_for_ssi_state_supplement(Variable):
+         "Uses supplied enrollment or the supplied SNAP/TANF community "
+         "engagement exclusion when available. Otherwise it calculates "
+         "enrollment without the exclusion to avoid the dependency on SNAP. "
++        "Before the nationwide start of the requirement, people whose SPM "
++        "unit's January SNAP is entered keep their ordinary enrollment. "
+         "SSI-recipient Medicaid coverage and RCAP age, blindness, and "
+         "disability exemptions do not rely on that exclusion. Other "
+         "consumers must use medicaid_enrolled, which retains the exclusion."
+@@ -55,4 +60,20 @@ class medicaid_enrolled_for_ssi_state_supplement(Variable):
+             period,
+             {pass_through: (january, np.zeros(person.count, dtype=bool))},
+         ) as branch:
+-            return branch.calculate("medicaid_enrolled", period)
++            enrolled = branch.calculate("medicaid_enrolled", period)
++
++        # Before the nationwide start, an entered January SNAP amount breaks
++        # the dependency too. Core then stores an amount for every SPM unit,
++        # zero for those that entered none, so ordinary enrollment can be
++        # calculated for everyone. Use it only where the person's own SPM unit
++        # entered SNAP, so one household's entry leaves the others as they are.
++        p = parameters(period).gov.hhs.medicaid.eligibility.work_requirements
++        if p.applies or not has_input_for_period(simulation, "snap", january):
++            return enrolled
++        spm_unit = simulation.populations["spm_unit"]
++        _, entered = reported_amount(spm_unit, "snap", january)
++        return where(
++            spm_unit.project(entered),
++            person("medicaid_enrolled", period),
++            enrolled,
++        )
