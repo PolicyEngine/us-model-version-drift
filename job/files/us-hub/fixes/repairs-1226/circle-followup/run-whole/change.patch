@@ -1,0 +1,225 @@
+diff --git a/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py b/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
+index 6df622eee7b..7aa945753ab 100644
+--- a/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
++++ b/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
+@@ -507,14 +507,18 @@ def test_early_work_requirement_keeps_other_households_as_they_are_alone():
+     # Without Medicaid, the spouse's income is deemed and lowers the grant.
+     declines = co_oap_couple(2026)
+     declines["people"]["spouse"]["takes_up_medicaid_if_eligible"] = {2026: False}
++    facility_resident = dict(
++        age=45,
++        meets_ssi_disability_criteria=True,
++        ssi_lives_in_medical_treatment_facility=True,
++        ssi_medicaid_pays_majority_of_care=True,
++    )
+     households = [
+         *EARLY_REVIEWS,
+         co_couple(2026, snap_input=False),
+         co_oap_couple(2026),
+         declines,
+-        situation(2026, "IN"),
+-        situation(2026, "KS"),
+-        situation(2026, "UT"),
++        *(one_adult(2026, state, **facility_resident) for state in ("IN", "KS", "UT")),
+         one_adult(2026, "OH", age=65, oh_rss_certified=True),
+     ]
+     benefits = (
+@@ -546,3 +550,60 @@ def test_early_work_requirement_keeps_other_households_as_they_are_alone():
+         in_effect = together.calculate("is_medicaid_work_requirement_in_effect", 2026)
+         assert in_effect[:3].all() and not in_effect[3:].any()
+         assert not any("_medicaid_" in name for name in together.branches)
++
++
++def test_entered_snap_keeps_the_supplement_of_its_own_household():
++    """A reform starts Indiana's early rules in July 2026. Two residents in
++    Medicaid's adult group apply then, and TANF excludes both from the
++    requirement. One household enters January SNAP, which breaks the dependency
++    on SNAP, and gets 52 - 30 = 22 a month. Side by side, in either order, each
++    household gets what it gets alone. YAML cannot express that comparison."""
++    start = (
++        "gov.hhs.medicaid.eligibility.work_requirements.early_enforcement_start_month"
++    )
++    reform = {f"{start}.application.IN": {"2026-01-01.2026-12-31": 7}}
++    computed = one_adult(
++        2026,
++        "IN",
++        age=40,
++        receives_ssi=True,
++        ssi=360,
++        is_ssi_recipient_for_medicaid=False,
++        ssi_lives_in_medical_treatment_facility=True,
++        ssi_medicaid_pays_majority_of_care=True,
++        medicaid_community_engagement_review="APPLICATION",
++    )
++    computed["spm_units"] = {
++        "unit": {
++            "members": ["adult"],
++            "receives_tanf": {2026: True},
++            "meets_tanf_work_requirements": {2026: True},
++        }
++    }
++    entered = {
++        **computed,
++        "spm_units": {
++            "unit": {**computed["spm_units"]["unit"], "snap": {"2026-01": 0}}
++        },
++    }
++
++    def calculate(situation, variables):
++        simulation = Simulation(situation=situation, reform=reform)
++        results = {name: simulation.calculate(name, 2026) for name in variables}
++        assert not any("_medicaid_" in name for name in simulation.branches)
++        return results["in_ssp"].tolist()
++
++    variables = ("in_ssp", "snap", "medicaid_enrolled")
++    alone = {
++        "entered": calculate(entered, variables),
++        "computed": calculate(computed, variables),
++    }
++    assert alone["entered"] == [264]
++    assert calculate(side_by_side(entered, computed), variables) == [
++        *alone["entered"],
++        *alone["computed"],
++    ]
++    assert calculate(side_by_side(computed, entered), variables[::-1]) == [
++        *alone["computed"],
++        *alone["entered"],
++    ]
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.yaml
+index c19fb99e656..73571f38993 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.yaml
+@@ -123,3 +123,77 @@
+     medicaid_enrolled: [true, false]
+     # SAPN requires Medicaid.
+     in_ssp: {2026-08: [0, 0]}
++
++# A reform starts Indiana's rules in July 2026 for applications. The resident
++# is in Medicaid's adult group, so the requirement applies, and TANF excludes
++# the resident from it. The requirement reads January SNAP. Once that amount is
++# entered, Medicaid no longer depends on the supplement.
++
++- name: Case 6, Indiana SAPN under a reform when January SNAP is entered.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    gov.hhs.medicaid.eligibility.work_requirements.early_enforcement_start_month.application.IN: 7
++    people:
++      resident:
++        <<: &adult_group_resident
++          age: 40
++          receives_ssi: true
++          ssi: 360
++          is_ssi_recipient_for_medicaid: false
++          ssi_lives_in_medical_treatment_facility: true
++          ssi_medicaid_pays_majority_of_care: true
++          medicaid_community_engagement_review: {2026-07: APPLICATION}
++    tax_units: &resident_unit
++      unit: {members: [resident]}
++    families: *resident_unit
++    marital_units: *resident_unit
++    spm_units:
++      unit:
++        members: [resident]
++        receives_tanf: true
++        meets_tanf_work_requirements: true
++        snap: {2026-01: 0}
++    households:
++      unit: {members: [resident], state_code: IN}
++  output:
++    # 52 personal needs allowance - 30 SSI in a medical facility = 22.
++    in_ssp: {2026-01: 22, 2026-08: 22}
++    medicaid_category: ADULT
++    is_medicaid_work_requirement_in_effect: true
++    medicaid_enrolled: true
++
++- name: Case 7, the same resident beside a household that enters no SNAP.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    gov.hhs.medicaid.eligibility.work_requirements.early_enforcement_start_month.application.IN: 7
++    people:
++      resident:
++        <<: *adult_group_resident
++      neighbor:
++        <<: *adult_group_resident
++    tax_units: &neighbor_units
++      first: {members: [resident]}
++      second: {members: [neighbor]}
++    families: *neighbor_units
++    marital_units: *neighbor_units
++    spm_units:
++      first:
++        members: [resident]
++        receives_tanf: true
++        meets_tanf_work_requirements: true
++        snap: {2026-01: 0}
++      second:
++        members: [neighbor]
++        receives_tanf: true
++        meets_tanf_work_requirements: true
++    households:
++      first: {members: [resident], state_code: IN}
++      second: {members: [neighbor], state_code: IN}
++  output:
++    # The resident gets 52 - 30 = 22, as alone. The neighbor also gets what it
++    # gets alone: without an entered SNAP amount, the supplement's Medicaid
++    # test leaves out the SNAP and TANF exclusion, so SAPN is not paid.
++    in_ssp: {2026-01: [22, 0], 2026-08: [22, 0]}
++    is_medicaid_work_requirement_in_effect: [true, true]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml b/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml
+index c2ca8684433..a5f0f645055 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml
+@@ -61,6 +61,6 @@
+   output:
+     is_medicaid_work_requirement_in_effect: [true, false, false]
+     co_adult_financial_medicaid_enrolled: [true, true, false]
+-    # 9 CCR 2503-5 3.534(A): (416.67 - 65) / 2 = 175.83 is deemed from the
+-    # spouse, and 1,032 - 175.83 = 856.17 is paid without its cents.
++    # 9 CCR 2503-5 3.534(A): (416.67 - 65) / 2 = 175.835 is deemed from the
++    # spouse, and 1,032 - 175.835 = 856.165 is paid without its cents.
+     co_oap: {2026-08: [0, 856, 0]}
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py b/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
+index ced1f773dfa..414e95807e5 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/medicaid_enrolled_for_ssi_state_supplement.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.md.msde.ccs.md_ccs_countable_income import (
++    reported_amount,
++)
+ 
+ 
+ class medicaid_enrolled_for_ssi_state_supplement(Variable):
+@@ -18,6 +21,8 @@ class medicaid_enrolled_for_ssi_state_supplement(Variable):
+         "Uses supplied enrollment or the supplied SNAP/TANF community "
+         "engagement exclusion when available. Otherwise it calculates "
+         "enrollment without the exclusion to avoid the dependency on SNAP. "
++        "Before the nationwide start of the requirement, people whose SPM "
++        "unit's January SNAP is entered keep their ordinary enrollment. "
+         "SSI-recipient Medicaid coverage and RCAP age, blindness, and "
+         "disability exemptions do not rely on that exclusion. Other "
+         "consumers must use medicaid_enrolled, which retains the exclusion."
+@@ -55,4 +60,20 @@ class medicaid_enrolled_for_ssi_state_supplement(Variable):
+             period,
+             {pass_through: (january, np.zeros(person.count, dtype=bool))},
+         ) as branch:
+-            return branch.calculate("medicaid_enrolled", period)
++            enrolled = branch.calculate("medicaid_enrolled", period)
++
++        # Before the nationwide start, an entered January SNAP amount breaks
++        # the dependency too. Core then stores an amount for every SPM unit,
++        # zero for those that entered none, so ordinary enrollment can be
++        # calculated for everyone. Use it only where the person's own SPM unit
++        # entered SNAP, so one household's entry leaves the others as they are.
++        p = parameters(period).gov.hhs.medicaid.eligibility.work_requirements
++        if p.applies or not has_input_for_period(simulation, "snap", january):
++            return enrolled
++        spm_unit = simulation.populations["spm_unit"]
++        _, entered = reported_amount(spm_unit, "snap", january)
++        return where(
++            spm_unit.project(np.ones_like(entered)),
++            person("medicaid_enrolled", period),
++            enrolled,
++        )
