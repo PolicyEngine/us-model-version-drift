@@ -1,0 +1,982 @@
+diff --git a/changelog.d/13075-followup.fixed.md b/changelog.d/13075-followup.fixed.md
+new file mode 100644
+index 000000000000..661f36155902
+--- /dev/null
++++ b/changelog.d/13075-followup.fixed.md
+@@ -0,0 +1 @@
++Count in-kind food and shelter for SSI in the month the rules use: the second month before the payment when last November and December are entered, or the payment month when the support itself ends SSI.
+diff --git a/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py b/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py
+index 6a0ea1c80f8a..5159fd71f6d4 100644
+--- a/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py
++++ b/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py
+@@ -20,6 +20,9 @@ from hypothesis import strategies as st
+ from policyengine_core.periods import period as make_period
+ from policyengine_us import Simulation
+ from policyengine_us.system import system
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.ism.ssi_in_kind_support_month import (
++    SSIInKindSupportMonth,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income.ism.ssi_in_kind_support_and_maintenance_monthly import (
+     ssi_in_kind_support_and_maintenance_monthly,
+ )
+@@ -298,6 +301,8 @@ def results():
+                 values[name] = sim.calculate(name, period)
+             out[period] = values
+         out[year] = sim.calculate("ssi_countable_income", year)
++    support_month = sim.calculate("ssi_in_kind_support_month", 2024).decode_to_str()
++    out["support_ends_ssi"] = support_month[:N] == "PAYMENT_MONTH"
+     # Build the reference before caching any January 2026 state payments.
+     out["independent_2026"] = _independent_reference_values(sim, reference_rows)
+     out["actual_2026"] = _supplement_values(sim, reference_rows)
+@@ -357,8 +362,10 @@ def test_2024_food_income_changes_payments_from_december(results):
+         values = _months(out, 2024, name)
+         others = values[:, ~food_only]
+         _assert_constant(others)
+-        early = _months(out, 2024, name, before)[:, food_only]
+-        late = _months(out, 2024, name, after)[:, food_only]
++        # Food that ends SSI stops counting in October instead (next test).
++        changes = food_only & ~out["support_ends_ssi"]
++        early = _months(out, 2024, name, before)[:, changes]
++        late = _months(out, 2024, name, after)[:, changes]
+         _assert_constant(early)
+         _assert_constant(late)
+     late_ism = _months(out, 2024, "ssi_in_kind_support_and_maintenance_monthly", after)
+@@ -368,6 +375,20 @@ def test_2024_food_income_changes_payments_from_december(results):
+     assert np.all(ssi_dec >= ssi_nov - 1e-6)
+ 
+ 
++def test_food_that_ends_ssi_stops_counting_in_october_2024(results):
++    # Two people have $600 of Social Security and $200 of wages a month.
++    # With food they count $600 + $334.33 - $20 + ($200 - $65) / 2 = $981.83,
++    # more than the $943 rate. Each month's own income decides eligibility
++    # (42 U.S.C. 1382(c)(1)), so SSI ends through September. October's food
++    # doesn't count, and from then on SSI pays $943 - $580 - $67.50 = $295.50.
++    out, food_only, _ = results
++    ended = food_only & out["support_ends_ssi"]
++    assert ended.sum() == 2
++    ssi = _months(out, 2024, "ssi")[:, ended]
++    np.testing.assert_allclose(ssi[:9], 0, atol=1e-6)
++    np.testing.assert_allclose(ssi[9:], 295.5, atol=0.01)
++
++
+ def test_continuing_food_support_counts_eleven_income_months(results):
+     out, food_only, no_income = results
+     eligible = _months(out, 2024, "is_ssi_eligible_individual")[0].astype(bool)
+@@ -460,6 +481,8 @@ def test_pmv_reads_income_month_food_and_payment_month_shelter(
+         person_reads[name] = str(period)
+         if name == "ssi_federal_living_arrangement":
+             return SSIFederalLivingArrangement.OWN_HOUSEHOLD
++        if name == "ssi_in_kind_support_month":
++            return SSIInKindSupportMonth.NOT_SHOWN
+         if name == "ssi_food_from_others_only_on_or_after_food_exclusion":
+             value = late_food and str(period) == "2024-09"
+         elif name == "ssi_receives_food_from_others":
+@@ -507,6 +530,7 @@ def test_pmv_reads_income_month_food_and_payment_month_shelter(
+     # Other months must not cache irrelevant inputs before the model starts.
+     assert flag_month == (str(income) if str(income) == "2024-09" else None)
+     assert person_reads.pop("ssi_receives_food_from_others") == str(support)
++    assert person_reads.pop("ssi_in_kind_support_month") == str(year)
+     assert set(person_reads.values()) == {str(payment)}
+ 
+ 
+@@ -522,6 +546,7 @@ def test_couple_food_pmv_uses_payment_rate_and_splits_countable_income(month):
+         "is_ssi_qualified_noncitizen": zero.astype(bool),
+         "is_ssi_spousal_deeming_applies_monthly": np.array([False, False, True]),
+         "ssi_federal_living_arrangement": SSIFederalLivingArrangement.OWN_HOUSEHOLD,
++        "ssi_in_kind_support_month": SSIInKindSupportMonth.NOT_SHOWN,
+         "ssi_receives_food_from_others": np.ones(3, dtype=bool),
+         "ssi_receives_outside_shelter_support": zero.astype(bool),
+         "ssi_receives_shelter_from_others_in_household": zero.astype(bool),
+@@ -644,3 +669,40 @@ def test_month_countable_income_is_that_months_ism_without_other_income(results,
+     np.testing.assert_allclose(
+         countable[checked], np.maximum(ism[checked] - 20, 0), atol=1e-4
+     )
++
++
++def test_support_that_ends_ssi_turns_on_the_cent():
++    # 42 U.S.C. 1382(a) keeps income of 'not more than' the benefit rate
++    # eligible. In 2023 the presumed value less the $20 exclusion takes a third
++    # of the rate. That leaves $914 x 12 x 2 / 3 = $7,312 a year of other
++    # unearned income for one person and $1,371 x 12 x 2 / 3 = $10,968 for a
++    # couple. In wages, one person can have 2 x $7,312 + $780 = $15,404.
++    homes = [
++        ("social_security", [7_311.99], False),
++        ("social_security", [7_312], False),
++        ("social_security", [7_312.01], True),
++        ("social_security", [5_483.66, 5_484.33], False),
++        ("social_security", [5_483.67, 5_484.33], False),
++        ("social_security", [5_483.68, 5_484.33], True),
++        ("employment_income", [15_403.99], False),
++        ("employment_income", [15_404], False),
++        ("employment_income", [15_404.01], True),
++    ]
++    situation = {"people": {}, "households": {}, "tax_units": {}, "marital_units": {}}
++    expected = []
++    for i, (source, incomes, ends) in enumerate(homes):
++        members = [f"p{i}_{j}" for j in range(len(incomes))]
++        for name, income in zip(members, incomes):
++            situation["people"][name] = {
++                "age": {"2023": 70},
++                source: {"2023": income},
++                "ssi_receives_food_from_others": {"2023-01": True, "2023-02": False},
++            }
++            expected.append("PAYMENT_MONTH" if ends else "NOT_SHOWN")
++        for group in ("households", "tax_units", "marital_units"):
++            situation[group][f"{group}{i}"] = {"members": members}
++        situation["households"][f"households{i}"]["state_code"] = {"2023": "AL"}
++    months = Simulation(situation=situation).calculate(
++        "ssi_in_kind_support_month", 2023
++    )
++    assert list(months.decode_to_str()) == expected
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_living_arrangement_integration.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_living_arrangement_integration.yaml
+index e943eb4769f4..500b5a820333 100644
+--- a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_living_arrangement_integration.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_living_arrangement_integration.yaml
+@@ -547,6 +547,481 @@
+       2024-10: 943
+       2024-11: 943
+ 
++- name: Case 9h, food for one spouse in January 2023 lowers the couple's March payment, not January's.
++  period: 2023
++  absolute_error_margin: 0.01
++  input:
++    people:
++      first:
++        age: {2022: 70, 2023: 71}
++        ssi_receives_food_from_others:
++          2022-11: false
++          2022-12: false
++          2023-01: true
++          2023-02: false
++      second:
++        age: {2022: 70, 2023: 71}
++    tax_units:
++      tax_unit:
++        members: [first, second]
++    marital_units:
++      marital_unit:
++        members: [first, second]
++    spm_units:
++      spm_unit:
++        members: [first, second]
++    households:
++      household:
++        members: [first, second]
++  output:
++    # 20 CFR 416.420(a): January counts November's food, March January's.
++    # The couple's rate is $1,371. March pays $1,371 - $1,371 / 3 = $914.
++    # The year pays 11 x $1,371 + $914 = $15,995, half to each spouse.
++    ssi_in_kind_support_month: [SECOND_MONTH_BEFORE, SECOND_MONTH_BEFORE]
++    ssi:
++      2023-01: [685.50, 685.50]
++      2023-03: [457, 457]
++      2023: [7_997.50, 7_997.50]
++
++- name: Case 9h2, food for one spouse in November 2023 lowers the couple's January 2024 payment.
++  period: 2024
++  absolute_error_margin: 0.01
++  input:
++    people:
++      first:
++        age: {2023: 70, 2024: 71}
++      second:
++        age: {2023: 70, 2024: 71}
++        ssi_receives_food_from_others:
++          2023-11: true
++          2023-12: false
++          2024: false
++    tax_units:
++      tax_unit:
++        members: [first, second]
++    marital_units:
++      marital_unit:
++        members: [first, second]
++    spm_units:
++      spm_unit:
++        members: [first, second]
++    households:
++      household:
++        members: [first, second]
++  output:
++    # 20 CFR 416.420(a), Example 2: January's rate values November's support.
++    # January pays $1,415 - $1,415 / 3 = $943.33, half to each spouse.
++    # The year pays 11 x $1,415 + $943.33 = $16,508.33.
++    ssi:
++      2024-01: [471.67, 471.67]
++      2024-02: [707.50, 707.50]
++      2024: [8_254.17, 8_254.17]
++
++- name: Case 9h3, food that starts in January 2023 lowers payments from March, with an entry for each year.
++  period: 2023
++  absolute_error_margin: 0.01
++  input:
++    people:
++      person1:
++        age: {2022: 70, 2023: 71}
++        ssi_receives_food_from_others: {2022: false, 2023: true}
++    tax_units:
++      tax_unit:
++        members: [person1]
++    marital_units:
++      marital_unit:
++        members: [person1]
++    spm_units:
++      spm_unit:
++        members: [person1]
++    households:
++      household:
++        members: [person1]
++  output:
++    # January and February count November's and December's food: none.
++    # The year pays 2 x $914 + 10 x $609.33 = $7,921.33.
++    ssi:
++      2023-02: 914
++      2023-03: 609.33
++      2023: 7_921.33
++
++- name: Case 9h4, January's own food counts when November and December have no entry.
++  period: 2023
++  absolute_error_margin: 0.01
++  input:
++    people:
++      first:
++        age: 71
++        ssi_receives_food_from_others:
++          2023-01: true
++          2023-02: false
++      second:
++        age: 71
++    tax_units:
++      tax_unit:
++        members: [first, second]
++    marital_units:
++      marital_unit:
++        members: [first, second]
++    spm_units:
++      spm_unit:
++        members: [first, second]
++    households:
++      household:
++        members: [first, second]
++  output:
++    # The entries don't show whether the couple got food in November, so
++    # January's entry stands in. January and March each pay $914.
++    # The year pays 10 x $1,371 + 2 x $914 = $15,538, half to each spouse.
++    ssi:
++      2023-01: [457, 457]
++      2023-02: [685.50, 685.50]
++      2023-03: [457, 457]
++      2023: [7_769, 7_769]
++
++- name: Case 9h5, a first payment in the year a person turns 65 counts its own month's food.
++  period: 2023
++  absolute_error_margin: 0.01
++  input:
++    people:
++      person1:
++        age: {2022: 64, 2023: 65}
++        ssi_receives_food_from_others: {2022: false, 2023: true}
++    tax_units:
++      tax_unit:
++        members: [person1]
++    marital_units:
++      marital_unit:
++        members: [person1]
++    spm_units:
++      spm_unit:
++        members: [person1]
++    households:
++      household:
++        members: [person1]
++  output:
++    # 20 CFR 416.420(b)(1): the first month counts its own income, and
++    # 416.420(b)(2): the second month counts the first month's.
++    # Every month pays $914 - $914 / 3 = $609.33. $609.33 x 12 = $7,312
++    ssi:
++      2023-01: 609.33
++      2023-02: 609.33
++      2023: 7_312
++
++- name: Case 9h6, food that ends SSI for a couple in January 2023 leaves March's payment.
++  period: 2023
++  absolute_error_margin: 0.01
++  input:
++    people:
++      first:
++        age: 71
++        social_security: 6_000
++        ssi_receives_food_from_others:
++          2023-01: true
++          2023-02: false
++      second:
++        age: 71
++        social_security: 6_000
++    tax_units:
++      tax_unit:
++        members: [first, second]
++    marital_units:
++      marital_unit:
++        members: [first, second]
++    spm_units:
++      spm_unit:
++        members: [first, second]
++    households:
++      household:
++        members: [first, second]
++        state_code: AL
++  output:
++    # January counts $1,000 + $477 - $20 = $1,457, more than the $1,371 rate.
++    # 42 U.S.C. 1382(c)(1): that ends SSI in January, the month of the food.
++    # Other months pay $1,371 - $980 = $391. 11 x $391 = $4,301.
++    ssi_in_kind_support_month: [PAYMENT_MONTH, PAYMENT_MONTH]
++    ssi:
++      2023-01: [0, 0]
++      2023-03: [195.50, 195.50]
++      2023: [2_150.50, 2_150.50]
++
++- name: Case 9h7, the same food leaves a California couple eligible through the state supplement.
++  period: 2023
++  absolute_error_margin: 0.01
++  input:
++    people:
++      first:
++        age: 71
++        social_security: 6_000
++        ssi_receives_food_from_others:
++          2023-01: true
++          2023-02: false
++      second:
++        age: 71
++        social_security: 6_000
++    tax_units:
++      tax_unit:
++        members: [first, second]
++    marital_units:
++      marital_unit:
++        members: [first, second]
++    spm_units:
++      spm_unit:
++        members: [first, second]
++    households:
++      household:
++        members: [first, second]
++        state_code: CA
++  output:
++    # SSA pays California's supplement, which income above the federal rate
++    # reduces first (20 CFR 416.2025(b)(3)). So SSI doesn't end in January,
++    # and the entries don't show November's food. January's stands in.
++    # The year pays 10 x $391 = $3,910, half to each spouse.
++    ssi_in_kind_support_month: [NOT_SHOWN, NOT_SHOWN]
++    ssi:
++      2023-01: [0, 0]
++      2023-03: [0, 0]
++      2023: [1_955, 1_955]
++
++- name: Case 9h8, food all year that ends SSI ends it in every month.
++  period: 2023
++  absolute_error_margin: 0.01
++  input:
++    people:
++      person1:
++        age: {2022: 70, 2023: 71}
++        social_security: {2022: 10_800, 2023: 10_800}
++        ssi_receives_food_from_others: {2022: false, 2023: true}
++    tax_units:
++      tax_unit:
++        members: [person1]
++    marital_units:
++      marital_unit:
++        members: [person1]
++    spm_units:
++      spm_unit:
++        members: [person1]
++    households:
++      household:
++        members: [person1]
++        state_code: {2022: AL, 2023: AL}
++  output:
++    # Every month counts $900 + $324.67 - $20 = $1,204.67, more than the
++    # $914 rate, so SSI pays nothing (42 U.S.C. 1382(c)(1)).
++    ssi:
++      2023-01: 0
++      2023-02: 0
++      2023: 0
++
++- name: Case 9h9, a citizen whose spouse fails the citizenship condition keeps the payment month's food.
++  period: 2023-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      citizen:
++        age: {2022: 70, 2023: 71}
++        social_security: {2022: 9_600, 2023: 9_600}
++        ssi_receives_food_from_others:
++          2022-11: false
++          2022-12: false
++          2023-01: true
++      noncitizen:
++        age: {2022: 67, 2023: 68}
++        immigration_status: {2022: UNDOCUMENTED, 2023: UNDOCUMENTED}
++    tax_units:
++      tax_unit:
++        members: [citizen, noncitizen]
++    marital_units:
++      marital_unit:
++        members: [citizen, noncitizen]
++    spm_units:
++      spm_unit:
++        members: [citizen, noncitizen]
++    households:
++      household:
++        members: [citizen, noncitizen]
++  output:
++    # NOTE: SSI should pay the citizen the individual rate less the $800 of
++    # Social Security: $914 - ($800 - $20) = $134. The model pays half the
++    # couple's budget (issue 10481): ($1,371 - ($800 + $477 - $20)) / 2 = $57.
++    # Leaving out January's food would pay $295.50, further from $134.
++    ssi: [57, 0]
++
++- name: Case 9i, shelter for one spouse from September 2026 lowers the couple's payments from November.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      first:
++        age: {2025: 70, 2026: 71}
++        ssi_receives_outside_shelter_support:
++          2025-11: false
++          2025-12: false
++          2026-01: false
++          2026-02: false
++          2026-03: false
++          2026-04: false
++          2026-05: false
++          2026-06: false
++          2026-07: false
++          2026-08: false
++          2026-09: true
++          2026-10: true
++          2026-11: true
++          2026-12: true
++      second:
++        age: {2025: 70, 2026: 71}
++    tax_units:
++      tax_unit:
++        members: [first, second]
++    marital_units:
++      marital_unit:
++        members: [first, second]
++    spm_units:
++      spm_unit:
++        members: [first, second]
++    households:
++      household:
++        members: [first, second]
++  output:
++    # 20 CFR 416.420(a): November counts September's shelter, December October's.
++    # The couple's rate is $1,491. Each of the two pays $1,491 - $497 = $994.
++    # The year pays 10 x $1,491 + 2 x $994 = $16,898, half to each spouse.
++    ssi:
++      2026-09: [745.50, 745.50]
++      2026-11: [497, 497]
++      2026: [8_449, 8_449]
++
++- name: Case 9i2, the actual value of shelter from September 2026 counts from November.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      first:
++        age: {2025: 70, 2026: 71}
++        ssi_receives_outside_shelter_support:
++          2025-11: false
++          2025-12: false
++          2026-01: false
++          2026-02: false
++          2026-03: false
++          2026-04: false
++          2026-05: false
++          2026-06: false
++          2026-07: false
++          2026-08: false
++          2026-09: true
++          2026-10: true
++          2026-11: true
++          2026-12: true
++        ssi_shelter_support_value:
++          2026-09: 300
++          2026-10: 300
++          2026-11: 300
++          2026-12: 300
++      second:
++        age: {2025: 70, 2026: 71}
++    tax_units:
++      tax_unit:
++        members: [first, second]
++    marital_units:
++      marital_unit:
++        members: [first, second]
++    spm_units:
++      spm_unit:
++        members: [first, second]
++    households:
++      household:
++        members: [first, second]
++  output:
++    # The actual $300 is below the presumed $517 (20 CFR 416.1140(a)(2)).
++    # November and December each pay $1,491 - ($300 - $20) = $1,211.
++    # The year pays 10 x $1,491 + 2 x $1,211 = $17,332, half to each spouse.
++    ssi:
++      2026-10: [745.50, 745.50]
++      2026-11: [605.50, 605.50]
++      2026: [8_666, 8_666]
++
++- name: Case 9i3, shelter counts in the month of the payment when last November and December have no entry.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      first:
++        age: 71
++        ssi_receives_outside_shelter_support:
++          2026-01: false
++          2026-02: false
++          2026-03: false
++          2026-04: false
++          2026-05: false
++          2026-06: false
++          2026-07: false
++          2026-08: false
++          2026-09: true
++          2026-10: true
++          2026-11: true
++          2026-12: true
++      second:
++        age: 71
++    tax_units:
++      tax_unit:
++        members: [first, second]
++    marital_units:
++      marital_unit:
++        members: [first, second]
++    spm_units:
++      spm_unit:
++        members: [first, second]
++    households:
++      household:
++        members: [first, second]
++  output:
++    # The entries don't show whether the couple got SSI or support last year.
++    # September to December each pay $1,491 - $497 = $994.
++    # The year pays 8 x $1,491 + 4 x $994 = $15,904, half to each spouse.
++    ssi:
++      2026-09: [497, 497]
++      2026-11: [497, 497]
++      2026: [7_952, 7_952]
++
++- name: Case 9i4, shelter in November 2022 and food in January 2023 each lower one payment.
++  period: 2023
++  absolute_error_margin: 0.01
++  input:
++    people:
++      person1:
++        age: {2022: 70, 2023: 71}
++        ssi_receives_outside_shelter_support:
++          2022-11: true
++          2022-12: false
++          2023: false
++        ssi_receives_food_from_others:
++          2022-11: false
++          2022-12: false
++          2023-01: true
++          2023-02: false
++    tax_units:
++      tax_unit:
++        members: [person1]
++    marital_units:
++      marital_unit:
++        members: [person1]
++    spm_units:
++      spm_unit:
++        members: [person1]
++    households:
++      household:
++        members: [person1]
++  output:
++    # January counts November's shelter, March January's food.
++    # The year pays 10 x $914 + 2 x $609.33 = $10,358.67.
++    ssi:
++      2023-01: 609.33
++      2023-02: 914
++      2023-03: 609.33
++      2023: 10_358.67
++
+ - name: Case 10, food-only support after 9/30/2024 does not trigger PMV.
+   period: 2025-01
+   absolute_error_margin: 0.01
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_in_kind_support_and_maintenance_monthly.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_in_kind_support_and_maintenance_monthly.py
+index 304569d63e70..36deea7ea407 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_in_kind_support_and_maintenance_monthly.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_in_kind_support_and_maintenance_monthly.py
+@@ -1,6 +1,9 @@
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input import (
+     annual_input,
+ )
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.ism.ssi_in_kind_support_month import (
++    SSIInKindSupportMonth,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_larger,
+ )
+@@ -25,7 +28,7 @@ class ssi_in_kind_support_and_maintenance_monthly(Variable):
+             return supplied / MONTHS_IN_YEAR
+ 
+         # Own-household recipients count shelter support as unearned income.
+-        # Under 416.420(a), ssi_pmv_applies dates food to the income month.
++        # Under 416.420(a), ssi_pmv_applies dates support to the income month.
+         # The PMV rule caps ISM at the presumed maximum value.
+         # If the recipient provides an actual shelter value (rebuttal),
+         # ISM is the lesser of the actual value and the PMV.
+@@ -38,6 +41,17 @@ class ssi_in_kind_support_and_maintenance_monthly(Variable):
+         # 416.1147(c)). By convention each entry represents the whole amount,
+         # so use the larger entry when the spouses report different values.
+         actual = person("ssi_shelter_support_value", period)
++        # The value comes from the month whose shelter ssi_pmv_applies counts.
++        second_month = (
++            person("ssi_in_kind_support_month", period.this_year)
++            == SSIInKindSupportMonth.SECOND_MONTH_BEFORE
++        )
++        if np.any(second_month):
++            actual = where(
++                second_month,
++                person("ssi_shelter_support_value", period.offset(-2, "month")),
++                actual,
++            )
+         actual_value = _ssi_couple_larger(person, period, where(pmv_applies, actual, 0))
+         has_actual = actual_value > 0
+         ism_value = where(has_actual, min_(pmv_amount, actual_value), pmv_amount)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_in_kind_support_month.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_in_kind_support_month.py
+new file mode 100644
+index 000000000000..05e4d0ce0283
+--- /dev/null
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_in_kind_support_month.py
+@@ -0,0 +1,184 @@
++from policyengine_core.data_storage.store_history import next_sequence_number
++
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._apply_ssi_exclusions import (
++    _apply_ssi_exclusions,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_eligible_apart_from_means,
++    _ssi_spouse_index,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_parent_supplement import (
++    _ssi_parent_supplement_level,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status.ssi_federal_living_arrangement import (
++    SSIFederalLivingArrangement,
++)
++
++SHELTER = [
++    "ssi_receives_outside_shelter_support",
++    "ssi_receives_shelter_from_others_in_household",
++]
++FOOD = "ssi_receives_food_from_others"
++VALUE = "ssi_shelter_support_value"
++
++
++class SSIInKindSupportMonth(Enum):
++    SECOND_MONTH_BEFORE = "The second month before the payment"
++    PAYMENT_MONTH = "The month of the payment"
++    NOT_SHOWN = "Not shown by the entries"
++
++
++def _budget(person, year, parameters):
++    """A year's presumed support, and a test of whether support ends SSI."""
++    joint = person("ssi_claim_is_joint", year)
++    spouse = np.maximum(_ssi_spouse_index(person, year), 0)
++
++    def income(name):
++        # Take each person's yearly amount to the cent, in 64-bit, so that
++        # 32-bit storage can't move the limit.
++        amount = np.round(person(name, year).astype(float), 2)
++        return amount + where(joint, amount[spouse], 0)
++
++    p = parameters(year).gov.ssa.ssi
++    rate = where(joint, p.amount.couple, p.amount.individual) * MONTHS_IN_YEAR
++    presumed = (
++        rate * p.income.ism.pmv_fbr_fraction
++        + p.income.exclusions.general * MONTHS_IN_YEAR
++    )
++    # Where SSA pays a state's supplement, income above the federal rate
++    # reduces the supplement first (20 CFR 416.2025(b)(3)).
++    limit = np.round(rate + _ssi_parent_supplement_level(person, year, parameters), 2)
++    earned = income("ssi_earned_income")
++    unearned = income("ssi_unearned_income")
++
++    def ends_ssi(support):
++        # Income of 'not more than' the rate leaves someone eligible
++        # (42 U.S.C. 1382(a)). Three decimals keep a half cent of earnings
++        # and drop the rounding of the one-third fraction.
++        countable = _apply_ssi_exclusions(earned, unearned + support, parameters, year)
++        return np.round(countable, 3) > limit
++
++    return presumed, ends_ssi
++
++
++class ssi_in_kind_support_month(Variable):
++    value_type = Enum
++    entity = Person
++    possible_values = SSIInKindSupportMonth
++    default_value = SSIInKindSupportMonth.NOT_SHOWN
++    definition_period = YEAR
++    label = "Month whose in-kind support an SSI payment counts"
++    documentation = (
++        "An SSI payment counts the in-kind support of the second month before "
++        "it (20 CFR 416.420(a)), so January counts November's. That holds for "
++        "someone who was eligible in November and December and whom support "
++        "never makes ineligible. To show it, enter the food and shelter "
++        "inputs for both of those months, as true or false, with the person's "
++        "age and other facts for that year. Support that raises income above "
++        "the SSI limit ends SSI in its own month instead (42 U.S.C. "
++        "1382(c)(1)). When the entries show neither, shelter counts in the "
++        "month of the payment. Food then counts in the second month before "
++        "it, except that January and February count their own."
++    )
++    reference = (
++        "https://www.ecfr.gov/current/title-20/section-416.420",
++        "https://uscode.house.gov/us/usc/t42/s1382/#c",
++        "https://www.ecfr.gov/current/title-20/section-416.2025",
++    )
++
++    def formula(person, period, parameters):
++        simulation = person.simulation
++        last_year = period.last_year
++        months = period.get_subperiods(MONTH)
++        months_before = last_year.get_subperiods(MONTH)[-2:]
++        food_counts = parameters.gov.ssa.ssi.income.ism.food_counts
++        # Food received since September 30, 2024 doesn't count.
++        inputs = [*SHELTER, FOOD] if food_counts(months_before[0].start) else SHELTER
++
++        def is_entered(name):
++            for month in months_before:
++                # As annual_input does, so that Core drops this result when a
++                # branch enters the month later.
++                simulation.get_holder(name)._record_store(month, next_sequence_number())
++            return all(
++                has_input_for_period(simulation, name, month) for month in months_before
++            )
++
++        def helped(month):
++            counted = [
++                name for name in inputs if name != FOOD or food_counts(month.start)
++            ]
++            return add(person, month, counted) > 0
++
++        entered = {name: is_entered(name) for name in [*inputs, VALUE]}
++        helped_this_year = sum(helped(month) for month in months)
++        if not (any(entered.values()) or np.any(helped_this_year)):
++            return np.full(person.count, SSIInKindSupportMonth.NOT_SHOWN)
++
++        joint = person("ssi_claim_is_joint", period)
++        spouse = np.maximum(_ssi_spouse_index(person, period), 0)
++
++        def larger(values):
++            return where(joint, np.maximum(values, values[spouse]), values)
++
++        def for_both(values):
++            return values & (values[spouse] | ~joint)
++
++        def ordinary_budget(some_months):
++            # We leave out the one-third reduction, facilities and deeming
++            # from a spouse, whose budgets follow other rules.
++            result = np.ones(person.count, dtype=bool)
++            for month in some_months:
++                arrangement = person("ssi_federal_living_arrangement", month)
++                result = (
++                    result
++                    & (arrangement == SSIFederalLivingArrangement.OWN_HOUSEHOLD)
++                    & ~person("is_ssi_spousal_deeming_applies_monthly", month)
++                )
++            return result
++
++        def ended(month, presumed, ends_ssi):
++            value = larger(person(VALUE, month)).astype(float) * MONTHS_IN_YEAR
++            support = where(value > 0, min_(np.round(value, 2), presumed), presumed)
++            return larger(helped(month)) & ends_ssi(support)
++
++        presumed, ends_ssi = _budget(person, period, parameters)
++        months_helped = sum(larger(helped(month)) for month in months)
++        months_ended = sum(ended(month, presumed, ends_ssi) for month in months)
++        # We also leave out students' wages, which have their own exclusion,
++        # and a couple in which one spouse fails the citizenship condition
++        # (issue 10481).
++        student = person("is_full_time_student", period)
++        known = for_both(
++            _ssi_eligible_apart_from_means(person, period)
++            & ~(student & (person("ssi_earned_income", period) > 0))
++            & ordinary_budget(months)
++        )
++        payment_month = (
++            known & (months_helped > 0) & (months_ended == months_helped) & ~ends_ssi(0)
++        )
++
++        second_month = np.zeros(person.count, dtype=bool)
++        if any(entered.values()):
++            shown = ordinary_budget(months_before)
++            for name in inputs:
++                if not entered[name]:
++                    shown = shown & ~(sum(person(name, month) for month in months) > 0)
++            presumed, ends_ssi = _budget(person, last_year, parameters)
++            for month in months_before:
++                shown = shown & person("is_ssi_eligible", month)
++                shown = shown & ~ended(month, presumed, ends_ssi)
++                if not entered[VALUE]:
++                    value_used = sum(person(VALUE, m) for m in months) > 0
++                    shown = shown & ~(helped(month) & value_used)
++            second_month = known & for_both(shown) & (months_ended == 0)
++
++        return select(
++            [second_month, payment_month],
++            [
++                SSIInKindSupportMonth.SECOND_MONTH_BEFORE,
++                SSIInKindSupportMonth.PAYMENT_MONTH,
++            ],
++            default=SSIInKindSupportMonth.NOT_SHOWN,
++        )
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_pmv_applies.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_pmv_applies.py
+index 483b5102eb10..14af4bb5925c 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_pmv_applies.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_pmv_applies.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.ism.ssi_in_kind_support_month import (
++    SSIInKindSupportMonth,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_larger,
+ )
+@@ -44,6 +47,22 @@ class ssi_pmv_applies(Variable):
+             income_period if income_period.start.year == period.start.year else period
+         )
+         receives_food = person("ssi_receives_food_from_others", support_period)
++        support_month = person("ssi_in_kind_support_month", period.this_year)
++        second_month = support_month == SSIInKindSupportMonth.SECOND_MONTH_BEFORE
++        if np.any(second_month):
++            receives_food = where(
++                second_month,
++                person("ssi_receives_food_from_others", income_period),
++                receives_food,
++            )
++            receives_shelter = where(
++                second_month,
++                person("ssi_receives_outside_shelter_support", income_period)
++                | person(
++                    "ssi_receives_shelter_from_others_in_household", income_period
++                ),
++                receives_shelter,
++            )
+         receives_counted_food = receives_food & food_counts
+         # Read the day-specific flag only in the transition month, so
+         # earlier payments do not cache inputs before the model starts.
+@@ -52,6 +71,19 @@ class ssi_pmv_applies(Variable):
+                 "ssi_food_from_others_only_on_or_after_food_exclusion", income_period
+             )
+             receives_counted_food = receives_counted_food & ~food_only_after_exclusion
++        payment_month = support_month == SSIInKindSupportMonth.PAYMENT_MONTH
++        if np.any(payment_month):
++            counts_this_month = bool(p_food_counts(period.start))
++            food_this_month = (
++                person("ssi_receives_food_from_others", period) & counts_this_month
++            )
++            if counts_this_month and not p_food_counts(period.stop):
++                food_this_month = food_this_month & ~person(
++                    "ssi_food_from_others_only_on_or_after_food_exclusion", period
++                )
++            receives_counted_food = where(
++                payment_month, food_this_month, receives_counted_food
++            )
+         # Under 416.1147(c), support entered for either spouse counts for
+         # both when both are in their own household. The one-third reduction
+         # excludes a spouse from the presumed value rule (416.1140(a)(1)).
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_shelter_support_value.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_shelter_support_value.py
+index 2fe3d2ec7247..df3627e1703b 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_shelter_support_value.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ism/ssi_shelter_support_value.py
+@@ -9,8 +9,10 @@ class ssi_shelter_support_value(Variable):
+         "The actual monthly value of shelter that others pay for, entered to "
+         "show that it is below SSI's presumed maximum value. An eligible "
+         "couple has one value (20 CFR 416.1147(c)): enter the couple's whole "
+-        "amount for either spouse or for both. If the two entries differ, "
+-        "the larger one counts for the couple."
++        "amount for either spouse or for both. If the presumed value rule "
++        "covers both spouses and the two entries differ, the larger one "
++        "counts for the couple. An entry for a spouse under the one-third "
++        "reduction or in a medical facility doesn't count for the other."
+     )
+     unit = USD
+     definition_period = MONTH
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_food_from_others.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_food_from_others.py
+index d9c3fec7e960..6182cac2f7df 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_food_from_others.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_food_from_others.py
+@@ -5,8 +5,16 @@ class ssi_receives_food_from_others(Variable):
+     value_type = bool
+     entity = Person
+     label = "Receives food from others for SSI ISM purposes"
++    documentation = (
++        "Whether others give this person food, or pay for it, in the month. "
++        "Food received since September 30, 2024 doesn't count. "
++        "For someone who already got SSI last year, enter last November and "
++        "December too: January and February count them (see "
++        "ssi_in_kind_support_month)."
++    )
+     definition_period = MONTH
+     reference = (
++        "https://www.ecfr.gov/current/title-20/section-416.420",
+         "https://www.ecfr.gov/current/title-20/section-416.1130",
+         "https://www.federalregister.gov/documents/2024/03/27/2024-06464/omitting-food-from-in-kind-support-and-maintenance-calculations",
+     )
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_outside_shelter_support.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_outside_shelter_support.py
+index e009fd7417ad..ac85fe2b723c 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_outside_shelter_support.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_outside_shelter_support.py
+@@ -5,8 +5,16 @@ class ssi_receives_outside_shelter_support(Variable):
+     value_type = bool
+     entity = Person
+     label = "Receives shelter support from others for SSI ISM purposes"
++    documentation = (
++        "Whether others outside the household pay for this person's shelter "
++        "in the month. "
++        "For someone who already got SSI last year, enter last November and "
++        "December too: January and February count them (see "
++        "ssi_in_kind_support_month)."
++    )
+     definition_period = MONTH
+     reference = (
++        "https://www.ecfr.gov/current/title-20/section-416.420",
+         "https://www.ecfr.gov/current/title-20/section-416.1140",
+         "https://secure.ssa.gov/apps10/poms.nsf/lnx/0500835300",
+     )
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_shelter_from_others_in_household.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_shelter_from_others_in_household.py
+index 050a6429514d..182b94ab107c 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_shelter_from_others_in_household.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_shelter_from_others_in_household.py
+@@ -5,8 +5,16 @@ class ssi_receives_shelter_from_others_in_household(Variable):
+     value_type = bool
+     entity = Person
+     label = "Receives shelter from others in the household for SSI purposes"
++    documentation = (
++        "Whether others in the household give this person shelter in the "
++        "month. "
++        "For someone who already got SSI last year, enter last November and "
++        "December too: January and February count them (see "
++        "ssi_in_kind_support_month)."
++    )
+     definition_period = MONTH
+     reference = (
++        "https://www.ecfr.gov/current/title-20/section-416.420",
+         "https://www.ecfr.gov/current/title-20/section-416.1131",
+         "https://secure.ssa.gov/apps10/poms.nsf/lnx/0500835200",
+     )
