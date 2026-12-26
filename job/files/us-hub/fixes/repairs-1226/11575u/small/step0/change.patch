@@ -1,0 +1,268 @@
+diff --git a/policyengine_us/tests/test_invented_families.py b/policyengine_us/tests/test_invented_families.py
+new file mode 100644
+index 00000000000..96c6cb03298
+--- /dev/null
++++ b/policyengine_us/tests/test_invented_families.py
+@@ -0,0 +1,262 @@
++"""New Jersey child care aid for invented families on several versions of the model, compared with exact arithmetic."""
++import json
++import pathlib
++import random
++import subprocess
++import sys
++from fractions import Fraction
++
++TREE = str(pathlib.Path(__file__).resolve().parents[2])
++FETCH = {"main": "25d7da4b434ef3cc19ac680c13ad2f2336056eb3"}
++EARN = {"weekly_hours_worked_before_lsr": 40}
++CARE = {"is_tax_unit_dependent": True, "immigration_status": "CITIZEN"}
++
++# Guideline for one person and each further person, exit limits by size, rates below and above the upper bracket.
++SCHEDULES = {
++    "2025-04": (15650, 5500, [69567, 84962, 108303, 134671, 143086, 151501, 159916, 168331, 176746, 185161], 8415, "2024"),
++    "2026-02": (15650, 5500, [69567, 84962, 108303, 134671, 143086, 151501, 159916, 168331, 176746, 185161], 8415, "2024"),
++    "2026-04": (15960, 5680, [72197, 88516, 113577, 139244, 148679, 158114, 167549, 176984, 186419, 195854], 9435, "2026"),
++}
++# In thousandths: one child full time, one part time, two full time, one of each.
++RATES = {"2024": {"F": (20, 30), "P": (10, 15), "FF": (30, 50), "FP": (25, 40)},
++         "2026": {"F": (40, 50), "P": (20, 25), "FF": (60, 70), "FP": (50, 60)}}
++AGES = [0, 3, 5, 6, 7, 8, 9, 10, 11]
++
++
++def schedule(month, size):
++    first, more, table, extra, _ = SCHEDULES[month]
++    guideline = first + more * (size - 1)
++    top = table[size - 1] if size <= len(table) else table[-1] + extra * (size - len(table))
++    return guideline, top
++
++
++def first_cent(rate, guideline):
++    exact = Fraction(rate) * guideline * 100
++    return -(-exact.numerator // exact.denominator)
++
++
++def exact_aid(family, most):
++    guideline, top = schedule(family["month"], family["size"])
++    income = sum(family["cents"])
++    limit = top * 100 if family["enrolled"] else min(200 * guideline, 100 * top)
++    if income > limit:
++        return 0.0
++    low, high = RATES[SCHEDULES[family["month"]][4]][family["care"]]
++    rate = high if income >= first_cent("2.0001", guideline) else low if income >= first_cent("1.0001", guideline) else 0
++    bill = Fraction(len(family["care"]) * 1000)
++    paid = min(bill, Fraction(most)) - Fraction(income * rate, 1000 * 1200)
++    return float(max(paid, 0))
++
++
++def families():
++    draw = random.Random(13198)
++    rows = []
++    for month in SCHEDULES:
++        for size in range(2, 11):
++            guideline, top = schedule(month, size)
++            marks = {"entry limit": 200 * guideline, "exit limit": 100 * top}
++            if month != "2026-02":
++                marks.update({"100.01%": first_cent("1.0001", guideline), "200.01%": first_cent("2.0001", guideline)})
++            for mark, key in marks.items():
++                for step in (-1, 0, 1):
++                    for enrolled in (True, False):
++                        for split in range(13):
++                            income = key + step
++                            one = income if split == 0 else draw.randint(income // 2, income - 100_000)
++                            kids = size - (1 if split == 0 or size == 2 else 2)
++                            care = draw.choice([c for c in ("F", "F", "P", "FF", "FP") if len(c) <= kids])
++                            rows.append(dict(month=month, size=size, mark=mark, step=step, enrolled=enrolled, care=care,
++                                             cents=[one] if split == 0 else [one, income - one]))
++    return rows
++
++
++def household(year, people, adults, spm):
++    """One household in one unit of each kind. Every input is for the whole year unless it names its months."""
++    dated = lambda facts: {k: v if isinstance(v, dict) else {str(year): v} for k, v in facts.items()}
++    names = list(people)
++    return {"people": {n: dated(p) for n, p in people.items()},
++            "households": {"members": names, **dated({"state_code": "NJ"})}, "families": {"members": names},
++            "tax_units": {"members": names}, "spm_units": {"members": names, **dated(spm)},
++            "marital_units": [adults, *[[n] for n in names if n not in adults]]}
++
++
++def combine(units):
++    all_of = {k: {} for k in ("people", "households", "families", "tax_units", "spm_units", "marital_units")}
++    for i, unit in enumerate(units):
++        rename = lambda n: f"{n}_{i}"
++        for name, person in unit["people"].items():
++            all_of["people"][rename(name)] = person
++        for kind in ("households", "families", "tax_units", "spm_units"):
++            all_of[kind][f"{kind}_{i}"] = {**unit[kind], "members": [rename(n) for n in unit[kind]["members"]]}
++        for j, members in enumerate(unit["marital_units"]):
++            all_of["marital_units"][f"m{j}_{i}"] = {"members": [rename(n) for n in members]}
++    return all_of
++
++
++def invented(family):
++    year, month = family["month"][:4], family["month"]
++    people = {"a": {"age": 34, "employment_income": family["cents"][0] / 100, **EARN}}
++    adults = ["a"]
++    if len(family["cents"]) == 2:
++        if family["size"] == 2:
++            people["a"]["interest_income"] = family["cents"][1] / 100
++        else:
++            people["b"] = {"age": 35, "employment_income": family["cents"][1] / 100, **EARN}
++            adults.append("b")
++    for k in range(family["size"] - len(adults)):
++        people[f"k{k}"] = {"age": AGES[k], **CARE}
++        if k < len(family["care"]):
++            people[f"k{k}"].update(childcare_hours_per_week=40 if family["care"][k] == "F" else 20, nj_ccap_provider_type={month: "LICENSED_CENTER"})
++    return household(year, people, adults, {"nj_ccap_enrolled": {month: family["enrolled"]},
++                                            "spm_unit_pre_subsidy_childcare_expenses": 12000 * len(family["care"])})
++
++
++YEAR = [f"2026-{m:02d}" for m in range(1, 13)]
++
++
++def real(size, wages, spike=None, spm=None, center="LICENSED_CENTER", person=None):
++    people = {"a": {"age": 34, "employment_income": wages[0], **EARN, **(person or {})}}
++    adults = ["a"]
++    if len(wages) == 2:
++        people["b"] = {"age": 35, "employment_income": wages[1], **EARN}
++        adults.append("b")
++    if spike:
++        people["a"]["ssi"] = spike
++    ages = [0, 7, 8, 9, 10, 11, 12, 6, 5, 4, 3]
++    for k in range(size - len(adults)):
++        people[f"k{k}"] = {"age": ages[k], **CARE}
++    people["k0"].update(childcare_hours_per_week=40, nj_ccap_provider_type={m: center for m in YEAR})
++    return household(2026, people, adults, {"nj_ccap_enrolled": {m: True for m in YEAR}, "spm_unit_assets": 0,
++                                            "spm_unit_pre_subsidy_childcare_expenses": 12000, **(spm or {})})
++
++
++def named():
++    out = {}
++    for size, one, two in ((4, 5400326, 1200004), (6, 7672442, 1200002), (9, 11080613, 1200001)):
++        for step in (-1, 0, 1):
++            wages = [(one + step) / 100, two / 100]
++            out[f"bracket, {size} people, {(one + two + step) / 100:.2f}"] = ("2026-04", real(size, wages))
++        out[f"bracket, {size} people, {(one + two) / 100:.2f}, SSI of $900 in April only"] = (
++            "2026-04", real(size, [one / 100, two / 100], {"2026-03": 0, "2026-04": 900, "2026-05": 0}))
++    for wage in (101990.96, 101990.97):
++        out[f"exit limit, 12 people, {wage} + 100000.04, SSI of $650 in February only"] = (
++            "2026-02", real(12, [wage, 100000.04], {"2026-01": 0, "2026-02": 650, "2026-03": 0}))
++        out[f"exit limit, 12 people, {wage} + 100000.04, no SSI"] = ("2026-02", real(12, [wage, 100000.04], {"2026-01": 0, "2026-02": 0, "2026-03": 0}))
++    student = {"is_full_time_student": True, "immigration_status": "CITIZEN", "weekly_hours_worked_before_lsr": 0}
++    zeros = {"nj_ccap_countable_income": {"2026-03": 0, "2026-04": 8000, "2026-05": 0}}
++    for center in ("LICENSED_CENTER", "APPROVED_HOME"):
++        out[f"student and infant, countable income of $0, $8,000 and $0, {center}"] = ("2026-04", real(2, [0], spm=zeros, center=center, person=student))
++    for text, spm in (("countable income of 66003.30 entered for the year", {"nj_ccap_countable_income": 66003.30}),
++                      ("countable income of 5500.27 entered for April", {"nj_ccap_countable_income": {"2026-04": 5500.27}}),
++                      ("countable income of 5500.28 entered for April", {"nj_ccap_countable_income": {"2026-04": 5500.28}}),
++                      ("report of 5500.27 for April", {"nj_ccap_reported_representative_income": {"2026-04": 5500.27}}),
++                      ("report of 5500.28 for April", {"nj_ccap_reported_representative_income": {"2026-04": 5500.28}})):
++        out[f"4 people, {text}"] = ("2026-04", real(4, [0, 0], spm=spm))
++    out["2 people, wages 57775.01 and self-employment 7671"] = ("2026-02", real(2, [57775.01], person={"self_employment_income": 7671}))
++    out["2 people, wages 43280"] = ("2026-04", real(2, [43280.00], spm={"nj_ccap_enrolled": {m: False for m in YEAR}}))
++    out["4 people, wages 109244 + 30000"] = ("2026-04", real(4, [109244.00, 30000.00]))
++    out["4 people, wages 104670.99 + 30000.01"] = ("2026-02", real(4, [104670.99, 30000.01]))
++    out["4 people, wages 100000 + 34671"] = ("2026-02", real(4, [100000.00, 34671.00]))
++    return out
++
++
++def by_unit(simulation, month, sizes):
++    """The highest payment of each unit for its children in care. People stand in the order in which they were entered."""
++    each = simulation.calculate("nj_ccap_maximum_monthly_benefit", month) * (simulation.calculate("childcare_hours_per_week", month[:4]) > 0)
++    values, start = [], 0
++    for size in sizes:
++        values.append(float(each[start:start + size].sum()))
++        start += size
++    assert start == len(each)
++    return values
++
++
++def measure(target):
++    from policyengine_us import Simulation
++
++    rows = families()
++    result = {"version": __import__("policyengine_us").__file__, "families": [None] * len(rows), "named": {}}
++    for month in SCHEDULES:
++        chosen = [i for i, row in enumerate(rows) if row["month"] == month]
++        simulation = Simulation(situation=combine([invented(rows[i]) for i in chosen]))
++        aid = simulation.calculate("nj_ccap", month)
++        copay = simulation.calculate("nj_ccap_copay", month)
++        most = by_unit(simulation, month, [rows[i]["size"] for i in chosen])
++        size = simulation.calculate("spm_unit_size", month[:4])
++        for n, i in enumerate(chosen):
++            assert int(size[n]) == rows[i]["size"]
++            result["families"][i] = [float(aid[n]), float(copay[n]), float(most[n])]
++    for name, (month, unit) in named().items():
++        simulation = Simulation(situation=combine([unit]))
++        answer = {"month": month, "size": int(simulation.calculate("spm_unit_size", 2026)[0])}
++        for variable in ("nj_ccap_countable_income", "nj_ccap_representative_income", "nj_ccap_income_eligible", "nj_ccap_copay", "nj_ccap"):
++            answer[variable] = float(simulation.calculate(variable, month)[0])
++        answer["by month"] = [round(float(simulation.calculate("nj_ccap", m)[0]), 2) for m in YEAR]
++        for variable in ("child_care_subsidies", "nj_cdcc", "nj_income_tax", "snap", "household_net_income"):
++            answer[variable] = round(float(simulation.calculate(variable, 2026).sum()), 2)
++        result["named"][name] = answer
++    pathlib.Path(target).write_text(json.dumps(result))
++
++
++def on(tree, code, core):
++    start = f"import os, sys\nsys.path[:0] = [{core!r}, {tree!r}]\nos.chdir({tree!r})\n"
++    return subprocess.run([sys.executable, "-I", "-B", "-c", start + code], capture_output=True, text=True)
++
++
++def test_families(tmp_path, capfd):
++    core = next(p for p in sys.path if "/runtime/core-" in p)
++    trees = {}
++    for name, commit in FETCH.items():
++        trees[name] = str(tmp_path / name)
++        subprocess.run(["git", "init", "-q", trees[name]], check=True)
++        subprocess.run(["git", "-C", trees[name], "fetch", "-q", "--depth", "1", "https://github.com/PolicyEngine/policyengine-us", commit], check=True)
++        subprocess.run(["git", "-C", trees[name], "checkout", "-q", "FETCH_HEAD"], check=True)
++    trees["this version"] = TREE
++    results = {}
++    with capfd.disabled():
++        for name, tree in trees.items():
++            target = tmp_path / f"{name}.json"
++            done = on(tree, f"import runpy\nrunpy.run_path({__file__!r}, run_name='families')['measure']({str(target)!r})", core)
++            if done.returncode:
++                print("\nFAILED on", name, done.stderr[-3000:])
++            assert not done.returncode
++            results[name] = json.loads(target.read_text())
++            assert results[name]["version"].startswith(tree)
++        report(results)
++        probe = f"{TREE}/policyengine_us/tests/policy/probe.yaml"
++        if pathlib.Path(probe).exists():
++            for name, tree in trees.items():
++                done = on(tree, "from policyengine_core.tools.test_runner import run_tests\nfrom policyengine_us import CountryTaxBenefitSystem\n"
++                          f"sys.exit(run_tests(CountryTaxBenefitSystem(), [{probe!r}], {{'verbose': False}}))", core)
++                lines = [x for x in (done.stdout + done.stderr).splitlines() if "AssertionError" in x or x.startswith(("FAILED", "=")) or " failed" in x or " passed" in x]
++                print(f"\nNEW CASES on {name}: rc {done.returncode}", *lines[-12:], sep="\n  ")
++
++
++def report(results):
++    rows = families()
++    names = list(results)
++    print(f"\nFAMILIES {len(rows)}, of them {sum(sum(r['cents']) <= 13_107_200 for r in rows)} with incomes of at most $131,072 and "
++          f"{sum(sum(r['cents']) > 13_107_200 >= max(r['cents']) for r in rows)} above it without a single amount above it")
++    print("different aid before care costs:", sum(abs(results[n]["families"][i][2] - results["this version"]["families"][i][2]) > 0.001 for n in names for i in range(len(rows))))
++    right = {n: [abs(results[n]["families"][i][0] - exact_aid(row, results[n]["families"][i][2])) < 0.005 for i, row in enumerate(rows)] for n in names}
++    for n in names:
++        print(f"{n}: right {sum(right[n])}, wrong {len(rows) - sum(right[n])}")
++    for old in names[:-1]:
++        for text, a, b in (("right and this version wrong", True, False), ("wrong and this version right", False, True), ("wrong and this version wrong", False, False)):
++            chosen = [i for i in range(len(rows)) if right[old][i] is a and right["this version"][i] is b]
++            low = [i for i in chosen if sum(rows[i]["cents"]) <= 13_107_200]
++            split = [i for i in chosen if sum(rows[i]["cents"]) > 13_107_200 >= max(rows[i]["cents"])]
++            print(f"\n{old} {text}: {len(chosen)}; incomes of at most $131,072: {len(low)}; above it, no single amount above it: {len(split)}")
++            tally = {}
++            for i in chosen:
++                key = (rows[i]["month"], rows[i]["mark"], rows[i]["step"], "enrolled" if rows[i]["enrolled"] else "applicant")
++                tally[key] = tally.get(key, 0) + 1
++            print("  ", tally)
++            for i in (low[:6] + split[:4] + [i for i in chosen if i not in low and i not in split][:4]):
++                print("  ", rows[i], {n: round(results[n]["families"][i][0], 4) for n in names}, "exact", round(exact_aid(rows[i], results["this version"]["families"][i][2]), 4))
++    moved = [abs(results["main"]["families"][i][0] - results["this version"]["families"][i][0]) for i in range(len(rows)) if right["main"][i] and right["this version"][i]]
++    print("\nlargest difference between main and this version where both are right:", max(moved))
++    for name in results["this version"]["named"]:
++        print("\n" + name)
++        for n in names:
++            print("  ", n, json.dumps(results[n]["named"][name]))
