@@ -1,0 +1,573 @@
+diff --git a/policyengine_us/tests/core/test_tx_tanf_recipient_limits.py b/policyengine_us/tests/core/test_tx_tanf_recipient_limits.py
+new file mode 100644
+index 00000000000..6bac10da47c
+--- /dev/null
++++ b/policyengine_us/tests/core/test_tx_tanf_recipient_limits.py
+@@ -0,0 +1,157 @@
++"""Texas TANF recipients at the income limit, to a tenth of a cent a year.
++
++1 TAC 372.408(a)(2) passes income "equal to or less than" the recognizable needs
++amount. For every group size and caretaker type in the published chart, and one
++size above it, this enters ordinary yearly amounts that put a family exactly at the
++limit, one cent of yearly wages or interest above it, and one cent below it. The
++expected results come from whole-number arithmetic, not from the model.
++"""
++
++import random
++
++import numpy as np
++
++from policyengine_us import Simulation
++
++MONTH = "2026-10"
++YEAR = "2026"
++# Texas Works Handbook C-111, effective October 1, 2026: (recognizable needs, maximum
++# grant) by size. The last pair adds $43 and $89 for a sixteenth person.
++CHART = {
++    # No certified parent: here, a parent on SSI, whose own income is excluded.
++    0: dict(
++        enumerate(
++            [(64, 132), (92, 191), (130, 267), (154, 319), (198, 409), (214, 442)]
++            + [(267, 551), (293, 605), (337, 694), (363, 748), (406, 837)]
++            + [(432, 890), (475, 979), (501, 1033), (544, 1121), (587, 1210)],
++            start=1,
++        )
++    ),
++    # One parent. Size one is the parent of a child on SSI.
++    1: dict(
++        enumerate(
++            [(78, 162), (163, 336), (188, 388), (226, 466), (251, 517), (288, 595)]
++            + [(313, 646), (356, 735), (382, 788), (425, 877), (451, 930)]
++            + [(494, 1019), (520, 1073), (563, 1162), (589, 1215), (632, 1304)],
++            start=1,
++        )
++    ),
++    # Two parents. Size two is the parents of a child on SSI.
++    2: dict(
++        enumerate(
++            [(125, 257), (206, 425), (231, 477), (268, 553), (294, 606), (330, 680)]
++            + [(356, 733), (399, 822), (425, 875), (468, 964), (494, 1018)]
++            + [(537, 1107), (563, 1160), (606, 1249), (649, 1338)],
++            start=2,
++        )
++    ),
++}
++WORK_EXPENSE = 120 * 12 * 100  # cents a year
++LARGEST_DEDUCTION = 1_400 * 12 * 100
++
++
++def countable_wages(cents):
++    """What counts of a worker's yearly wages, in tenths of a cent."""
++    rest = max(cents - WORK_EXPENSE, 0)
++    # The deduction is 90% of the rest, up to $1,400 a month.
++    return rest * 10 - min(rest * 9, LARGEST_DEDUCTION * 10)
++
++
++def family_at_limit(draw, parents, limit):
++    """Yearly cents that put a family of `parents` parents exactly at `limit`."""
++    to_fill = limit * 12 * 1000
++    wages = [0, 0]
++    care = 0
++    if parents:
++        # A whole number of ten cents above the work expense leaves whole cents.
++        most = min(to_fill // 20, LARGEST_DEDUCTION // 9 * 10)
++        wages[0] = WORK_EXPENSE + draw.randrange(1, most // 10) * 10
++        to_fill -= countable_wages(wages[0])
++    if parents == 2 and limit >= 325:
++        # The second worker is past the $1,400 cap, so each cent counts in full.
++        counted = draw.randrange(190_000, to_fill // 10 - 5_000)
++        wages[1] = WORK_EXPENSE + LARGEST_DEDUCTION + counted
++        to_fill -= countable_wages(wages[1])
++    if parents and draw.random() < 0.5:
++        # At most $100 a month, below the $175 for one child.
++        earned = sum(countable_wages(w) for w in wages)
++        care = draw.randrange(1, min(120_000, earned // 10))
++        to_fill += care * 10
++    # Split the rest between interest and rent.
++    assert to_fill % 10 == 0 and to_fill >= 20
++    interest = draw.randrange(1, to_fill // 10)
++    return wages, care, [interest, to_fill // 10 - interest]
++
++
++def families():
++    draw = random.Random(11337)
++    for parents, chart in CHART.items():
++        for size, (limit, grant) in chart.items():
++            for _ in range(4):
++                wages, care, unearned = family_at_limit(draw, parents, limit)
++                changes = [(0, 0), (0, 1), (0, -1)]
++                if parents:
++                    changes += [(1, 0), (-1, 0)]
++                for more_wages, more_interest in changes:
++                    new_wages = [wages[0] + more_wages, wages[1]]
++                    new_unearned = [unearned[0] + more_interest, unearned[1]]
++                    earned = sum(countable_wages(w) for w in new_wages)
++                    income = max(earned - care * 10, 0) + sum(new_unearned) * 10
++                    passes = income <= limit * 12 * 1000
++                    assert passes == (more_wages + more_interest <= 0)
++                    # A-1341.1 rounds income down to the dollar. The least is $10.
++                    paid = max(grant - income // 12_000, 10) if passes else 0
++                    yield parents, size, new_wages, care, new_unearned, passes, paid
++
++
++def situation(cases):
++    people, tax_units, spm_units, households = {}, {}, {}, {}
++    for i, (parents, size, wages, care, unearned, _, _) in enumerate(cases):
++        adults = {}
++        for j in range(max(parents, 1)):
++            adults[f"p{i}_{j}"] = {
++                "age": {YEAR: 35 + j},
++                "is_tax_unit_head_or_spouse": {YEAR: True},
++                "employment_income": {YEAR: wages[j] / 100},
++                "receives_ssi": {MONTH: parents == 0},
++            }
++        # A child on SSI when the parents fill the whole certified group.
++        certified_children = size - parents
++        children = {
++            f"c{i}_{j}": {
++                "age": {YEAR: 3 + j % 10},
++                "is_tax_unit_dependent": {YEAR: True},
++                "receives_ssi": {MONTH: certified_children == 0},
++            }
++            for j in range(max(certified_children, 1))
++        }
++        holder = next(iter(adults if parents else children))
++        members = {**adults, **children}
++        members[holder]["interest_income"] = {YEAR: unearned[0] / 100}
++        members[holder]["rental_income"] = {YEAR: unearned[1] / 100}
++        people |= members
++        tax_units[f"t{i}"] = {"members": list(members)}
++        spm_units[f"s{i}"] = {
++            "members": list(members),
++            "is_tanf_enrolled": {MONTH: True},
++            "childcare_expenses": {YEAR: care / 100},
++        }
++        households[f"h{i}"] = {"members": list(members), "state_code": {YEAR: "TX"}}
++    return {
++        "people": people,
++        "tax_units": tax_units,
++        "spm_units": spm_units,
++        "households": households,
++    }
++
++
++def test_recipients_at_and_around_every_limit():
++    cases = list(families())
++    sim = Simulation(situation=situation(cases))
++    size = sim.calculate("tx_tanf_assistance_unit_size", MONTH)
++    np.testing.assert_array_equal(size, [case[1] for case in cases])
++    passes = sim.calculate("tx_tanf_recognizable_needs_test", MONTH)
++    wrong = np.flatnonzero(np.asarray(passes) != [case[5] for case in cases])
++    assert len(wrong) == 0, [cases[i] for i in wrong[:5]]
++    grant = sim.calculate("tx_regular_tanf", MONTH)
++    np.testing.assert_array_equal(grant, [case[6] for case in cases])
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.yaml b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.yaml
+index 28f41c5b498..f99186c54e2 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/eligibility/tx_tanf_recognizable_needs_test.yaml
+@@ -223,10 +223,11 @@
+   output:
+     # A-1425.3: (2,640.03 / 12 - 120) * 0.1 + 20,891.88 / 12 - 120 - 1,400
+     # = 230.99025, below the $231 chart standard in § 372.408(a)(2).
+-    # C-111 maximum grant: 477 - 230.99025 = 246.00975, or 246.01.
++    # A-1341.1 subtracts income "rounded down to the nearest dollar" from the C-111
++    # maximum grant: 477 - 230 = 247.
+     # (2,640 / 12 - 120) * 0.1 + 20,892.01 / 12 - 120 - 1,400 = 231.0008, above it.
+     tx_tanf_recognizable_needs_test: [true, false]
+-    tx_regular_tanf: [246.01, 0]
++    tx_regular_tanf: [247, 0]
+ 
+ - name: Supplied income on either side of the recognizable needs amount for size sixteen.
+   period: 2026-10
+@@ -327,6 +328,40 @@
+     # A-1425.3: (1,999 / 12 - 120) * 0.10 = 4.6583.
+     # (1,031.24 + 433.42 + 481.54 + 769.78) / 12 = 2,715.98 / 12 = 226.3317.
+     # 4.6583 + 226.3317 = 230.99, below the $231 chart standard in § 372.408(a)(2).
+-    # The model retains cents in the grant: 477 - 230.99 = 246.01.
++    # A-1341.1 subtracts income "rounded down to the nearest dollar": 477 - 230 = 247.
+     tx_tanf_recognizable_needs_test: true
+-    tx_regular_tanf: 246.01
++    tx_regular_tanf: 247
++
++- name: Two workers with seven people pass at the limit and fail with one more cent of yearly wages.
++  period: 2026-10
++  input:
++    people:
++      a1: {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}, employment_income: {2026: 2_641.20}}
++      a2: &capped_worker {age: {2026: 36}, is_tax_unit_head_or_spouse: {2026: true}, employment_income: {2026: 22_079.88}}
++      a3: &child4 {age: {2026: 4}}
++      a4: &child5 {age: {2026: 5}}
++      a5: &child6 {age: {2026: 6}}
++      a6: &child7 {age: {2026: 7}}
++      a7: &child8 {age: {2026: 8}}
++      b1: {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}, employment_income: {2026: 2_641.21}}
++      b2: *capped_worker
++      b3: *child4
++      b4: *child5
++      b5: *child6
++      b6: *child7
++      b7: *child8
++    tax_units:
++      a: {members: &size_seven_a [a1, a2, a3, a4, a5, a6, a7]}
++      b: {members: &size_seven_b [b1, b2, b3, b4, b5, b6, b7]}
++    spm_units:
++      a: {members: *size_seven_a, is_tanf_enrolled: true}
++      b: {members: *size_seven_b, is_tanf_enrolled: true}
++    households:
++      a: {members: *size_seven_a, state_code: {2026: TX}}
++      b: {members: *size_seven_b, state_code: {2026: TX}}
++  output:
++    # (2,641.20 / 12 - 120) * 0.1 = 10.01 and 22,079.88 / 12 - 120 - 1,400 = 319.99.
++    # They add up to $330, the C-111 amount: 680 - 330 = 350.
++    # With $2,641.21, the first is 10.010083 and the total is above $330.
++    tx_tanf_recognizable_needs_test: [true, false]
++    tx_regular_tanf: [350, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_applied_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_applied_income.yaml
+new file mode 100644
+index 00000000000..dc7cbe9657b
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_applied_income.yaml
+@@ -0,0 +1,137 @@
++# § 372.409(b): from the income of a parent whose immigration status disqualifies her,
++# Texas takes $120 of work expenses, support paid to people outside the home, and the
++# budgetary needs of the parent and of the members she supports outside the certified
++# group. It counts the rest as the children's unearned income. She gets no 90% deduction.
++- name: A former recipient's child is over the limit after the immigrant parent's own needs.
++  period: 2026-10
++  input:
++    people:
++      a_parent: {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}, immigration_status: {2026: UNDOCUMENTED}, employment_income: {2026: 6_600}}
++      a_child: &child {age: {2026: 3}}
++      b_parent: {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}, employment_income: {2026: 6_600}}
++      b_child: *child
++    tax_units:
++      a: {members: [a_parent, a_child]}
++      b: {members: [b_parent, b_child]}
++    spm_units:
++      a: {members: [a_parent, a_child], is_tanf_enrolled: {2026-08: true}}
++      b: {members: [b_parent, b_child], is_tanf_enrolled: {2026-08: true}}
++    households:
++      a: {members: [a_parent, a_child], state_code: {2026: TX}}
++      b: {members: [b_parent, b_child], state_code: {2026: TX}}
++  output:
++    # 550 - 120 - 313 = 117, above the child's $64.
++    # The citizen parent is certified: (550 - 120) * 0.1 = 43 and 336 - 43 = 293.
++    tx_tanf_countable_income: [117, 43]
++    tx_regular_tanf: [0, 293]
++
++- name: The immigrant parent's needs come off the income of recipients and new applicants alike.
++  period: 2026-10
++  input:
++    people:
++      a_parent: &immigrant_parent {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}, immigration_status: {2026: UNDOCUMENTED}, employment_income: {2026: 5_400}}
++      a_child: &child_of_three {age: {2026: 3}}
++      b_parent: {<<: *immigrant_parent, tx_tanf_disregard_unavailable: true}
++      b_child: *child_of_three
++      c_parent: *immigrant_parent
++      c_child: *child_of_three
++    tax_units:
++      a: {members: [a_parent, a_child]}
++      b: {members: [b_parent, b_child]}
++      c: {members: [c_parent, c_child]}
++    spm_units:
++      a: {members: [a_parent, a_child], is_tanf_enrolled: true}
++      b: {members: [b_parent, b_child], is_tanf_enrolled: true}
++      c: {members: [c_parent, c_child]}
++    households:
++      a: {members: [a_parent, a_child], state_code: {2026: TX}}
++      b: {members: [b_parent, b_child], state_code: {2026: TX}}
++      c: {members: [c_parent, c_child], state_code: {2026: TX}}
++  output:
++    # 450 - 120 - 313 = 17, and 132 - 17 = 115.
++    tx_tanf_countable_income: [17, 17, 17]
++    tx_regular_tanf: [115, 115, 115]
++
++- name: The same rule applied before October 2026.
++  period: 2026-09
++  input:
++    people:
++      parent: *immigrant_parent
++      child: *child_of_three
++    tax_units:
++      unit: {members: [parent, child]}
++    spm_units:
++      unit: {members: [parent, child], is_tanf_enrolled: true}
++    households:
++      household: {members: [parent, child], state_code: {2026: TX}}
++  output:
++    # The grant for one child was $130 until September: 130 - 17 = 113.
++    tx_regular_tanf: 113
++
++- name: The needs of a child on SSI come off too, but not those of a second immigrant parent.
++  period: 2026-10
++  input:
++    people:
++      a_parent: {<<: *immigrant_parent, employment_income: {2026: 9_600}}
++      a_child: *child_of_three
++      a_ssi_child: {age: {2026: 5}, receives_ssi: true}
++      b_parent: {<<: *immigrant_parent, employment_income: {2026: 5_760}}
++      b_second_parent: {<<: *immigrant_parent, employment_income: {2026: 0}}
++      b_child: *child_of_three
++    tax_units:
++      a: {members: &with_ssi_child [a_parent, a_child, a_ssi_child]}
++      b: {members: &two_immigrant_parents [b_parent, b_second_parent, b_child]}
++    spm_units:
++      a: {members: *with_ssi_child, is_tanf_enrolled: true}
++      b: {members: *two_immigrant_parents, is_tanf_enrolled: true}
++    households:
++      a: {members: *with_ssi_child, state_code: {2026: TX}}
++      b: {members: *two_immigrant_parents, state_code: {2026: TX}}
++  output:
++    # 800 - 120 - 650 = 30 with the needs of a parent and a child: 132 - 30 = 102.
++    # § 372.409(b)(4) adds a member who is outside the group "for any reason other than"
++    # citizenship, so the second parent adds nothing: 480 - 120 - 313 = 47 and 132 - 47 = 85.
++    tx_tanf_applied_income: [30, 0, 0, 47, 0, 0]
++    tx_regular_tanf: [102, 85]
++
++- name: Child support is the child's income, and support that the parent pays comes off.
++  period: 2026-10
++  input:
++    people:
++      a_parent: {<<: *immigrant_parent, child_support_received: {2026: 1_200}}
++      a_child: *child_of_three
++      b_parent: {<<: *immigrant_parent, employment_income: {2026: 6_000}, child_support_expense: {2026: 600}}
++      b_child: *child_of_three
++    tax_units:
++      a: {members: [a_parent, a_child]}
++      b: {members: [b_parent, b_child]}
++    spm_units:
++      a: {members: [a_parent, a_child], is_tanf_enrolled: true}
++      b: {members: [b_parent, b_child], is_tanf_enrolled: true}
++    households:
++      a: {members: [a_parent, a_child], state_code: {2026: TX}}
++      b: {members: [b_parent, b_child], state_code: {2026: TX}}
++  output:
++    # A-1326.2: child support is the children's income. 100 - 75 = 25, and 25 + 17 = 42.
++    # 500 - 120 - 50 - 313 = 17.
++    tx_tanf_countable_income: [42, 17]
++    tx_regular_tanf: [90, 115]
++
++- name: A citizen parent keeps the 90% deduction next to an immigrant parent.
++  period: 2026-10
++  input:
++    people:
++      citizen: {age: {2026: 34}, is_tax_unit_head_or_spouse: {2026: true}, employment_income: {2026: 2_640}}
++      immigrant: *immigrant_parent
++      child: *child_of_three
++    tax_units:
++      unit: {members: &mixed_couple [citizen, immigrant, child]}
++    spm_units:
++      unit: {members: *mixed_couple, is_tanf_enrolled: true}
++    households:
++      household: {members: *mixed_couple, state_code: {2026: TX}}
++  output:
++    # (220 - 120) * 0.1 = 10 and 450 - 120 - 313 = 17. The citizen and the child are
++    # certified: 336 - 27 = 309.
++    tx_tanf_countable_income: 27
++    tx_regular_tanf: 309
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_gross_unearned_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_gross_unearned_income.yaml
+index 265efb6d5ba..07c327a3cda 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_gross_unearned_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/income/unearned/tx_tanf_gross_unearned_income.yaml
+@@ -103,3 +103,16 @@
+     # A-1324.20 counts gross military retirement pay and "the gross amount of
+     # any SBP payment": (3,600 + 2,400) / 12 = 500 per month.
+     tx_tanf_gross_unearned_income: 500
++
++- name: All income of a person on SSI is excluded, and only that person's.
++  period: 2026-10
++  input:
++    people:
++      on_ssi: {receives_ssi: true, survivor_benefits: {2026: 1_200}, employment_income: {2026: 2_400}}
++      other: {survivor_benefits: {2026: 1_200}, employment_income: {2026: 2_400}}
++    households:
++      household: {members: [on_ssi, other], state_code: {2026: TX}}
++  output:
++    # § 372.404(17) excludes "all income of Supplemental Security Income recipients".
++    tx_tanf_gross_unearned_income: [0, 100]
++    tx_tanf_gross_earned_income: [0, 200]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/ottanf/tx_ottanf_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/ottanf/tx_ottanf_eligible.yaml
+index 2f750cb3912..7806dda0a09 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/ottanf/tx_ottanf_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/ottanf/tx_ottanf_eligible.yaml
+@@ -156,3 +156,38 @@
+   output:
+     tx_ottanf_eligible: true
+     # With childcare deduction, income is low enough to pass
++
++- name: A family that receives TANF now cannot get One-Time TANF, but a former recipient can.
++  period: 2026-10
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a_parent: &parent {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}}
++      a_child: &ssi_child {age: {2026: 3}, receives_ssi: true}
++      b_parent: *parent
++      b_child: &child {age: {2026: 3}}
++      c_parent: *parent
++      c_child: *ssi_child
++      d_parent: *parent
++      d_child: *child
++    tax_units:
++      a: {members: &a [a_parent, a_child]}
++      b: {members: &b [b_parent, b_child]}
++      c: {members: &c [c_parent, c_child]}
++      d: {members: &d [d_parent, d_child]}
++    spm_units:
++      a: {members: *a, is_tanf_enrolled: true, tx_ottanf_crisis_criteria: true}
++      b: {members: *b, is_tanf_enrolled: true, tx_ottanf_crisis_criteria: true}
++      c: {members: *c, is_tanf_enrolled: {2026-08: true}, tx_ottanf_crisis_criteria: true}
++      d: {members: *d, tx_ottanf_crisis_criteria: true}
++    households:
++      a: {members: *a, state_code: {2026: TX}}
++      b: {members: *b, state_code: {2026: TX}}
++      c: {members: *c, state_code: {2026: TX}}
++      d: {members: *d, state_code: {2026: TX}}
++  output:
++    # § 372.802(a)(4): the applicant must "not be a member of a household that is
++    # currently receiving TANF benefits". The first two receive it in October.
++    tx_ottanf_eligible: [false, false, true, true]
++    tx_ottanf: [0, 0, 83.33, 83.33]
++    tx_tanf: [162, 336, 162, 336]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/tx_regular_tanf.yaml b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/tx_regular_tanf.yaml
+index 05fefb6134e..a1871e3d562 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/tx_regular_tanf.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/tx_regular_tanf.yaml
+@@ -72,3 +72,76 @@
+     tx_tanf: 320
+     # Regular TANF ($320) > OTTANF ($83.33) → Choose TANF
+ 
++- name: The income of a child or parent on SSI does not lower the grant.
++  period: 2026-10
++  input:
++    people:
++      a_parent: &parent {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}}
++      a_child: {age: {2026: 3}, receives_ssi: true, survivor_benefits: {2026: 1_200}}
++      b_parent: *parent
++      b_child: {age: {2026: 3}, receives_ssi: true, survivor_benefits: {2026: 1_200}}
++      b_sibling: &child {age: {2026: 5}}
++      c_parent: {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}, receives_ssi: true, employment_income: {2026: 4_800}}
++      c_child: *child
++      d_parent: *parent
++      d_child: {age: {2026: 3}, survivor_benefits: {2026: 1_200}}
++    tax_units:
++      a: {members: &a [a_parent, a_child]}
++      b: {members: &b [b_parent, b_child, b_sibling]}
++      c: {members: &c [c_parent, c_child]}
++      d: {members: &d [d_parent, d_child]}
++    spm_units:
++      a: {members: *a, is_tanf_enrolled: true}
++      b: {members: *b, is_tanf_enrolled: true}
++      c: {members: *c, is_tanf_enrolled: true}
++      d: {members: *d, is_tanf_enrolled: true}
++    households:
++      a: {members: *a, state_code: {2026: TX}}
++      b: {members: *b, state_code: {2026: TX}}
++      c: {members: *c, state_code: {2026: TX}}
++      d: {members: *d, state_code: {2026: TX}}
++  output:
++    # § 372.404(17). C-111 maximum grants: 162 for one caretaker of a child on SSI,
++    # 336 for a caretaker and one child, 132 for a child alone.
++    # The last child has no SSI, so her $100 counts: 336 - 100 = 236.
++    tx_regular_tanf: [162, 336, 132, 236]
++
++- name: Child support for a child on SSI does not shield other income.
++  period: 2026-10
++  input:
++    people:
++      parent: {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}, interest_income: {2026: 600}}
++      child: {age: {2026: 3}, receives_ssi: true, child_support_received: {2026: 1_200}}
++    tax_units:
++      unit: {members: [parent, child]}
++    spm_units:
++      unit: {members: [parent, child], is_tanf_enrolled: true}
++    households:
++      household: {members: [parent, child], state_code: {2026: TX}}
++  output:
++    # § 372.404(17) leaves out the child's support, so no $75 deduction applies to
++    # the parent's 600 / 12 = 50 of interest: 162 - 50 = 112.
++    tx_tanf_child_support_deduction: 0
++    tx_regular_tanf: 112
++
++- name: A recipient's income is rounded down to the dollar before it lowers the grant.
++  period: 2026-09
++  input:
++    people:
++      a_parent: {age: {2026: 30}, is_tax_unit_head_or_spouse: {2026: true}, employment_income: {2026: 5_990.88}}
++      a_child: {age: {2026: 10}}
++      b_parent: {age: {2026: 30}, is_tax_unit_head_or_spouse: {2026: true}, employment_income: {2026: 4_800}}
++      b_child: {age: {2026: 10}}
++    tax_units:
++      a: {members: [a_parent, a_child]}
++      b: {members: [b_parent, b_child]}
++    spm_units:
++      a: {members: [a_parent, a_child], is_tanf_enrolled: true}
++      b: {members: [b_parent, b_child], is_tanf_enrolled: true}
++    households:
++      a: {members: [a_parent, a_child], state_code: {2026: TX}}
++      b: {members: [b_parent, b_child], state_code: {2026: TX}}
++  output:
++    # (5,990.88 / 12 - 120) * 0.1 = 37.924. A-1341.1 subtracts 37: 331 - 37 = 294.
++    # (4,800 / 12 - 120) * 0.1 = 28, a whole dollar: 331 - 28 = 303.
++    tx_regular_tanf: [294, 303]
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/snap/income/snap_unearned_income.yaml b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/snap_unearned_income.yaml
+index d6146bd3dab..21d7fcabaa0 100644
+--- a/policyengine_us/tests/policy/baseline/gov/usda/snap/income/snap_unearned_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/snap_unearned_income.yaml
+@@ -417,3 +417,56 @@
+     snap_unearned_income: [409, 409, 410, 410, 4_099, 4_100]
+     # 409 leaves 298 - 60 and 410 leaves 298 - 61. The last two are over the limits.
+     snap: [238, 238, 237, 237, 0, 0]
++
++# A Texas family that received TANF in August. The Texas limits that change in October
++# give it $173 a month from October to December and nothing in September.
++- name: SNAP does not count Texas TANF in September when the grants start in October
++  period: 2026-09
++  absolute_error_margin: 0.001
++  input: &texas_family
++    people:
++      parent: {age: {2026: 35}, is_tax_unit_head_or_spouse: {2026: true}, employment_income: {2026: 20_196}}
++      child: {age: {2026: 3}, is_tax_unit_dependent: {2026: true}}
++    spm_units:
++      spm_unit: {members: [parent, child], is_tanf_enrolled: {2026-08: true}}
++    tax_units:
++      tax_unit: {members: [parent, child]}
++    households:
++      household: {members: [parent, child], state_code: {2026: TX}}
++  output:
++    # 7 CFR 273.10(c)(2)(i) counts income "only in the month it is expected to be received".
++    tx_tanf: 0
++    snap_unearned_income: 0
++    # 1,683 * 80% - 209 = 1,137.40, rounded to 1,137. 30% rounds up to 342. 546 - 342.
++    snap: 204
++
++- name: SNAP counts the month's Texas TANF grant in October
++  period: 2026-10
++  absolute_error_margin: 0.001
++  input: *texas_family
++  output:
++    # 1,683 - 120 - 1,400 = 163, the limit for a parent and a child. 336 - 163 = 173.
++    tx_tanf: 173
++    snap_unearned_income: 173
++    # 1,346.40 + 173 - 217 = 1,302.40, rounded to 1,302. 30% rounds up to 391. 562 - 391.
++    snap: 171
++
++- name: An entered yearly TANF total still counts a twelfth each month in Texas
++  period: 2026-10
++  absolute_error_margin: 0.001
++  input:
++    <<: *texas_family
++    spm_units:
++      spm_unit: {members: [parent, child], is_tanf_enrolled: {2026-08: true}, tanf: {2026: 2_400}}
++  output:
++    snap_unearned_income: 200
++
++- name: A Texas family that does not take up TANF has none in its SNAP income
++  period: 2026-10
++  absolute_error_margin: 0.001
++  input:
++    <<: *texas_family
++    spm_units:
++      spm_unit: {members: [parent, child], is_tanf_enrolled: {2026-08: true}, takes_up_tanf_if_eligible: {2026: false}}
++  output:
++    snap_unearned_income: 0
