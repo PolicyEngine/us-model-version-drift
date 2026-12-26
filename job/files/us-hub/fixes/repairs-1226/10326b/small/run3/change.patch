@@ -1,0 +1,1339 @@
+diff --git a/changelog.d/10326-followup.fixed.md b/changelog.d/10326-followup.fixed.md
+index af26c8c23e8a..b600da145f02 100644
+--- a/changelog.d/10326-followup.fixed.md
++++ b/changelog.d/10326-followup.fixed.md
+@@ -1 +1 @@
+-Add up household income to the cent for Marketplace cost-sharing reductions, so 32-bit rounding no longer moves a family with income of several kinds across 150%, 200% or 250% of the poverty line unless one amount is $131,072 or more, and calculate reductions for 2014 coverage again.
++Add up household income to the cent for Marketplace cost-sharing reductions, so 32-bit rounding no longer moves a family with income of several kinds across 150%, 200% or 250% of the poverty line unless one amount is $131,072 or more or a total of theirs is entered, and calculate reductions for 2014 coverage again.
+diff --git a/policyengine_us/tests/core/test_count_1226.py b/policyengine_us/tests/core/test_count_1226.py
+new file mode 100644
+index 000000000000..898804c8ea89
+--- /dev/null
++++ b/policyengine_us/tests/core/test_count_1226.py
+@@ -0,0 +1,257 @@
++"""Count over made-up families. The law is worked out here in whole cents, apart from the model."""
++import random
++from fractions import Fraction as F
++
++import numpy as np
++
++from policyengine_us import Simulation
++
++Y = 2026
++CAP = 18_450_000
++ENROLLED = ["person_receives_aca", "pays_aca_premium", "is_aca_marketplace_enrollee", "is_aca_ptc_eligible", "is_aca_ptc_eligible_before_premium"]
++ADDS = {
++    "pre_tax_contributions": ["traditional_401k_contributions", "pre_tax_health_insurance_premiums", "health_savings_account_payroll_contributions"],
++    "partnership_s_corp_income": ["partnership_income", "s_corp_income"],
++    "capital_gains": ["short_term_capital_gains", "long_term_capital_gains"],
++    "ordinary_dividend_income": ["qualified_dividend_income", "non_qualified_dividend_income"],
++    "dividend_income": ["ordinary_dividend_income"],
++    "taxable_pension_income": ["taxable_public_pension_income", "taxable_private_pension_income"],
++    "taxable_retirement_distributions": ["taxable_ira_distributions", "taxable_401k_distributions"],
++    "military_retirement_income": ["military_retirement_pay", "military_retirement_pay_survivors"],
++    "social_security": ["social_security_retirement", "social_security_survivors"],
++}
++BUSINESS = ["self_employment_income", "sstb_self_employment_income", "partnership_s_corp_income", "farm_operations_income", "farm_rent_income", "rental_income", "estate_income"]
++OTHER = ["non_sch_d_capital_gains", "taxable_interest_income", "dividend_income", "taxable_pension_income", "taxable_disability_benefits", "taxable_retirement_distributions", "miscellaneous_income", "gambling_winnings", "military_retirement_income"]
++up = lambda x: (x * 2 + 1).__floor__() // 2  # half a cent rounds up
++
++
++def law(fam, given=None, lines=False):
++    """Household income in cents, and every total on the way. `given` holds entered totals."""
++    given = given or {}
++    seen = {}
++
++    def v(name, who, worked):
++        seen[name, who] = worked
++        return given[name][who] if name in given else worked
++
++    def own(i, name):
++        if name in ADDS:
++            return v(name, i, sum(own(i, part) for part in ADDS[name]))
++        return fam["people"][i].get(name, 0)
++
++    def income(i):
++        wages = own(i, "employment_income")
++        out = {"irs_employment_income": v("irs_employment_income", i, max(wages - own(i, "pre_tax_contributions"), 0))}
++        for name in BUSINESS + OTHER:
++            if name == "taxable_disability_benefits":
++                out[name] = v(name, i, max(own(i, "disability_benefits") - own(i, "tax_exempt_disability_benefits"), 0))
++            else:
++                out[name] = own(i, name)
++        return out
++
++    line = up if lines else (lambda x: x)
++
++    def half(i):
++        profit = sum(own(i, name) for name in ["self_employment_income", "sstb_self_employment_income", "farm_operations_income", "partnership_self_employment_net_earnings"])
++        net = profit * F(9235, 10000)
++        net = v("taxable_self_employment_income", i, line(net) if net >= 40_000 else 0)
++        fica = max(own(i, "employment_income") - own(i, "pre_tax_health_insurance_premiums") - own(i, "health_savings_account_payroll_contributions"), 0)
++        base = v("social_security_taxable_self_employment_income", i, min(net, max(CAP - fica, 0)))
++        security = v("self_employment_social_security_tax", i, line(base * F(124, 1000)))
++        medicare = v("self_employment_medicare_tax", i, line(net * F(29, 1000)))
++        tax = v("self_employment_tax", i, security + medicare)
++        return v("self_employment_tax_ald_person", i, up(F(tax) / 2))
++
++    people = range(len(fam["people"]))
++    filers = [i for i in people if fam["role"][i] == "filer"]
++    children = [i for i in people if fam["role"][i] == "files"]
++    gain = fam.get("other_net_gain", 0)
++    incomes = {i: income(i) for i in filers + children}
++    gross = 0
++    for i in filers:
++        share = v("other_net_gain_gross_income", i, max(0, v("other_net_gain_person", i, F(gain, len(filers)))))
++        gross += v("irs_gross_income", i, sum(max(x, 0) for x in incomes[i].values()) + max(own(i, "capital_gains"), 0) + share)
++    lost = v("limited_business_loss", "unit", sum(max(-incomes[i][name], 0) for i in filers for name in BUSINESS) + max(-gain, 0))
++    losses = sum(v("capital_losses", i, max(-own(i, "capital_gains"), 0)) for i in filers)
++    gains = sum(max(own(i, "capital_gains"), 0) + max(incomes[i]["non_sch_d_capital_gains"], 0) for i in filers)
++    against = v("capital_losses_allowed_against_gains", "unit", min(losses, gains))
++    limited = v("limited_capital_loss", "unit", min(300_000, losses - against))
++    loss_ald = v("loss_ald", "unit", lost + against + limited)
++    se_ald = v("self_employment_tax_ald", "unit", sum(half(i) for i in filers))
++    deductions = v("above_the_line_deductions", "unit", loss_ald + se_ald + sum(own(i, "early_withdrawal_penalty") for i in filers))
++    agi = v("adjusted_gross_income", "unit", gross - deductions)
++    exempt = sum(own(i, "tax_exempt_interest_income") for i in filers)
++    # Taxable benefits are in one part and out of the other, so all benefits count.
++    all_benefits = v("tax_unit_social_security", "unit", sum(own(i, "social_security") for i in filers + children))
++    benefits = v("tax_exempt_social_security", "unit", all_benefits)
++    if fam["role"].count("filer") < len(fam["people"]):
++        benefits = max(0, benefits - sum(own(i, "social_security") for i in children))
++    total = agi + exempt + benefits
++    for i in children:
++        cg, dist = own(i, "capital_gains"), max(incomes[i]["non_sch_d_capital_gains"], 0)
++        raw = max(sum(max(own(i, part), 0) for part in ADDS["capital_gains"]), cg)
++        positive = sum(max(x, 0) for x in incomes[i].values()) + raw
++        g = v("medicaid_irs_gross_income", i, positive)
++        less = sum(max(-incomes[i][name], 0) for name in BUSINESS) + raw + dist - max(cg + dist, -300_000)
++        d = v("above_the_line_deductions_person", i, own(i, "early_withdrawal_penalty") + half(i) + v("loss_ald_person", i, 0))
++        a = v("medicaid_adjusted_gross_income_person", i, g - less - d)
++        total += v("medicaid_magi_person", i, a + own(i, "tax_exempt_interest_income") + v("dependent_tax_exempt_social_security", i, max(own(i, "social_security"), 0)))
++    fam["raw"] = total
++    return up(F(max(0, v("medicaid_magi", "unit", total)))), seen
++
++
++def tier(cents, size):
++    line = 1_565_000 + 550_000 * (size - 1)
++    return "NONE" if cents < line else "AV_94" if cents * 2 <= line * 3 else "AV_87" if cents <= line * 2 else "AV_73" if cents * 2 <= line * 5 else "NONE"
++
++
++FILER, UNIT, CHILD = "filer", "unit", "files"
++TOTALS = {
++    **{n: FILER for n in ["irs_gross_income", "other_net_gain_gross_income", "other_net_gain_person", "capital_losses", "self_employment_tax_ald_person", "self_employment_tax", "self_employment_social_security_tax", "social_security_taxable_self_employment_income", "self_employment_medicare_tax", "taxable_self_employment_income", "irs_employment_income", "taxable_disability_benefits", *[n for n in ADDS if n != "social_security"]]},
++    **{n: UNIT for n in ["medicaid_magi", "adjusted_gross_income", "above_the_line_deductions", "loss_ald", "limited_business_loss", "capital_losses_allowed_against_gains", "limited_capital_loss", "self_employment_tax_ald", "tax_exempt_social_security", "tax_unit_social_security"]},
++    **{n: CHILD for n in ["medicaid_magi_person", "medicaid_adjusted_gross_income_person", "medicaid_irs_gross_income", "above_the_line_deductions_person", "loss_ald_person", "dependent_tax_exempt_social_security"]},
++}
++KINDS = ["wages", "two wages", "payroll", "pensions", "gains", "withdrawals", "dividends", "shares", "military", "disability", "business loss", "rental loss", "capital loss", "net capital loss", "distributions", "other gain", "other loss", "penalty", "benefits", "self-employed", "two self-employed", "profit and wages", "farm", "child wages", "child penalty", "child loss", "child business loss", "child self-employed", "child benefits", "large"]
++
++
++def family(r, kind):
++    c = lambda low, high: r.randint(low * 100, high * 100)
++    head, spouse, child = {"tax_exempt_interest_income": c(0, 400)}, {}, None
++    unit = {}
++    couple = kind.startswith("two") or kind in ("rental loss", "large", "capital loss") or r.random() < 0.6
++    if kind == "two wages": spouse["employment_income"] = c(3_000, 12_000); head["employment_income"] = c(5_000, 12_000)
++    elif kind == "payroll": head.update(employment_income=c(16_000, 23_000), traditional_401k_contributions=c(500, 4_000), pre_tax_health_insurance_premiums=c(200, 2_000), health_savings_account_payroll_contributions=c(50, 900))
++    elif kind == "pensions": head.update(taxable_public_pension_income=c(3_000, 12_000), taxable_private_pension_income=c(3_000, 11_000))
++    elif kind == "gains": head.update(short_term_capital_gains=c(1_000, 9_000), long_term_capital_gains=c(1_000, 13_000))
++    elif kind == "withdrawals": head.update(taxable_ira_distributions=c(1_000, 11_000), taxable_401k_distributions=c(1_000, 11_000))
++    elif kind == "dividends": head.update(qualified_dividend_income=c(1_000, 11_000), non_qualified_dividend_income=c(1_000, 11_000))
++    elif kind == "shares": head.update(partnership_income=c(1_000, 11_000), s_corp_income=c(1_000, 11_000))
++    elif kind == "military": head.update(military_retirement_pay=c(1_000, 11_000), military_retirement_pay_survivors=c(1_000, 11_000))
++    elif kind == "disability": head.update(disability_benefits=c(6_000, 20_000), tax_exempt_disability_benefits=c(100, 6_000))
++    elif kind == "business loss": head.update(employment_income=c(20_000, 60_000), self_employment_income=-c(5_000, 45_000))
++    elif kind == "rental loss": head.update(employment_income=c(20_000, 50_000)); spouse.update(employment_income=c(1_000, 30_000), rental_income=-c(9_000, 60_000))
++    elif kind == "capital loss": head.update(short_term_capital_gains=-c(5_000, 50_000), long_term_capital_gains=-c(10, 900)); spouse.update(short_term_capital_gains=c(3_000, 40_000), long_term_capital_gains=c(9_000, 30_000))
++    elif kind == "net capital loss": head.update(employment_income=c(9_000, 22_000), short_term_capital_gains=-c(10, 5_000))
++    elif kind == "distributions": head.update(employment_income=c(9_000, 18_000), non_sch_d_capital_gains=c(10, 3_000), long_term_capital_gains=-c(10, 7_000))
++    elif kind == "other gain": unit["other_net_gain"] = c(50, 9_000); head["employment_income"] = c(5_000, 12_000)
++    elif kind == "other loss": unit["other_net_gain"] = -c(50, 9_000); head["employment_income"] = c(5_000, 22_000)
++    elif kind == "penalty": head.update(employment_income=c(9_000, 20_000), early_withdrawal_penalty=c(0, 300))
++    elif kind == "benefits": head.update(social_security_retirement=c(3_000, 12_000), taxable_private_pension_income=c(3_000, 9_000))
++    elif kind == "self-employed": head["self_employment_income"] = c(2_000, 22_000)
++    elif kind == "two self-employed": head["self_employment_income"] = c(2_000, 12_000); spouse["self_employment_income"] = c(2_000, 11_000)
++    elif kind == "profit and wages": head.update(self_employment_income=c(2_000, 11_000), employment_income=c(2_000, 11_000))
++    elif kind == "farm": head.update(farm_operations_income=c(2_000, 9_000), partnership_self_employment_net_earnings=c(1_000, 5_000), partnership_income=c(1_000, 6_000))
++    elif kind == "large": head["employment_income"] = c(140_000, 300_000); spouse["rental_income"] = -(head["employment_income"] - c(1_000, 20_000))
++    elif kind.startswith("child"):
++        head["employment_income"] = c(2_000, 9_000)
++        child = {"employment_income": c(17_500, 22_000), "taxable_interest_income": c(0, 300), "tax_exempt_interest_income": c(0, 200)}
++        if kind == "child penalty": child["early_withdrawal_penalty"] = c(0, 200) if r.random() < 0.5 else r.randint(1, 20)
++        if kind == "child loss": child["short_term_capital_gains"] = -c(0, 5_000) if r.random() < 0.5 else -r.randint(1, 20)
++        if kind == "child business loss": child["rental_income"] = -c(0, 3_000) if r.random() < 0.5 else -r.randint(1, 20)
++        if kind == "child benefits": child["social_security_survivors"] = c(0, 2_000)
++        if kind == "child self-employed": child["self_employment_income"] = c(18_500, 24_000); child.pop("employment_income")
++    else: head["employment_income"] = c(5_000, 22_000)
++    small = r.choice([0, 0, 1, 2, 3, 4, 5]) if child is None else r.choice([0, 1, 2])
++    people = [head] + ([spouse] if couple else []) + ([child] if child else []) + [{}] * small
++    role = ["filer"] * (1 + couple) + (["files"] if child else []) + ["child"] * small
++    fam = {"kind": kind, "people": [dict(p) for p in people], "role": role, **unit}
++    size = len(people)
++    line = 1_565_000 + 550_000 * (size - 1)
++    base = law(fam)[0]
++    if fam["raw"] < 0: return None
++    limits = [line * m // 2 for m in (3, 4, 5) if line * m // 2 > base + 1_000]
++    if not limits: return None
++    fam["at"] = r.choice([-1, 0, 0, 0, 1, 1, 1, r.randint(-90, 90), r.randint(-90_000, 90_000)])
++    head = fam["people"][0]
++    # Interest or wages of the head bring the family beside the limit.
++    room = r.choice(limits) + fam["at"] - base
++    if room < 0: return None
++    head["taxable_interest_income"] = min(room, c(5, 900))
++    head["miscellaneous_income"] = room - head["taxable_interest_income"]
++    if r.random() < 0.5 and kind not in ("payroll", "profit and wages") and "self_employment_income" not in head:
++        head["employment_income"] = head.get("employment_income", 0) + head.pop("miscellaneous_income")
++    return fam
++
++
++def families(seed, count, kinds):
++    r, out = random.Random(seed), []
++    while len(out) < count:
++        fam = family(r, kinds[len(out) % len(kinds)])
++        if fam: out.append(fam)
++    return out
++
++
++def simulate(fams):
++    S = {"people": {}, "tax_units": {}, "households": {}, "marital_units": {}, "families": {}, "spm_units": {}}
++    for n, fam in enumerate(fams):
++        ids = [f"p{n}_{i}" for i in range(len(fam["people"]))]
++        filers = fam["role"].count("filer")
++        for i, who in enumerate(ids):
++            role = fam["role"][i]
++            S["people"][who] = {"age": {Y: 63 if role == "filer" else 17 if role == "files" else 9}, **{k: {Y: x / 100} for k, x in fam["people"][i].items()}, **{k: {Y: True} for k in ENROLLED}, ("is_tax_unit_head" if i == 0 else "is_tax_unit_spouse" if role == "filer" else "is_tax_unit_dependent"): {Y: True}}
++            if i >= filers: S["marital_units"][f"m{who}"] = {"members": [who]}
++        S["marital_units"][f"m{n}"] = {"members": ids[:filers]}
++        S["tax_units"][f"t{n}"] = {"members": ids, "filing_status": {Y: "JOINT" if filers == 2 else "HEAD_OF_HOUSEHOLD" if len(ids) > 1 else "SINGLE"}, "selected_marketplace_plan_category": {Y: "SILVER"}, "other_net_gain": {Y: fam.get("other_net_gain", 0) / 100}}
++        for group in ("families", "spm_units"): S[group][f"{group}{n}"] = {"members": ids}
++        S["households"][f"h{n}"] = {"members": ids, "state_code": {Y: "TX"}}
++    return Simulation(situation=S)
++
++
++def compare(sim, fams, laws):
++    stored = np.round(np.maximum(np.asarray(sim.calculate("aca_magi", Y)), 0).astype(np.float64), 2)
++    now = np.asarray(sim.calculate("marketplace_csr_category", Y).decode_to_str())
++    counts, bad = {}, []
++    for n, fam in enumerate(fams):
++        size = len(fam["people"])
++        main = tier(round(stored[n] * 100), size)
++        lawful = {tier(x, size) for x in laws[n]}
++        if len(lawful) > 1:
++            key = "open, main's result" if now[n] == main else "OPEN, ANOTHER RESULT"
++        else:
++            (good,) = lawful
++            key = {(True, True): "both", (False, True): "only now", (True, False): "ONLY MAIN", (False, False): "neither"}[main == good, now[n] == good]
++        group = "large" if fam["kind"] == "large" or any(abs(x) >= 13_107_200 for p in fam["people"] for x in p.values()) else "self-employed" if any("self_employment_income" in p or "farm_operations_income" in p for p in fam["people"]) and fam["kind"] != "business loss" else "others"
++        counts.setdefault(group, {}); counts[group][key] = counts[group].get(key, 0) + 1
++        if key.isupper() or key in ("ONLY MAIN", "OPEN, ANOTHER RESULT") or (key == "neither" and group == "others"):
++            bad.append((key, fam["kind"], fam["at"], stored[n], [x / 100 for x in laws[n]], main, now[n], fam["people"][:3], fam.get("other_net_gain")))
++    return counts, bad
++
++
++def test_count(capsys):
++    fams = families(1226, 3000, KINDS)
++    laws = [(law(f)[0], law(f, lines=True)[0]) for f in fams]
++    counts, bad = compare(simulate(fams), fams, laws)
++    with capsys.disabled():
++        print("\nCOUNT entries only", len(fams), {k: sum(abs(f["at"]) == 0 if k == "at" else f["at"] == (1 if k == "above" else -1) for f in fams) for k in ("at", "above", "below")}, counts)
++        for b in bad[:8]: print("  BAD", b)
++    entered = [f for f in families(12_26, 900, [k for k in KINDS if k not in ("benefits", "large")])]
++    base, r = simulate(entered), random.Random(5)
++    total, wrong = {}, []
++    lines = []
++    for name, kind in TOTALS.items():
++        givens, laws = [], []
++        ids, array = 0, []
++        for f in entered:
++            seen = law(f)[1]
++            who = ["unit"] if kind == UNIT else list(range(len(f["people"])))
++            given = {w: up(F(seen.get((name, w), 0))) for w in who}
++            targets = who if kind == UNIT else [i for i in who if f["role"][i] == kind]
++            if targets:
++                w = r.choice(targets); step = r.choice([-1, 1]) * r.randint(1, 9)
++                # Only income totals can be negative.
++                given[w] += abs(step) if 0 <= given[w] < 9 or name == "capital_losses" else step
++            laws.append((law(f, {name: given})[0], law(f, {name: given}, lines=True)[0]))
++            array += [given[w] / 100 for w in who]
++        branch = base.get_branch("e_" + name)
++        branch.set_input(name, Y, np.array(array))
++        counts, bad = compare(branch, entered, laws)
++        merged = {}
++        for group in counts.values():
++            for k, x in group.items(): merged[k] = merged.get(k, 0) + x; total[k] = total.get(k, 0) + x
++        lines.append(f"{name}: {merged}")
++        wrong += [(name, *b) for b in bad if b[0] != "neither"]
++    with capsys.disabled():
++        print("COUNT entered totals", len(TOTALS), "totals x", len(entered), "families", total)
++        for l in lines: print("  ", l)
++        for b in wrong[:12]: print("  BAD", b)
++    assert not wrong
+diff --git a/policyengine_us/tests/core/test_marketplace_csr_entered_totals.py b/policyengine_us/tests/core/test_marketplace_csr_entered_totals.py
+new file mode 100644
+index 000000000000..02c3ea1198e2
+--- /dev/null
++++ b/policyengine_us/tests/core/test_marketplace_csr_entered_totals.py
+@@ -0,0 +1,256 @@
++"""Marketplace cost-sharing tiers when a total is entered or a reform changes it.
++
++csr_income adds household income again from its entries, in cents. That is the
++household's income only while the model works out every amount between the
++entries and aca_magi. If one of them is entered, the comparison keeps the
++aca_magi that the model stores.
++
++The first test follows the formulas down from aca_magi with Core's tracer. It
++enters each yearly amount that it finds, one at a time, a few cents to a few
++dollars away from the amount that the model works out, and compares the tier
++with the stored aca_magi. The families sit four cents from 250 percent of the
++poverty line, more than 32-bit addition can move a total. An amount that
++csr_income passes over therefore shows up as a wrong tier.
++
++Why Python: the YAML cases enter one named total each. This finds the totals
++in the formulas, so a new one between the entries and aca_magi fails here
++until _income.py knows it.
++"""
++
++import numpy as np
++import pytest
++from policyengine_core.reforms import Reform
++
++from policyengine_us import Simulation
++from policyengine_us.model_api import YEAR, Person, Variable
++from policyengine_us.variables.gov.aca.csr._income import TOTALS
++
++PERIOD = 2026
++# Three people under the 2025 guidelines: $26,650 x 2.5.
++LIMIT = 66_625
++OFFSETS = [-0.04, 0.04]
++STEPS = [sign * step for step in (0.09, 0.17, 1.2, 6) for sign in (-1, 1)]
++MEMBERS = 3
++ENROLLED = [
++    "person_receives_aca",
++    "pays_aca_premium",
++    "is_aca_marketplace_enrollee",
++    "is_aca_ptc_eligible",
++    "is_aca_ptc_eligible_before_premium",
++]
++
++# Head, spouse and a child who must file. The head's wages are set so that the
++# family lands beside the limit.
++FAMILIES = [
++    {
++        "other_net_gain": 600,
++        "people": [
++            {
++                "traditional_401k_contributions": 1_000,
++                "pre_tax_health_insurance_premiums": 500,
++                "taxable_public_pension_income": 5_000,
++                "taxable_private_pension_income": 6_000,
++                "qualified_dividend_income": 300,
++                "non_qualified_dividend_income": 200,
++                "long_term_capital_gains": 900,
++                "taxable_interest_income": 100,
++                "tax_exempt_interest_income": 50,
++                "early_withdrawal_penalty": 40,
++                "disability_benefits": 2_000,
++                "tax_exempt_disability_benefits": 500,
++            },
++            {
++                "short_term_capital_gains": -2_500,
++                "rental_income": -1_200,
++                "social_security_retirement": 3_000,
++            },
++            {
++                "employment_income": 20_000,
++                "taxable_interest_income": 100,
++                "early_withdrawal_penalty": 20,
++                "short_term_capital_gains": -300,
++                "social_security_survivors": 1_000,
++            },
++        ],
++    },
++    {
++        "other_net_gain": -400,
++        "people": [
++            {"self_employment_income": 20_000, "partnership_income": 1_500},
++            {"self_employment_income": 9_000, "farm_operations_income": -700},
++            {"self_employment_income": 18_000, "rental_income": -250},
++        ],
++    },
++]
++COPIES = [
++    (family, offset, step, target)
++    for family in range(len(FAMILIES))
++    for offset in OFFSETS
++    for step in STEPS
++    for target in range(MEMBERS)
++]
++
++
++def simulate(head_wages):
++    """One copy of a family for each offset, step and family member."""
++    people, tax_units, households = {}, {}, {}
++    marital_units, families, spm_units = {}, {}, {}
++    for index, (family, _, _, _) in enumerate(COPIES):
++        members = [f"{role}_{index}" for role in ("head", "spouse", "child")]
++        entries = FAMILIES[family]["people"]
++        for person, age, own in zip(members, (63, 63, 17), entries):
++            people[person] = {
++                "age": {PERIOD: age},
++                **{name: {PERIOD: amount} for name, amount in own.items()},
++                **{name: {PERIOD: True} for name in ENROLLED},
++            }
++        people[members[0]]["employment_income"] = {PERIOD: head_wages[index]}
++        people[members[0]]["is_tax_unit_head"] = {PERIOD: True}
++        people[members[1]]["is_tax_unit_spouse"] = {PERIOD: True}
++        people[members[2]]["is_tax_unit_dependent"] = {PERIOD: True}
++        tax_units[f"tax_unit_{index}"] = {
++            "members": members,
++            "filing_status": {PERIOD: "JOINT"},
++            "selected_marketplace_plan_category": {PERIOD: "SILVER"},
++            "other_net_gain": {PERIOD: FAMILIES[family]["other_net_gain"]},
++        }
++        households[f"household_{index}"] = {
++            "members": members,
++            "state_code": {PERIOD: "TX"},
++        }
++        marital_units[f"couple_{index}"] = {"members": members[:2]}
++        marital_units[f"child_{index}"] = {"members": members[2:]}
++        families[f"family_{index}"] = {"members": members}
++        spm_units[f"spm_unit_{index}"] = {"members": members}
++    return Simulation(
++        situation={
++            "people": people,
++            "tax_units": tax_units,
++            "households": households,
++            "marital_units": marital_units,
++            "families": families,
++            "spm_units": spm_units,
++        }
++    )
++
++
++def values(simulation, name):
++    return np.asarray(simulation.calculate(name, PERIOD), dtype=float)
++
++
++def tiers(simulation):
++    category = simulation.calculate("marketplace_csr_category", PERIOD)
++    return np.asarray(category.decode_to_str()) == "AV_73"
++
++
++def names_below(node):
++    for child in node.children:
++        yield child.name
++        yield from names_below(child)
++
++
++@pytest.fixture(scope="module")
++def wages():
++    offsets = np.array([offset for _, offset, _, _ in COPIES])
++    start = np.full(len(COPIES), 10_000.0)
++    away = LIMIT + offsets - values(simulate(start), "aca_magi")
++    return np.round(start + away, 2)
++
++
++@pytest.fixture(scope="module")
++def worked_out(wages):
++    """The yearly amounts that the model works out below aca_magi."""
++    simulation = simulate(wages)
++    simulation.trace = True
++    income = values(simulation, "aca_magi")
++    offsets = np.array([offset for _, offset, _, _ in COPIES])
++    np.testing.assert_allclose(income, LIMIT + offsets, atol=0.02)
++    (root,) = [tree for tree in simulation.tracer.trees if tree.name == "aca_magi"]
++    system = simulation.tax_benefit_system
++    found = {}
++    for name in sorted(set(names_below(root))):
++        variable = system.get_variable(name)
++        is_amount = variable.value_type is float and variable.definition_period == YEAR
++        if (
++            is_amount
++            and variable.entity.key in ("person", "tax_unit")
++            and not simulation.get_holder(name).get_input_periods("default")
++        ):
++            found[name] = np.round(values(simulation, name), 2)
++    return found
++
++
++def test_the_formulas_below_aca_magi_read_every_total(worked_out):
++    assert set(TOTALS) <= set(worked_out)
++
++
++def test_an_entered_amount_keeps_the_tier_of_the_stored_income(wages, worked_out):
++    steps = np.array([step for _, _, step, _ in COPIES])
++    target = np.array([target for _, _, _, target in COPIES])
++    before = LIMIT + np.array([offset for _, offset, _, _ in COPIES])
++    wrong, unmoved = [], []
++    # Each branch enters one amount and calculates the rest for itself.
++    entries = simulate(wages)
++    for name, amount in worked_out.items():
++        entered = amount.copy()
++        if len(entered) == len(COPIES):
++            entered += steps
++        else:
++            entered[np.arange(len(COPIES)) * MEMBERS + target] += steps
++        # Benefits, taxes and deductions are never negative.
++        entered = np.where(amount >= 0, np.maximum(entered, 0), entered)
++        simulation = entries.get_branch(name)
++        simulation.set_input(name, PERIOD, entered)
++        income = np.round(values(simulation, "aca_magi"), 2)
++        clear = np.abs(income - LIMIT) > 0.02
++        if (tiers(simulation) != (income <= LIMIT))[clear].any():
++            wrong.append(name)
++        if name in TOTALS and np.abs(income - before).max() < 0.05:
++            unmoved.append(name)
++    assert not wrong
++    # Each total that _income.py names moves household income.
++    assert not unmoved
++
++
++class irs_gross_income(Variable):
++    value_type = float
++    entity = Person
++    definition_period = YEAR
++
++    def formula(person, period, parameters):
++        return person("employment_income", period) + 0.09
++
++
++class nine_cents_more(Reform):
++    def apply(self):
++        self.update_variable(irs_gross_income)
++
++
++@pytest.mark.parametrize(
++    "reform, category", [(None, "AV_73"), (nine_cents_more, "NONE")]
++)
++def test_a_changed_formula_keeps_the_tier_of_the_stored_income(reform, category):
++    # $15,650 x 2.5 = $39,125.
++    simulation = Simulation(
++        situation={
++            "people": {
++                "adult": {
++                    "age": {PERIOD: 40},
++                    "employment_income": {PERIOD: 39_125},
++                    **{name: {PERIOD: True} for name in ENROLLED},
++                }
++            },
++            "tax_units": {
++                "tax_unit": {
++                    "members": ["adult"],
++                    "selected_marketplace_plan_category": {PERIOD: "SILVER"},
++                }
++            },
++            "households": {
++                "household": {"members": ["adult"], "state_code": {PERIOD: "TX"}}
++            },
++        },
++        reform=reform,
++    )
++    result = simulation.calculate("marketplace_csr_category", PERIOD)
++    assert result.decode_to_str().tolist() == [category]
+diff --git a/policyengine_us/tests/policy/baseline/gov/aca/csr/integration.yaml b/policyengine_us/tests/policy/baseline/gov/aca/csr/integration.yaml
+index 4178f92b14da..80aec4c5cd46 100644
+--- a/policyengine_us/tests/policy/baseline/gov/aca/csr/integration.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/aca/csr/integration.yaml
+@@ -378,10 +378,11 @@
+     # a: $63,529.79 - $4,488.24 + $22,244.82 - $1,571.55 + $660.18 =
+     # $80,375.00.
+     # b: $52,915.98 - $3,738.39 + $32,898.58 - $2,324.21 + $623.05 =
+-    # $80,375.01.
++    # $80,375.01. The lines of Schedule SE give $3,738.40 and $80,375.00. The
++    # stored total, $80,375.00, decides.
+     # c: $58,407.98 - $4,126.39 + $27,466.46 - $1,940.44 + $567.40 =
+     # $80,375.01.
+-    marketplace_csr_category: [AV_73, NONE, NONE]
++    marketplace_csr_category: [AV_73, AV_73, NONE]
+ 
+ - name: Eight-person families around 250 percent of poverty
+   period: 2026
+@@ -505,3 +506,332 @@
+     # down for immigration status.
+     aca_ptc_below_fpl_immigration_exception: [true, false]
+     marketplace_csr_category: [AV_94, NONE]
++
++- name: Households of one, two and four people exactly at 150 percent of poverty
++  period: 2026
++  input:
++    people:
++      a1: {age: 62, is_tax_unit_head: true, employment_income: 14_973.42, taxable_interest_income: 543.53, qualified_dividend_income: 7_958.05}
++      b1: {age: 62, is_tax_unit_head: true, employment_income: 12_925.40, taxable_interest_income: 254.23}
++      b2: {age: 41, is_tax_unit_spouse: true, employment_income: 18_545.37}
++      c1: {age: 62, is_tax_unit_head: true, taxable_public_pension_income: 21_163.21, taxable_private_pension_income: 17_419.13, taxable_interest_income: 266.42, tax_exempt_interest_income: 9_376.24}
++      c2: *spouse
++      c3: *child
++      c4: *child
++    tax_units:
++      a: {members: [a1], filing_status: SINGLE, selected_marketplace_plan_category: SILVER}
++      b: {members: [b1, b2], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++      c: {members: [c1, c2, c3, c4], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a1], state_code: TX}
++      b: {members: [b1, b2], state_code: TX}
++      c: {members: [c1, c2, c3, c4], state_code: TX}
++  output:
++    # The poverty lines are $15,650, $21,150 and $32,150.
++    # a: $14,973.42 + $543.53 + $7,958.05 = $23,475.00.
++    # b: $12,925.40 + $18,545.37 + $254.23 = $31,725.00.
++    # c: $21,163.21 + $17,419.13 + $266.42 + $9,376.24 = $48,225.00. The
++    # stored total rounds to $48,225.01, in the 87 percent tier.
++    marketplace_csr_category: [AV_94, AV_94, AV_94]
++
++- name: Households of one, two and four people exactly at 200 percent of poverty
++  period: 2026
++  input:
++    people:
++      a1: {age: 62, is_tax_unit_head: true, employment_income: 22_555.87, taxable_private_pension_income: 8_699.80, taxable_interest_income: 44.33}
++      b1: {age: 62, is_tax_unit_head: true, taxable_public_pension_income: 18_521.13, taxable_private_pension_income: 16_511.21, taxable_interest_income: 226.92, tax_exempt_interest_income: 7_040.74}
++      b2: *spouse
++      c1: {age: 62, is_tax_unit_head: true, taxable_public_pension_income: 22_093.46, taxable_private_pension_income: 20_173.38, taxable_interest_income: 249.28, tax_exempt_interest_income: 21_783.88}
++      c2: *spouse
++      c3: *child
++      c4: *child
++    tax_units:
++      a: {members: [a1], filing_status: SINGLE, selected_marketplace_plan_category: SILVER}
++      b: {members: [b1, b2], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++      c: {members: [c1, c2, c3, c4], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a1], state_code: TX}
++      b: {members: [b1, b2], state_code: TX}
++      c: {members: [c1, c2, c3, c4], state_code: TX}
++  output:
++    # a: $22,555.87 + $8,699.80 + $44.33 = $31,300.00.
++    # b: $18,521.13 + $16,511.21 + $226.92 + $7,040.74 = $42,300.00.
++    # c: $22,093.46 + $20,173.38 + $249.28 + $21,783.88 = $64,300.00.
++    # The stored totals of b and c round to a cent more, in the 73 percent tier.
++    marketplace_csr_category: [AV_87, AV_87, AV_87]
++
++- name: Households of one, two and four people exactly at 250 percent of poverty
++  period: 2026
++  input:
++    people:
++      a1: {age: 62, is_tax_unit_head: true, employment_income: 19_094.87, taxable_private_pension_income: 8_558.36, qualified_dividend_income: 11_324.23, taxable_interest_income: 147.54}
++      b1: {age: 62, is_tax_unit_head: true, taxable_public_pension_income: 25_814.21, taxable_private_pension_income: 17_922.13, taxable_interest_income: 360.17, tax_exempt_interest_income: 8_778.49}
++      b2: *spouse
++      c1: {age: 62, is_tax_unit_head: true, taxable_public_pension_income: 36_014.51, taxable_private_pension_income: 30_759.02, taxable_interest_income: 160.27, tax_exempt_interest_income: 13_441.20}
++      c2: *spouse
++      c3: *child
++      c4: *child
++    tax_units:
++      a: {members: [a1], filing_status: SINGLE, selected_marketplace_plan_category: SILVER}
++      b: {members: [b1, b2], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++      c: {members: [c1, c2, c3, c4], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a1], state_code: TX}
++      b: {members: [b1, b2], state_code: TX}
++      c: {members: [c1, c2, c3, c4], state_code: TX}
++  output:
++    # a: $19,094.87 + $8,558.36 + $11,324.23 + $147.54 = $39,125.00.
++    # b: $25,814.21 + $17,922.13 + $360.17 + $8,778.49 = $52,875.00.
++    # c: $36,014.51 + $30,759.02 + $160.27 + $13,441.20 = $80,375.00.
++    # The stored totals of b and c round to a cent more, above the limit.
++    marketplace_csr_category: [AV_73, AV_73, AV_73]
++
++# The next nine cases enter a total, or a part that the model works out, or give a
++# filing child a deduction. The stored household income sets the lawful tier in
++# each. The other entries alone would give another one.
++- name: Entered gross income sets the tier at 100 percent of poverty
++  period: 2026
++  input:
++    people:
++      a: {age: 40, is_tax_unit_head: true, employment_income: 15_649.91, irs_gross_income: 15_650}
++    tax_units:
++      a: {members: [a], filing_status: SINGLE, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a], state_code: TX}
++  output:
++    # The entered $15,650 is the poverty line. The wages alone are nine cents
++    # below it, where there is no reduction.
++    marketplace_csr_category: AV_94
++
++- name: Entered gross income sets the tier above 200 percent of poverty
++  period: 2026
++  input:
++    people:
++      a: {age: 40, is_tax_unit_head: true, employment_income: 31_300, irs_gross_income: 31_300.09}
++    tax_units:
++      a: {members: [a], filing_status: SINGLE, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a], state_code: TX}
++  output:
++    # $15,650 x 2 = $31,300. The entered income is nine cents above it, the wages
++    # are at it.
++    marketplace_csr_category: AV_73
++
++- name: Entered taxable wages set the tier at 200 percent of poverty
++  period: 2026
++  input:
++    people:
++      a: {age: 40, is_tax_unit_head: true, employment_income: 31_300.09, irs_employment_income: 31_300}
++    tax_units:
++      a: {members: [a], filing_status: SINGLE, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a], state_code: TX}
++  output:
++    # The entered taxable wages are at the limit, the gross wages nine cents above.
++    marketplace_csr_category: AV_87
++
++- name: Entered deductions set the tier at 200 percent of poverty
++  period: 2026
++  input:
++    people:
++      a: {age: 40, is_tax_unit_head: true, employment_income: 31_300.09}
++    tax_units:
++      a: {members: [a], filing_status: SINGLE, selected_marketplace_plan_category: SILVER, above_the_line_deductions: 0.09}
++    households:
++      a: {members: [a], state_code: TX}
++  output:
++    # $31,300.09 - $0.09 = $31,300.00, at the limit.
++    marketplace_csr_category: AV_87
++
++- name: Entered taxable disability benefits set the tier above 200 percent of poverty
++  period: 2026
++  input:
++    people:
++      a: {age: 40, is_tax_unit_head: true, employment_income: 31_300, taxable_disability_benefits: 0.09}
++    tax_units:
++      a: {members: [a], filing_status: SINGLE, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a], state_code: TX}
++  output:
++    # $31,300.00 + $0.09 = $31,300.09, above the limit. 26 U.S.C. 105(a) taxes
++    # disability benefits that the employer paid for.
++    marketplace_csr_category: AV_73
++
++- name: Entered tax-exempt disability benefits don't count at 150 percent of poverty
++  period: 2026
++  input:
++    people:
++      a: {age: 40, is_tax_unit_head: true, employment_income: 23_475, disability_benefits: 0.09, taxable_disability_benefits: 0}
++    tax_units:
++      a: {members: [a], filing_status: SINGLE, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a], state_code: TX}
++  output:
++    # $15,650 x 1.5 = $23,475. 26 U.S.C. 104(a)(3) leaves the nine cents out.
++    marketplace_csr_category: AV_94
++
++- name: A filing child's savings withdrawal penalty brings income to 200 percent of poverty
++  period: 2026
++  input:
++    people:
++      a1: {age: 40, is_tax_unit_head: true, employment_income: 33_300}
++      a2: {age: 41, is_tax_unit_spouse: true}
++      a3: {age: 17, is_tax_unit_dependent: true, employment_income: 20_000.09, early_withdrawal_penalty: 0.09}
++    tax_units:
++      a: {members: [a1, a2, a3], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a1, a2, a3], state_code: TX}
++  output:
++    # $26,650 x 2 = $53,300. The child must file and deducts the penalty on their
++    # own return (26 U.S.C. 62(a)(9)): $33,300 + $20,000.09 - $0.09 = $53,300.00.
++    marketplace_csr_category: AV_87
++
++- name: A filing child's capital loss brings income to 200 percent of poverty
++  period: 2026
++  input:
++    people:
++      a1: {age: 40, is_tax_unit_head: true, employment_income: 33_300}
++      a2: {age: 41, is_tax_unit_spouse: true}
++      a3: {age: 17, is_tax_unit_dependent: true, employment_income: 20_000.09, short_term_capital_gains: -0.09}
++    tax_units:
++      a: {members: [a1, a2, a3], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a1, a2, a3], state_code: TX}
++  output:
++    # The child deducts the loss on their own return (26 U.S.C. 1211(b)):
++    # $33,300 + $20,000.09 - $0.09 = $53,300.00.
++    marketplace_csr_category: AV_87
++
++- name: A filing child's entered modified income puts the family above 250 percent of poverty
++  period: 2026
++  input:
++    people:
++      a1: {age: 40, is_tax_unit_head: true, employment_income: 46_625, medicaid_magi_person: 46_625}
++      a2: {age: 41, is_tax_unit_spouse: true}
++      a3: {age: 17, is_tax_unit_dependent: true, employment_income: 20_000, medicaid_magi_person: 20_000.09}
++    tax_units:
++      a: {members: [a1, a2, a3], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a1, a2, a3], state_code: TX}
++  output:
++    # $26,650 x 2.5 = $66,625. $46,625 + the entered $20,000.09 = $66,625.09.
++    marketplace_csr_category: NONE
++
++- name: Half of the self-employment tax can end a cent apart on Schedule SE
++  period: 2026
++  input:
++    people:
++      a1: {age: 40, is_tax_unit_head: true, self_employment_income: 67_956.80}
++      a2: {age: 41, is_tax_unit_spouse: true, self_employment_income: 17_418.20, taxable_interest_income: 1_031.56}
++      a3: *child
++      a4: *child
++      b1: {age: 40, is_tax_unit_head: true, self_employment_income: 59_167.56}
++      b2: {age: 41, is_tax_unit_spouse: true, self_employment_income: 22_518.23, taxable_interest_income: 4_460.13}
++      b3: *child
++      b4: *child
++      c1: {age: 40, is_tax_unit_head: true, self_employment_income: 62_908.09}
++      c2: {age: 41, is_tax_unit_spouse: true, self_employment_income: 22_466.91, taxable_interest_income: 1_031.56}
++      c3: *child
++      c4: *child
++    tax_units:
++      a: {members: [a1, a2, a3, a4], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++      b: {members: [b1, b2, b3, b4], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++      c: {members: [c1, c2, c3, c4], filing_status: JOINT, selected_marketplace_plan_category: SILVER}
++    households:
++      a: {members: [a1, a2, a3, a4], state_code: TX}
++      b: {members: [b1, b2, b3, b4], state_code: TX}
++      c: {members: [c1, c2, c3, c4], state_code: TX}
++  output:
++    # Schedule SE rounds on lines 4a, 10, 11 and 13. $32,150 x 2.5 = $80,375.
++    # a: half of the exact tax gives $67,956.80 - $4,801.00 + $17,418.20 -
++    # $1,230.56 + $1,031.56 = $80,375.00, the lines $4,800.99 and $80,375.01. The
++    # stored total, $80,375.01, decides.
++    # b: half of the exact tax gives $59,167.56 - $4,180.05 + $22,518.23 -
++    # $1,590.86 + $4,460.13 = $80,375.01, the lines $4,180.06 and $80,375.00. The
++    # stored total, $80,375.00, decides.
++    # c: both give $62,908.09 - $4,444.32 + $22,466.91 - $1,587.24 + $1,031.56 =
++    # $80,375.00. The stored total is a cent more.
++    marketplace_csr_category: [NONE, AV_73, AV_73]
++
++- name: 2014 coverage at and one cent above each limit
++  period: 2014
++  input:
++    people:
++      a: *enrollee
++      b: *enrollee
++      c: *enrollee
++      d: *enrollee
++      e: *enrollee
++      f: *enrollee
++      g: *enrollee
++      h: {<<: *enrollee, immigration_status: TPS}
++      i: {<<: *enrollee, immigration_status: REFUGEE, pays_aca_premium: false, person_receives_aca: false, is_aca_marketplace_enrollee: false, is_aca_ptc_eligible: false, is_aca_ptc_eligible_before_premium: false}
++    tax_units:
++      a: {<<: *single, members: [a], aca_magi: 11_490}
++      b: {<<: *single, members: [b], aca_magi: 17_235}
++      c: {<<: *single, members: [c], aca_magi: 17_235.01}
++      d: {<<: *single, members: [d], aca_magi: 22_980}
++      e: {<<: *single, members: [e], aca_magi: 22_980.01}
++      f: {<<: *single, members: [f], aca_magi: 28_725}
++      g: {<<: *single, members: [g], aca_magi: 28_725.01}
++      h: {<<: *single, members: [h], aca_magi: 9_200}
++      i: {<<: *single, members: [i], aca_magi: 8_000}
++    households:
++      a: {members: [a], state_code: TX}
++      b: {members: [b], state_code: TX}
++      c: {members: [c], state_code: TX}
++      d: {members: [d], state_code: TX}
++      e: {members: [e], state_code: TX}
++      f: {members: [f], state_code: TX}
++      g: {members: [g], state_code: TX}
++      h: {members: [h], state_code: TX}
++      i: {members: [i], state_code: TX}
++  output:
++    # $11,490 x 1.5 = $17,235, x 2 = $22,980 and x 2.5 = $28,725.
++    # h: under the poverty line with temporary protected status, 45 CFR
++    # 155.305(g)(2)(i).
++    # i: a refugee without coverage or the credit's conditions.
++    marketplace_csr_category: [AV_94, AV_94, AV_87, AV_87, AV_73, AV_73, NONE, AV_94, NONE]
++
++- name: 2014 immigration exception leaves out people whom Medicaid's status rules accept
++  period: 2014
++  input:
++    people:
++      a: {<<: *enrollee, immigration_status: REFUGEE}
++      b: {<<: *enrollee, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 6}
++      c: {<<: *enrollee, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 2}
++      d: {<<: *enrollee, immigration_status: TPS, years_since_us_entry: 6}
++    tax_units:
++      a: {<<: *single, members: [a], aca_magi: 8_000}
++      b: {<<: *single, members: [b], aca_magi: 8_000}
++      c: {<<: *single, members: [c], aca_magi: 8_000}
++      d: {<<: *single, members: [d], aca_magi: 8_000}
++    households:
++      a: {members: [a], state_code: TX}
++      b: {members: [b], state_code: TX}
++      c: {members: [c], state_code: TX}
++      d: {members: [d], state_code: TX}
++  output:
++    # 8 U.S.C. 1613 bars qualified immigrants from Medicaid for five years, but not
++    # refugees. Temporary protected status isn't a qualified status (8 U.S.C.
++    # 1641(b)).
++    aca_ptc_below_fpl_immigration_exception: [false, false, true, true]
++    marketplace_csr_category: [NONE, NONE, AV_94, AV_94]
++
++- name: 2014 immigration exception follows an entered Medicaid status test
++  period: 2014
++  input:
++    people:
++      a: {<<: *enrollee, immigration_status: REFUGEE, is_medicaid_immigration_status_eligible: true, aca_advance_ptc_paid_on_eligible_estimate: true}
++      b: {<<: *enrollee, immigration_status: TPS, is_medicaid_immigration_status_eligible: false}
++    tax_units:
++      a: {<<: *single, members: [a], aca_magi: 8_000}
++      b: {<<: *single, members: [b], aca_magi: 8_000}
++    households:
++      a: {members: [a], state_code: TX}
++      b: {members: [b], state_code: TX}
++  output:
++    # a: advance payments on an eligible estimate are an exception of their own
++    # (26 CFR 1.36B-2(b)(6)).
++    aca_ptc_below_fpl_immigration_exception: [false, true]
++    aca_ptc_below_fpl_exception: [true, true]
+diff --git a/policyengine_us/variables/gov/aca/csr/_income.py b/policyengine_us/variables/gov/aca/csr/_income.py
+index 925d62c37245..5c18b2a372fd 100644
+--- a/policyengine_us/variables/gov/aca/csr/_income.py
++++ b/policyengine_us/variables/gov/aca/csr/_income.py
+@@ -1,15 +1,76 @@
+ import numpy as np
+ 
+ from policyengine_us.model_api import add, max_, min_, where
+-from policyengine_us.tools.general import has_input_for_period
++from policyengine_us.tools.general import (
++    has_input_for_period,
++    reform_changed_variable,
++)
+ from policyengine_us.variables.gov.hhs.medicaid.income.medicaid_irs_gross_income import (
+     magi_dependents,
+ )
++from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.social_security.dependent_taxable_ss_magi import (
++    BUSINESS_LOSS_SOURCES,
++)
+ 
+ # Adding in 32 bits moves a stored total by a few cents at most. A wider gap
+-# means that the total was entered, or that a reform changed it.
++# means that the sum below leaves something out.
+ ADDITION_ERROR = 0.1
+ 
++# The amounts between aca_magi and the entries that the sum below works out
++# again, from aca_magi down. If one of them is entered, the entries no longer
++# add up to household income. test_marketplace_csr_entered_totals.py follows
++# the formulas down from aca_magi and checks that none is missing.
++TOTALS = [
++    "medicaid_magi",
++    "irs_gross_income",
++    "above_the_line_deductions",
++    # Counted for the whole return.
++    "taxable_social_security",
++    "tax_exempt_social_security",
++    "tax_unit_social_security",
++    "other_net_gain_gross_income",
++    "other_net_gain_person",
++    # Business and capital losses.
++    "loss_ald",
++    "limited_business_loss",
++    "capital_losses_allowed_against_gains",
++    "limited_capital_loss",
++    "capital_losses",
++    # Half of the self-employment tax.
++    "self_employment_tax_ald",
++    "self_employment_tax_ald_person",
++    "self_employment_tax",
++    "self_employment_social_security_tax",
++    "social_security_taxable_self_employment_income",
++    "self_employment_medicare_tax",
++    "taxable_self_employment_income",
++    # The income of a dependent who must file.
++    "medicaid_magi_person",
++    "medicaid_adjusted_gross_income_person",
++    "medicaid_irs_gross_income",
++    "above_the_line_deductions_person",
++    "loss_ald_person",
++    "dependent_tax_exempt_social_security",
++    "dependent_taxable_social_security",
++]
++
++# The amounts that the sum starts from when they are entered, and works out
++# from their parts when they are not. The other income sources belong here too.
++STARTING_TOTALS = [
++    "adjusted_gross_income",
++    "pre_tax_contributions",
++    "social_security",
++]
++
++# Net earnings from self-employment (26 USC 1402(a)), as
++# taxable_self_employment_income adds them.
++SELF_EMPLOYMENT_SOURCES = [
++    "self_employment_income",
++    "sstb_self_employment_income",
++    "farm_operations_income",
++    "partnership_self_employment_net_earnings",
++]
++
+ 
+ def whole_cents(amount, side):
+     """The cents behind a stored 32-bit amount, in 64 bits.
+@@ -29,12 +90,19 @@ def whole_cents(amount, side):
+     return side * np.round(max_(rounded, furthest), 2)
+ 
+ 
+-def in_cents(parts, stored, side):
+-    """The 64-bit sum of the parts, unless the stored total differs from it."""
+-    parts = np.round(parts, 2)
+-    return where(
+-        np.abs(parts - stored) < ADDITION_ERROR, parts, whole_cents(stored, side)
+-    )
++def parts_of(entity, name):
++    """The variables that a variable adds, or an empty list."""
++    adds = entity.get_variable(name, check_existence=True).adds
++    return adds if isinstance(adds, list) else []
++
++
++def with_added_totals(entity, names):
++    """The names, and every total that the variables among them add."""
++    for name in names:
++        yield name
++        yield from with_added_totals(
++            entity, [part for part in parts_of(entity, name) if parts_of(entity, part)]
++        )
+ 
+ 
+ def cents(person, period, name, side, parts=None):
+@@ -43,27 +111,25 @@ def cents(person, period, name, side, parts=None):
+     Pensions of $18,495.98 and $47,329.78 are stored together as
+     $65,825.765625, nearer to $65,825.77 than to their sum, $65,825.76.
+     """
+-    stored = add(person, period, [name])
+     if parts is None:
+-        parts = person.entity.get_variable(name, check_existence=True).adds
+-    if not isinstance(parts, list) or has_input_for_period(
+-        person.simulation, name, period
+-    ):
+-        return whole_cents(stored, side)
+-    total = sum(cents(person, period, part, side) for part in parts)
+-    return in_cents(total, stored, side)
++        parts = parts_of(person.entity, name)
++    if not parts or has_input_for_period(person.simulation, name, period):
++        return whole_cents(add(person, period, [name]), side)
++    return sum(cents(person, period, part, side) for part in parts)
+ 
+ 
+ def own_income(person, period, parameters, side):
+-    """Each person's gross income and business losses, added in cents."""
++    """Each person's gross income, business income and business losses."""
+     irs = parameters(period).gov.irs
+     gross = whole_cents(-person("excluded_medicaid_waiver_payments", period), side)
+-    losses = 0
++    business_income = 0
++    business_loss = 0
+     for source in irs.gross_income.sources:
+         # Counted apart, for the whole return.
+         if source in ["taxable_social_security", "other_net_gain_gross_income"]:
+             continue
+-        if source == "irs_employment_income":
++        entered = has_input_for_period(person.simulation, source, period)
++        if source == "irs_employment_income" and not entered:
+             wages = whole_cents(person("employment_income", period), side)
+             deducted = cents(
+                 person,
+@@ -73,33 +139,70 @@ def own_income(person, period, parameters, side):
+                 irs.gross_income.pre_tax_contributions,
+             )
+             pickup = whole_cents(person("md_famli_employer_pickup", period), side)
+-            amount = in_cents(
+-                max_(wages - deducted, 0) + pickup, person(source, period), side
+-            )
+-        elif source == "taxable_disability_benefits":
++            amount = max_(wages - deducted, 0) + pickup
++        elif source == "taxable_disability_benefits" and not entered:
+             benefits = whole_cents(person("disability_benefits", period), side)
+             exempt = whole_cents(
+                 person("tax_exempt_disability_benefits", period), -side
+             )
+-            amount = in_cents(max_(benefits - exempt, 0), person(source, period), side)
++            amount = max_(benefits - exempt, 0)
+         else:
+             amount = cents(person, period, source, side)
+         gross = gross + max_(amount, 0)
+-        if source != "capital_gains":
+-            losses = losses + max_(-amount, 0)
+-    return gross, losses
++        if source in BUSINESS_LOSS_SOURCES:
++            business_income = business_income + max_(amount, 0)
++            business_loss = business_loss + max_(-amount, 0)
++    return gross, business_income, business_loss
++
++
++def half_self_employment_tax(person, period, parameters, side):
++    """Half of each person's self-employment tax, as a negative amount.
++
++    26 USC 164(f) allows "one-half of the taxes". Schedule SE works the tax
++    out on lines 4a, 10, 11, 12 and 13, each in cents, which can end a cent
++    away from half of the exact tax. Side -1 takes the larger of the two
++    amounts and side 1 the smaller.
++    """
++    p = parameters(period).gov.irs
++    rate = p.self_employment.rate
++    profit = sum(
++        cents(person, period, source, side) for source in SELF_EMPLOYMENT_SOURCES
++    )
++    taxed_share = 1 - p.ald.misc.employer_share * (rate.social_security + rate.medicare)
++    earnings = profit * taxed_share
++    earnings = where(earnings < p.self_employment.net_earnings_exemption, 0, earnings)
++    # The Social Security part stops at the limit that wages use up first.
++    room = max_(
++        p.payroll.social_security.cap
++        - whole_cents(person("taxable_earnings_for_social_security", period), side),
++        0,
++    )
++
++    def to_cents(amount):
++        # Half a cent rounds up. The small addition covers 64-bit noise.
++        return np.floor(amount * 100 + 0.5 + 1e-6) / 100
++
++    def half(earnings, line):
++        tax = line(rate.social_security * min_(earnings, room)) + line(
++            rate.medicare * earnings
++        )
++        return to_cents(p.ald.self_employment_tax.percent_deductible * tax)
++
++    exact = half(earnings, lambda amount: amount)
++    by_line = half(to_cents(earnings), to_cents)
++    return -max_(exact, by_line) if side < 0 else -min_(exact, by_line)
+ 
+ 
+ def filers_agi(tax_unit, period, parameters, side):
+     """The return's adjusted gross income, from the filers' amounts in cents."""
+-    stored = tax_unit("adjusted_gross_income", period)
+     if has_input_for_period(tax_unit.simulation, "adjusted_gross_income", period):
+-        return whole_cents(stored, side)
++        return whole_cents(tax_unit("adjusted_gross_income", period), side)
+ 
+     person = tax_unit.members
+     ald = parameters(period).gov.irs.ald
+     filer = ~person("is_tax_unit_dependent", period)
+-    gross, losses = own_income(person, period, parameters, side)
++    filing_status = tax_unit("filing_status", period)
++    gross, business_income, business_loss = own_income(person, period, parameters, side)
+     net_gain = whole_cents(tax_unit("other_net_gain", period), side)
+     agi = (
+         tax_unit.sum(filer * gross)
+@@ -114,63 +217,131 @@ def filers_agi(tax_unit, period, parameters, side):
+             agi = agi + tax_unit.sum(counted * amount)
+         elif deduction == "self_employment_tax_ald":
+             # Each spouse figures half of the tax on a schedule of their own.
+-            half = whole_cents(-person("self_employment_tax_ald_person", period), side)
+-            agi = agi + in_cents(
+-                tax_unit.sum(filer * half), -tax_unit(deduction, period), side
+-            )
++            half = half_self_employment_tax(person, period, parameters, side)
++            agi = agi + tax_unit.sum(filer * half)
+         elif deduction == "loss_ald":
+-            business = tax_unit.sum(filer * losses) + max_(-net_gain, 0)
+-            agi = agi + in_cents(
+-                -business, -tax_unit("limited_business_loss", period), side
+-            )
++            # 26 USC 461(l): business losses up to business income plus a
++            # threshold.
++            loss = tax_unit.sum(filer * business_loss) + max_(-net_gain, 0)
++            income = tax_unit.sum(filer * business_income) + max_(net_gain, 0)
++            agi = agi - min_(loss, income + ald.loss.max[filing_status])
+             # 26 USC 1211(b): capital losses up to the gains plus $3,000, or
+             # $1,500 on a separate return.
+             net = cents(person, period, "capital_gains", side)
+             other = cents(person, period, "non_sch_d_capital_gains", side)
+             gains = tax_unit.sum(filer * (max_(net, 0) + max_(other, 0)))
+-            net_loss_limit = ald.loss.capital.max[tax_unit("filing_status", period)]
+-            capital = min_(tax_unit.sum(filer * max_(-net, 0)), gains + net_loss_limit)
+-            allowed = tax_unit(
+-                "capital_losses_allowed_against_gains", period
+-            ) + tax_unit("limited_capital_loss", period)
+-            agi = agi + in_cents(-capital, -allowed, side)
++            losses = tax_unit.sum(filer * max_(-net, 0))
++            agi = agi - min_(losses, gains + ald.loss.capital.max[filing_status])
+         else:
+             agi = agi + whole_cents(-add(tax_unit, period, [deduction]), side)
+-    return in_cents(agi, stored, side)
++    return agi
++
++
++def dependents_agi(person, period, parameters, side):
++    """Each dependent's own adjusted gross income, without Social Security."""
++    ald = parameters(period).gov.irs.ald
++    gross, business_income, business_loss = own_income(person, period, parameters, side)
++    lives_with_spouse = person("dependent_lives_with_spouse", period)
++
++    def limit(amounts):
++        return where(lives_with_spouse, amounts["SEPARATE"], amounts["SINGLE"])
++
++    agi = gross - min_(business_loss, business_income + limit(ald.loss.max))
++    net = cents(person, period, "capital_gains", side)
++    other = max_(cents(person, period, "non_sch_d_capital_gains", side), 0)
++    agi = agi - max_(net, 0) - other + max_(net + other, -limit(ald.loss.capital.max))
++    for deduction in ald.deductions:
++        # The filers deduct these, even for an amount entered for a dependent.
++        if deduction in ald.filer_amounts_recorded_on_dependents:
++            continue
++        if deduction == "self_employment_tax_ald":
++            agi = agi + half_self_employment_tax(person, period, parameters, side)
++            continue
++        variable = person.entity.get_variable(deduction, check_existence=True)
++        own = deduction if variable.entity.is_person else f"{deduction}_person"
++        if person.entity.get_variable(own) is not None:
++            agi = agi + whole_cents(-person(own, period), side)
++    return agi
+ 
+ 
+ def household_income(tax_unit, period, parameters, side):
+     """aca_magi before its zero floor, added in 64 bits from stored entries."""
+     person = tax_unit.members
+-    filer = ~person("is_tax_unit_dependent", period)
++    dependent = magi_dependents(person, period)
++    family = person("is_aca_tax_family_member", period)
+     # 26 USC 36B(d)(2)(B): section 911 amounts, exempt interest and the
+     # Social Security benefits left out of AGI.
+-    untaxed = cents(person, period, "tax_exempt_interest_income", side) + cents(
+-        person, period, "social_security", side
++    interest = cents(person, period, "tax_exempt_interest_income", side)
++    benefits = cents(person, period, "social_security", side)
++    counted = ~dependent & (person("is_aca_filer", period) | family)
++    untaxed_benefits = tax_unit.sum(counted * benefits) - whole_cents(
++        tax_unit("tax_unit_taxable_social_security", period), side
++    )
++    # As in medicaid_magi, a net repayment adds zero beside a dependent.
++    untaxed_benefits = where(
++        tax_unit.any(dependent), max_(untaxed_benefits, 0), untaxed_benefits
+     )
+     income = (
+         filers_agi(tax_unit, period, parameters, side)
+         + whole_cents(tax_unit("section_911_excluded_income", period), side)
+-        + tax_unit.sum(filer * untaxed)
+-        - whole_cents(tax_unit("tax_unit_taxable_social_security", period), side)
++        + tax_unit.sum(counted * interest)
++        + untaxed_benefits
+     )
+     # (d)(2)(A)(ii): family members who must file a return.
+-    family_dependent = magi_dependents(person, period) & person(
+-        "is_aca_tax_family_member", period
+-    )
+-    if family_dependent.any():
+-        required = family_dependent & person(
+-            "medicaid_person_is_required_to_file", period
++    required = dependent & family
++    if required.any():
++        required = required & person("medicaid_person_is_required_to_file", period)
++    if required.any():
++        own_magi = (
++            dependents_agi(person, period, parameters, side)
++            + interest
++            + max_(benefits, 0)
+         )
+-        if required.any():
+-            gross, losses = own_income(person, period, parameters, side)
+-            own_magi = in_cents(
+-                gross - losses + untaxed, person("medicaid_magi_person", period), side
+-            )
+-            income = income + tax_unit.sum(required * own_magi)
++        income = income + tax_unit.sum(required * own_magi)
+     return income
+ 
+ 
++def entries_make_up_income(tax_unit, period, parameters):
++    """Whether the model works out every amount between the entries and aca_magi.
++
++    An entered total replaces the entries below it, and a reform can count
++    them another way. The sum below then isn't the household's income.
++    """
++    simulation = tax_unit.simulation
++    if any(has_input_for_period(simulation, total, period) for total in TOTALS):
++        return False
++
++    p = parameters(period).gov
++    sources = p.irs.gross_income.sources
++    deductions = p.irs.ald.deductions
++    listed = (
++        "loss_ald" in deductions
++        and {"capital_gains", "taxable_social_security", "other_net_gain_gross_income"}
++        <= set(sources)
++        and set(p.hhs.medicaid.income.modification)
++        == {
++            "section_911_excluded_income",
++            "tax_exempt_interest_income",
++            "tax_exempt_social_security",
++        }
++    )
++    ubi_center = p.contrib.ubi_center
++    if (
++        not listed
++        or ubi_center.basic_income.taxable
++        or ubi_center.flat_tax.abolish_self_emp_tax
++    ):
++        return False
++
++    system = simulation.tax_benefit_system
++    return not any(
++        reform_changed_variable(system, name, period)
++        for name in with_added_totals(
++            tax_unit.entity, ["aca_magi", *TOTALS, *STARTING_TOTALS, *sources]
++        )
++    )
++
++
+ def csr_income(tax_unit, period, parameters):
+     """Return nonnegative household income for the CSR dollar comparisons."""
+     magi = max_(tax_unit("aca_magi", period), 0).astype(np.float64)
+@@ -178,18 +349,17 @@ def csr_income(tax_unit, period, parameters):
+     if has_input_for_period(tax_unit.simulation, "aca_magi", period):
+         return magi
+     rounded = np.round(magi, 2)
+-    if has_input_for_period(tax_unit.simulation, "medicaid_magi", period):
++    if not entries_make_up_income(tax_unit, period, parameters):
+         return rounded
+ 
+     # aca_magi adds its parts in 32 bits, which can move $66,625.00 to
+     # $66,625.0078 and $66,625.01 to $66,625.00. Add the same parts again in
+-    # 64 bits. Where a stored amount leaves the cent open (see whole_cents),
+-    # aca_magi decides between the lowest and the highest sum that fit.
++    # 64 bits. Where a stored amount leaves the cent open (see whole_cents)
++    # or half of the self-employment tax has two readings, aca_magi decides
++    # between the lowest and the highest sum that fit.
+     lowest, highest = [
+-        max_(
+-            in_cents(household_income(tax_unit, period, parameters, side), magi, side),
+-            0,
+-        )
++        np.round(max_(household_income(tax_unit, period, parameters, side), 0), 2)
+         for side in [-1, 1]
+     ]
+-    return np.clip(rounded, lowest, highest)
++    fits = (lowest < magi + ADDITION_ERROR) & (highest > magi - ADDITION_ERROR)
++    return where(fits, np.clip(rounded, lowest, highest), rounded)
+diff --git a/policyengine_us/variables/gov/aca/eligibility/aca_ptc_below_fpl_immigration_exception.py b/policyengine_us/variables/gov/aca/eligibility/aca_ptc_below_fpl_immigration_exception.py
+index 31a4c470d818..e2c13f76fabb 100644
+--- a/policyengine_us/variables/gov/aca/eligibility/aca_ptc_below_fpl_immigration_exception.py
++++ b/policyengine_us/variables/gov/aca/eligibility/aca_ptc_below_fpl_immigration_exception.py
+@@ -34,13 +34,26 @@ class aca_ptc_below_fpl_immigration_exception(Variable):
+         if not candidate.any():
+             return tax_unit.any(candidate)
+         conditions = "is_aca_ptc_eligible_before_premium"
+-        if period.start.year == 2014 and has_input_for_period(
+-            person.simulation, conditions, period
++        status_test = "is_medicaid_immigration_status_eligible"
++        if (
++            period.start.year == 2014
++            and has_input_for_period(person.simulation, conditions, period)
++            and not has_input_for_period(person.simulation, status_test, period)
+         ):
+             # A candidate supplied as meeting the credit's conditions meets
+-            # them through this exception.
+-            return tax_unit.any(candidate & person(conditions, period))
+-        medicaid_ineligible_due_to_status = ~person(
+-            "is_medicaid_immigration_status_eligible", period
+-        )
++            # them through this exception, unless Medicaid accepts the status.
++            # 8 USC 1641(b) had the qualified statuses of the 2015 list in 2014
++            # too. 8 USC 1613 bars them for five years, but not refugees.
++            p = parameters("2015-01-01").gov.hhs.medicaid.eligibility
++            status = immigration_status.decode_to_str()
++            past_bar = (
++                person("years_since_us_entry", period) >= p.five_year_bar_years
++            ) | np.isin(status, p.bar_exempt_immigration_statuses)
++            medicaid_accepts = past_bar & np.isin(
++                status, p.eligible_immigration_statuses
++            )
++            return tax_unit.any(
++                candidate & person(conditions, period) & ~medicaid_accepts
++            )
++        medicaid_ineligible_due_to_status = ~person(status_test, period)
+         return tax_unit.any(candidate & medicaid_ineligible_due_to_status)
