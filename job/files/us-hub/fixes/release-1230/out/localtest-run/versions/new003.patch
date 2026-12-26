@@ -1,0 +1,1070 @@
+diff --git a/policyengine_us/parameters/gov/hhs/medicare/part_d/low_income_subsidy/eligibility/msp_eligibility_carries_over.yaml b/policyengine_us/parameters/gov/hhs/medicare/part_d/low_income_subsidy/eligibility/msp_eligibility_carries_over.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..7cc1e029e08597f1ecf82028adfcdabec36f327a
+--- /dev/null
++++ b/policyengine_us/parameters/gov/hhs/medicare/part_d/low_income_subsidy/eligibility/msp_eligibility_carries_over.yaml
+@@ -0,0 +1,12 @@
++description: Medicare carries the Part D low-income subsidy into the next calendar year for people eligible for a Medicare Savings Program in July through December, if this is true.
++values:
++  2006-01-01: false
++  2010-06-07: true
++
++metadata:
++  unit: bool
++  period: year
++  label: Medicare Part D low-income subsidy carryover from Medicare Savings Program eligibility
++  reference:
++    - title: 42 CFR § 423.773(c)(2)(ii) - Deemed eligibility, as amended at 75 FR 19825, effective June 7, 2010
++      href: https://www.govinfo.gov/content/pkg/CFR-2025-title42-vol3/pdf/CFR-2025-title42-vol3-part423-subpartP.pdf#page=3
+diff --git a/policyengine_us/reforms/congress/afa/afa_other_dependent_credit.py b/policyengine_us/reforms/congress/afa/afa_other_dependent_credit.py
+index b606ebd68e7ed06f89539440245b7a5af290e953..96a39a5c7518e55f34ed4d21f6801be21c06bc18 100644
+--- a/policyengine_us/reforms/congress/afa/afa_other_dependent_credit.py
++++ b/policyengine_us/reforms/congress/afa/afa_other_dependent_credit.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ from policyengine_core.periods import period as period_
+ from policyengine_core.periods import instant
+ import numpy as np
+@@ -39,7 +40,11 @@ def create_afa_other_dependent_credit() -> Reform:
+                 "is_dependent_elsewhere_without_filing_exception", period
+             )
+             has_eligible_filer = person.tax_unit.any(filer & ~specified_child_elsewhere)
+-            return under_age_limit & person("has_tin", period) & has_eligible_filer
++            return (
++                under_age_limit
++                & has_taxpayer_number(person, period)
++                & has_eligible_filer
++            )
+ 
+     class ctc_individual_maximum(Variable):
+         value_type = float
+@@ -119,7 +124,7 @@ def create_afa_other_dependent_credit() -> Reform:
+             age = person("age", period)
+             is_child = p.ctc.amount.multiplier.calc(age) > 0
+             is_adult_dependent = ~is_child & is_dependent
+-            has_tin = person("has_tin", period)
++            has_tin = has_taxpayer_number(person, period)
+             # Section 24B(c) takes section 152's dependents, and under IRC
+             # 152(b)(1) a filer whom someone else can claim has none.
+             filer_is_dependent = person.tax_unit(
+diff --git a/policyengine_us/system.py b/policyengine_us/system.py
+index f1d36813fae7a7684ee81e8997952075d0885359..88faafc70c657ae4ac8fe8095c9b88cf843b13fb 100644
+--- a/policyengine_us/system.py
++++ b/policyengine_us/system.py
+@@ -72,6 +72,7 @@ from .tools.ltss_inputs import (
+ )
+ from .tools.part_d_lis_payment_inputs import (
+     install_part_d_lis_payment_allocation_tracking,
++    name_msp_months,
+ )
+ from .tools.unemployment_compensation_inputs import install_start_month_validation
+ from .tools.ltss_mn_inputs import (
+@@ -1397,6 +1398,7 @@ class CountryTaxBenefitSystem(TaxBenefitSystem):
+         import math
+         import numpy as np
+ 
++        situation = name_msp_months(situation)
+         situation = put_everyone_in_only_household(situation)
+         situation = infer_missing_marital_units(situation, default_period, self)
+         people = situation.get("people")
+diff --git a/policyengine_us/tools/part_d_lis_payment_inputs.py b/policyengine_us/tools/part_d_lis_payment_inputs.py
+index 087474ccc9051af5c3b43a528cbebc674aa4622c..b12abf314ab314f67f918df0d3b1b5a54a6bfa14 100644
+--- a/policyengine_us/tools/part_d_lis_payment_inputs.py
++++ b/policyengine_us/tools/part_d_lis_payment_inputs.py
+@@ -1,17 +1,33 @@
+ """Retain SSI and MSP payment dates for Extra Help carryover."""
+ 
++from contextvars import ContextVar
+ from functools import wraps
++from numbers import Real
+ 
++import numpy as np
+ from policyengine_core.data_storage.store_history import next_sequence_number
+ from policyengine_core.holders import Holder
+ from policyengine_core.holders.helpers import get_stored_input
+-from policyengine_core.periods import MONTH, YEAR, period as to_period
++from policyengine_core.periods import DAY, MONTH, YEAR, period as to_period
++from policyengine_core.simulations import Simulation
++from policyengine_core.simulations.simulation_builder import SimulationBuilder
++from policyengine_core.tools import eval_expression
+ 
+ 
+ _PAYMENT_ALLOCATION_MARKERS = {
+-    "msp": "msp_payment_was_allocated",
+     "ssi": "ssi_payment_was_allocated",
+ }
++# What each person entered, apart from the amounts Core stores for them.
++_DATED = "msp_dated_payment"
++_UNDATED = "msp_undated_payment"
++# Marks a month that a person's own entries leave with $0. A plain zero can
++# also be a blank.
++_SETTLED_AT_ZERO = -1
++# The rule for July through December changed on June 7, 2010 (75 FR 19825). A run
++# of months from an earlier year still confirms only the year.
++_FIRST_YEAR_RUNS_NAME_MONTHS = 2010
++# While stored inputs are loaded: the records among them, which stand as saved.
++_LOADED_RECORDS = ContextVar("loaded_msp_records", default=None)
+ 
+ 
+ def payment_allocation(person, month, payment_name):
+@@ -35,6 +51,27 @@ def payment_allocation(person, month, payment_name):
+     return get_stored_input(marker, month, payment_branch)
+ 
+ 
++def msp_payment_entered(person, month, *, dated):
++    """Read who entered an msp payment that covers this month.
++
++    A dated payment names the month. An undated one is a yearly total.
++    """
++    simulation = person.simulation
++    record = simulation.get_holder(_DATED if dated else _UNDATED)
++    # Track this read even when nothing is recorded, as payment_allocation does.
++    record._record_store(month, next_sequence_number())
++    branch = record._branch_storing(month, simulation.branch_name)
++    abolished = simulation.tax_benefit_system.parameters(month).gov.abolitions["msp"]
++    if (
++        branch is None
++        or abolished
++        or simulation.get_holder("msp").variable.is_neutralized
++    ):
++        return person.filled_array(False)
++    amount = get_stored_input(record, month, branch)
++    return person.filled_array(False) if amount is None else amount > 0
++
++
+ def _replaces_allocated_payment(holder, marker, month, branch_name):
+     if marker is None or month.unit != MONTH or month.size != 1:
+         return False
+@@ -54,6 +91,206 @@ def _replaces_allocated_payment(holder, marker, month, branch_name):
+     )
+ 
+ 
++def _entry_months(period):
++    """List the months an entry names, or None if it isn't made of whole months.
++
++    Core reads the first day of a month as that month.
++    """
++    if (
++        period.unit not in (DAY, MONTH, YEAR)
++        or period.size < 1
++        or period.start.day != 1
++    ):
++        return None
++    start, stop = period.start, period.stop
++    if period.unit == DAY and period.size > 1 and stop.offset(1, DAY).day != 1:
++        return None
++    count = 12 * (stop.year - start.year) + stop.month - start.month + 1
++    first = start.period(MONTH)
++    return [first.offset(i) for i in range(count)]
++
++
++def _amount(value):
++    """Read an amount as Core does, or return None if it isn't a number."""
++    if isinstance(value, str):
++        try:
++            value = np.asarray(eval_expression(value)).item()
++        except Exception:
++            return None  # Core reports what is wrong.
++    if isinstance(value, bool) or not isinstance(value, Real) or value != value:
++        return None
++    return value
++
++
++def _msp_entries_by_month(entries):
++    """Rewrite one person's msp entries in days as the months they cover.
++
++    Months the person also entered by themselves, or in a shorter run of days,
++    keep their amounts. The others share what is left.
++    """
++    try:
++        by_period = {to_period(key): value for key, value in entries.items()}
++        in_days = sorted(
++            (period for period in by_period if period.unit == DAY),
++            key=lambda period: (period.size, period.start),
++        )
++    except (AttributeError, ValueError):
++        return entries  # Core reports what is wrong.
++    if not in_days:
++        return entries
++
++    written = {str(period): value for period, value in by_period.items()}
++    typed = set(written)
++    for period in in_days:
++        months = _entry_months(period)
++        amount = _amount(by_period[period])
++        if months is None or amount is None:
++            continue
++        if len(months) >= 12:
++            # A yearly total. Core has no other name for, say, 18 months.
++            year = str(months[0].start.period(YEAR, len(months) // 12))
++            if len(months) % 12 == 0 and written.get(year, amount) == amount:
++                del written[str(period)]
++                written[year] = amount
++            continue
++        names = [str(month) for month in months]
++        known = {name: _amount(written[name]) for name in names if name in written}
++        if None in known.values():
++            continue
++        left = amount - sum(known.values())
++        if len(known) == len(names) and not typed.issuperset(known):
++            if round(left, 2) != 0:
++                return entries  # Core compares entries that disagree.
++        del written[str(period)]
++        if known:
++            left = max(left, 0)
++        for name in names:
++            if name not in known:
++                written[name] = left / (len(names) - len(known))
++    return written
++
++
++def name_msp_months(situation):
++    """Rewrite everyone's msp entries in days as the months they cover.
++
++    Core before 3.49.44 stores entries period by period, with a zero for
++    everyone who didn't make that entry. One person's "2025-07" then erases
++    another's "2025-07-01", unless both are written the same way.
++    """
++    people = situation.get("people") if isinstance(situation, dict) else None
++    # An axis finds the entry it varies by the period as written.
++    if not isinstance(people, dict) or "'msp'" in str(situation.get("axes")):
++        return situation
++    renamed = {
++        name: {**inputs, "msp": _msp_entries_by_month(inputs["msp"])}
++        for name, inputs in people.items()
++        if isinstance(inputs, dict) and isinstance(inputs.get("msp"), dict)
++    }
++    return {**situation, "people": {**people, **renamed}} if renamed else situation
++
++
++def _record_key(record, month, branch_name):
++    return record, str(month), branch_name
++
++
++def _keeps_loaded_records(load):
++    """Let saved records stand while a function loads stored inputs.
++
++    A sample is rebuilt from the months Core stored and from these records, in
++    any order. A stored month alone would read as an entry for that month.
++    """
++
++    @wraps(load)
++    def load_inputs(*args, **kwargs):
++        token = _LOADED_RECORDS.set(set())
++        try:
++            return load(*args, **kwargs)
++        finally:
++            _LOADED_RECORDS.reset(token)
++
++    return load_inputs
++
++
++def _set_msp_input(set_input, holder, period, array, branch_name):
++    """Store an msp entry, and record for whom and for which months it was made.
++
++    Core keeps one amount per person and month. From it alone nobody can tell
++    an entry from a share of a yearly total or, beside another household, from
++    a copy of an earlier month. A run of months isn't split at all.
++    """
++    months = _entry_months(period)
++    if months is None:
++        # Core refuses the period or stores nothing a month can use.
++        return set_input(holder, period, array, branch_name)
++    if len(months) == 1:
++        period = months[0]
++    if isinstance(array, str):
++        array = eval_expression(array)
++
++    dated = holder.population.get_holder(_DATED)
++    undated = holder.population.get_holder(_UNDATED)
++
++    def recorded(record, month):
++        amount = get_stored_input(record, month, branch_name)
++        return record.default_array() if amount is None else amount
++
++    # As in Core, a month replaces what was there, and so does a run of months
++    # entered again. Any other entry adds what the known months leave over.
++    replaces = len(months) == 1 or (
++        period.unit == MONTH
++        and get_stored_input(holder, period, branch_name) is not None
++    )
++    result = set_input(holder, period, array, branch_name)
++
++    # Core has checked the entry, so read it as Core does.
++    entry = holder._to_array(array, divide=True)
++    names_months = len(months) == 1 or (
++        len(months) < 12 and period.start.year >= _FIRST_YEAR_RUNS_NAME_MONTHS
++    )
++    if replaces:
++        known = {month: (0, recorded(undated, month)) for month in months}
++    else:
++        known = {
++            month: (recorded(dated, month), recorded(undated, month))
++            for month in months
++        }
++    # What each month already holds of this total, and whether it is still open.
++    counted = [
++        (
++            np.maximum(with_date, 0)
++            + (0 if names_months else np.maximum(without_date, 0))
++        )
++        for with_date, without_date in known.values()
++    ]
++    is_open = [
++        (with_date == 0) & (names_months | (without_date == 0))
++        for with_date, without_date in known.values()
++    ]
++    # Amounts are stored in single precision, so round to the cent.
++    left = np.maximum(np.round(entry - sum(counted), 2), 0)
++    share = np.where(
++        left > 0,
++        left / np.maximum(sum(np.asarray(month, int) for month in is_open), 1),
++        np.where(entry > 0, _SETTLED_AT_ZERO, 0),
++    )
++    # A zero beside somebody's amount can be a blank, so it leaves a yearly
++    # total alone. A month set to zero for everyone clears it.
++    clears = (entry > 0) | (replaces and not entry.any())
++    loaded = _LOADED_RECORDS.get() or ()
++    for (month, (with_date, without_date)), opens in zip(known.items(), is_open):
++        if names_months:
++            with_date = np.where(opens, share, with_date)
++            without_date = np.where(clears, 0, without_date)
++        else:
++            without_date = np.where(opens, share, without_date)
++        for record, amount in ((dated, with_date), (undated, without_date)):
++            if _record_key(record, month, branch_name) in loaded:
++                continue
++            amount = np.broadcast_to(amount, entry.shape)
++            set_input(record, month, amount, branch_name)
++    return result
++
++
+ def install_part_d_lis_payment_allocation_tracking():
+     # Situation builders and direct simulation writes share these holder methods.
+     set_input = Holder.set_input
+@@ -64,6 +301,19 @@ def install_part_d_lis_payment_allocation_tracking():
+     @wraps(set_input)
+     def set_payment_input(holder, period, array, branch_name="default"):
+         simulation = holder.simulation
++        if (
++            holder.variable.name == "msp"
++            and holder.variable.definition_period == MONTH
++            and not holder.variable.is_neutralized
++            and simulation is not None
++            and _DATED in simulation.tax_benefit_system.variables
++        ):
++            return _set_msp_input(
++                set_input, holder, to_period(period), array, branch_name
++            )
++        loaded = _LOADED_RECORDS.get()
++        if loaded is not None and holder.variable.name in (_DATED, _UNDATED):
++            loaded.add(_record_key(holder, to_period(period), branch_name))
+         marker_name = _PAYMENT_ALLOCATION_MARKERS.get(holder.variable.name)
+         if (
+             marker_name is None
+@@ -106,13 +356,22 @@ def install_part_d_lis_payment_allocation_tracking():
+     @wraps(delete_arrays)
+     def delete_payment_input(holder, period=None, branch_name="default"):
+         result = delete_arrays(holder, period, branch_name)
+-        marker_name = _PAYMENT_ALLOCATION_MARKERS.get(holder.variable.name)
+-        if marker_name is not None:
+-            marker = holder.population._holders.get(marker_name)
+-            if marker is not None:
+-                delete_arrays(marker, period, branch_name)
++        name = holder.variable.name
++        records = (
++            (_DATED, _UNDATED)
++            if name == "msp"
++            else (_PAYMENT_ALLOCATION_MARKERS.get(name),)
++        )
++        for record_name in records:
++            record = holder.population._holders.get(record_name)
++            if record is not None:
++                delete_arrays(record, period, branch_name)
+         return result
+ 
+     set_payment_input._tracks_part_d_lis_payment_allocation = True
+     Holder.set_input = set_payment_input
+     Holder.delete_arrays = delete_payment_input
++    Simulation.build_from_dataset = _keeps_loaded_records(Simulation.build_from_dataset)
++    SimulationBuilder.build_from_variables = _keeps_loaded_records(
++        SimulationBuilder.build_from_variables
++    )
+diff --git a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/_part_d_lis_deeming.py b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/_part_d_lis_deeming.py
+index 50217344942eeaaee15661154c2159c9b4971245..8a53d76a10292265c939616d403c12d664e74d17 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/_part_d_lis_deeming.py
++++ b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/_part_d_lis_deeming.py
+@@ -1,6 +1,9 @@
+ from policyengine_us.model_api import MONTH, np
+ from policyengine_us.tools.parameters import FIRST_MODELED_YEAR
+-from policyengine_us.tools.part_d_lis_payment_inputs import payment_allocation
++from policyengine_us.tools.part_d_lis_payment_inputs import (
++    msp_payment_entered,
++    payment_allocation,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input import (
+     annual_input,
+ )
+@@ -71,16 +74,45 @@ def dated_ssi_receipt(person, period):
+     return receives_ssi
+ 
+ 
+-def reported_msp_participation(person, period, *, require_monthly_report=False):
+-    """Find reported MSP payments, using dated evidence where timing matters."""
++def msp_eligible_in_month(person, month):
++    """MSP eligibility in a month: modeled from 2015, supplied before then."""
++    if month.start.year >= FIRST_MODELED_YEAR:
++        return person("msp_eligible", month)
++    # Modeled MSP eligibility needs federal Medicaid screening parameters.
++    supplied = monthly_input(person, month, "msp_eligible")
++    return person.filled_array(False) if supplied is None else supplied
++
++
++def msp_eligibility_proxy(person, period):
++    """Find MSP eligibility in any month, to stand in for participation."""
++    eligible = person.filled_array(False)
++    for month in period.get_subperiods(MONTH):
++        eligible |= msp_eligible_in_month(person, month)
++    return eligible
++
++
++def reported_msp_participation(person, period):
++    """Find reported MSP payments, dated or not."""
++    participates = person.filled_array(False)
++    for month in period.get_subperiods(MONTH):
++        participates |= msp_payment_entered(person, month, dated=True)
++        participates |= msp_payment_entered(person, month, dated=False)
++    return participates
++
++
++def dated_msp_participation(person, period, *, use_eligibility):
++    """Find MSP participation in these months of a year.
++
++    A payment entered for a month counts in that month. A yearly total
++    confirms participation without its months, so it counts in a month in
++    which the person is also eligible for the program, if use_eligibility.
++    """
+     participates = person.filled_array(False)
+     for month in period.get_subperiods(MONTH):
+-        payment = monthly_input(person, month, "msp")
+-        if payment is not None:
+-            received_payment = payment > 0
+-            if require_monthly_report and received_payment.any():
+-                allocated = payment_allocation(person, month, "msp")
+-                if allocated is not None:
+-                    received_payment &= ~allocated
+-            participates |= received_payment
++        participates |= msp_payment_entered(person, month, dated=True)
++        if not use_eligibility:
++            continue
++        undated = msp_payment_entered(person, month, dated=False)
++        if undated.any():
++            participates |= undated & msp_eligible_in_month(person, month)
+     return participates
+diff --git a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_eligible.py b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_eligible.py
+index 25e87530b4cb3da2535f4c3745989b3c888a912b..399dff5640a045b9174098cf87c8eecf2f416928 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_eligible.py
++++ b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_eligible.py
+@@ -1,10 +1,7 @@
+ from policyengine_us.model_api import *
+-from policyengine_us.tools.parameters import FIRST_MODELED_YEAR
+ from policyengine_us.variables.gov.hhs.medicare.part_d.low_income_subsidy._part_d_lis_deeming import (
+     lis_residence_eligible,
+-)
+-from policyengine_us.variables.gov.ssa.ssi.eligibility.income._monthly_input import (
+-    monthly_input,
++    msp_eligibility_proxy,
+ )
+ 
+ 
+@@ -16,9 +13,10 @@ class part_d_lis_deemed_eligible(Variable):
+         "Treated as eligible for the full subsidy without an income or "
+         "resource test: full-benefit dual eligibles (Title XIX Medicaid enrollees), "
+         "Supplemental Security Income recipients, and participants in a "
+-        "Medicare Savings Program (QMB, SLMB or QI). Current MSP eligibility "
+-        "serves as a proxy when participation is unconfirmed; this route uses "
+-        "the separate Extra Help take-up input. Before 2015, this proxy uses "
++        "Medicare Savings Program (QMB, SLMB or QI). MSP eligibility in any "
++        "month of the year serves as a proxy when participation is "
++        "unconfirmed; this route uses the separate Extra Help take-up input. "
++        "Deeming lasts at least through December. Before 2015, this proxy uses "
+         "supplied MSP eligibility because the modeled screening parameters "
+         "are unavailable. Deeming from July through December also applies in "
+         "the following year. This annual flag cannot show the first month "
+@@ -42,14 +40,6 @@ class part_d_lis_deemed_eligible(Variable):
+         if not (in_jurisdiction & ~known).any():
+             return in_jurisdiction & known
+ 
+-        if period.start.year < FIRST_MODELED_YEAR:
+-            # Modeled MSP eligibility needs federal Medicaid screening parameters.
+-            msp = person.filled_array(False)
+-            for month in period.get_subperiods(MONTH):
+-                reported = monthly_input(person, month, "msp_eligible")
+-                if reported is not None:
+-                    msp |= reported
+-        else:
+-            # 42 CFR 423.773(c)(2): one deemed month lasts at least until 31 December.
+-            msp = any_month(person, period, ["msp_eligible"])
++        # 42 CFR 423.773(c)(2): one deemed month lasts at least until 31 December.
++        msp = msp_eligibility_proxy(person, period)
+         return in_jurisdiction & (known | msp)
+diff --git a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_in_second_half.py b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_in_second_half.py
+index d0d448689c595caeb47bb5fdd0163a3767db53be..e70daf9c946d83bd2e1c4a08be584fe045ea9492 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_in_second_half.py
++++ b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/part_d_lis_deemed_in_second_half.py
+@@ -1,9 +1,11 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.tools.general import earliest_input_year
+ from policyengine_us.variables.gov.hhs.medicare.part_d.low_income_subsidy._part_d_lis_deeming import (
++    dated_msp_participation,
+     dated_ssi_receipt,
+     full_benefit_medicaid_enrolled,
+     lis_residence_eligible,
++    msp_eligibility_proxy,
+     reported_msp_participation,
+ )
+ 
+@@ -17,7 +19,14 @@ class part_d_lis_deemed_in_second_half(Variable):
+         "Supply the determination if it is known. The default uses annual "
+         "Medicare and full-benefit Medicaid enrollment and July through "
+         "December SSI or reported Medicare Savings Program payments. "
+-        "Annual SSI and MSP totals leave payment dates unknown."
++        "Annual SSI and MSP totals leave payment dates unknown. An msp entry "
++        "for fewer than twelve months counts in each month it names. An annual "
++        "msp total counts if the person is also eligible for the program in "
++        "a month from July through December. For a person with no msp amount "
++        "above zero in the year, that eligibility stands in for "
++        "participation if their Extra Help take-up input is true that year. "
++        "An msp of zero reads as not entered. Eligibility counts in these "
++        "ways only from 2010, when the rule for July through December began."
+     )
+     definition_period = YEAR
+     reference = (
+@@ -38,7 +47,23 @@ class part_d_lis_deemed_in_second_half(Variable):
+         second_half = period.start.offset(6, MONTH).period(MONTH, 6)
+         medicaid = full_benefit_medicaid_enrolled(person, period)
+         ssi = dated_ssi_receipt(person, second_half)
+-        msp = reported_msp_participation(
+-            person, second_half, require_monthly_report=True
++        # Before the June 2010 amendment, eligibility alone carries nothing over.
++        p = parameters(second_half.start).gov.hhs.medicare.part_d.low_income_subsidy
++        eligibility_carries = p.eligibility.msp_eligibility_carries_over
++        msp = dated_msp_participation(
++            person, second_half, use_eligibility=eligibility_carries
++        )
++        known = medicare & (medicaid | ssi | msp)
++        # A person's own payments show whether they took part and when, so the
++        # proxy is for people without any. A zero can't rule it out: once one
++        # person has an msp input, Core stores a zero for everyone else.
++        unreported = medicare & ~known & ~reported_msp_participation(person, period)
++        if not eligibility_carries or not unreported.any():
++            return known
++
++        # As in part_d_lis_enrolled, the proxy deems only people who take up
++        # the subsidy.
++        takes_up = person("takes_up_part_d_lis_if_eligible", period)
++        return known | (
++            unreported & takes_up & msp_eligibility_proxy(person, second_half)
+         )
+-        return medicare & (medicaid | ssi | msp)
+diff --git a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/takes_up_part_d_lis_if_eligible.py b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/takes_up_part_d_lis_if_eligible.py
+index 96bc60b9c8dadeb0217e73340366c5ca730b6b20..ab3f1828bb4a0bb38a0577c61cae8ae97b5c5749 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/takes_up_part_d_lis_if_eligible.py
++++ b/policyengine_us/variables/gov/hhs/medicare/part_d/low_income_subsidy/takes_up_part_d_lis_if_eligible.py
+@@ -12,7 +12,9 @@ class takes_up_part_d_lis_if_eligible(Variable):
+         "Medicare Savings Program eligibility proxy takes up the subsidy. "
+         "Reported Medicare Savings Program participation, full-benefit "
+         "Medicaid enrollment, Supplemental Security Income receipt, and "
+-        "prior-year deeming carryover qualify automatically. Payment requires "
++        "prior-year deeming carryover qualify automatically. The proxy "
++        "carries into the next year only if this flag is true in the year "
++        "of the July through December eligibility. Payment requires "
+         "enrollment in a Part D plan (medicare_part_d_enrolled). "
+         "part_d_lis_enrolled describes when CMS enrolls subsidy-eligible "
+         "people who don't choose a plan and the exception for qualifying "
+diff --git a/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_dated_payment.py b/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_dated_payment.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ab9257c67379d63ef3e8075d5ead3abd293fd8a
+--- /dev/null
++++ b/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_dated_payment.py
+@@ -0,0 +1,21 @@
++from policyengine_us.model_api import *
++
++
++class msp_dated_payment(Variable):
++    value_type = float
++    entity = Person
++    unit = USD
++    label = "Internal record of MSP payments entered with their months"
++    definition_period = MONTH
++    hidden_input = True
++    documentation = (
++        "The part of a person's own msp entries that names this month: a "
++        "month, whole months given in days, or a run of fewer than twelve "
++        "months, split equally among the months still open. An amount that Core copies into a month for "
++        "somebody who didn't enter it isn't recorded here. A value of -1 "
++        "marks a month that the person's other entries leave with $0. "
++        "Before 2010, runs of months are in msp_undated_payment instead."
++    )
++    reference = (
++        "https://www.govinfo.gov/content/pkg/CFR-2025-title42-vol3/pdf/CFR-2025-title42-vol3-part423-subpartP.pdf#page=3",
++    )
+diff --git a/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_payment_was_allocated.py b/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_payment_was_allocated.py
+deleted file mode 100644
+index 4bb0820e3c1a9b42e4cbc5f8cc8d9c2c5d4e62b7..0000000000000000000000000000000000000000
+--- a/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_payment_was_allocated.py
++++ /dev/null
+@@ -1,17 +0,0 @@
+-from policyengine_us.model_api import *
+-
+-
+-class msp_payment_was_allocated(Variable):
+-    value_type = bool
+-    entity = Person
+-    label = "Internal marker for MSP payments allocated from annual inputs"
+-    definition_period = MONTH
+-    hidden_input = True
+-    documentation = (
+-        "Records positive monthly msp values that Core allocated from an "
+-        "annual total. The allocation does not establish the month of "
+-        "participation for Extra Help carryover."
+-    )
+-    reference = (
+-        "https://www.govinfo.gov/content/pkg/CFR-2025-title42-vol3/pdf/CFR-2025-title42-vol3-part423-subpartP.pdf#page=3",
+-    )
+diff --git a/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_undated_payment.py b/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_undated_payment.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..739a8f627b60c033361d17ae1340281899c3b30c
+--- /dev/null
++++ b/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_undated_payment.py
+@@ -0,0 +1,19 @@
++from policyengine_us.model_api import *
++
++
++class msp_undated_payment(Variable):
++    value_type = float
++    entity = Person
++    unit = USD
++    label = "Internal record of MSP payments entered without their months"
++    definition_period = MONTH
++    hidden_input = True
++    documentation = (
++        "This open month's equal share of what a person's own msp entries of "
++        "twelve months or more add to their dated entries. The total "
++        "confirms participation, but not in which months. A value of -1 "
++        "marks a month that the person's other entries leave with $0."
++    )
++    reference = (
++        "https://www.govinfo.gov/content/pkg/CFR-2025-title42-vol3/pdf/CFR-2025-title42-vol3-part423-subpartP.pdf#page=3",
++    )
+diff --git a/policyengine_us/variables/gov/irs/credits/ctc/maximum/individual/ctc_adult_individual_maximum.py b/policyengine_us/variables/gov/irs/credits/ctc/maximum/individual/ctc_adult_individual_maximum.py
+index 34c9998d231798f829a53473d8c90e43c331f955..f77eece84a72958b50b6b6aa4d1ab52c53ea7d22 100644
+--- a/policyengine_us/variables/gov/irs/credits/ctc/maximum/individual/ctc_adult_individual_maximum.py
++++ b/policyengine_us/variables/gov/irs/credits/ctc/maximum/individual/ctc_adult_individual_maximum.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ 
+ 
+ class ctc_adult_individual_maximum(Variable):
+@@ -21,7 +22,7 @@ class ctc_adult_individual_maximum(Variable):
+     def formula(person, period, parameters):
+         p = parameters(period).gov.irs.credits.ctc
+         is_adult = person("ctc_child_individual_maximum", period) == 0
+-        dependent_has_tin = person("has_tin", period)
++        dependent_has_tin = has_taxpayer_number(person, period)
+         filer_meets_tin_requirement = person.tax_unit(
+             "filer_meets_ctc_identification_requirements", period
+         )
+diff --git a/policyengine_us/variables/gov/irs/credits/ctc/maximum/individual/meets_ctc_child_identification_requirements.py b/policyengine_us/variables/gov/irs/credits/ctc/maximum/individual/meets_ctc_child_identification_requirements.py
+index 2471a723bed0ae7a57fc4035f3fa6ff385a81832..7652332a53d037037a58c8fa77c4fac71f570f3a 100644
+--- a/policyengine_us/variables/gov/irs/credits/ctc/maximum/individual/meets_ctc_child_identification_requirements.py
++++ b/policyengine_us/variables/gov/irs/credits/ctc/maximum/individual/meets_ctc_child_identification_requirements.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ from policyengine_us.tools.ssn_card_types import has_accepted_ssn_card_type
+ 
+ 
+@@ -19,4 +20,4 @@ class meets_ctc_child_identification_requirements(Variable):
+             # Section 24(h)(7)(B)(i): a number issued to a US citizen, or to a
+             # noncitizen the law allows to work.
+             return has_accepted_ssn_card_type(person, period, p.eligible_ssn_card_type)
+-        return person("has_tin", period)
++        return has_taxpayer_number(person, period)
+diff --git a/policyengine_us/variables/gov/irs/credits/education/american_opportunity_credit/meets_american_opportunity_credit_identification_requirements.py b/policyengine_us/variables/gov/irs/credits/education/american_opportunity_credit/meets_american_opportunity_credit_identification_requirements.py
+index 927e6c98bf04dff8d0209771568940b9df6fc0e7..3c117aae44ce2d3b8892c00ac0266a29f18193e9 100644
+--- a/policyengine_us/variables/gov/irs/credits/education/american_opportunity_credit/meets_american_opportunity_credit_identification_requirements.py
++++ b/policyengine_us/variables/gov/irs/credits/education/american_opportunity_credit/meets_american_opportunity_credit_identification_requirements.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ 
+ 
+ class meets_american_opportunity_credit_identification_requirements(Variable):
+@@ -15,7 +16,7 @@ class meets_american_opportunity_credit_identification_requirements(Variable):
+     def formula(person, period, parameters):
+         aoc = parameters(period).gov.irs.credits.education.american_opportunity_credit
+         if not aoc.eligibility.requires_qualifying_ssn:
+-            return person("has_tin", period)
++            return has_taxpayer_number(person, period)
+ 
+         # Section 25A(g)(1)(C) gives "social security number" the meaning it has
+         # in section 24(h)(7).
+diff --git a/policyengine_us/variables/gov/irs/credits/education/meets_lifetime_learning_credit_identification_requirements.py b/policyengine_us/variables/gov/irs/credits/education/meets_lifetime_learning_credit_identification_requirements.py
+index a50b7aaa0d99ca9c2dde9e9a773c3757131a1a60..79c472dff36742ec99b710c9627d9f22f1620533 100644
+--- a/policyengine_us/variables/gov/irs/credits/education/meets_lifetime_learning_credit_identification_requirements.py
++++ b/policyengine_us/variables/gov/irs/credits/education/meets_lifetime_learning_credit_identification_requirements.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ 
+ 
+ class meets_lifetime_learning_credit_identification_requirements(Variable):
+@@ -15,7 +16,7 @@ class meets_lifetime_learning_credit_identification_requirements(Variable):
+     def formula(person, period, parameters):
+         llc = parameters(period).gov.irs.credits.education.lifetime_learning_credit
+         if not llc.eligibility.requires_qualifying_ssn:
+-            return person("has_tin", period)
++            return has_taxpayer_number(person, period)
+ 
+         # Section 25A(g)(1)(C) gives "social security number" the meaning it has
+         # in section 24(h)(7).
+diff --git a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/_ca_wdp_annual_spousal_deeming.py b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/_ca_wdp_annual_spousal_deeming.py
+index be265715aa8cad928247b739819f53b8bd9a628d..7a4b2ed657fdf80f538de59ccdffb6f727f474a8 100644
+--- a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/_ca_wdp_annual_spousal_deeming.py
++++ b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/_ca_wdp_annual_spousal_deeming.py
+@@ -4,20 +4,94 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input import (
+     annual_input,
+ )
+-from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_ineligible_spouse._ssi_annual_spousal_deeming import (
+-    ssi_annual_spousal_deeming_applies,
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._ssi_student_exclusion import (
++    ssi_student_exclusion,
+ )
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_spouse_index,
++)
++
++
++def _spouse_income_for_wdp_only_worker(person, period, parameters):
++    """Return the year's spouse income, by SSI's steps, without SSI's status test.
++
++    SSI deems nothing to a person it doesn't find aged, blind or disabled, so
++    its deemed amounts are zero for a worker who is disabled for this program
++    alone. These are the steps of the monthly ssi_unearned_income_deemed_from_
++    ineligible_spouse and ssi_earned_income_deemed_from_ineligible_spouse (20
++    CFR 416.1163(a) and (b)): the support the spouse pays, the student
++    exclusion and the ineligible children's allocations come off. The caller
++    applies the comparison in (d).
++    """
++    spouse = _ssi_spouse_index(person, period)
++    safe_spouse = np.maximum(spouse, 0)
++    has_ineligible_spouse = (spouse >= 0) & ~person(
++        "is_ssi_aged_blind_disabled", period
++    )[safe_spouse]
++    if not has_ineligible_spouse.any():
++        return np.zeros(person.count)
++
++    def after_support(month):
++        unearned = person("ssi_unearned_income", month)[safe_spouse]
++        earned = person("ssi_earned_income", month)[safe_spouse]
++        support = max_(
++            0, add(person, month, ["child_support_expense", "alimony_expense"])
++        )[safe_spouse]
++        return (
++            has_ineligible_spouse * max_(0, unearned - support),
++            has_ineligible_spouse * max_(0, earned - max_(0, support - unearned)),
++        )
++
++    def student_earnings(month):
++        student_earned = person("ssi_student_earned_income", month)[safe_spouse]
++        return min_(student_earned, after_support(month)[1])
++
++    total = np.zeros(person.count)
++    for month in period.get_subperiods(MONTH):
++        unearned, earned = after_support(month)
++        earned = max_(
++            0,
++            earned
++            - ssi_student_exclusion(
++                person, month, parameters, student_earnings, deemor=True
++            ),
++        )
++        allocations = person("ssi_spousal_deeming_child_allocations", month)
++        total += max_(0, unearned + earned - allocations)
++    return total
+ 
+ 
+ def ca_wdp_annual_spousal_deeming_applies(person, period, parameters):
+     """Apply the SSI differential to the screens' annual income budget.
+ 
++    The worker's status is this program's own disability test, which has no
++    substantial gainful activity screen. So a raise that ends SSI's disability
++    finding leaves the spouse's income in the budget. Whether the spouse is
++    ineligible stays SSI's question.
++
+     A supplied annual flag takes precedence, as when the screens read
+     is_ssi_spousal_deeming_applies directly.
+     """
+     supplied = annual_input(person, period, "is_ssi_spousal_deeming_applies")
+     if supplied is not None:
+         return supplied
+-    return person("is_ssi_eligible_individual", period) & (
+-        ssi_annual_spousal_deeming_applies(person, period, parameters)
++    worker = (
++        person("ca_wdp_disability_eligible", period)
++        & person("ca_wdp_immigration_status_eligible", period)
++        & ~person("is_ssi_eligible_spouse", period)
++    )
++    ssi_deemed_income = add(
++        person,
++        period,
++        [
++            "ssi_earned_income_deemed_from_ineligible_spouse",
++            "ssi_unearned_income_deemed_from_ineligible_spouse",
++        ],
++    )
++    spouse_income = where(
++        person("is_ssi_aged_blind_disabled", period),
++        ssi_deemed_income,
++        _spouse_income_for_wdp_only_worker(person, period, parameters),
+     )
++    p = parameters(period).gov.ssa.ssi.amount
++    return worker & (spouse_income > (p.couple - p.individual) * MONTHS_IN_YEAR)
+diff --git a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_disability_eligible.py b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_disability_eligible.py
+index c6c3039b93dd6f781c6aafb875db315339009c4d..7834d02a8c1146fd45ae7a8479db241fe94e14c5 100644
+--- a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_disability_eligible.py
++++ b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_disability_eligible.py
+@@ -6,11 +6,19 @@ class ca_wdp_disability_eligible(Variable):
+     entity = Person
+     label = "California 250 Percent Working Disabled Program disability eligible"
+     definition_period = YEAR
+-    reference = "https://www.dhcs.ca.gov/services/working-disabled-program/"
++    reference = (
++        "https://www.dhcs.ca.gov/services/working-disabled-program/",
++        "https://www.law.cornell.edu/regulations/california/22-CCR-50223",
++        "https://stgenssa.sccgov.org/debs/program_handbooks/medi-cal/assets/26250WDP/ElgCriteria.htm",
++    )
+     defined_for = StateCode.CA
+ 
+     def formula(person, period, parameters):
++        # Medi-Cal uses the federal Title II or Title XVI definition (22 CCR
++        # 50223(a)(1)). This program disregards substantial gainful activity,
++        # so read the SSI criteria before that screen, not is_ssi_disabled.
++        meets_ssi_disability_criteria = person("meets_ssi_disability_criteria", period)
+         is_disabled = person("is_disabled", period)
+         is_blind = person("is_blind", period)
+         receives_ssdi = person("social_security_disability", period) > 0
+-        return is_disabled | is_blind | receives_ssdi
++        return meets_ssi_disability_criteria | is_disabled | is_blind | receives_ssdi
+diff --git a/policyengine_us/variables/gov/states/co/tax/income/credits/eitc/co_eitc.py b/policyengine_us/variables/gov/states/co/tax/income/credits/eitc/co_eitc.py
+index efedc4d798b9411d779982ae1061ebc793ee21f3..deed770c9277febb036df1a5c85f0e36acf9864a 100644
+--- a/policyengine_us/variables/gov/states/co/tax/income/credits/eitc/co_eitc.py
++++ b/policyengine_us/variables/gov/states/co/tax/income/credits/eitc/co_eitc.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ from policyengine_us.tools.state_eitc_helpers import (
+     calculate_eitc_like_amount,
+     has_eitc_qualifying_child,
+@@ -24,7 +25,7 @@ class co_eitc(Variable):
+         federal_eitc = tax_unit("eitc", period)
+         person = tax_unit.members
+         age = person("age", period)
+-        has_tin = person("has_tin", period)
++        has_tin = has_taxpayer_number(person, period)
+         is_head_or_spouse = person("is_tax_unit_head_or_spouse", period)
+         filer_has_tin = tax_unit.sum(is_head_or_spouse & ~has_tin) == 0
+         federal_identification = person(
+diff --git a/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_has_qualifying_child.py b/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_has_qualifying_child.py
+index afac929572d053c3eba4a1f85dae5a588243cc77..0e47f83fb90ecbcb749ef172283c903d6fd7b758 100644
+--- a/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_has_qualifying_child.py
++++ b/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_has_qualifying_child.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ 
+ 
+ class dc_eitc_has_qualifying_child(Variable):
+@@ -34,7 +35,7 @@ class dc_eitc_has_qualifying_child(Variable):
+         person = tax_unit.members
+         p = parameters(period).gov.states.dc.tax.income.credits.eitc
+         meets_identification = where(
+-            p.qualifying_child_tin_required, person("has_tin", period), True
++            p.qualifying_child_tin_required, has_taxpayer_number(person, period), True
+         )
+         qualifying_child = (
+             person("is_eitc_qualifying_child", period) & meets_identification
+diff --git a/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_with_qualifying_child.py b/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_with_qualifying_child.py
+index 377284ee1e261cf7312a3953017424bd7f3e93b1..425d289e5aeff5e68faba9df73d71bbb00fa11c4 100644
+--- a/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_with_qualifying_child.py
++++ b/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_with_qualifying_child.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ from policyengine_us.tools.state_eitc_helpers import (
+     calculate_eitc_like_amount,
+ )
+@@ -25,7 +26,7 @@ class dc_eitc_with_qualifying_child(Variable):
+         # IRC 32(m) Social Security number rule for the filer, spouse and
+         # qualifying children.
+         person = tax_unit.members
+-        has_tin = person("has_tin", period)
++        has_tin = has_taxpayer_number(person, period)
+         is_head_or_spouse = person("is_tax_unit_head_or_spouse", period)
+         child_count = tax_unit.sum(person("is_eitc_qualifying_child", period) & has_tin)
+         filer_has_tin = tax_unit.sum(is_head_or_spouse & ~has_tin) == 0
+diff --git a/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_without_qualifying_child.py b/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_without_qualifying_child.py
+index 40b71c750b6ad8ec43c3be3e96e28e9645653a3e..b872ee26977d96746aa5773d977f3e567a7c32b0 100644
+--- a/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_without_qualifying_child.py
++++ b/policyengine_us/variables/gov/states/dc/tax/income/credits/eitc/dc_eitc_without_qualifying_child.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ from policyengine_us.tools.state_eitc_helpers import (
+     eitc_filing_requirement_met,
+     eitc_filing_status_eligible,
+@@ -27,7 +28,7 @@ class dc_eitc_without_qualifying_child(Variable):
+         # ITIN filers, overriding the IRC 32(m) Social Security number rule.
+         person = tax_unit.members
+         age = person("age", period)
+-        has_tin = person("has_tin", period)
++        has_tin = has_taxpayer_number(person, period)
+         is_head_or_spouse = person("is_tax_unit_head_or_spouse", period)
+         filer_has_tin = tax_unit.sum(is_head_or_spouse & ~has_tin) == 0
+         p = parameters(period).gov.states.dc.tax.income.credits.eitc
+diff --git a/policyengine_us/variables/gov/states/il/tax/income/credits/il_eitc.py b/policyengine_us/variables/gov/states/il/tax/income/credits/il_eitc.py
+index 0b750caab1ca5c3bffb6206b9e744385214a64e8..1b61a06bb8deefc5bddc050315f087371f481fd9 100644
+--- a/policyengine_us/variables/gov/states/il/tax/income/credits/il_eitc.py
++++ b/policyengine_us/variables/gov/states/il/tax/income/credits/il_eitc.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ from policyengine_us.tools.state_eitc_helpers import (
+     calculate_eitc_like_amount,
+ )
+@@ -28,7 +29,7 @@ class il_eitc(Variable):
+             return tax_unit("eitc", period) * p.match
+         person = tax_unit.members
+         age = person("age", period)
+-        has_tin = person("has_tin", period)
++        has_tin = has_taxpayer_number(person, period)
+         is_head_or_spouse = person("is_tax_unit_head_or_spouse", period)
+         # Same qualifying-child test as the federal eitc_child_count, with an
+         # ITIN accepted in place of a Social Security number.
+diff --git a/policyengine_us/variables/gov/states/me/tax/income/credits/me_section_24_dependent.py b/policyengine_us/variables/gov/states/me/tax/income/credits/me_section_24_dependent.py
+index f8fa20968ae50ad4f4db640721d49f0ba75bc4a6..5e351019db3eab210fb987cff79ff70295b37a1b 100644
+--- a/policyengine_us/variables/gov/states/me/tax/income/credits/me_section_24_dependent.py
++++ b/policyengine_us/variables/gov/states/me/tax/income/credits/me_section_24_dependent.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ 
+ 
+ class me_section_24_dependent(Variable):
+@@ -47,7 +48,7 @@ class me_section_24_dependent(Variable):
+         # For either credit the dependent needs an SSN, ITIN or ATIN (IRC
+         # 24(e)(1)). ctc_qualifying_child reads ssn_card_type, which defaults
+         # to a citizen's card, so test has_tin here as well.
+-        dependent_has_tin = person("has_tin", period)
++        dependent_has_tin = has_taxpayer_number(person, period)
+         # For either credit the filer, and on a joint return each spouse, needs
+         # an SSN or ITIN (IRC 24(e)(2)). ctc_qualifying_child applies that test
+         # already, but a federal reform can drop it.
+diff --git a/policyengine_us/variables/gov/states/ny/tax/income/credits/ctc/ny_escc_qualifying_child.py b/policyengine_us/variables/gov/states/ny/tax/income/credits/ctc/ny_escc_qualifying_child.py
+index f462911cbb9d3778935ef12128621ed83769166f..88b3cafd2d1c209a2d8a465fbb1eb1b3a3fb2623 100644
+--- a/policyengine_us/variables/gov/states/ny/tax/income/credits/ctc/ny_escc_qualifying_child.py
++++ b/policyengine_us/variables/gov/states/ny/tax/income/credits/ctc/ny_escc_qualifying_child.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ from policyengine_us.variables.household.demographic.person.is_irs_qualifying_child import (
+     fails_child_relationship_test,
+ )
+@@ -26,7 +27,7 @@ class ny_escc_qualifying_child(Variable):
+         age = person("age", period)
+         # NY ESCC allows both SSN and ITIN holders
+         # (decoupled from federal CTC SSN requirement)
+-        has_valid_id = person("has_tin", period)  # has_tin includes SSN
++        has_valid_id = has_taxpayer_number(person, period)
+         age_eligible = age < p.post_2024.amount.thresholds[-1]
+         meets_minimum_age = age >= p.minimum_age
+         qualifies = has_valid_id & age_eligible & meets_minimum_age
+diff --git a/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit.py b/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit.py
+index 7403ac6e08b6fb482f4bd96df02748518fd00ade..c43bbdaca79e06c1fa6c6d2b5d32fa85665dd8ec 100644
+--- a/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit.py
++++ b/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ from policyengine_us.tools.state_eitc_helpers import (
+     calculate_eitc_demographic_eligibility,
+     eitc_filing_requirement_met,
+@@ -54,7 +55,7 @@ class wa_working_families_tax_credit(Variable):
+         # The indexed amounts come from Washington's own parameters, so a later
+         # change to the federal credit does not move them.
+         person = tax_unit.members
+-        has_tin = person("has_tin", period)
++        has_tin = has_taxpayer_number(person, period)
+         is_head_or_spouse = person("is_tax_unit_head_or_spouse", period)
+         # The IRC 152(c) qualifying-child definition, including the
+         # 152(c)(3)(B) disabled age waiver and the 152(c)(2) relationship test
+diff --git a/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit_age_expansion_eligible.py b/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit_age_expansion_eligible.py
+index 5fbd36cd497f08c805d7fdf6dc96ee8f948ce2e7..be6fc276f8988734ac5051ac8f43b598dbe60b70 100644
+--- a/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit_age_expansion_eligible.py
++++ b/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit_age_expansion_eligible.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ from policyengine_us.tools.state_eitc_helpers import (
+     eitc_filing_requirement_met,
+     eitc_filing_status_eligible,
+@@ -39,7 +40,7 @@ class wa_working_families_tax_credit_age_expansion_eligible(Variable):
+         age_spouse = tax_unit("age_spouse", period)
+         filer_meets_min_age = (age_head >= p.min_age) | (age_spouse >= p.min_age)
+         is_head_or_spouse = person("is_tax_unit_head_or_spouse", period)
+-        has_tin = person("has_tin", period)
++        has_tin = has_taxpayer_number(person, period)
+         filers_have_tin = tax_unit.sum(is_head_or_spouse & ~has_tin) == 0
+         # ESSB 6346 Sec. 901(2)(a)(ii)(D) relaxes the age test. Without a
+         # qualifying child with a TIN, neither filer can be another taxpayer's
+diff --git a/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit_maximum_qualifying_income.py b/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit_maximum_qualifying_income.py
+index 83df6ee4f69b3e6e2736d75a0480925399d44491..f9f98ebc5f579c2bc552dc84012c3e92ca238285 100644
+--- a/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit_maximum_qualifying_income.py
++++ b/policyengine_us/variables/gov/states/wa/tax/income/credits/wa_working_families_tax_credit_maximum_qualifying_income.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ from policyengine_us.tools.state_eitc_helpers import (
+     calculate_eitc_max_agi_limit,
+ )
+@@ -41,7 +42,8 @@ class wa_working_families_tax_credit_maximum_qualifying_income(Variable):
+         # Count ITIN children too, using the same qualifying-child test as the
+         # WFTC amount formula.
+         washington_child_count = tax_unit.sum(
+-            person("is_eitc_qualifying_child", period) & person("has_tin", period)
++            person("is_eitc_qualifying_child", period)
++            & has_taxpayer_number(person, period)
+         )
+         child_count = max_(federal_child_count, washington_child_count)
+         federal_max_agi = calculate_eitc_max_agi_limit(
+diff --git a/policyengine_us/variables/household/demographic/tax_unit/taxpayer_has_tin.py b/policyengine_us/variables/household/demographic/tax_unit/taxpayer_has_tin.py
+index 95774ca672271a6326283bd4b560a2283486a5ad..6d5b9c953de4a272baee02893edeae901e74bbfa 100644
+--- a/policyengine_us/variables/household/demographic/tax_unit/taxpayer_has_tin.py
++++ b/policyengine_us/variables/household/demographic/tax_unit/taxpayer_has_tin.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.tin_inputs import has_taxpayer_number
+ 
+ 
+ class taxpayer_has_tin(Variable):
+@@ -10,5 +11,5 @@ class taxpayer_has_tin(Variable):
+     def formula(tax_unit, period, parameters):
+         person = tax_unit.members
+         head_or_spouse = person("is_tax_unit_head_or_spouse", period)
+-        has_tin = person("has_tin", period)
++        has_tin = has_taxpayer_number(person, period)
+         return tax_unit.any(head_or_spouse & has_tin)
