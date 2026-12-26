@@ -1,0 +1,234 @@
+diff --git a/policyengine_us/tests/test_school_meal_reader_count.py b/policyengine_us/tests/test_school_meal_reader_count.py
+new file mode 100644
+index 000000000000..b1657e35124a
+--- /dev/null
++++ b/policyengine_us/tests/test_school_meal_reader_count.py
+@@ -0,0 +1,228 @@
++"""Print the countable income and the meal value of made-up households, in cents."""
++
++import base64
++import random
++import zlib
++
++import numpy as np
++
++PER_YEAR = 2_000
++YEARS = (2025, 2026)
++FIRST = {
++    "US": {2024: (15_060, 5_380), 2025: (15_650, 5_500), 2026: (15_960, 5_680)},
++    "AK": {2024: (18_810, 6_730), 2025: (19_550, 6_880), 2026: (19_950, 7_100)},
++}
++SINGLE = (
++    "employment_income",
++    "employment_income_before_lsr",
++    "child_support_received",
++    "alimony_income",
++    "veterans_benefits",
++    "disability_benefits",
++    "workers_compensation",
++    "survivor_benefits",
++    "general_assistance",
++    "financial_assistance",
++    "gi_cash_assistance",
++    "strike_benefits",
++    "unemployment_compensation",
++    "miscellaneous_income",
++)
++PARTS = (
++    "taxable_interest_income",
++    "tax_exempt_interest_income",
++    "qualified_dividend_income",
++    "non_qualified_dividend_income",
++    "social_security_retirement",
++    "social_security_disability",
++    "social_security_survivors",
++    "social_security_dependents",
++    "taxable_public_pension_income",
++    "taxable_private_pension_income",
++    "tax_exempt_public_pension_income",
++    "tax_exempt_private_pension_income",
++    "taxable_ira_distributions",
++    "taxable_401k_distributions",
++    "taxable_403b_distributions",
++    "taxable_sep_distributions",
++    "keogh_distributions",
++    "tax_exempt_ira_distributions",
++    "tax_exempt_401k_distributions",
++    "military_retirement_pay",
++    "military_retirement_pay_survivors",
++)
++# In each group a person's net loss counts as zero.
++NETTED = (
++    ("self_employment_income", "sstb_self_employment_income"),
++    ("rental_income", "farm_rent_income"),
++    ("partnership_income", "s_corp_income"),
++    ("farm_operations_income",),
++    ("estate_income",),
++)
++
++
++def limit(state, year, size, share):
++    first, more = FIRST["AK" if state == "AK" else "US"][year]
++    return -(-share * (first + more * (size - 1)) // 100)
++
++
++def split(draw, total, parts):
++    cuts = sorted(draw.randint(0, total) for _ in range(parts - 1))
++    return [b - a for a, b in zip([0, *cuts], [*cuts, total])]
++
++
++def household(draw, year):
++    state = draw.choices(("GA", "FL", "MO", "AK"), (70, 10, 10, 10))[0]
++    adults = draw.choice((1, 2, 2, 3))
++    size = adults + draw.choice((1, 1, 2, 2, 3, 3, 4, 5, 6, 8))
++    limits = [
++        100 * limit(state, y, size, share)
++        for y in (year - 1, year)
++        for share in (130, 185)
++    ]
++    where = draw.random()
++    if where < 0.7:
++        total = draw.choice(limits) + draw.choice((-1, 0, 0, 0, 1))
++    elif where < 0.85:
++        low = draw.choice((0, 1))
++        total = draw.randint(limits[low] + 1, limits[low + 2])
++    else:
++        total = draw.randint(100_000, int(1.3 * limits[3]))
++    people = [{"age": draw.randint(26, 61)} for _ in range(adults)]
++    left = total
++    if draw.random() < 0.55:
++        # Two parts of one netted source, one of them perhaps a loss.
++        person = people[draw.randrange(adults)]
++        pair = draw.choice(NETTED[:3])
++        net = draw.randint(0, left)
++        other = draw.randint(-1_500_000, 3_000_000)
++        person[pair[0]], person[pair[1]] = net - other, other
++        left -= net
++    if draw.random() < 0.15:
++        # A net loss, which counts as zero.
++        person = people[-1]
++        pair = draw.choice([g for g in NETTED if not person.keys() & set(g)])
++        for source in pair:
++            person[source] = -draw.randint(1, 2_000_000)
++    names = draw.sample(PARTS, draw.randint(1, 5)) + draw.sample(
++        SINGLE[2:], draw.randint(0, 1)
++    )
++    names.append(draw.choice(SINGLE[:2]))
++    amounts = split(draw, left, len(names))
++    if draw.random() < 0.3:
++        # Most of the money in one amount, so it can pass $131,072.
++        amounts = [draw.randint(0, min(300_000, left) // len(names)) for _ in names]
++        amounts[-1] = left - sum(amounts[:-1])
++    for name, amount in zip(names, amounts):
++        people[draw.randrange(adults)][name] = amount
++    people += [{"age": draw.randint(6, 16)} for _ in range(size - adults)]
++    return {"state": state, "adults": adults, "total": total, "people": people}
++
++
++def draw_all(year):
++    draw = random.Random(f"reader {year}")
++    return [household(draw, year) for _ in range(PER_YEAR)]
++
++
++def simulate(homes, year):
++    from policyengine_core.simulations import SimulationBuilder
++    from policyengine_us.spm import share_spm_policy
++    from policyengine_us.system import system
++
++    people = {}
++    kinds = ("families", "tax_units", "spm_units", "marital_units", "households")
++    groups = {kind: {} for kind in kinds}
++    for number, home in enumerate(homes):
++        names = [f"p{number}_{i}" for i in range(len(home["people"]))]
++        for name, person in zip(names, home["people"]):
++            people[name] = {"ssi": {year: 0}}
++            for key, value in person.items():
++                if isinstance(value, dict):
++                    people[name][key] = value
++                else:
++                    people[name][key] = {year: value if key == "age" else value / 100}
++        key = str(number)
++        for kind in ("families", "tax_units", "spm_units", "households"):
++            groups[kind][key] = {"members": names}
++        groups["spm_units"][key].update(snap={year: 0}, tanf={year: 0})
++        groups["households"][key]["state_code"] = {year: home["state"]}
++        couple = names[: min(home["adults"], 2)]
++        groups["marital_units"][key] = {"members": couple}
++        for name in names[len(couple) :]:
++            groups["marital_units"][name] = {"members": [name]}
++    builder = SimulationBuilder()
++    builder.set_default_period(str(year))
++    simulation = builder.build_from_dict(
++        share_spm_policy(system), {"people": people, **groups}
++    )
++    simulation.default_calculation_period = year
++    return simulation
++
++
++def test_count(capsys):
++    for year in YEARS:
++        simulation = simulate(draw_all(year), year)
++        for name, tag in (
++            ("school_meal_countable_income", "INC"),
++            ("school_meal_net_subsidy", "MEAL"),
++        ):
++            values = np.asarray(simulation.calculate(name, year), dtype=float)
++            assert len(values) == PER_YEAR
++            packed = np.rint(values * 1_000).astype("<i8").tobytes()
++            text = base64.b64encode(zlib.compress(packed, 9)).decode()
++            with capsys.disabled():
++                print()
++                for start in range(0, len(text), 1_500):
++                    print(f"READ {tag} {year} {text[start : start + 1_500]}")
++
++
++def family(state, adults, children, *people):
++    ages = [{"age": 36 - i} for i in range(adults)]
++    for person, values in zip(ages, people):
++        person.update(values)
++    ages += [{"age": 7 + i} for i in range(children)]
++    return {"state": state, "adults": adults, "people": ages}
++
++
++def hand():
++    pensions = {
++        "taxable_ira_distributions": 1_200_001,
++        "taxable_401k_distributions": 1_100_037,
++        "tax_exempt_401k_distributions": 900_025,
++    }
++    rest = 3_912_800 - sum(pensions.values())
++    w = "employment_income"
++    loss = {"self_employment_income": 6_000_037, "sstb_self_employment_income": -2_087_237}
++    rent = {"rental_income": -3_300_001, "farm_rent_income": 300_000}
++    dividends = {"qualified_dividend_income": 3_300_001, "non_qualified_dividend_income": 3_300_000}
++    old = {"interest_income": {2025: 40_000.37}}
++    return [
++        ("1 GA 2 people 39,128.00 distributions", 2026, family("GA", 1, 1, {w: rest, **pensions})),
++        ("2 GA 2 people 39,128.01 distributions", 2026, family("GA", 1, 1, {w: rest + 1, **pensions})),
++        ("3 GA 2 people 39,127.99 distributions", 2026, family("GA", 1, 1, {w: rest - 1, **pensions})),
++        ("4 GA 2 people 39,128.00 business loss, rent loss", 2026, family("GA", 1, 1, {**loss, **rent})),
++        ("5 GA 2 people 40,034.00", 2026, family("GA", 1, 1, {w: rest + 90_600, **pensions})),
++        ("6 GA 2 people 40,034.01", 2026, family("GA", 1, 1, {w: rest + 90_601, **pensions})),
++        ("7 GA 8 people 100,178.00 dividends", 2026, family("GA", 2, 6, {w: 3_417_799, **dividends})),
++        ("8 GA 8 people 100,178.01 dividends", 2026, family("GA", 2, 6, {w: 3_417_800, **dividends})),
++        ("9 FL 8 people 103,082.00 dividends", 2026, family("FL", 2, 6, {w: 3_708_199, **dividends})),
++        ("10 FL 8 people 103,082.01 dividends", 2026, family("FL", 2, 6, {w: 3_708_200, **dividends})),
++        ("11 GA 2 people 37,000 in 2024", 2024, family("GA", 1, 1, {w: 3_700_000})),
++        ("12 GA 2 people 38,500 in 2025", 2025, family("GA", 1, 1, {w: 3_850_000})),
++        ("13 GA 2 people 30,000", 2026, family("GA", 1, 1, {w: 3_000_000})),
++        ("14 GA 11 people 134,606.00 pension 132,000.37", 2026, family("GA", 2, 9, {"taxable_private_pension_income": 13_200_037}, {w: 260_563})),
++        ("15 GA 2 people entered interest 33,000.37, 39,128.00", 2026, family("GA", 1, 1, {w: 612_763, "interest_income": 3_300_037, "taxable_interest_income": 500})),
++        ("16 GA 2 people interest of 2025 only, wage 10,000", 2026, family("GA", 1, 1, {w: 1_000_000, **old})),
++        ("17 GA 2 people parts of 2025 only, wage 10,000", 2026, family("GA", 1, 1, {w: 1_000_000, "taxable_interest_income": {2025: 20_000.37}, "tax_exempt_interest_income": {2025: 20_000}})),
++        ("18 FL 2 people 40,034.00", 2026, family("FL", 1, 1, {w: 4_003_400})),
++        ("19 MO 2 people 39,500", 2026, family("MO", 1, 1, {w: 3_950_000})),
++    ]
++
++
++def test_hand(capsys):
++    for label, year, home in hand():
++        simulation = simulate([home], year)
++        income = simulation.calculate("school_meal_countable_income", year)[0]
++        meals = simulation.calculate("school_meal_net_subsidy", year)[0]
++        with capsys.disabled():
++            print(f"\nHAND {label}: income {float(income)!r} meals {float(meals):.4f}")
