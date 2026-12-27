@@ -1,0 +1,245 @@
+diff --git a/changelog.d/12440-followup.fixed.md b/changelog.d/12440-followup.fixed.md
+new file mode 100644
+index 000000000000..83f490a8bce7
+--- /dev/null
++++ b/changelog.d/12440-followup.fixed.md
+@@ -0,0 +1 @@
++Limit each spouse's real estate tax deduction to half of the couple's cap on Delaware's combined separate returns from 2018 on, and move any excess to the other spouse, up to the same limit. Within these limits a couple may divide the tax as it sees fit. No input records its choice, so the model's tax can differ from the couple's own return by up to about $800 a year from 2025 to 2029, and by up to about $350 a year while the cap is $10,000.
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..376f41186748
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,73 @@
++"""Main's two formula and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize("words", [("check-formulas",), ("rules", "guard")])
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/deductions/itemized/de_itemized_deductions_indv.yaml b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/deductions/itemized/de_itemized_deductions_indv.yaml
+index ffb52a8671d7..23bf20b6c449 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/deductions/itemized/de_itemized_deductions_indv.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/deductions/itemized/de_itemized_deductions_indv.yaml
+@@ -81,10 +81,10 @@
+   output:
+     # 2023 PIT-RES instructions, line 13: "If you are unable to specifically
+     # allocate deductions between spouses, prorate the deductions" by income.
+-    # Here each deduction is specifically allocable: person 1 paid 6_000 of
+-    # real estate tax and 10_000 of mortgage interest, person 2 paid 1_000 of
+-    # real estate tax. Proration by income would give 60% / 40% of 17_000.
+-    de_itemized_deductions_indv: [16_000, 1_000]
++    # PIT-RES p. 12 limits each column to 10_000 / 2 of property tax.
++    # Person 1 keeps 5_000 plus 10_000 interest. Person 2 gets their
++    # own 1_000 plus the 1_000 that exceeds person 1's limit.
++    de_itemized_deductions_indv: [15_000, 2_000]
+ 
+ - name: Amounts a dependent paid cannot be allocated to a spouse and are prorated
+   period: 2024
+@@ -398,3 +398,53 @@
+     # The head's 6,000 and the spouse's 2,000; the child's 8,000 is on the
+     # child's own return.
+     de_itemized_deductions_indv: [6_000, 2_000, 0]
++
++- name: Combined separate property tax transfers stay within each couple
++  period: 2024
++  input:
++    people:
++      reverse_head:
++        real_estate_taxes: 5_000
++      reverse_spouse:
++        real_estate_taxes: 7_500
++      sole_payer:
++        real_estate_taxes: 8_000
++      nonpayer: {}
++      under_head:
++        real_estate_taxes: 3_000
++      under_spouse:
++        real_estate_taxes: 4_000
++      high_income:
++        adjusted_gross_income_person: 90_000
++      low_income:
++        adjusted_gross_income_person: 10_000
++      dependent:
++        is_tax_unit_dependent: true
++        real_estate_taxes: 8_000
++    tax_units:
++      reverse:
++        members: [reverse_head, reverse_spouse]
++      sole:
++        members: [sole_payer, nonpayer]
++      under:
++        members: [under_head, under_spouse]
++      unknown:
++        members: [high_income, low_income, dependent]
++    households:
++      first:
++        members: [reverse_head, reverse_spouse]
++        state_code: DE
++      second:
++        members: [sole_payer, nonpayer]
++        state_code: DE
++      third:
++        members: [under_head, under_spouse]
++        state_code: DE
++      fourth:
++        members: [high_income, low_income, dependent]
++        state_code: DE
++  output:
++    # 2023 PIT-RES p. 12: each column is limited to 10,000 / 2.
++    # The sole payer transfers 3,000. The under-limit payments stay put.
++    # Income proration of 8,000 gives 7,200/800 before moving 2,200.
++    de_itemized_deductions_indv: [5_000, 5_000, 5_000, 3_000, 3_000, 4_000, 5_000, 3_000, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/integration.yaml b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/integration.yaml
+index d3f56441fdea..5afc15e78496 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/integration.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/integration.yaml
+@@ -465,3 +465,44 @@
+     de_agi_indiv: 35_031.92
+     de_taxable_income_indv: 31_781.92
+     de_income_tax: 1_267.40
++
++- name: Combined separate property tax limits apply after the 2025 SALT phase-down
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 41
++        employment_income: 10_000
++        real_estate_taxes: 7_500
++      spouse:
++        age: 39
++        employment_income: 590_000
++        real_estate_taxes: 5_000
++    tax_units:
++      unit:
++        members: [head, spouse]
++    marital_units:
++      couple:
++        members: [head, spouse]
++    families:
++      family:
++        members: [head, spouse]
++    spm_units:
++      spm_unit:
++        members: [head, spouse]
++    households:
++      household:
++        members: [head, spouse]
++        state_code: DE
++        household_vehicles_owned: 1
++  output:
++    # IRC 164(b)(6)-(7): 40,000 - 30% * (600,000 - 500,000) = 10,000.
++    de_capped_real_estate_tax: 10_000
++    de_itemized_deductions_indv: [5_000, 5_000]
++    # 30 Del. C. 1102, 1110: the head's $66 is covered by the $110 credit.
++    # Spouse: 2,943.50 + (585,000 - 60,000) * 6.6% - 110 = 37,483.50.
++    de_income_tax_after_non_refundable_credits_indv: [0, 37_483.50]
++    de_income_tax_before_refundable_credits_joint: 37_703.50
++    de_files_separately: true
++    de_income_tax: 37_483.50
+diff --git a/policyengine_us/variables/gov/states/de/tax/income/deductions/itemized/de_itemized_deductions_indv.py b/policyengine_us/variables/gov/states/de/tax/income/deductions/itemized/de_itemized_deductions_indv.py
+index ff252ba2aa30..e95c3536bc38 100644
+--- a/policyengine_us/variables/gov/states/de/tax/income/deductions/itemized/de_itemized_deductions_indv.py
++++ b/policyengine_us/variables/gov/states/de/tax/income/deductions/itemized/de_itemized_deductions_indv.py
+@@ -43,6 +43,9 @@ class de_itemized_deductions_indv(Variable):
+         # 2023 PIT-RES instructions, line 13: prorate only the deductions that
+         # cannot be specifically allocated between spouses.
+         "https://revenuefiles.delaware.gov/2023/PIT-RES_TY23_2023-01_Instructions.pdf#page=7",
++        # 2023 PIT-RES: combined separate filers share real estate tax
++        # subject to the separate limit in each column.
++        "https://revenuefiles.delaware.gov/2023/PIT-RES_TY23_2023-01_Instructions.pdf#page=12",
+         # 2021 PIT-RES instructions, PDF pages 7, 12: specific allocation
+         # where possible; PIT-RSA line 8d includes qualified premiums.
+         "https://revenuefiles.delaware.gov/2021/PIT-RES_TY21_2021-01_Instructions.pdf#page=7",
+@@ -101,7 +104,21 @@ class de_itemized_deductions_indv(Variable):
+             if deduction in FILER_ONLY_DEDUCTIONS:
+                 expense = head_or_spouse * expense
+             total_expense = person.tax_unit.sum(expense)
+-            allocated += amount * _share(head_or_spouse * expense, total_expense)
++            traced = amount * _share(head_or_spouse * expense, total_expense)
++            if deduction == "de_capped_real_estate_tax":
++                # Prorate only the unknown portion before enforcing both
++                # limits. Each spouse must take at least the amount that
++                # cannot fit in the other column.
++                limit = person.tax_unit("salt_cap", period) / 2
++                paid = head_or_spouse * expense
++                unknown = max_(amount - person.tax_unit.sum(paid), 0)
++                preferred = paid + unknown * income_share
++                traced = where(
++                    (filers == 2) & head_or_spouse,
++                    min_(limit, max_(amount - limit, preferred)),
++                    traced,
++                )
++            allocated += traced
+         allocated *= person.tax_unit("de_itemized_deductions_allowed_share", period)
+         # Prorate what could not be specifically allocated.
+         unit_deductions = person.tax_unit("de_itemized_deductions_unit", period)
