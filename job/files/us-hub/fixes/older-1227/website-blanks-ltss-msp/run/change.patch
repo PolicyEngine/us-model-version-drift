@@ -1,0 +1,645 @@
+diff --git a/changelog.d/stored-defaults-ltss-reports.fixed.md b/changelog.d/stored-defaults-ltss-reports.fixed.md
+new file mode 100644
+index 000000000000..4e73d0bd6fc2
+--- /dev/null
++++ b/changelog.d/stored-defaults-ltss-reports.fixed.md
+@@ -0,0 +1 @@
++Use a person's annual income in the Medicaid long-term care tests when the monthly reports hold only their default for the year, as on policyengine.org, or when only the spouse reports a yearly amount.
+diff --git a/changelog.d/stored-defaults-msp.fixed.md b/changelog.d/stored-defaults-msp.fixed.md
+new file mode 100644
+index 000000000000..ff8d0ea1bc00
+--- /dev/null
++++ b/changelog.d/stored-defaults-msp.fixed.md
+@@ -0,0 +1 @@
++Accept an entered Medicare Savings Program benefit when every blank input is stored at its default.
+diff --git a/policyengine_us/system.py b/policyengine_us/system.py
+index 88faafc70c65..cc55604528cc 100644
+--- a/policyengine_us/system.py
++++ b/policyengine_us/system.py
+@@ -54,6 +54,7 @@ from .tools.default_uprating import add_default_uprating
+ from .tools.general import record_model_variable_classes
+ from .tools.marital_units import infer_missing_marital_units
+ from .tools.only_household import put_everyone_in_only_household
++from .tools.stored_defaults import leave_out_stored_defaults
+ from .tools.tob import TobCalculationMixin
+ from .tools.social_security_inputs import (
+     SOCIAL_SECURITY_COMPONENTS,
+@@ -1398,6 +1399,7 @@ class CountryTaxBenefitSystem(TaxBenefitSystem):
+         import math
+         import numpy as np
+ 
++        situation = leave_out_stored_defaults(situation, default_period)
+         situation = name_msp_months(situation)
+         situation = put_everyone_in_only_household(situation)
+         situation = infer_missing_marital_units(situation, default_period, self)
+diff --git a/policyengine_us/tests/core/test_stored_input_defaults.py b/policyengine_us/tests/core/test_stored_input_defaults.py
+new file mode 100644
+index 000000000000..e01112cc7537
+--- /dev/null
++++ b/policyengine_us/tests/core/test_stored_input_defaults.py
+@@ -0,0 +1,237 @@
++"""Entries that store only an input's default, as policyengine.org's API does.
++
++The API's ``add_yearly_variables`` gives every input that a household leaves
++blank its default, for the household's year. Each home here is calculated from
++its own entries and again with every blank stored that way.
++"""
++
++from copy import deepcopy
++from enum import Enum
++
++import numpy as np
++import pytest
++
++from policyengine_us import Simulation
++from policyengine_us.system import system
++from policyengine_us.tools.stored_defaults import leave_out_stored_defaults
++
++YEAR = 2026
++JULY, AUGUST = "2026-07", "2026-08"
++UNEARNED = "medicaid_ltss_reported_gross_unearned_income"
++EARNED = "medicaid_ltss_reported_gross_earned_income"
++INCOME = (
++    "medicaid_ltss_gross_earned_income",
++    "medicaid_ltss_gross_unearned_income",
++    "medicaid_ltss_interest_income",
++    "medicaid_ltss_dividend_income",
++    "medicaid_ltss_individual_countable_income",
++    "medicaid_ltss_countable_income",
++    "is_medicaid_ltss_income_eligible",
++)
++# Texas and Oregon ask for the size of the unit that is tested.
++IN_NURSING_HOME = {
++    "age": 80,
++    "is_ssi_aged_blind_disabled": True,
++    "medicaid_ltss_setting": "INSTITUTIONAL",
++    "medicaid_ltss_non_delaware_assistance_unit_size": 1,
++}
++
++
++def _home(state, *people):
++    """One home, in the form the API receives. An entry is for 2026, or a
++    dictionary with the periods it is for."""
++    members = [f"person{i}" for i in range(len(people))]
++    return {
++        "people": {
++            name: {
++                key: value if isinstance(value, dict) else {YEAR: value}
++                for key, value in person.items()
++            }
++            for name, person in zip(members, people)
++        },
++        "households": {"home": {"members": members, "state_code": {YEAR: state}}},
++        **{
++            plural: {"group": {"members": list(members)}}
++            for plural in ("families", "marital_units", "spm_units", "tax_units")
++        },
++    }
++
++
++def _with_every_blank_stored(home):
++    """Do what the API's ``add_yearly_variables`` does to a home."""
++    filled = deepcopy(home)
++    for name, variable in system.variables.items():
++        default = variable.default_value
++        if isinstance(default, Enum):
++            default = default.name
++        elif not isinstance(default, (bool, int, float)):
++            continue
++        if not variable.is_input_variable() or variable.definition_period == "day":
++            continue
++        for entries in filled[variable.entity.plural].values():
++            entries.setdefault(name, {YEAR: default})
++    return filled
++
++
++def _both_ways(home, names, period):
++    """The amounts from the home's own entries, checked against those with
++    every blank stored."""
++    own, stored = (
++        Simulation(tax_benefit_system=system, situation=situation)
++        for situation in (home, _with_every_blank_stored(home))
++    )
++    amounts = {name: own.calculate(name, period) for name in names}
++    for name in names:
++        np.testing.assert_array_equal(
++            stored.calculate(name, period), amounts[name], err_msg=name
++        )
++    return {name: np.asarray(amount).tolist() for name, amount in amounts.items()}
++
++
++def test_stored_blanks_leave_a_nursing_home_resident_the_annual_income():
++    """Texas, 2026: 48,000 / 12 = 4,000 a month of Social Security. The limit is
++    3 x 994 = 2,982 (42 CFR 435.236), so the income test fails. A report of $0
++    would pass it."""
++    person = {**IN_NURSING_HOME, "social_security_retirement": 48_000}
++    amounts = _both_ways(_home("TX", person), INCOME, JULY)
++    assert amounts["medicaid_ltss_gross_unearned_income"] == [4_000]
++    assert amounts["medicaid_ltss_countable_income"] == [4_000]
++    assert amounts["is_medicaid_ltss_income_eligible"] == [False]
++
++
++def test_stored_blanks_leave_interest_and_dividends_the_annual_amounts():
++    """Oregon, 2026: 35,400 / 12 = 2,950 of Social Security, 600 / 12 = 50 of
++    interest and 240 / 12 = 20 of dividends make 3,020 a month. Oregon leaves out
++    interest and dividends (OAR 461-145-0108), so 3,020 - 50 - 20 = 2,950 counts,
++    which is within 2,982."""
++    person = {
++        **IN_NURSING_HOME,
++        "social_security_retirement": 35_400,
++        "taxable_interest_income": 600,
++        "qualified_dividend_income": 240,
++    }
++    amounts = _both_ways(_home("OR", person), INCOME, JULY)
++    assert amounts["medicaid_ltss_gross_unearned_income"] == [3_020]
++    assert amounts["medicaid_ltss_interest_income"] == [50]
++    assert amounts["medicaid_ltss_dividend_income"] == [20]
++    assert amounts["medicaid_ltss_countable_income"] == [2_950]
++    assert amounts["is_medicaid_ltss_income_eligible"] == [True]
++
++
++def test_stored_blanks_leave_wages_the_annual_amount():
++    """Delaware, 2026: 24,000 / 12 = 2,000 of Social Security, less the general
++    20, is 1,980. 1,980 / 12 = 165 of wages, less 65 and half of the rest, is
++    (165 - 65) / 2 = 50 (20 CFR 416.1112(c)). 1,980 + 50 = 2,030 counts."""
++    person = {
++        **IN_NURSING_HOME,
++        "social_security_retirement": 24_000,
++        "employment_income": 1_980,
++    }
++    amounts = _both_ways(_home("DE", person), INCOME, JULY)
++    assert amounts["medicaid_ltss_gross_earned_income"] == [165]
++    assert amounts["medicaid_ltss_gross_unearned_income"] == [2_000]
++    assert amounts["medicaid_ltss_individual_countable_income"] == [2_030]
++
++
++@pytest.mark.parametrize(
++    "report, july, august",
++    [
++        # 30,000 / 12 = 2,500 a month.
++        ({YEAR: 30_000}, 2_500, 2_500),
++        ({YEAR: 0}, 0, 0),
++        # What a month says holds in later months until another entry.
++        ({JULY: 0}, 0, 0),
++        ({JULY: 0, AUGUST: 2_500}, 0, 2_500),
++    ],
++)
++def test_a_real_report_counts_beside_stored_blanks(report, july, august):
++    """The person has 48,000 / 12 = 4,000 a month of annual income. The report
++    replaces it, also a report of $0. The husband reports nothing and keeps
++    12,000 / 12 = 1,000 a month."""
++    reports = {
++        **IN_NURSING_HOME,
++        "social_security_retirement": 48_000,
++        UNEARNED: report,
++    }
++    husband = {"age": 80, "social_security_retirement": 12_000}
++    home = _home("TX", reports, husband)
++    for month, amount in ((JULY, july), (AUGUST, august)):
++        amounts = _both_ways(home, INCOME, month)
++        assert amounts["medicaid_ltss_gross_unearned_income"] == [amount, 1_000]
++
++
++@pytest.mark.parametrize(
++    "payment, july, second_half",
++    [
++        # 2,400 / 12 = 200 a month, but the year doesn't say in which months.
++        ({YEAR: 2_400}, 200, False),
++        # July is in the second half, so Extra Help lasts through the next year
++        # (42 CFR 423.773(c)(2)).
++        ({JULY: 200}, 200, True),
++        ({YEAR: 0}, 0, False),
++    ],
++)
++def test_an_entered_msp_payment_stands_beside_stored_blanks(payment, july, second_half):
++    person = {
++        "age": 70,
++        "social_security_retirement": 30_000,
++        "medicare_enrolled": True,
++        "medicaid_enrolled": False,
++        "msp": payment,
++    }
++    spouse = {
++        "age": 70,
++        "social_security_retirement": 30_000,
++        "medicare_enrolled": True,
++        "medicaid_enrolled": False,
++    }
++    home = _home("TX", person, spouse)
++    assert _both_ways(home, ("msp",), JULY)["msp"] == [july, 0]
++    amounts = _both_ways(
++        home,
++        (
++            "part_d_lis_automatic_enrollment",
++            "part_d_lis_deemed_in_second_half",
++            "part_d_lis",
++        ),
++        YEAR,
++    )
++    assert amounts["part_d_lis_automatic_enrollment"] == [july > 0, False]
++    assert amounts["part_d_lis_deemed_in_second_half"] == [second_half, False]
++
++
++def test_only_a_yearly_default_is_left_out():
++    """A month's entry, a real amount and an entry that an axis varies stay."""
++    stored = {UNEARNED: {str(YEAR): -1}, EARNED: {YEAR: -1.0}}
++    home = _home("TX", {"age": 80}, {"age": 80})
++    first, second = home["people"].values()
++    first |= stored
++    second |= {UNEARNED: {JULY: -1}, EARNED: {YEAR: 0}}
++    before = deepcopy(home)
++    prepared = leave_out_stored_defaults(home)
++    assert home == before
++    assert prepared["people"] == {
++        "person0": {"age": {YEAR: 80}},
++        "person1": before["people"]["person1"],
++    }
++    assert {**prepared, "people": None} == {**before, "people": None}
++
++    axis = {"name": UNEARNED, "min": 0, "max": 100, "count": 2, "period": str(YEAR)}
++    varied = leave_out_stored_defaults({**home, "axes": [[axis]]})
++    assert varied["people"]["person0"] == {
++        "age": {YEAR: 80},
++        UNEARNED: {str(YEAR): -1},
++    }
++
++    # A value without a period is for the default period.
++    flat = {"people": {"person": {UNEARNED: -1}}}
++    assert leave_out_stored_defaults(flat, str(YEAR)) == {"people": {"person": {}}}
++    for period in (JULY, None):
++        assert leave_out_stored_defaults(flat, period) is flat
++
++
++def test_a_situation_without_stored_defaults_is_not_copied():
++    home = _home("TX", {"age": 80, UNEARNED: 30_000})
++    assert leave_out_stored_defaults(home) is home
++    for other in (None, {}, {"people": None}, {"people": {"person": None}}):
++        assert leave_out_stored_defaults(other) is other
+diff --git a/policyengine_us/tools/stored_defaults.py b/policyengine_us/tools/stored_defaults.py
+new file mode 100644
+index 000000000000..ea9badc7512b
+--- /dev/null
++++ b/policyengine_us/tools/stored_defaults.py
+@@ -0,0 +1,69 @@
++"""Leave out entries that hold only the default of an input."""
++
++from numbers import Real
++
++from policyengine_core.periods import YEAR, period as to_period
++
++
++# policyengine.org's API stores the default of every input that a household
++# leaves blank, for the household's year. That is the same as a blank for most
++# inputs, but not for these inputs of a person.
++_DEFAULTS_THAT_ARE_BLANKS = {
++    # -1 means that no income was reported. Core divides a year's entry of a
++    # monthly amount by twelve, and -1/12 would read as a report of $0.
++    "medicaid_ltss_reported_gross_earned_income": -1,
++    "medicaid_ltss_reported_gross_unearned_income": -1,
++    "medicaid_ltss_reported_interest_income": -1,
++    "medicaid_ltss_reported_dividend_income": -1,
++    # The model records entered msp payments here itself. A stored $0 would
++    # contradict its record of a payment.
++    "msp_dated_payment": 0,
++    "msp_undated_payment": 0,
++}
++
++
++def _is_stored_default(entry, default, default_period):
++    """Test whether an entry only gives the default, for one or more years."""
++    if not isinstance(entry, dict):
++        entry = {default_period: entry}
++    try:
++        return bool(entry) and all(
++            isinstance(value, Real)
++            and value == default
++            and to_period(period).unit == YEAR
++            for period, value in entry.items()
++        )
++    except (AttributeError, ValueError):
++        return False  # Core reports what is wrong with the period.
++
++
++def leave_out_stored_defaults(situation, default_period=None):
++    """Return the situation without the entries that only store a default.
++
++    An entry for a month stays, whatever it holds, and so does an entry that an
++    axis varies.
++    """
++    people = situation.get("people") if isinstance(situation, dict) else None
++    if not isinstance(people, dict):
++        return situation
++    axes = str(situation.get("axes"))
++    defaults = {
++        name: default
++        for name, default in _DEFAULTS_THAT_ARE_BLANKS.items()
++        if f"'{name}'" not in axes
++    }
++    changed = {}
++    for person, inputs in people.items():
++        if not isinstance(inputs, dict):
++            continue
++        blank = {
++            name
++            for name, default in defaults.items()
++            if name in inputs
++            and _is_stored_default(inputs[name], default, default_period)
++        }
++        if blank:
++            changed[person] = {
++                name: entry for name, entry in inputs.items() if name not in blank
++            }
++    return {**situation, "people": {**people, **changed}} if changed else situation
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/_entered_ssi_unearned_income.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/_entered_ssi_unearned_income.py
+index 10d5a6c0efb0..1bf9e68a147b 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/_entered_ssi_unearned_income.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/_entered_ssi_unearned_income.py
+@@ -260,7 +260,7 @@ def annualized_ltss_unearned_source(
+             direct = recover_cents(holder.get_array(period, branch_name=branch_name))
+             reported = where(explicit, np.maximum(direct, 0.0), reported)
+     return where(
+-        reported == -1,
++        reported < 0,
+         annual_amount,
+         np.maximum(reported, 0.0) * MONTHS_IN_YEAR,
+     )
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/ia_medicaid_ltss_mait_invalid.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/ia_medicaid_ltss_mait_invalid.py
+index 9d730ed17790..257da5ebcfcf 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/ia_medicaid_ltss_mait_invalid.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/ia_medicaid_ltss_mait_invalid.py
+@@ -164,14 +164,14 @@ class ia_medicaid_ltss_mait_invalid(Variable):
+         # strict statutory ceiling by float32 division.
+         used_annual_e = (
+             is_ia
+-            & (person("medicaid_ltss_reported_gross_earned_income", period) == -1)
++            & (person("medicaid_ltss_reported_gross_earned_income", period) < 0)
+             & (person("medicaid_ltss_gross_earned_income_override", period) < 0)
+             & (not _has_direct_input("medicaid_ltss_gross_earned_income", period))
+             & _is_unmodified_baseline("medicaid_ltss_gross_earned_income", period)
+         )
+         used_annual_u = (
+             is_ia
+-            & (person("medicaid_ltss_reported_gross_unearned_income", period) == -1)
++            & (person("medicaid_ltss_reported_gross_unearned_income", period) < 0)
+             & (person("medicaid_ltss_gross_unearned_income_override", period) < 0)
+             & (not _has_direct_input("medicaid_ltss_gross_unearned_income", period))
+             & _is_unmodified_baseline("medicaid_ltss_gross_unearned_income", period)
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/is_medicaid_ltss_income_eligible.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/is_medicaid_ltss_income_eligible.py
+index 1be5dfa4e527..156931066634 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/is_medicaid_ltss_income_eligible.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/is_medicaid_ltss_income_eligible.py
+@@ -1299,9 +1299,9 @@ class is_medicaid_ltss_income_eligible(Variable):
+                 & ((not ssi_u_reformed) | _ssi_u_declarative_only)
+                 & (~int_v_direct_row)
+                 & (~div_v_direct_row)
+-                & (np.asarray(rep_u_val, dtype=np.float32) == -1)
+-                & (rep_int_t == -1)
+-                & (rep_div_t == -1)
++                & (np.asarray(rep_u_val, dtype=np.float32) < 0)
++                & (rep_int_t < 0)
++                & (rep_div_t < 0)
+                 & (
+                     np.asarray(qit_u, dtype=np.float32)
+                     == np.asarray(
+@@ -2103,17 +2103,17 @@ class is_medicaid_ltss_income_eligible(Variable):
+                 & (qit_u_unmod | (~_qit_u_reformed_mod))
+                 & (~qit_u_direct_row)
+                 & (not ssi_u_direct_in)
+-                & (np.asarray(rep_u_val, dtype=np.float32) == -1)
++                & (np.asarray(rep_u_val, dtype=np.float32) < 0)
+             )
+             ssi_u_uses_annual_int_src = (
+-                ssi_u_gross_is_annual & (rep_int_t == -1) & (~int_v_direct_row)
++                ssi_u_gross_is_annual & (rep_int_t < 0) & (~int_v_direct_row)
+             )
+             ssi_u_uses_annual_div_src = (
+-                ssi_u_gross_is_annual & (rep_div_t == -1) & (~div_v_direct_row)
++                ssi_u_gross_is_annual & (rep_div_t < 0) & (~div_v_direct_row)
+             )
+             _qit_u_itself_ov = qit_u_direct_row | _qit_u_reformed_mod
+-            _int_explicit_monthly = (rep_int_t != -1) | int_v_direct_row
+-            _div_explicit_monthly = (rep_div_t != -1) | div_v_direct_row
++            _int_explicit_monthly = (rep_int_t >= 0) | int_v_direct_row
++            _div_explicit_monthly = (rep_div_t >= 0) | div_v_direct_row
+             _allow_int_fallback = _int_explicit_monthly | (
+                 (~_qit_u_itself_ov) & (~(use_ov_u | _gu_row_direct))
+             )
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_assistance_unit_size.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_assistance_unit_size.py
+index 6f66a79c2378..281e854facfd 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_assistance_unit_size.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_assistance_unit_size.py
+@@ -323,7 +323,7 @@ def _compute_ltss_assistance_unit_size(person, period, parameters):
+         if _var_is_unmodified_baseline("medicaid_ltss_qit_adjusted_earned_income"):
+             _used_ann_e = (
+                 (state != state.possible_values.DE)
+-                & (person("medicaid_ltss_reported_gross_earned_income", period) == -1)
++                & (person("medicaid_ltss_reported_gross_earned_income", period) < 0)
+                 & _var_is_unmodified_baseline("medicaid_ltss_gross_earned_income")
+             )
+             if np.any(_used_ann_e):
+@@ -424,7 +424,7 @@ def _compute_ltss_assistance_unit_size(person, period, parameters):
+         if _var_is_unmodified_baseline("medicaid_ltss_qit_adjusted_unearned_income"):
+             _used_ann_u = (
+                 (state != state.possible_values.DE)
+-                & (person("medicaid_ltss_reported_gross_unearned_income", period) == -1)
++                & (person("medicaid_ltss_reported_gross_unearned_income", period) < 0)
+                 & _var_is_unmodified_baseline("medicaid_ltss_gross_unearned_income")
+             )
+             if np.any(_used_ann_u):
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_couple_countable_income.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_couple_countable_income.py
+index a9c39d4a9869..b2ee0c618bda 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_couple_countable_income.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_couple_countable_income.py
+@@ -268,7 +268,7 @@ class medicaid_ltss_couple_countable_income(Variable):
+                     "medicaid_ltss_reported_gross_earned_income",
+                     person("medicaid_ltss_reported_gross_earned_income", period),
+                 )
+-                == -1
++                < 0
+             )
+             & (person("medicaid_ltss_gross_earned_income_override", period) < 0)
+             & (not direct_earned_override)
+@@ -280,7 +280,7 @@ class medicaid_ltss_couple_countable_income(Variable):
+                     "medicaid_ltss_reported_gross_unearned_income",
+                     person("medicaid_ltss_reported_gross_unearned_income", period),
+                 )
+-                == -1
++                < 0
+             )
+             & (person("medicaid_ltss_gross_unearned_income_override", period) < 0)
+             & (not direct_unearned_override)
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_dividend_income.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_dividend_income.py
+index 92dd38e0b403..44844e95ee72 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_dividend_income.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_dividend_income.py
+@@ -92,8 +92,8 @@ class medicaid_ltss_dividend_income(Variable):
+                 # gross unearned income, so the annual default still applies.
+                 ssi_u_direct_in = not restores_dividends
+         use_annual = (
+-            (reported == -1)
+-            & (reported_gross == -1)
++            (reported < 0)
++            & (reported_gross < 0)
+             & (direct_override < 0)
+             & (~gu_direct_row)
+             & (not ssi_u_direct_in)
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_gross_earned_income.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_gross_earned_income.py
+index a0780dc35ea0..9ddef36e39aa 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_gross_earned_income.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_gross_earned_income.py
+@@ -86,7 +86,9 @@ class medicaid_ltss_gross_earned_income(Variable):
+             )
+             if period not in rep_e_in and period.this_year not in rep_e_in:
+                 reported = where(batch4_state, -1.0, reported)
+-        use_annual = (~has_direct_override) & (reported == -1)
++        # Core divides a -1 entered for the year by twelve, so any negative
++        # amount means no report.
++        use_annual = (~has_direct_override) & (reported < 0)
+         if not use_annual.any():
+             return np.where(
+                 has_direct_override,
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_gross_unearned_income.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_gross_unearned_income.py
+index a3efd7b8ba6b..50d0cabbfdb2 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_gross_unearned_income.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_gross_unearned_income.py
+@@ -251,7 +251,9 @@ class medicaid_ltss_gross_unearned_income(Variable):
+             )
+             if period not in rep_u_in and period.this_year not in rep_u_in:
+                 reported = where(batch4_state_u, -1.0, reported)
+-        use_annual = (~has_direct_override) & (reported == -1)
++        # Core divides a -1 entered for the year by twelve, so any negative
++        # amount means no report.
++        use_annual = (~has_direct_override) & (reported < 0)
+         if not use_annual.any():
+             return np.where(
+                 has_direct_override,
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_individual_countable_income.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_individual_countable_income.py
+index 54e9a44bc1d4..1f22af2117b5 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_individual_countable_income.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_individual_countable_income.py
+@@ -466,12 +466,12 @@ def _compute_individual_income_and_id_non_fsi_cp(person, period, parameters):
+         person("medicaid_ltss_reported_gross_unearned_income", period),
+     )
+     used_annual_earned = (
+-        (reported_earned_eff == -1)
++        (reported_earned_eff < 0)
+         & (person("medicaid_ltss_gross_earned_income_override", period) < 0)
+         & (not direct_earned_override)
+     )
+     used_annual_unearned = (
+-        (reported_unearned_eff == -1)
++        (reported_unearned_eff < 0)
+         & (person("medicaid_ltss_gross_unearned_income_override", period) < 0)
+         & (not direct_unearned_override)
+     )
+@@ -1034,16 +1034,16 @@ def _compute_individual_income_and_id_non_fsi_cp(person, period, parameters):
+         person("medicaid_ltss_reported_dividend_income", period),
+     )
+     used_annual_interest = (
+-        (reported_interest_eff == -1)
+-        & (reported_unearned_eff == -1)
++        (reported_interest_eff < 0)
++        & (reported_unearned_eff < 0)
+         & (person("medicaid_ltss_gross_unearned_income_override", period) < 0)
+         & (not direct_interest_override)
+         & (not direct_unearned_override)
+         & (~ssi_u_opaque_row)
+     )
+     used_annual_dividend = (
+-        (reported_dividend_eff == -1)
+-        & (reported_unearned_eff == -1)
++        (reported_dividend_eff < 0)
++        & (reported_unearned_eff < 0)
+         & (person("medicaid_ltss_gross_unearned_income_override", period) < 0)
+         & (not direct_dividend_override)
+         & (not direct_unearned_override)
+@@ -1165,13 +1165,13 @@ def _compute_individual_income_and_id_non_fsi_cp(person, period, parameters):
+     f64_annual_state = (state != states.DE) & (state != states.AZ)
+     in_used_annual_earned = (
+         f64_annual_state
+-        & (reported_earned_eff == -1)
++        & (reported_earned_eff < 0)
+         & (person("medicaid_ltss_gross_earned_income_override", period) < 0)
+         & (not in_direct_earned_override)
+     )
+     in_used_annual_unearned = (
+         f64_annual_state
+-        & (reported_unearned_eff == -1)
++        & (reported_unearned_eff < 0)
+         & (person("medicaid_ltss_gross_unearned_income_override", period) < 0)
+         & (not in_direct_unearned_override)
+     )
+@@ -2848,8 +2848,8 @@ def _compute_individual_income_and_id_non_fsi_cp(person, period, parameters):
+                 max_(person("interest_income", period.this_year) / MONTHS_IN_YEAR, 0)
+             )
+             az_scoped_int = where(
+-                az_rep_interest == -1,
+-                where(reported_unearned_eff == -1, az_ann_int, 0.0),
++                az_rep_interest < 0,
++                where(reported_unearned_eff < 0, az_ann_int, 0.0),
+                 _recover_cents_az(np.maximum(az_rep_interest, 0.0)),
+             )
+             az_interest_raw = where(state == states.AZ, az_scoped_int, az_interest_raw)
+@@ -2858,8 +2858,8 @@ def _compute_individual_income_and_id_non_fsi_cp(person, period, parameters):
+                 max_(person("dividend_income", period.this_year) / MONTHS_IN_YEAR, 0)
+             )
+             az_scoped_div = where(
+-                az_rep_dividend == -1,
+-                where(reported_unearned_eff == -1, az_ann_div, 0.0),
++                az_rep_dividend < 0,
++                where(reported_unearned_eff < 0, az_ann_div, 0.0),
+                 _recover_cents_az(np.maximum(az_rep_dividend, 0.0)),
+             )
+             az_dividend_raw = where(state == states.AZ, az_scoped_div, az_dividend_raw)
+@@ -2874,7 +2874,7 @@ def _compute_individual_income_and_id_non_fsi_cp(person, period, parameters):
+         person("medicaid_ltss_gross_unearned_income_override", period) >= 0
+     )
+     az_skip_annual_interest = (
+-        (az_rep_interest == -1)
++        (az_rep_interest < 0)
+         & ((not direct_interest_override) or (_has_az_state and _int_ret_none))
+         & (
+             direct_unearned_override
+@@ -2884,7 +2884,7 @@ def _compute_individual_income_and_id_non_fsi_cp(person, period, parameters):
+         )
+     )
+     az_skip_annual_dividend = (
+-        (az_rep_dividend == -1)
++        (az_rep_dividend < 0)
+         & ((not direct_dividend_override) or (_has_az_state and _div_ret_none))
+         & (
+             direct_unearned_override
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_interest_income.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_interest_income.py
+index 77aad3e51e1d..3e757e87065e 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_interest_income.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/medicaid_ltss_interest_income.py
+@@ -91,8 +91,8 @@ class medicaid_ltss_interest_income(Variable):
+                 # unearned income, so the annual default still applies.
+                 ssi_u_direct_in = not restores_interest
+         use_annual = (
+-            (reported == -1)
+-            & (reported_gross == -1)
++            (reported < 0)
++            & (reported_gross < 0)
+             & (direct_override < 0)
+             & (~gu_direct_row)
+             & (not ssi_u_direct_in)
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/ok_medicaid_ltss_income_trust_invalid.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/ok_medicaid_ltss_income_trust_invalid.py
+index 1c04ce5084c7..bf18aed76273 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/ok_medicaid_ltss_income_trust_invalid.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/long_term_care/financial/ok_medicaid_ltss_income_trust_invalid.py
+@@ -193,12 +193,12 @@ class ok_medicaid_ltss_income_trust_invalid(Variable):
+             branch_name=b_cur
+         )
+         use_ann_e = (
+-            (rep_e == -1)
++            (rep_e < 0)
+             & (person("medicaid_ltss_gross_earned_income_override", period) < 0)
+             & (not direct_gross_e)
+         )
+         use_ann_u = (
+-            (rep_u == -1)
++            (rep_u < 0)
+             & (person("medicaid_ltss_gross_unearned_income_override", period) < 0)
+             & (not direct_gross_u)
+         )
