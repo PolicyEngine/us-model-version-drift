@@ -1,0 +1,509 @@
+diff --git a/policyengine_us/tests/erdc_check/test_open_kinds.py b/policyengine_us/tests/erdc_check/test_open_kinds.py
+new file mode 100644
+index 000000000000..c799d99bcc24
+--- /dev/null
++++ b/policyengine_us/tests/erdc_check/test_open_kinds.py
+@@ -0,0 +1,503 @@
++"""Oregon's ERDC: kinds of home that end further from the rule, and possible repairs.
++Single homes worked out by hand, a count, and the program's cases on each repair."""
++
++import json
++import pathlib
++import random
++import shutil
++import subprocess
++import sys
++
++import numpy as np
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++OLD = "78b9fc45bc8d9e2c5a69c1498e3a8e32ee75e18b"
++FOLDER = "policyengine_us/tests/policy/baseline/gov/states/or/delc/erdc"
++CODE = "policyengine_us/variables/gov/states/or/delc/erdc"
++GROUP = f"{CODE}/or_erdc_filing_group_id.py"
++WAGES = f"{CODE}/income/or_erdc_countable_earned_income.py"
++# A: a filer's child count also joins the filer to the children on the same return.
++A = (
++    GROUP,
++    "    return links, unclear\n",
++    """    left_for_return = filer & (count > linked_child_count(person, year))
++    links += [
++        (member, fill & child[member] & left_for_return & on_return_with(member))
++        for member, fill in zip(members, fills)
++    ]
++    return links, unclear
++""",
++)
++# B: the spouse on a return joins its head, also without a shared marital unit.
++B = (
++    GROUP,
++    "    join([(tax_head, child), (first, child), (second, child), (spouse, couple)])\n",
++    """    join([(tax_head, child), (first, child), (second, child), (spouse, couple)])
++    join([(tax_head, person("is_tax_unit_spouse", year))])
++""",
++)
++# C: where the entries show the family, every caretaker's wages count.
++C = (
++    WAGES,
++    '        young = unit("or_erdc_family_entered", period) & ~unit.any(adult)\n',
++    """        entered = unit("or_erdc_family_entered", period)
++        unclear = unit("or_erdc_filing_group_unclear", period)
++        young = entered & (~unclear | ~unit.any(adult))
++""",
++)
++REPAIRS = dict(A=[A], B=[B], C=[C], BC=[B, C])
++ORDER = ("old", "now", "A", "B", "C", "BC")
++
++# OAR 414-175-0050 in the packet of February 25, 2026, pages 83 to 86.
++OLD_LIMIT = {2: 3525, 3: 4442, 4: 5359, 5: 6275, 6: 7192}
++NEW_LIMIT = {2: 3607, 3: 4554, 4: 5500, 5: 6447, 6: 7394}
++OLD_COPAY = {
++    2: [(1763, 5), (2644, 10)],
++    3: [(2221, 5), (3332, 10), (3887, 15)],
++    4: [(2680, 5), (4019, 10), (4689, 20)],
++    5: [(3138, 5), (4707, 10), (5491, 25)],
++    6: [(3596, 5), (5394, 10), (6293, 25)],
++}
++NEW_COPAY = {
++    2: [(1804, 5), (2705, 10)],
++    3: [(2277, 5), (3415, 10), (3985, 15)],
++    4: [(2750, 5), (4125, 10), (4813, 20)],
++    5: [(3224, 5), (4835, 10), (5641, 25)],
++    6: [(3697, 5), (5545, 10), (6470, 25)],
++}
++
++
++def law(home, march):
++    """One application. Everyone who isn't outside belongs to it. The grown
++    people are its caretakers, except a minor whose own parent applies."""
++    people = home["people"]
++    group = [n for n in people if n not in home["outside"]]
++    grown = [n for n in group if not people[n].get("care") and n not in home["minors"]]
++    need = min(people[n].get("hours", 0) for n in grown)
++    income = sum(people[n].get("wage", 0) for n in grown)
++    limit, bands = (NEW_LIMIT, NEW_COPAY) if march else (OLD_LIMIT, OLD_COPAY)
++    if need <= 0 or income >= limit[len(group)]:
++        return 0.0
++    copay = max([0] + [c for low, c in bands[len(group)] if income >= low])
++    # Certified center, area A, January 2026, 3 to 5 years: $11 an hour, $1,563 a month.
++    most = 1563.0 if need > 20 else 108 * 11.0
++    cost = sum(min(people[n]["care"], most) for n in group if people[n].get("care"))
++    return max(0.0, cost - copay)
++
++
++def home(name, people, returns, counts, want=None, **k):
++    out = dict(name=name, people=people, returns=returns, counts=counts, want=want)
++    more = dict(
++        married=[], ids={}, outside=[], minors=[], extra={}, joint=False, numbers={}
++    )
++    assert set(k) <= set(more)
++    return dict(out, **{**more, **k})
++
++
++W17 = dict(age=34, wage=1700, hours=40)
++KID = dict(age=4, care=1000)
++
++
++def two(second, name, want, counts=("mother",), one_return=True, first=W17, **k):
++    """A mother, a second adult and the child."""
++    returns = (
++        [["mother", "other", "kid"]] if one_return else [["mother", "kid"], ["other"]]
++    )
++    people = dict(mother=dict(first), other=dict(second), kid=dict(KID))
++    return home(name, people, returns, {n: 1 for n in counts}, want, **k)
++
++
++def young(her, name, want, outsider=True, one_return=False, **k):
++    """A father of 20 with $2,400, the child's mother of 17, and an unrelated earner."""
++    people = dict(
++        father=dict(age=20, wage=2400, hours=40),
++        mother=dict(age=17, **her),
++        kid=dict(KID),
++    )
++    returns = (
++        [["father", "mother", "kid"]] if one_return else [["father", "kid"], ["mother"]]
++    )
++    k.setdefault("outside", [])
++    if outsider:
++        people["earner"] = dict(age=40, wage=3600, hours=40)
++        returns = returns + [["earner"]]
++        k["outside"] = ["earner"]
++    counts = {} if k.get("ids") else dict(father=1, mother=1)
++    return home(name, people, returns, counts, want, **k)
++
++
++BOTH = ("mother", "other")
++IDLE = dict(age=32)
++HAND = [
++    two(
++        IDLE,
++        "A1 unmarried parents on one return, 1,700 and no work, a count each",
++        (0, 0),
++        counts=BOTH,
++    ),
++    two(
++        dict(age=32, wage=400, hours=10),
++        "A2 unmarried parents on one return, 3,800 and 400, a count each",
++        (985, 985),
++        counts=BOTH,
++        first=dict(age=34, wage=3800, hours=40),
++    ),
++    two(
++        IDLE,
++        "A3 the brother on her return has a count for his own child of 6, who is on nobody's return here",
++        (1000, 1000),
++        counts=BOTH,
++        outside=["other"],
++    ),
++    two(IDLE, "B1 one return, only the mother has a count, he is the father", (0, 0)),
++    two(
++        IDLE, "B2 the same entries, he is her brother", (1000, 1000), outside=["other"]
++    ),
++    two(
++        IDLE,
++        "B3 the brother is entered as a dependent",
++        (1000, 1000),
++        outside=["other"],
++        extra=dict(other=dict(is_tax_unit_dependent=True)),
++    ),
++    two(
++        IDLE,
++        "B4 married, marital units apart, places on the return entered, only her count",
++        (0, 0),
++        extra=dict(
++            mother=dict(is_tax_unit_head=True), other=dict(is_tax_unit_spouse=True)
++        ),
++    ),
++    two(
++        IDLE,
++        "B5 married, marital units apart, a joint return entered, only her count",
++        (0, 0),
++        joint=True,
++    ),
++    two(
++        IDLE,
++        "B6 married, marital unit shared, only her count",
++        (0, 0),
++        married=[("mother", "other")],
++    ),
++    two(
++        IDLE,
++        "B7 two returns, only the mother has a count, he is the father",
++        (0, 0),
++        one_return=False,
++    ),
++    two(
++        IDLE,
++        "B8 the same entries, he is her brother",
++        (1000, 1000),
++        one_return=False,
++        outside=["other"],
++    ),
++    young(
++        dict(wage=2300, hours=40),
++        "C1 a mother of 17 with 2,300 and the father with 2,400, beside an unrelated earner",
++        (0, 0),
++    ),
++    young(
++        dict(wage=2300, hours=40),
++        "C2 the same without the earner",
++        (0, 0),
++        outsider=False,
++    ),
++    young(
++        dict(wage=2041.99, hours=40),
++        "C3 a cent below February's limit for three",
++        (985, 985),
++    ),
++    young(dict(wage=2042, hours=40), "C4 at February's limit", (0, 985)),
++    young(dict(wage=2153.99, hours=40), "C5 a cent below March's limit", (0, 985)),
++    young(dict(wage=2154, hours=40), "C6 at March's limit", (0, 0)),
++    young(
++        dict(wage=2300, hours=40),
++        "C7 as C1, with parent ids",
++        (0, 0),
++        ids=dict(kid=["father", "mother"]),
++    ),
++    young(
++        dict(wage=2300, hours=40),
++        "C8 as C1, with group numbers",
++        (0, 0),
++        numbers=dict(father=1, mother=1, kid=1, earner=0),
++    ),
++    young(
++        dict(wage=2300, hours=40),
++        "C9 as C1, married, marital unit shared",
++        (0, 0),
++        married=[("father", "mother")],
++    ),
++    young(
++        dict(wage=2300, hours=40),
++        "C10 as C1, she is on his return",
++        (0, 0),
++        one_return=True,
++    ),
++    home(
++        "C11 must not move: a mother of 17 with 2,300 whose own mother with 2,000 applies",
++        dict(
++            grandmother=dict(age=50, wage=2000, hours=40),
++            mother=dict(age=17, wage=2300, hours=40),
++            kid=dict(KID),
++        ),
++        [["grandmother", "mother", "kid"]],
++        {},
++        (1000, 1000),
++        ids=dict(kid=["mother"], mother=["grandmother"]),
++        minors=["mother"],
++    ),
++    two(
++        dict(age=32, wage=1000, hours=20),
++        "G1 must not move: married, 1,700 and 1,000, marital unit shared",
++        (995, 995),
++        counts=BOTH,
++        married=[("mother", "other")],
++    ),
++]
++
++
++def works(r, p, share, rates=(52, 60, 68, 76, 90, 110)):
++    if r.random() < share:
++        p["hours"] = r.choice([8, 12, 16, 20, 21, 24, 28, 32, 36, 40])
++        p["wage"] = p["hours"] * r.choice(rates)
++    return p
++
++
++def draw(number=1_200, seed=7_741):
++    r, homes = random.Random(seed), []
++    kinds = [
++        "a married pair, marital units apart, one count",
++        "a parent and an adult brother or sister taken as spouse, one count",
++        "a father of 19 to 25 and a mother of 16 or 17, a count each",
++        "the same beside an unrelated earner",
++    ]
++    for _ in range(number):
++        kind = r.choice(kinds)
++        kids = {
++            f"kid{k}": dict(age=r.choice([3, 4]), care=r.choice([400, 600, 900, 1200]))
++            for k in range(r.choice([1, 1, 2, 3]))
++        }
++        if kind.startswith("a father") or kind.startswith("the same"):
++            people = dict(
++                a=works(r, dict(age=r.randint(19, 25)), 0.9),
++                b=works(r, dict(age=r.choice([16, 17])), 0.8),
++                **kids,
++            )
++            returns, outside = [["a", *kids], ["b"]], []
++            if kind.startswith("the same"):
++                people["c"] = works(r, dict(age=r.randint(28, 50)), 1)
++                returns, outside = returns + [["c"]], ["c"]
++            counts = dict(a=len(kids), b=len(kids))
++        else:
++            people = dict(
++                a=works(r, dict(age=r.randint(24, 44)), 0.9),
++                b=works(r, dict(age=r.randint(24, 44)), 0.6),
++                **kids,
++            )
++            returns, counts = [list(people)], dict(a=len(kids))
++            outside = [] if kind.startswith("a married") else ["b"]
++        homes.append(home(kind, people, returns, counts, outside=outside))
++    return homes
++
++
++def situation(homes):
++    groups = (
++        "people",
++        "families",
++        "tax_units",
++        "marital_units",
++        "spm_units",
++        "households",
++    )
++    out = {g: {} for g in groups}
++    for i, h in enumerate(homes):
++        key = {n: f"p{i}_{k}" for k, n in enumerate(h["people"])}
++        number = {n: 100 * i + k + 1 for k, n in enumerate(h["people"])}
++        for n, p in h["people"].items():
++            e = dict(age={2026: p["age"]})
++            if p.get("wage"):
++                e["employment_income"] = {2026: round(12 * p["wage"], 2)}
++            if p.get("hours"):
++                e["weekly_hours_worked_before_lsr"] = {2026: p["hours"]}
++            if p.get("care"):
++                e["pre_subsidy_childcare_expenses"] = {2026: 12 * p["care"]}
++                e["or_erdc_provider_area"] = {2026: "AREA_A"}
++            if h["ids"]:
++                e["person_id"] = {2026: number[n]}
++                for slot, m in zip(("parent_1_id", "parent_2_id"), h["ids"].get(n, [])):
++                    e[slot] = {2026: number[m]}
++            if h["counts"].get(n):
++                e["own_children_in_household"] = {2026: h["counts"][n]}
++            for name, value in h["extra"].get(n, {}).items():
++                e[name] = {2026: value}
++            if h["numbers"]:
++                e["or_erdc_filing_group_override"] = {
++                    m: h["numbers"][n] for m in MONTHS
++                }
++            out["people"][key[n]] = e
++        for k, members in enumerate(h["returns"]):
++            out["tax_units"][f"t{i}_{k}"] = dict(members=[key[n] for n in members])
++            if h["joint"] and not k:
++                out["tax_units"][f"t{i}_{k}"]["filing_status"] = {2026: "JOINT"}
++        paired = {n for pair in h["married"] for n in pair}
++        units = [list(pair) for pair in h["married"]]
++        units += [[n] for n in h["people"] if n not in paired]
++        for k, unit in enumerate(units):
++            out["marital_units"][f"m{i}_{k}"] = dict(members=[key[n] for n in unit])
++        everyone = list(key.values())
++        out["families"][f"f{i}"] = dict(members=everyone)
++        out["spm_units"][f"u{i}"] = dict(members=everyone)
++        out["households"][f"h{i}"] = dict(members=everyone, state_code={2026: "OR"})
++    return out
++
++
++MONTHS = ("2026-02", "2026-03", "2026-12")
++
++
++def work(out):
++    """In a process of its own, with one version of the package."""
++    from policyengine_us import Simulation
++
++    def amounts(homes):
++        sim = Simulation(situation=situation(homes))
++        place = {str(n): k for k, n in enumerate(sim.populations["spm_unit"].ids)}
++        at = [place[f"u{i}"] for i in range(len(homes))]
++        return np.column_stack(
++            [np.asarray(sim.calculate("or_erdc", m), float)[at] for m in MONTHS]
++        )
++
++    drawn = draw()
++    np.savez(
++        out,
++        hand=np.concatenate([amounts([h]) for h in HAND]),
++        drawn=np.concatenate(
++            [amounts(drawn[k : k + 400]) for k in range(0, len(drawn), 400)]
++        ),
++    )
++
++
++def folder(out, path):
++    from policyengine_core.tools.test_runner import run_tests
++
++    from policyengine_us import CountryTaxBenefitSystem
++
++    code = run_tests(CountryTaxBenefitSystem(), [path], {"verbose": False})
++    pathlib.Path(out).write_text(str(int(code)))
++
++
++def git(*command):
++    done = subprocess.run(
++        ["git", "-C", str(ROOT), *command], capture_output=True, text=True
++    )
++    assert not done.returncode, done.stderr[-800:]
++
++
++def process(tree, call):
++    code = f"import sys\nsys.dont_write_bytecode = True\nsys.path[:0] = {[CORE, str(tree), str(pathlib.Path(__file__).parent)]!r}\nimport policyengine_us\nassert policyengine_us.__file__.startswith({str(tree)!r})\nimport test_open_kinds as T\n{call}\n"
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=tree,
++        timeout=1800,
++    )
++    assert not done.returncode, done.stderr[-3000:] + done.stdout[-1500:]
++    return done.stdout + done.stderr
++
++
++@pytest.fixture(scope="module")
++def trees(tmp_path_factory):
++    base = tmp_path_factory.mktemp("trees")
++    git(
++        "fetch",
++        "-q",
++        "--depth",
++        "1",
++        "https://github.com/PolicyEngine/policyengine-us",
++        OLD,
++    )
++    git("worktree", "add", "-q", "--detach", str(base / "old"), OLD)
++    out = {"old": base / "old", "now": ROOT}
++    for name, edits in REPAIRS.items():
++        shutil.copytree(
++            ROOT / "policyengine_us",
++            base / name / "policyengine_us",
++            ignore=shutil.ignore_patterns("tests", "__pycache__"),
++        )
++        for path, before, after in edits:
++            text = (base / name / path).read_text()
++            assert text.count(before) == 1, (name, path)
++            (base / name / path).write_text(text.replace(before, after))
++        out[name] = base / name
++    return out
++
++
++@pytest.fixture(scope="module")
++def made(trees, tmp_path_factory):
++    base, out = tmp_path_factory.mktemp("amounts"), {}
++    for name, tree in trees.items():
++        process(tree, f"T.work({str(base / name)!r})")
++        out[name] = dict(np.load(base / f"{name}.npz"))
++    return out
++
++
++def test_hand(made, capsys):
++    lines = [
++        "##### household | by hand | "
++        + " | ".join(ORDER)
++        + " (February / March / December)"
++    ]
++    wrong = {k: [] for k in ORDER}
++    for i, h in enumerate(HAND):
++        shown = [" / ".join(f"{x:.2f}" for x in made[k]["hand"][i]) for k in ORDER]
++        lines.append(f"H| {h['name']} | {h['want']} | " + " | ".join(shown))
++        for k in ORDER:
++            if np.abs(made[k]["hand"][i][:2] - np.array(h["want"])).max() > 0.01:
++                wrong[k].append(h["name"].split()[0])
++    same = all((law(h, False), law(h, True)) == h["want"] for h in HAND)
++    with capsys.disabled():
++        print("\n" + "\n".join(lines), flush=True)
++        print(
++            f"law() equals the hand amounts: {same}\ndiffer from hand: {json.dumps(wrong)}",
++            flush=True,
++        )
++
++
++def test_drawn(made, capsys):
++    homes = draw()
++    kinds = np.array([h["name"] for h in homes])
++    ruled = np.array([2 * law(h, False) + 10 * law(h, True) for h in homes])
++    got = {k: 2 * v["drawn"][:, 0] + 10 * v["drawn"][:, 1] for k, v in made.items()}
++    far = {k: np.abs(v - ruled) for k, v in got.items()}
++    lines = []
++    for kind in sorted(set(kinds)):
++        s = kinds == kind
++        for version in ORDER[1:]:
++            a, b, gap = (
++                far["old"][s] < 1,
++                far[version][s] < 1,
++                (far[version] - far["old"])[s],
++            )
++            lines.append(
++                f"N| {kind} | {version} against old: {s.sum()} homes, both {(a & b).sum()}, only {version} {(~a & b).sum()}, only old {(a & ~b).sum()}, neither {(~a & ~b).sum()}, closer {(gap < -0.1).sum()}, further {(gap > 0.1).sum()} (at most {max(gap.max(), 0):.2f})"
++            )
++    with capsys.disabled():
++        print("\n" + "\n".join(lines), flush=True)
++
++
++@pytest.mark.parametrize("name", ORDER)
++def test_folder(name, trees, tmp_path, capsys):
++    """All cases of the program on each version. The old one has to fail."""
++    out = tmp_path / "r"
++    text = process(trees[name], f"T.folder({str(out)!r}, {str(ROOT / FOLDER)!r})")
++    tail = " ".join(text.split())[-1500:]
++    with capsys.disabled():
++        print(
++            f"\nR| the program's cases on {name}: exit {out.read_text()} | {tail}",
++            flush=True,
++        )
