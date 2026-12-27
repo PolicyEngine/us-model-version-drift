@@ -1,0 +1,147 @@
+diff --git a/policyengine_us/tests/policy/draw/test_count_survey_homes.py b/policyengine_us/tests/policy/draw/test_count_survey_homes.py
+new file mode 100644
+index 000000000000..04bbb72ad504
+--- /dev/null
++++ b/policyengine_us/tests/policy/draw/test_count_survey_homes.py
+@@ -0,0 +1,141 @@
++"""Who is a child's parent in two kinds of three-generation homes, in the Census Bureau's Annual Social and Economic Supplements of 2023 to 2026. Prints counts only."""
++
++import io
++import time
++import urllib.request
++import zipfile
++
++import numpy as np
++import pandas as pd
++
++URL = "https://www2.census.gov/programs-surveys/cps/datasets/{}/march/asecpub{}csv.zip"
++COLS = "PH_SEQ A_LINENO A_AGE A_SEX A_SPOUSE PEPAR1 PEPAR2 PECOHAB TAX_ID SSI_VAL A_FNLWGT MARSUPWT".split()
++
++
++def load(year):
++    for _ in range(4):
++        try:
++            q = urllib.request.Request(
++                URL.format(year, str(year)[2:]), headers={"User-Agent": "Mozilla/5.0"}
++            )
++            z = zipfile.ZipFile(
++                io.BytesIO(urllib.request.urlopen(q, timeout=300).read())
++            )
++            break
++        except Exception as e:
++            err = e
++            time.sleep(15)
++    else:
++        raise err
++    name = [n for n in z.namelist() if n.lower().split("/")[-1].startswith("pppub")][0]
++    d = pd.read_csv(z.open(name), usecols=lambda c: c in COLS)
++    d["year"] = year
++    return d
++
++
++def test_count(capsys):
++    def say(*a):
++        with capsys.disabled():
++            print(*a, flush=True)
++
++    years = (2023, 2024, 2025, 2026)
++    d = pd.concat([load(y) for y in years], ignore_index=True)
++    d["w"] = d.MARSUPWT / 100 / len(years)
++    d["hh"] = d.year * 10**6 + d.PH_SEQ
++    say("COLUMNS", list(d.columns), "PERSONS", len(d), "WEIGHTED", int(d.w.sum()))
++    C = {}
++
++    def count(name, answer, w):
++        k = C.setdefault((name, answer), [0, 0.0])
++        k[0] += 1
++        k[1] += w
++
++    has_cohab = "PECOHAB" in d.columns
++    for hh, g in d[d.hh.isin(d[d.A_AGE < 18].hh.unique())].groupby("hh"):
++        p = {r.A_LINENO: r for r in g.itertuples()}
++        if len(p) < 3:
++            continue
++        parents = {
++            n: {x for x in (r.PEPAR1, r.PEPAR2) if x > 0 and x in p}
++            for n, r in p.items()
++        }
++        for c, r in p.items():
++            if r.A_AGE >= 18 or not parents[c]:
++                continue
++            w = r.w
++            # Kind 3: an adult A without a spouse at home, A's grown child D, and a child C
++            # who is A's or D's own. Everybody else in the home is a child of A or D.
++            for dd, q in p.items():
++                if q.A_AGE < 18 or q.A_AGE - r.A_AGE < 12 or q.A_SPOUSE > 0:
++                    continue
++                for a in parents[dd]:
++                    A = p[a]
++                    if A.A_SPOUSE > 0 or not 12 <= A.A_AGE - r.A_AGE <= 50:
++                        continue
++                    if not parents[c] <= {a, dd}:
++                        continue
++                    who = (
++                        "the older adult's" if a in parents[c] else "the grown child's"
++                    )
++                    others = [
++                        n for n, x in p.items() if x.A_AGE >= 18 and n not in (a, dd)
++                    ]
++                    for name, ok in (
++                        ("any grown child", True),
++                        ("grown child on SSI", q.SSI_VAL > 0),
++                        ("grown daughter", q.A_SEX == 2),
++                        ("grown daughter on SSI", q.A_SEX == 2 and q.SSI_VAL > 0),
++                    ):
++                        if ok:
++                            count("THREE GENERATIONS OR TWO, " + name, who, w)
++                            if not others:
++                                count(
++                                    "THREE GENERATIONS OR TWO, no other adult, " + name,
++                                    who,
++                                    w,
++                                )
++            # Kind 2: C's mother M lives with her own mother or father G and with a man X who
++            # is nobody's child or spouse in the home. Is X the child's father?
++            for m in parents[c]:
++                M = p[m]
++                if M.A_SEX != 2 or M.A_AGE < 18 or not parents[m]:
++                    continue
++                for x, X in p.items():
++                    if x in (m, c) or x in parents[m] or X.A_SEX != 1 or X.A_AGE < 18:
++                        continue
++                    if parents[x] or X.A_SPOUSE > 0 or X.TAX_ID == M.TAX_ID:
++                        continue
++                    if not 12 <= X.A_AGE - r.A_AGE <= 50:
++                        continue
++                    if parents[c] - {m, x}:
++                        continue
++                    who = "her child's father" if x in parents[c] else "no parent"
++                    near = (
++                        "within 15 years of her age"
++                        if abs(X.A_AGE - M.A_AGE) < 15
++                        else "15 or more years apart"
++                    )
++                    count("A MAN BESIDE A MOTHER AND HER PARENT, all", who, w)
++                    count("A MAN BESIDE A MOTHER AND HER PARENT, " + near, who, w)
++                    if has_cohab:
++                        partner = X.PECOHAB == m or M.PECOHAB == x
++                        older = any(
++                            p[g].PECOHAB == x or X.PECOHAB == g for g in parents[m]
++                        )
++                        rel = (
++                            "her partner"
++                            if partner
++                            else "her parent's partner"
++                            if older
++                            else "neither's partner"
++                        )
++                        count("A MAN BESIDE A MOTHER AND HER PARENT, " + rel, who, w)
++    for name in sorted({k[0] for k in C}):
++        say(
++            name + ":",
++            "; ".join(
++                f"{a} {C[name, a][0]} ({int(C[name, a][1])})"
++                for n, a in sorted(C)
++                if n == name
++            ),
++        )
