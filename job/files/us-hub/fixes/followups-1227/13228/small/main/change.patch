@@ -1,0 +1,246 @@
+diff --git a/policyengine_us/tests/erdc_formulas/test_ks_count.py b/policyengine_us/tests/erdc_formulas/test_ks_count.py
+new file mode 100644
+index 000000000000..6454cbb71d90
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_ks_count.py
+@@ -0,0 +1,240 @@
++"""Made-up Kansas claims that began the year before. The law is worked out week by week, apart from the model."""
++
++import datetime as dt
++import random
++from collections import Counter
++
++from policyengine_core.simulations import SimulationBuilder
++
++from policyengine_us import CountryTaxBenefitSystem
++from policyengine_us.variables.gov.states.ks.dol.unemployment_insurance import (
++    _weekly_payable,
++)
++
++SYSTEM = CountryTaxBenefitSystem()
++ENTERED = "ks_ui_benefits_already_paid_reported"
++IS_NEW = hasattr(_weekly_payable, "fewest_weeks_paid")
++LIMITS = {2024: (153, 612), 2025: (159, 637), 2026: (165, 663)}
++
++
++def limits(day):
++    return LIMITS[day.year if day >= dt.date(day.year, 7, 1) else day.year - 1]
++
++
++def weekly_amount(c, day):
++    low, high = limits(day)
++    return max(min(c["hq"] * 425 // 1_000_000, high), low)
++
++
++def total(c, week):
++    return min(16 * week, c["bpw"] // 300)
++
++
++def pay(week, earned):
++    """Whole dollars for one week, with earnings in cents."""
++    if earned >= 100 * week:
++        return 0
++    return (100 * week - max(earned - 25 * week, 0)) // 100
++
++
++def by_law(c):
++    """What the law pays in each of the two years and the paid weeks of the first, one week after the other."""
++    week = weekly_amount(c, c["start"])
++    paid, waited, weeks, first = [0, 0], False, 0, 0
++    if c["bpw"] < 3_000 * week:
++        return 0, 0, 0
++    most = total(c, week)
++    for year, earned in [(0, e) for e in c["last"]] + [(1, 0)] * c["now"]:
++        amount = pay(week, earned)
++        if amount == 0:
++            continue
++        if not waited:
++            waited = True
++            continue
++        if weeks == 16 or sum(paid) == most:
++            continue
++        weeks += 1
++        first += year == 0
++        paid[year] += min(amount, most - sum(paid))
++    return paid[0], paid[1], first
++
++
++def before_13228(c):
++    """January's limits, a waiting week and the whole maximum."""
++    week = weekly_amount(c, dt.date(c["year"], 1, 1))
++    if c["bpw"] < 3_000 * week:
++        return 0
++    return min(min(max(c["now"] - 1, 0), 16) * week, total(c, week))
++
++
++def numbers(paid, week, reduced):
++    """Every number of paid weeks up to 16 that gives exactly the amount."""
++    return sorted({a + b for a in range(17) for b in range(17 - a) if a * week + b * reduced == paid and (reduced or not b)})
++
++
++def with_weeks(c, paid, weeks):
++    week = weekly_amount(c, c["start"])
++    if c["bpw"] < 3_000 * week:
++        return 0
++    return min(min(c["now"], max(16 - weeks, 0)) * week, max(total(c, week) - paid, 0))
++
++
++def on_main(c, paid):
++    """Every payment as a full one, rounded up."""
++    return with_weeks(c, paid, -(-paid // weekly_amount(c, c["start"])))
++
++
++def by_rule(c, paid):
++    """The fewest weeks that give exactly the amount."""
++    week = weekly_amount(c, c["start"])
++    ways = numbers(paid, week, pay(week, c["earned"]))
++    return with_weeks(c, paid, ways[0]) if ways else on_main(c, paid)
++
++
++def keep_older(c, paid):
++    """The other way: the result from before #13228, held at what is left after the fewest full weeks."""
++    return min(before_13228(c), on_main(c, paid))
++
++
++def draw(r, kind):
++    while True:
++        start = dt.date(2025, 1, 5) + dt.timedelta(7 * r.randrange(103))
++        year = start.year + 1
++        room = (dt.date(year, 1, 1) - start).days // 7
++        c = {"start": start, "year": year, "hq": r.randrange(330_000, 1_900_000), "wages": r.random() < 0.5}
++        c["bpw"] = c["hq"] + r.randrange(c["hq"] // 5, 2 * c["hq"])
++        c["now"] = r.randrange(1, 19)
++        n = r.randrange(1, min(room, 20) + 1) if room else 0
++        week = weekly_amount(c, start)
++        c["earned"] = r.randrange(25 * week + 100, 100 * week - 100)
++        if kind == "small earnings":
++            c["earned"] = r.randrange(1, 25 * week + 1)
++        if kind in ("half", "half mixed"):
++            if week % 2:
++                continue
++            c["earned"] = 75 * week
++        whole = r.randrange(1, n) if kind in ("mixed", "half mixed") and n > 2 else 0
++        c["last"] = [0] * whole + [c["earned"]] * (n - whole)
++        if kind == "uneven":
++            # as the input's note says: weeks at the weekly amount or more left out, the others at least a quarter, their average
++            c["last"] = [r.randrange(0, 100 * week) for _ in range(n)]
++            c["earned"] = round(sum(max(e, 25 * week) for e in c["last"]) / n) if n else 0
++        if kind == "none":
++            c["last"], c["earned"] = [0] * n, 0
++        r.shuffle(c["last"])
++        if by_law(c)[0] > 0 and (kind not in ("mixed", "half mixed") or whole):
++            return c
++
++
++def model(claims, entries, others=False, blanks=False):
++    """The model's ks_ui. ``entries`` names what is entered for last year besides the start day."""
++    out = [None] * len(claims)
++    for year in (2026, 2027):
++        at = [i for i, c in enumerate(claims) if c["year"] == year]
++        people = {}
++        for i in at:
++            c, last = claims[i], year - 1
++            both = lambda v: {last: v, year: v} if c["wages"] else {year: v}
++            p = {
++                "ks_ui_high_quarter_wages": both(c["hq"] / 100),
++                "ks_ui_base_period_wages": both(c["bpw"] / 100),
++                "ks_ui_quarters_with_wages": both(3),
++                "weeks_unemployed": {year: c["now"]},
++                "ks_ui_gross_weekly_earnings": {year: 0},
++                "unemployment_insurance_benefit_year_start_day": {
++                    last: c["start"].timetuple().tm_yday,
++                    year: -(dt.date(year, 1, 1) - c["start"]).days,
++                },
++                ENTERED: {year: by_law(c)[0]},
++            }
++            if "earnings" in entries:
++                p["ks_ui_gross_weekly_earnings"][last] = c["earned"] / 100
++            if "weeks" in entries or blanks:
++                p["weeks_unemployed"][last] = len(c["last"]) if "weeks" in entries else 0
++            people[f"p{i}"] = p
++        if others:
++            people["other"] = {
++                "ks_ui_high_quarter_wages": {year - 1: 9_000, year: 9_000},
++                "ks_ui_base_period_wages": {year - 1: 20_000, year: 20_000},
++                "ks_ui_quarters_with_wages": {year - 1: 2, year: 2},
++                "weeks_unemployed": {year - 1: 3, year: 3},
++            }
++        builder = SimulationBuilder()
++        builder.set_default_period(year)
++        home = {"members": list(people), "state_code": {year - 1: "KS", year: "KS"}}
++        simulation = builder.build_from_dict(SYSTEM, {"people": people, "households": {"household": home}})
++        for i, amount in zip(at, simulation.calculate("ks_ui", year)):
++            out[i] = float(amount)
++    return out
++
++
++def tally(claims, new, old):
++    """New against old, both against the law."""
++    t, nearer, further, low, high = Counter(), 0, 0, 0, 0
++    for c, a, b in zip(claims, new, old):
++        law = by_law(c)[1]
++        right, was = abs(a - law) < 0.01, abs(b - law) < 0.01
++        t["right on both" if right and was else "only now" if right else "only before" if was else "neither"] += 1
++        far = abs(a - law) - abs(b - law)
++        t["further"] += far > 0.01
++        t["nearer"] += far < -0.01
++        t["$ nearer"] += round(max(-far, 0))
++        t["$ further"] += round(max(far, 0))
++        nearer, further = max(nearer, -far), max(further, far)
++        low, high = max(low, law - a), max(high, a - law)
++    names = ("right on both", "only now", "only before", "neither", "nearer", "further", "$ nearer", "$ further")
++    return f"{len(claims)} | " + " | ".join(f"{k} {t[k]}" for k in names) + f" | largest step nearer {nearer:.0f}, further {further:.0f} | too low {low:.0f}, too high {high:.0f}"
++
++
++def test_claims(capsys):
++    r, lines, bad = random.Random(13228), [], []
++    kinds = ("reduced", "mixed", "small earnings", "half", "half mixed", "uneven", "none")
++    everyone, results = [], []
++    for kind in kinds:
++        claims = [draw(r, kind) for _ in range(1_000)]
++        paid = [by_law(c)[0] for c in claims]
++        main, rule, older = ([f(c, p) for c, p in zip(claims, paid)] for f in (on_main, by_rule, keep_older))
++        way = ("earnings",) if kind != "none" else ()
++        amounts = model(claims, way)
++        hand = rule if IS_NEW else main
++        off = sum(abs(a - h) > 0.01 for a, h in zip(amounts, hand))
++        beside = sum(abs(a - b) > 0.01 for a, b in zip(amounts, model(claims, way, others=True)))
++        zeros = sum(abs(a - b) > 0.01 for a, b in zip(amounts, model(claims, way, blanks=True)))
++        full = model(claims, (*way, "weeks"))
++        settled = sum(abs(a - by_law(c)[1]) < 0.01 for a, c in zip(full, claims))
++        ways = Counter(min(len(numbers(p, weekly_amount(c, c["start"]), pay(weekly_amount(c, c["start"]), c["earned"]))), 2) for c, p in zip(claims, paid))
++        more = Counter()
++        for c, p in zip(claims, paid):
++            week = weekly_amount(c, c["start"])
++            ns = numbers(p, week, pay(week, c["earned"]))
++            if ns:
++                more["counted weeks above the paid ones"] += ns[0] > by_law(c)[2]
++        lines += [
++            f"== {kind}: model differs from the hand rule {off}, beside someone with weeks {beside}, with zeros entered {zeros}, right with last year's weeks {settled} | numbers of weeks that fit (0, 1, 2+): {[ways[k] for k in (0, 1, 2)]} | {dict(more)}",
++            f"   the model against main by hand:  {tally(claims, amounts, main)}",
++            f"   the model against the version before #13228 by hand:  {tally(claims, amounts, before := [before_13228(c) for c in claims])}",
++            f"   main against the version before #13228:  {tally(claims, main, before)}",
++            f"   the older result kept, against main:  {tally(claims, older, main)}",
++        ]
++        several = [i for i, (c, p) in enumerate(zip(claims, paid)) if len(numbers(p, weekly_amount(c, c["start"]), pay(weekly_amount(c, c["start"]), c["earned"]))) > 1]
++        if several:
++            pick = lambda xs: [xs[i] for i in several]
++            lines.append(f"   more than one number fits, fewest: {tally(pick(claims), pick(rule), pick(main))}")
++            lines.append(f"   more than one number fits, older result kept: {tally(pick(claims), pick(older), pick(main))}")
++        shown = 0
++        for c, a, m, p in zip(claims, amounts, main, paid):
++            law = by_law(c)[1]
++            if abs(a - law) > abs(m - law) + 0.01 and shown < 15:
++                shown += 1
++                lines.append(f"   FURTHER: start {c['start']}, weekly {weekly_amount(c, c['start'])}, earned {c['earned'] / 100}, paid {p} in {by_law(c)[2]} weeks, now {c['now']} weeks: main {m}, model {a}, law {law}")
++        if off or beside or zeros:
++            bad.append(kind)
++        everyone += claims
++        results.append((claims, amounts, main))
++    for name, picked in (("all but none", results[:-1]), ("reduced and mixed", results[:2])):
++        a, b, c = (sum((list(x[i]) for x in picked), []) for i in range(3))
++        lines.append(f"== {name}: {tally(a, b, c)}")
++    with capsys.disabled():
++        print("\n##### COUNT, the change is in:", IS_NEW)
++        print("\n".join(lines))
++    assert not bad, bad
