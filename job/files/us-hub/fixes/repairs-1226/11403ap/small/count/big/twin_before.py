@@ -1,0 +1,225 @@
+"""A plain-Python copy of the model's nd_tanf formulas for the invented homes, to try rules before a run of the model. Not the source of any count in the texts.
+version: "main", "head" (6e563a75b0) or "new" with the switches in RULES."""
+import json, math, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.environ.setdefault("COUNT_STATE", "nd")
+from sweep_homes import entries
+from law_nd import STANDARD, LIMITS
+
+YEAR = 2026
+
+
+def std(month, c, k):
+    t = next(v for key, v in STANDARD.items() if key <= month)
+    return t[min(c, 2)][min(k, 10)]
+
+
+class U:
+    def __init__(self, home, month):
+        self.h, self.m = home, month; e = entries(home); self.p = e["people"]; self.n = len(self.p); self.R = range(self.n)
+        self.tax = [None] * self.n; self.mar = [None] * self.n
+        for u, ms in enumerate(e["tax_unit"]):
+            for i in ms: self.tax[i] = u
+        for u, ms in enumerate(e["marital_unit"]):
+            for i in ms: self.mar[i] = u
+        self.care = e["spm_unit"].get("nd_tanf_work_child_care_expenses", 0)
+        p = self.p; self.age = [q["age"] for q in p]; ids = {q["person_id"]: i for i, q in enumerate(p)}
+        self.ssi = [q["ssi"] > 0 for q in p]; self.hos = [not q["is_tax_unit_dependent"] for q in p]
+        self.preg = [q["is_pregnant"] for q in p]; self.stu = [q["is_in_secondary_school"] for q in p]
+        self.qual = [a < (19 if s else 18) or g for a, s, g in zip(self.age, self.stu, self.preg)]
+        self.first = [ids.get(q["parent_1_id"], -1) if q["parent_1_id"] else -1 for q in p]
+        self.second = [ids.get(q["parent_2_id"], -1) if q["parent_2_id"] else -1 for q in p]
+        self.has_ids = [bool(q["parent_1_id"] or q["parent_2_id"]) for q in p]
+        self.both_ids = [bool(q["parent_1_id"] and q["parent_2_id"]) for q in p]
+        self.is_parent = [q["own_children_in_household"] > 0 or self.linked(i) > 0 for i, q in enumerate(p)]
+        self.gross_support = [q["child_support_received"] / 12 for q in p]; self.excl = [q["nd_tanf_excluded_child_support"] for q in p]
+        self.other = [(q["pension_income"] + q["alimony_income"] + q["financial_assistance"]) / 12 for q in p]
+        self.paid = [(q["child_support_expense"] + q["alimony_expense"]) / 12 for q in p]
+        self.wages = [q["employment_income_before_lsr"] / 12 for q in p]
+        adult = [a >= 18 for a in self.age]; self.adult = adult
+        oldest = max(self.R, key=lambda i: (self.age[i], -i))
+        self.minor_parent = [self.age[i] < 18 and (self.is_parent[i] or (i == oldest and not any(adult) and self.n > 1)) for i in self.R]
+        for i in self.R:
+            if self.hos[i] and self.age[i] < 18 and any(self.tax[j] == self.tax[i] and not self.hos[j] and self.qual[j] for j in self.R): self.minor_parent[i] = True
+
+    def linked(self, i, sel=None):
+        return sum((self.first[j] == i or self.second[j] == i) for j in self.R if (sel is None or sel[j]))
+
+    def earned(self, i):
+        q = self.p[i]; a = self.age[i]
+        if q["nd_tanf_is_full_time_student"] and a < 19 and (a < 18 or q["nd_tanf_expected_to_finish_school_before_19"]) and not self.minor_parent[i]: return 0
+        w = self.wages[i]; ex = max(w * .27, 180) if w > 0 else 0; left = max(w - ex, 0)
+        m = self.m[1]; share = .5 if m <= 6 else .35 if m <= 9 else .25
+        return left - left * share
+
+    def pay(self, standard, income, expenses):
+        g = math.floor(round(standard - max(income - expenses, 0), 6)); return g if g >= 10 else 0
+
+    def limit_ok(self, size, assets=0):
+        return True
+
+    # -------------------------------------------------------- main
+    def main(self):
+        R = self.R; child = [self.qual[i] and not self.hos[i] for i in R]
+        sole = sum(child) == 1 and any(child[i] and self.ssi[i] and self.age[i] < 18 for i in R)
+        if not (any(self.qual[i] and not self.ssi[i] for i in R) or (sole and any(self.hos[i] and not self.ssi[i] for i in R))): return 0
+        if all(self.ssi): return 0
+        s = std(self.m, sum(self.hos[i] and not self.ssi[i] for i in R), sum(child[i] and not self.ssi[i] for i in R))
+        inc = 0; april = self.m >= (2026, 4)
+        for i in R:
+            if self.ssi[i]: continue
+            inc += self.earned(i) + self.other[i] + (max(self.gross_support[i] - self.excl[i], 0) if april else 0)
+        if not inc < s - 1e-6: return 0
+        return self.pay(s, inc, self.care if april else 0)
+
+    # -------------------------------------------------------- the change
+    def facts(self):
+        R = self.R; self.only_minors = not any(self.hos[i] or self.adult[i] for i in R)
+        self.ct = [self.hos[i] or (self.only_minors and (self.preg[i] if self.n == 1 else self.is_parent[i])) for i in R]
+        self.child = [self.qual[i] and not self.ct[i] for i in R]
+        self.able = [not (self.p[i]["is_disabled"] or self.age[i] >= 65 or self.ssi[i]) for i in R]
+
+
+def head(u, rules=()):
+    R = u.R; u.facts(); ct, child, ssi, able = u.ct, u.child, u.ssi, u.able; age = u.age
+    unit_ct = {t: [i for i in R if ct[i] and u.tax[i] == t] for t in set(u.tax)}
+    couple = [sum(able[i] for i in unit_ct[u.tax[j]]) == 2 for j in R]
+    young = [any(not ct[i] and u.is_parent[i] and u.tax[i] == u.tax[j] for i in R) for j in R]
+    support_tie = [any((u.gross_support[i] > 0 or u.paid[i] > 0) and u.tax[i] == u.tax[j] for i in R) for j in R]
+    able_parents = []
+    for j in R:
+        if u.has_ids[j]: v = u.first[j] >= 0 and u.second[j] >= 0 and able[u.first[j]] and able[u.second[j]]
+        else:
+            v = couple[j] and not young[j]
+            if "support_tie" in rules and support_tie[j]: v = False
+        able_parents.append(v)
+    dep = [child[j] and not able_parents[j] for j in R]
+    own = [u.preg[j] or u.linked(j, dep) > 0 for j in R]
+    bad = [child[j] and able_parents[j] for j in R]
+    meets = [(not (couple[j] and not (("support_tie" in rules) and support_tie[j] and any(child))) and not u.linked(j, bad) > 0) if ct[j] else dep[j] or (child[j] and own[j]) for j in R]
+    lo_child = [child[j] and not meets[j] and any(u.qual[i] and meets[i] for i in R) for j in R]
+    # stepparent
+    needy = [child[j] and meets[j] for j in R]; inc_ = [needy[j] and not ssi[j] for j in R]; elig = inc_ if any(inc_) else needy
+    parent = [ct[i] and u.linked(i, elig) > 0 for i in R]
+    step = []
+    for i in R:
+        near = (u.hos[i] and any(parent[j] and u.hos[j] and u.tax[j] == u.tax[i] for j in R)) or any(parent[j] and u.mar[j] == u.mar[i] for j in R)
+        rel = (u.first[i] >= 0 and parent[u.first[i]]) or (u.second[i] >= 0 and parent[u.second[i]]) or u.linked(i, parent) > 0
+        without = any(child[j] and not u.has_ids[j] for j in R)
+        v = ct[i] and not parent[i] and near and not rel and not without
+        if "one_id" in rules and v:
+            # the ids show where each child's other parent is: a second id, or a brother or sister with two parents at home
+            shown = any(child[j] and u.both_ids[j] for j in R)
+            v = shown
+        step.append(v)
+    u.step = step
+    # eligibility
+    sole = sum(child) == 1 and any(child[i] and ssi[i] and age[i] < 18 and meets[i] for i in R)
+    caret = any(ct[i] and not ssi[i] and not step[i] for i in R)
+    yc = [ct[i] and not u.preg[i] and any(child) for i in R]
+    demo = any(u.qual[i] and not ssi[i] and not yc[i] and meets[i] for i in R) or (sole and caret)
+    if not any(u.qual) or not demo: return 0
+    if all(ssi[i] or step[i] or lo_child[i] for i in R): return 0
+    minor_ct = [ct[i] and not u.hos[i] for i in R]
+    as_child = [("good_cause" in rules) and minor_ct[i] and not u.p[i].get("nd_tanf_good_cause") for i in R]
+    inc = [not (ssi[i] or lo_child[i] or step[i]) for i in R]
+    s = std(u.m, sum(ct[i] and inc[i] and not as_child[i] for i in R), sum((child[i] or (as_child[i] and u.qual[i])) and inc[i] for i in R))
+    # income
+    april = u.m >= (2026, 4); total = 0
+    outside = [ssi[i] or lo_child[i] or step[i] for i in R]; inside_child = any(child[i] and not outside[i] for i in R)
+    for i in R:
+        counted = max(u.gross_support[i] - u.excl[i], 0)
+        fc = ct[i] and not step[i] and any(child)
+        left = (not inside_child) if fc else outside[i]
+        if "ssi_support" in rules and fc: left = ssi[i]  # as on main
+        if "no_early" in rules and not april: left = True
+        total += (0 if outside[i] else u.earned(i) + u.other[i]) + (0 if left else counted)
+        if step[i] and not ssi[i]:
+            w = u.wages[i]; e = max(w - max(w * .27, 180), 0); d = u.linked(i, [not u.hos[j] for j in R])
+            sup = 0 if d > 0 else counted
+            if "no_early" in rules and not april: sup = 0
+            total += max(e + u.other[i] + sup - std(u.m, 1, d) - u.paid[i], 0)
+    if not total < s - 1e-6: return 0
+    # support paid
+    left_out = []
+    ch = [u.qual[i] and not ct[i] and not lo_child[i] for i in R]
+    for i in R:
+        preg_ct = ct[i] and u.preg[i]; grown = not u.qual[i] or preg_ct
+        lwp = u.first[i] >= 0 or u.second[i] >= 0
+        unl = [ch[j] and not (u.first[j] >= 0 or u.second[j] >= 0) for j in R]
+        isp = u.linked(i, ch) > 0
+        others = any(ch) and not any(unl)
+        sep = lwp and u.hos[i] and not u.is_parent[i] and not any(unl[j] and u.tax[j] == u.tax[i] for j in R)
+        gd = not ct[i] and not u.qual[i]
+        own_h = preg_ct and u.adult[i] and sum(ct[j] and not ssi[j] for j in R) == 1 and not any(u.linked(j, ch) > 0 and u.tax[j] == u.tax[i] for j in R)
+        left_out.append(ssi[i] or lo_child[i] or step[i] or (grown and not isp and not own_h and (others or sep or gd)))
+    paid = sum(0 if left_out[i] else u.paid[i] for i in R)
+    return u.pay(s, total, paid + (u.care if april else 0))
+
+def new(u, allowed=False, month6=False, off=()):
+    """The formulas as they are to be written. allowed: the entry that a minor caretaker may live without an adult; month6: the pregnancy's month is entered."""
+    R = u.R; u.facts(); ct, child, ssi, able, age = u.ct, u.child, u.ssi, u.able, u.age; april = u.m >= (2026, 4)
+    u.open_ids = False
+    left = [0 if ssi[i] else max(u.gross_support[i] - u.excl[i], 0) for i in R]
+    open_ = [max(u.gross_support[i] - u.excl[i], 0) for i in R]
+    unsettled = sum(open_[i] for i in R if (ct[i] and ssi[i] if april else ct[i] or not ssi[i])); budgets = april or (unsettled == 0 and u.care <= 0) or "budgets" in off
+    same = lambda i, j: u.tax[i] == u.tax[j]
+    couple = []
+    for j in R:
+        pair = sum(able[i] for i in R if ct[i] and same(i, j)) == 2
+        free = [i for i in R if child[i] and same(i, j) and not u.has_ids[i]]
+        ages = bool(free) and "ages" not in off and any(same(i, j) and (age[i] - max(age[x] for x in free) < 15 if ct[i] else age[i] >= 18 and age[i] - min(age[x] for x in free) >= 15) for i in R)
+        unclear = bool(free) and (ages or any((u.gross_support[i] > 0 or u.paid[i] > 0) and same(i, j) for i in R) or (len(free) > 1 and not any(u.hos[i] and same(i, j) for i in R)))
+        couple.append(pair and not unclear)
+    young = [any(not ct[i] and u.is_parent[i] and same(i, j) for i in R) for j in R]
+    able_parents = [(u.first[j] >= 0 and u.second[j] >= 0 and able[u.first[j]] and able[u.second[j]]) if u.has_ids[j] else (couple[j] and not young[j]) for j in R]
+    dep = [child[j] and not able_parents[j] for j in R]; own = [u.preg[j] or u.linked(j, dep) > 0 for j in R]; bad = [child[j] and able_parents[j] for j in R]
+    meets = [(not couple[j] and not u.linked(j, bad) > 0) if ct[j] else dep[j] or (child[j] and own[j]) for j in R]
+    lo_child = [child[j] and not meets[j] and any(u.qual[i] and meets[i] for i in R) and budgets for j in R]
+    u.minor_mother_and_left_out = any(lo_child) and any(child[j] and own[j] and u.linked(j, dep) > 0 and able_parents[j] for j in R)
+    needy = [child[j] and meets[j] for j in R]; inc_ = [needy[j] and not ssi[j] for j in R]; elig = inc_ if any(inc_) else needy
+    parent = [ct[i] and u.linked(i, elig) > 0 for i in R]; step = []
+    without = any(child[j] and not u.has_ids[j] for j in R)
+    for i in R:
+        near = (u.hos[i] and any(parent[j] and u.hos[j] and same(i, j) for j in R)) or any(parent[j] and u.mar[j] == u.mar[i] for j in R)
+        rel = (u.first[i] >= 0 and parent[u.first[i]]) or (u.second[i] >= 0 and parent[u.second[i]]) or u.linked(i, parent) > 0
+        # One id only: the other parent can be the second adult. That matters where one of the two is incapacitated (then main's grant is right for two parents).
+        full = u.linked(i) > 0 or not any(child[j] and not u.both_ids[j] for j in R)
+        mates = [j for j in R if ct[j] and (same(i, j) or u.mar[j] == u.mar[i])]
+        open_ids = not full and not ssi[i] and ((any(not able[j] for j in mates) and "sick" not in off) or ("pays" in off and u.paid[i] > 0))
+        base = ct[i] and not parent[i] and near and not rel and not without and budgets
+        u.open_ids = u.open_ids or (base and open_ids); step.append(base and not open_ids)
+    u.step = step
+    sole = sum(needy) == 1 and any(needy[i] and ssi[i] and age[i] < 18 for i in R)
+    caret = any(ct[i] and not ssi[i] and not step[i] for i in R); yc = [ct[i] and not u.preg[i] and any(child) for i in R]
+    demo = any(u.qual[i] and not ssi[i] and not yc[i] and meets[i] for i in R) or (sole and caret)
+    if not demo or all(ssi[i] or step[i] or lo_child[i] for i in R): return 0
+    no_child = not any(child); early_pregnancy = no_child and u.m < (2023, 10) and not month6
+    as_child = [ct[i] and not u.hos[i] and (not allowed or early_pregnancy) for i in R]
+    inc = [not (ssi[i] or lo_child[i] or step[i]) for i in R]
+    s = std(u.m, sum(ct[i] and inc[i] and not as_child[i] for i in R), sum((child[i] or as_child[i]) and inc[i] for i in R))
+    total = 0
+    for i in R:
+        if inc[i]: total += u.earned(i) + u.other[i] + (left[i] if april else 0)
+        if step[i] and not ssi[i]:
+            w = u.wages[i]; e = max(w - max(w * .27, 180), 0); d = u.linked(i, [not u.hos[j] for j in R])
+            total += max(e + u.other[i] + (0 if d > 0 else left[i]) - std(u.m, 1, d) - u.paid[i], 0)
+    if not total < s - 1e-6: return 0
+    # support paid: only where the entries show whose household the payer belongs to
+    kid = [elig[i] and not ((u.is_parent[i] or u.preg[i]) and u.first[i] >= 0 and u.second[i] >= 0) for i in R]
+    people = [i for i in R if ct[i] and not (no_child and ssi[i])]
+    if no_child: clear = (len(people) == 1 or (len(people) == 2 and same(*people))) and not early_pregnancy
+    else: clear = len(people) == 1 or (len(people) > 0 and all(u.linked(i, kid) > 0 or step[i] for i in people))
+    clear = clear and not any(as_child) and unsettled == 0
+    paid = sum(0 if ssi[i] or lo_child[i] or step[i] or (not ct[i] and not u.qual[i]) else u.paid[i] for i in R) if clear else 0
+    return u.pay(s, total, paid + (u.care if april else 0))
+
+
+if __name__ == "__main__":
+    D = sys.argv[1]; homes = {str(h["n"]): h for h in json.load(open(f"{D}/homes.json"))}; rows = json.load(open(f"{D}/rows.json")); bad = {"main": [], "head": []}
+    for x in rows:
+        for k in (0, 3, 7, 11):
+            u = U(homes[str(x["n"])], (2026, k + 1))
+            for name, v, w in (("main", u.main(), x["main"][k]), ("head", head(u), x["now"][k])):
+                if abs(v - w) > .5: bad[name].append((x["n"], k + 1, v, w, homes[str(x["n"])]["kind"]))
+    for name, b in bad.items(): print(name, len(b), b[:12])
