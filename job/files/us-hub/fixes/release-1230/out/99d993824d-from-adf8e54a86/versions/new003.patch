@@ -1,0 +1,930 @@
+diff --git a/policyengine_us/variables/gov/states/_ui_requalifying.py b/policyengine_us/variables/gov/states/_ui_requalifying.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e79bff33f8d86ab9357d08d2913a10f9b500dcc1
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/_ui_requalifying.py
+@@ -0,0 +1,55 @@
++"""Claim-date parameter readings for later benefit years."""
++
++import numpy as np
++
++from policyengine_us.variables.gov.states.unemployment_insurance_benefit_year_start_day import (
++    benefit_year_start_dates,
++    read_at_dates,
++)
++
++
++def meets_at_start(
++    person, period, parameters, earliest, test, last_filing_day=0, maximum=None
++):
++    """Return ``test`` with the amounts of the day each claim's benefit year began.
++
++    An undated claim keeps the ordinary variable, including any override.
++
++    Where the law takes the amounts of the day the claim is filed, pass
++    ``last_filing_day``, the number of days after the start on which a claim can
++    still be filed, and ``maximum``, the name of the state's maximum in the
++    parameter tree. The inputs don't show the filing day. If the possible filing
++    days give different results, the claim keeps the January 1 result.
++    """
++    days = person("unemployment_insurance_benefit_year_start_day", period)
++    if np.ndim(days) != 1:
++        raise ValueError("Expected one benefit year start day per person.")
++    dates = benefit_year_start_dates(days, period)
++    days = np.asarray(days)
++    if not days.any():
++        return test(parameters(period), True)
++
++    # Negative days count back from day one, with no day zero in the count.
++    first = np.datetime64(period.start.date)
++    dates = np.where(days < 0, first + days.astype("timedelta64[D]"), dates)
++
++    def meets_on(dates):
++        dates = np.maximum(dates, np.datetime64(earliest))
++        return read_at_dates(dates, parameters, lambda tree: test(tree, False))
++
++    dated = meets_on(dates)
++    keeps_january = days == 0
++    if last_filing_day:
++        last = dates + np.timedelta64(last_filing_day, "D")
++        keeps_january = keeps_january | (dated != meets_on(last))
++        # A maximum can also change, and change back, between the two ends.
++        tree = person.simulation.tax_benefit_system.parameters
++        for value in tree.get_child(maximum).values_list:
++            begins = np.datetime64(value.instant_str, "D")
++            between = (dates < begins) & (begins < last)
++            if between.any():
++                on_change = meets_on(np.where(between, begins, dates))
++                keeps_january = keeps_january | (dated != on_change)
++    if not keeps_january.any():
++        return dated
++    return np.where(keeps_january, test(parameters(period), True), dated)
+diff --git a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py
+index f8eb50fe4ddeeb753cc5591e9e784f5d9be49dbe..36c4a9ba77ecb2dc61798459e543a363e6ab46a6 100644
+--- a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py
++++ b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py
+@@ -45,7 +45,7 @@ class ct_ui(Variable):
+     $18,278 to $20,228, twenty-six times the maximum rate without and with
+     the $75 allowance.
+ 
+-    Rates and limits are the parameters in force on January 1 of the period.
++    Payment rates and limits are the parameters in force on January 1 of the period.
+     Under § 31-231a(b)(4)(A), any increase in the maximum rate takes effect
+     on the first Sunday in October, and the maximum does not increase for
+     benefit years beginning from the first Sunday in October 2024 until the
+@@ -83,7 +83,7 @@ class ct_ui(Variable):
+       year is the model's choice. For a repaid year, the model follows what is
+       marked.
+     - Amount: the larger of $300 and five times the new benefit year's rate
+-      (ct_ui_weekly_benefit_amount). The $300 is larger when the rate is below
++      at the start of that year. The $300 is larger when the rate is below
+       $60. Neither the statute nor the regulation (Regs., Conn. State Agencies
+       § 31-236-55) says which year's rate to use. CT DOL's benefits guide uses
+       "the weekly benefit rate calculated for your second benefit year", and
+@@ -187,6 +187,17 @@ class ct_ui(Variable):
+       inputs to false and zero only if Connecticut paid no benefits in any
+       earlier year.
+ 
++    Enter unemployment_insurance_benefit_year_start_day for the later
++    benefit year, counting back from January 1 for a continuing claim.
++    Only the requalification test uses that date. Zero or a blank keeps
++    January 1. Payment still uses this year's weekly rate, which can be
++    too high. Enter only the remaining weeks in weeks_unemployed. Enter
++    zero if the claim is exhausted.
++    For a continuing partial claim the model keeps a January 1 refusal
++    if opening the claim at the annual rate would more than double the
++    regular weekly benefit due after the earnings deduction. This limits
++    payment error until the model can pay at the claim rate.
++
+     Claims that run past January 1. The model works out each calendar year on
+     its own. It gives a new maximum benefit amount, whatever the claim has
+     already used, and applies the minimum and maximum rates of the new
+@@ -200,19 +211,14 @@ class ct_ui(Variable):
+       claim with $600.00 to $1,599.99 in 2024. This cannot change the test for
+       a later benefit year, because five times any of these minimums is below
+       $300.
+-    - Maximum: an October increase moves five times the maximum rate as well.
+-      Take a claimant whose uncapped rate is $721 or more. A claim that began
+-      in October to December 2023 is tested in 2023 against 5 x $703 = $3,515,
+-      not 5 x $721 = $3,605. One that began before that October, at the $703
+-      maximum, is tested in 2024 against $3,605, not $3,515. For an uncapped
+-      rate of $704 to $720, read five times that rate in place of $3,605. So
+-      wages of $3,515.00 to $3,604.99 since the earlier year began can give the
+-      wrong answer. So can $3,425.00 to $3,514.99 around October 2022 and
+-      $3,335.00 to $3,424.99 around October 2021. The maximum cannot rise again
+-      before October 2028.
++    - Maximum: with a start date entered, the test uses at most
++      5 x $703 = $3,515 for September 2023 and 5 x $721 = $3,605 from
++      October 1, 2023. A December 2023 start therefore uses $721 even
++      in a 2023 run. The claims with weekly earnings described above keep the
++      January 1 result instead. Payment in 2024 still uses up to $721 for both.
+ 
+     Not modeled: a claim whose benefit year spans two calendar years (no
+-    balance or prior payments carry across January 1, and each period uses the
++    balance or prior payments carry across January 1, and each period pays at the
+     rates in force on its January 1); the 53rd week that § 31-230(a) adds when
+     a benefit year would otherwise end before the end of the third complete
+     calendar quarter after the one it began in; the alternative base period
+diff --git a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_meets_requalifying_test.py b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_meets_requalifying_test.py
+index da28c42b512051aae34c92b894e6e490148c9478..e4e27818c29526d3e39557dc78f9f6385bceefde 100644
+--- a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_meets_requalifying_test.py
++++ b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_meets_requalifying_test.py
+@@ -1,4 +1,12 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states._ui_requalifying import meets_at_start
++from policyengine_us.variables.gov.states._ui_wage_records import (
++    reaches_multiple,
++    whole_cents,
++)
++from policyengine_us.variables.gov.states.ct.dol.unemployment_insurance.ct_ui_weekly_benefit_amount import (
++    weekly_amount,
++)
+ 
+ 
+ class ct_ui_meets_requalifying_test(Variable):
+@@ -35,18 +43,41 @@ class ct_ui_meets_requalifying_test(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        p = parameters(period).gov.states.ct.dol.unemployment_insurance.eligibility
+         paid_in_prior_benefit_year = person(
+             "unemployment_insurance_received_in_prior_benefit_year", period
+         )
+-        wages = person(
+-            "unemployment_insurance_insured_wages_since_prior_benefit_year", period
++        wages = whole_cents(
++            person(
++                "unemployment_insurance_insured_wages_since_prior_benefit_year", period
++            )
+         )
+-        weekly_benefit_amount = person("ct_ui_weekly_benefit_amount", period)
+-        required = max_(
+-            p.requalifying_min_wages,
+-            p.requalifying_wba_multiple * weekly_benefit_amount,
++
++        earnings = whole_cents(person("ct_ui_gross_weekly_earnings", period))
++        annual = whole_cents(person("ct_ui_weekly_benefit_amount", period))
++
++        def meets_requirement(tree, undated):
++            ui = tree.gov.states.ct.dol.unemployment_insurance
++            p = ui.eligibility
++            cents = annual
++            if not undated:
++                claim = whole_cents(weekly_amount(person, period, ui.wba))
++                # Near exhaustion of the partial benefit, paying the
++                # annual rate can more than double the amount due.
++                # Section 31-229 rounds earnings to dollars, then the
++                # two-thirds deduction up to a whole dollar.
++                dollars = np.floor((earnings + 50) / 100)
++                reduction = (
++                    np.ceil(np.round(ui.partial.reduction_rate * dollars, 2)) * 100
++                )
++                due = max_(claim - reduction, 0)
++                cents = where(annual - claim > due, annual, claim)
++            meets_multiple = reaches_multiple(wages, p.requalifying_wba_multiple, cents)
++            return (wages >= whole_cents(p.requalifying_min_wages)) & meets_multiple
++
++        return ~paid_in_prior_benefit_year | meets_at_start(
++            person,
++            period,
++            parameters,
++            "2020-10-04",
++            meets_requirement,
+         )
+-        required_cents = np.round(required * 100).astype(int)
+-        wage_cents = np.round(wages.astype(np.float64) * 100).astype(int)
+-        return ~paid_in_prior_benefit_year | (wage_cents >= required_cents)
+diff --git a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_weekly_benefit_amount.py b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_weekly_benefit_amount.py
+index 3d1ad6b79ff62b1ca3c8536985f91c775c9d6e2a..2435a2d9d1394ec81c97339d34fbb07cc08f42c2 100644
+--- a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_weekly_benefit_amount.py
++++ b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_weekly_benefit_amount.py
+@@ -39,18 +39,22 @@ class ct_ui_weekly_benefit_amount(Variable):
+ 
+     def formula(person, period, parameters):
+         p = parameters(period).gov.states.ct.dol.unemployment_insurance.wba
+-        high_quarter_wages = person("ct_ui_high_quarter_wages", period)
+-        second_high_quarter_wages = person("ct_ui_second_high_quarter_wages", period)
+-        construction_worker = person("ct_ui_construction_worker", period)
+-        # § 31-231a(b)(1) averages the two highest quarters; § 31-231a(a)(1)
+-        # uses a construction worker's highest quarter alone.
+-        average_two_high_quarters = (high_quarter_wages + second_high_quarter_wages) / 2
+-        wage_basis = where(
+-            construction_worker, high_quarter_wages, average_two_high_quarters
+-        )
+-        # One twenty-sixth, rounded to the next lower dollar.
+-        unrounded_rate = max_(wage_basis, 0) / p.divisor
+-        rate = np.floor(unrounded_rate)
+-        # § 31-231a(a)(2)-(4), (b)(1)-(4): minimum and maximum rates.
+-        # Candidate: us-ct:ui-minimum-weekly-benefit-2024
+-        return min_(max_(rate, p.min_amount), p.max_amount)
++        return weekly_amount(person, period, p)
++
++
++def weekly_amount(person, period, p):
++    high_quarter_wages = person("ct_ui_high_quarter_wages", period)
++    second_high_quarter_wages = person("ct_ui_second_high_quarter_wages", period)
++    construction_worker = person("ct_ui_construction_worker", period)
++    # § 31-231a(b)(1) averages the two highest quarters; § 31-231a(a)(1)
++    # uses a construction worker's highest quarter alone.
++    average_two_high_quarters = (high_quarter_wages + second_high_quarter_wages) / 2
++    wage_basis = where(
++        construction_worker, high_quarter_wages, average_two_high_quarters
++    )
++    # One twenty-sixth, rounded to the next lower dollar.
++    unrounded_rate = max_(wage_basis, 0) / p.divisor
++    rate = np.floor(unrounded_rate)
++    # § 31-231a(a)(2)-(4), (b)(1)-(4): minimum and maximum rates.
++    # Candidate: us-ct:ui-minimum-weekly-benefit-2024
++    return min_(max_(rate, p.min_amount), p.max_amount)
+diff --git a/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui.py b/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui.py
+index 6625c0c38bce2100b12e7c242b542e86cc2bb724..79f002fb2d8cfa1d343df6faa79eba1c09ec55b0 100644
+--- a/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui.py
++++ b/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui.py
+@@ -137,6 +137,17 @@ class hi_ui(Variable):
+     - Failing this test does not change hi_ui_weekly_benefit_amount or
+       hi_ui_maximum_benefit_amount, but the claimant is paid nothing.
+ 
++    Enter unemployment_insurance_benefit_year_start_day for the later
++    benefit year, counting back from January 1 for a continuing claim.
++    Only the requalification test uses that date. Zero or a blank keeps
++    January 1. Payment still uses this year's weekly rate, which can be
++    too high. Enter only the remaining weeks in weeks_unemployed, including
++    any modeled waiting week. Enter zero if the claim is exhausted.
++    For a continuing partial claim the model keeps a January 1 refusal
++    if opening the claim at the annual rate would more than double the
++    weekly benefit due after the earnings deduction. This limits payment
++    error until the model can pay at the claim rate.
++
+     Claims that continue past January 1, and later claims. Each calendar year
+     is worked out on its own: a remaining balance, benefits already paid or a
+     waiting week already served in the prior year is not modeled. The model
+@@ -168,13 +179,14 @@ class hi_ui(Variable):
+     which the benefit year began (§ 383-22(b)); the model uses the simulated
+     year's. So a claim whose benefit year began in 2025 gets up to $868 a week
+     in a 2026 run instead of $835. With high-quarter wages above $18,207, it is
+-    also wrongly refused if wages since the earlier year began are $4,175.00 to
+-    $4,339.99, or if base-period wages are $21,710.00 to $22,567.99.
+-    High-quarter wages of $17,535.01 to $18,207.00 give narrower ranges from the
+-    same lower ends. The same kind of error follows whenever the maximum changes
+-    from one year to the next.
++    still wrongly refused if base-period wages are $21,710.00 to $22,567.99.
++    With a 2025 start entered, the requalification test uses at most
++    5 x $835 = $4,175, unless the claim keeps the January 1 result because of
++    its weekly earnings, as described above. At $17,550 in the high quarter,
++    26 full weeks pay
++    $21,736 at $836 instead of $21,710 at $835.
+ 
+-    Parameters are read on January 1 of the simulated year. Those of the
++    Payment parameters are read on January 1 of the simulated year. Those of the
+     statutory regime that 1991 Act 68 began carry its true start date,
+     January 5, 1992 (benefit years beginning after January 4, 1992), so a
+     YEAR run applies them from 1993. The published maximum weekly benefit
+@@ -186,7 +198,7 @@ class hi_ui(Variable):
+     partial claim (attachment to a regular employer, full-time worker, lack of
+     full-time work); the § 383-22(b) annual derivation of the maximum weekly
+     benefit amount from the state average weekly wage (only the published
+-    dollar amount is parameterized) and its application by benefit-year start
++    dollar amount is parameterized) and its application to payments by benefit-year start
+     date rather than calendar year; non-monetary eligibility under
+     § 383-29(a)(1)-(3) and (6) and § 383-29(b); disqualifications under
+     § 383-30; offsets for pensions, separation pay, workers' compensation and
+diff --git a/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_meets_requalifying_test.py b/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_meets_requalifying_test.py
+index 670e3ca8acc563f4c6c06b13c0dbc988fbb2f420..4e3a026c8b9aa6c4d557f3cf8342c0e66d8ff07f 100644
+--- a/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_meets_requalifying_test.py
++++ b/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_meets_requalifying_test.py
+@@ -1,4 +1,12 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states._ui_requalifying import meets_at_start
++from policyengine_us.variables.gov.states._ui_wage_records import (
++    reaches_multiple,
++    whole_cents,
++)
++from policyengine_us.variables.gov.states.hi.dlir.unemployment_insurance.hi_ui_weekly_benefit_amount import (
++    weekly_amount,
++)
+ 
+ 
+ class hi_ui_meets_requalifying_test(Variable):
+@@ -34,18 +42,38 @@ class hi_ui_meets_requalifying_test(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        p = parameters(period).gov.states.hi.dlir.unemployment_insurance.eligibility
+         # A claimant paid in a benefit year had one, so either input is enough.
+         has_prior_benefit_year = person(
+             "unemployment_insurance_has_prior_benefit_year", period
+         ) | person("unemployment_insurance_received_in_prior_benefit_year", period)
+-        new_wba = person("hi_ui_weekly_benefit_amount", period)
+-        wages = person(
+-            "unemployment_insurance_insured_wages_since_prior_benefit_year", period
++        wages = whole_cents(
++            person(
++                "unemployment_insurance_insured_wages_since_prior_benefit_year", period
++            )
++        )
++
++        earnings = whole_cents(max_(person("hi_ui_gross_weekly_earnings", period), 0))
++        annual = whole_cents(person("hi_ui_weekly_benefit_amount", period))
++        partial = parameters(period).gov.states.hi.dlir.unemployment_insurance.partial
++        excess_earnings = max_(earnings - whole_cents(partial.disregard), 0)
++
++        def payable(cents):
++            # As in hi_ui_weekly_payable, in cents.
++            benefit = np.ceil((cents - excess_earnings) / 100) * 100
++            return where(earnings < cents, benefit, 0)
++
++        def meets_requirement(tree, undated):
++            ui = tree.gov.states.hi.dlir.unemployment_insurance
++            p = ui.eligibility
++            cents = annual
++            if not undated:
++                claim = whole_cents(weekly_amount(person, period, ui.wba))
++                # Keep an annual denial if opening the claim would more
++                # than double the partial benefit.
++                cents = where(payable(annual) > 2 * payable(claim), annual, claim)
++            meets_multiple = reaches_multiple(wages, p.requalifying_wba_multiple, cents)
++            return (cents > 0) & meets_multiple
++
++        return ~has_prior_benefit_year | meets_at_start(
++            person, period, parameters, "2020-01-01", meets_requirement
+         )
+-        # Multiply before rounding, so that no rounding error is multiplied.
+-        threshold = p.requalifying_wba_multiple * new_wba.astype(np.float64)
+-        threshold_cents = np.round(threshold * 100).astype(int)
+-        wage_cents = np.round(wages.astype(np.float64) * 100).astype(int)
+-        has_requalified = (threshold_cents > 0) & (wage_cents >= threshold_cents)
+-        return ~has_prior_benefit_year | has_requalified
+diff --git a/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_weekly_benefit_amount.py b/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_weekly_benefit_amount.py
+index aa29c56100ce3c986981bea0de2b9e8ac885b5a8..9f2b11a75ab0f5473a4391d17b0c08ae1300ebe5 100644
+--- a/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_weekly_benefit_amount.py
++++ b/policyengine_us/variables/gov/states/hi/dlir/unemployment_insurance/hi_ui_weekly_benefit_amount.py
+@@ -14,10 +14,14 @@ class hi_ui_weekly_benefit_amount(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        # HRS § 383-22(b): one twenty-first of high-quarter wages, computed to
+-        # the next higher multiple of $1, at least $5 and at most the annual
+-        # maximum weekly benefit amount.
+         p = parameters(period).gov.states.hi.dlir.unemployment_insurance.wba
+-        high_quarter_wages = person("hi_ui_high_quarter_wages", period)
+-        rounded_amount = np.ceil(high_quarter_wages / p.divisor)
+-        return min_(max_(rounded_amount, p.min_amount), p.max_amount)
++        return weekly_amount(person, period, p)
++
++
++def weekly_amount(person, period, p):
++    # HRS § 383-22(b): one twenty-first of high-quarter wages, computed to
++    # the next higher multiple of $1, at least $5 and at most the annual
++    # maximum weekly benefit amount.
++    high_quarter_wages = person("hi_ui_high_quarter_wages", period)
++    rounded_amount = np.ceil(high_quarter_wages / p.divisor)
++    return min_(max_(rounded_amount, p.min_amount), p.max_amount)
+diff --git a/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui.py b/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui.py
+index 62a8e8a105517a9d1ca8ea3dd72d80a6433b437f..6de489b419d55be0095c30a647822dc4f72217e0 100644
+--- a/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui.py
++++ b/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui.py
+@@ -48,7 +48,7 @@ class la_ui(Variable):
+       readings. Whether a year counts if its benefits were later repaid is not
+       settled.
+     - Amount needed: 3/13 of la_ui_high_quarter_wages or 6 times
+-      la_ui_weekly_benefit_amount, whichever is less. The 3/13 is less only
++      the weekly amount at the start of this claim, whichever is less. The 3/13 is less only
+       when high-quarter wages are below 26 times the weekly benefit amount. We
+       found no rule on rounding it. The model rounds it up to a cent, because
+       any less falls short of 3/13. Part (i) says "wages", not "wages for
+@@ -139,6 +139,17 @@ class la_ui(Variable):
+       input for the later year, a blank for another counts as zero or false. So
+       enter that input for all of them.
+ 
++    Enter unemployment_insurance_benefit_year_start_day for the later
++    benefit year, counting back from January 1 for a continuing claim.
++    Only the requalification test uses that date. Zero or a blank keeps
++    January 1. Payment still uses this year's weekly rate, which can be
++    too high. Enter only the remaining weeks in weeks_unemployed, including
++    any modeled waiting week. Enter zero if the claim is exhausted.
++    For a continuing partial claim the model keeps a January 1 refusal
++    if opening the claim at the annual rate would more than double the
++    regular weekly benefit due after the earnings deduction. This limits
++    payment error until the model can pay at the claim rate.
++
+     Claims that run past January 1. Each calendar year is worked out on its
+     own. The model charges a new waiting week and gives a new maximum benefit,
+     whatever the claim has already used. It also uses the modeled year's
+@@ -147,10 +158,15 @@ class la_ui(Variable):
+     claim was filed, because R.S. 23:1592(F) speaks of "individuals filing a
+     new claim". On that reading, a claim that began in 2025 and is modeled in
+     2026 has a weekly benefit amount $1 to $7 too high if its base-period wages
+-    are $27,600 or more. If its high-quarter wages are also above $7,150, the
+-    model wrongly disqualifies a returning claimant with at least $1,650 of
+-    wages since the earlier year began but less than the 2026 amount, which is
+-    at most $1,692. The same happens whenever the maximum rises.
++    are $27,600 or more. With a 2025 start entered, the test
++    uses the lower of three-thirteenths of the high quarter and at most
++    6 x $275 = $1,650, with two exceptions. With good cause a claim can be
++    filed up to 7 days late, or 14 by mail, and still count from the week in
++    which unemployment began (La. Admin. Code tit. 40, pt. IV, § 325(B)(2)). So
++    a claim with a start on Sunday, December 14, 21 or 28, 2025 can have been
++    filed in either year. The inputs don't show which, and where it matters the
++    claim keeps the January 1 result. So do the claims with weekly earnings
++    described above.
+ 
+     Not modeled: non-monetary eligibility; disqualifications other than the
+     test for a later benefit year in R.S. 23:1601(9), such as the separate work
+@@ -159,7 +175,7 @@ class la_ui(Variable):
+     extensions; work sharing; wage-definition exclusions, which the wage inputs
+     must already reflect; the average-weekly-wage cap (source amount
+     unavailable); and claim-date-specific selection of the maximum weekly
+-    benefit amount, or between 2026's pre- and post-August partial benefit
++    benefit amount for payment, or between 2026's pre- and post-August partial benefit
+     rules and January/July duration determinations. Annual values use the
+     partial benefit rule in force in August and the duration for claims filed
+     in July. The program is modeled from 2025.
+diff --git a/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui_meets_requalifying_test.py b/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui_meets_requalifying_test.py
+index 34294a0d2fdb1f00d31467f5d03421edcc4537e9..269e20bd1ad016884e37d5fe062425b0dfd927cf 100644
+--- a/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui_meets_requalifying_test.py
++++ b/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui_meets_requalifying_test.py
+@@ -1,4 +1,12 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states._ui_requalifying import meets_at_start
++from policyengine_us.variables.gov.states._ui_wage_records import (
++    reaches_multiple,
++    whole_cents,
++)
++from policyengine_us.variables.gov.states.la.lwc.unemployment_insurance.la_ui_weekly_benefit_amount import (
++    weekly_amount,
++)
+ 
+ 
+ class la_ui_meets_requalifying_test(Variable):
+@@ -28,24 +36,59 @@ class la_ui_meets_requalifying_test(Variable):
+     reference = "https://www.legis.la.gov/Legis/LawPrint.aspx?d=83615"
+ 
+     def formula(person, period, parameters):
+-        p = parameters(period).gov.states.la.lwc.unemployment_insurance.eligibility
+         paid_in_prior_benefit_year = person(
+             "unemployment_insurance_received_in_prior_benefit_year", period
+         )
+-        wages = person(
+-            "unemployment_insurance_insured_wages_since_prior_benefit_year", period
++        wages = whole_cents(
++            person(
++                "unemployment_insurance_insured_wages_since_prior_benefit_year", period
++            )
++        )
++        high = whole_cents(person("la_ui_high_quarter_wages", period))
++
++        earnings = whole_cents(person("la_ui_gross_weekly_earnings", period))
++        annual = whole_cents(person("la_ui_weekly_benefit_amount", period))
++
++        def meets_requirement(tree, undated):
++            ui = tree.gov.states.la.lwc.unemployment_insurance
++            p = ui.eligibility
++            cents = annual
++            if not undated:
++                claim = whole_cents(weekly_amount(person, period, ui.wba))
++                # A continuing claim may cover weeks before the August
++                # change. Use the smaller disregard to bound what is due.
++                disregard = min_(
++                    claim * ui.partial.disregard_rate,
++                    whole_cents(ui.partial.disregard_cap),
++                )
++                due = (
++                    np.floor(max_(claim - max_(earnings - disregard, 0), 0) / 100) * 100
++                )
++                due = where(earnings < claim, due, 0)
++                paid = whole_cents(person("la_ui_weekly_payable", period))
++                # Keep an annual denial if opening the claim would more
++                # than double the partial benefit.
++                cents = where((paid > 2 * due) & (annual > claim), annual, claim)
++            meets_multiple = reaches_multiple(wages, p.requalifying_wba_multiple, cents)
++            meets_share = reaches_multiple(
++                wages, p.requalifying_high_quarter_share, high
++            )
++            return (high > 0) & (cents > 0) & (meets_share | meets_multiple)
++
++        return ~paid_in_prior_benefit_year | meets_at_start(
++            person,
++            period,
++            parameters,
++            "2025-01-01",
++            meets_requirement,
++            # With good cause for filing late, the claim still counts from "the
++            # calendar week in which the individual becomes unemployed", if he
++            # registers "within a period of seven days after such first day" or
++            # "by mail within 14 days after the commencement of such
++            # unemployment" (La. Admin. Code tit. 40, pt. IV, § 325(B)(2)).
++            # Fourteen days after that week's Saturday are 20 after the start.
++            # The rule also allows the next day with itinerant service. It sets
++            # no limit for that day, so it is not covered here.
++            last_filing_day=20,
++            maximum="gov.states.la.lwc.unemployment_insurance.wba.max_amount",
+         )
+-        high_quarter_wages = person("la_ui_high_quarter_wages", period)
+-        new_wba = person("la_ui_weekly_benefit_amount", period)
+-        wage_cents = np.round(wages.astype(np.float64) * 100).astype(int)
+-        high_quarter_cents = np.round(high_quarter_wages.astype(np.float64) * 100)
+-        # Round 3/13 up to a cent, so that no shortfall passes. Rounding to six
+-        # decimals first keeps float error from pushing an exact cent up to the next.
+-        share_cents = np.ceil(
+-            np.round(p.requalifying_high_quarter_share * high_quarter_cents, 6)
+-        ).astype(int)
+-        multiple = p.requalifying_wba_multiple * new_wba.astype(np.float64)
+-        multiple_cents = np.round(multiple * 100).astype(int)
+-        threshold_cents = min_(share_cents, multiple_cents)
+-        has_requalified = (threshold_cents > 0) & (wage_cents >= threshold_cents)
+-        return ~paid_in_prior_benefit_year | has_requalified
+diff --git a/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui_weekly_benefit_amount.py b/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui_weekly_benefit_amount.py
+index 676cdb4c6ca13202f8fc26b26c5c0594886e0114..13b384bca63d01544df6a9e8122e6fafee3f226a 100644
+--- a/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui_weekly_benefit_amount.py
++++ b/policyengine_us/variables/gov/states/la/lwc/unemployment_insurance/la_ui_weekly_benefit_amount.py
+@@ -24,9 +24,13 @@ class la_ui_weekly_benefit_amount(Variable):
+ 
+     def formula(person, period, parameters):
+         p = parameters(period).gov.states.la.lwc.unemployment_insurance.wba
+-        bpw = person("la_ui_base_period_wages", period)
+-        meets_test = person("la_ui_meets_base_period_test", period)
+-        # R.S. 23:1592(A): 1/25 of average wages across four quarters,
+-        # with a fractional dollar rounded down.
+-        statutory_amount = np.floor(bpw / p.quarters / p.divisor)
+-        return meets_test * min_(max_(statutory_amount, p.min_amount), p.max_amount)
++        return weekly_amount(person, period, p)
++
++
++def weekly_amount(person, period, p):
++    bpw = person("la_ui_base_period_wages", period)
++    meets_test = person("la_ui_meets_base_period_test", period)
++    # R.S. 23:1592(A): 1/25 of average wages across four quarters,
++    # with a fractional dollar rounded down.
++    statutory_amount = np.floor(bpw / p.quarters / p.divisor)
++    return meets_test * min_(max_(statutory_amount, p.min_amount), p.max_amount)
+diff --git a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py
+index fdfdfb12d2f8000b6721f70438c6577262d6a332..b6574a39f308d06ce8fd9967f2a432b63be2a539 100644
+--- a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py
++++ b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py
+@@ -152,18 +152,34 @@ class me_ui(Variable):
+       history inputs to false and zero only if no earlier year paid benefits
+       under Maine's law.
+ 
++    Enter unemployment_insurance_benefit_year_start_day for the later
++    benefit year, counting back from January 1 for a continuing claim.
++    Only the requalification test uses that date. Zero or a blank keeps
++    January 1. Payment still uses this year's weekly rate, which can be
++    too high. Enter only the remaining weeks in weeks_unemployed, including
++    any modeled waiting week. Enter zero if the claim is exhausted.
++    For a continuing partial claim the model keeps a January 1 refusal
++    if opening the claim at the annual rate would more than double the
++    regular weekly benefit due after the earnings deduction. This limits
++    payment error until the model can pay at the claim rate.
++
+     Claims filed June 1 to December 31. The law fixes the base-period wage
+     minimums and the maximum weekly benefit amount when a claim is filed, and
+     new amounts start each June 1 (§§ 1191(2) and 1192-A(2)(F)). The model
+-    uses the amounts in effect on January 1 for the whole calendar year, so it
+-    applies the previous June's amounts to a claim filed on or after June 1.
++    uses January 1 amounts for payment and base-period tests all year. A claim
++    filed on or after June 1 therefore uses the previous June's amounts.
+     In 2026 it uses $7,193.04, $2,397.68 and $623, where a claim filed from
+-    June 1, 2026 has $7,494.72, $2,498.24 and $649. For a claimant at the
+-    maximum it asks for 8 x $623 = $4,984 of pay since the earlier year began,
+-    where the law asks for up to 8 x $649 = $5,192. A claim filed January 1 to
+-    May 31 that continues into the next calendar year moves to the new
+-    amounts, though the law keeps the old ones: a claim filed at the $623
+-    maximum in early 2026 is tested at up to $5,192 in 2027.
++    June 1, 2026 has $7,494.72, $2,498.24 and $649.
++    For requalification, a March 2026 start entered in 2027 still requires
++    at most 8 x $623 = $4,984. A June 1, 2026 start entered in 2026 can
++    require 8 x $649 = $5,192. The benefit year begins on the Sunday of the
++    week of filing, or of the week before for some mailed claims (see "Pay to
++    count" above). A claim for partial unemployment on an employer's form can
++    be filed within 4 weeks from the week it covers (§ 2(D) of the same rule).
++    So a claim with a start on a Sunday from May 3 to May 31, 2026 can have
++    been filed before June 1 or from then on. The inputs don't show which, and
++    where it matters the claim keeps the January 1 result. So do the claims
++    with weekly earnings described above.
+ 
+     Not modeled: alternate and extended base periods; nonmonetary eligibility
+     and disqualifications; seasonal-employer limits; denials of benefits based
+diff --git a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_meets_requalifying_test.py b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_meets_requalifying_test.py
+index 6110fe4ee5a62bdbaa3bbbdc6c11ad8b8d7ccbf6..0dcfafc6ab1a21e6708d5fe6ba5fdf51d6b2b445 100644
+--- a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_meets_requalifying_test.py
++++ b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_meets_requalifying_test.py
+@@ -1,4 +1,12 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states._ui_requalifying import meets_at_start
++from policyengine_us.variables.gov.states._ui_wage_records import (
++    reaches_multiple,
++    whole_cents,
++)
++from policyengine_us.variables.gov.states.me.dol.unemployment_insurance.me_ui_weekly_benefit_amount import (
++    weekly_amount,
++)
+ 
+ 
+ class me_ui_meets_requalifying_test(Variable):
+@@ -28,17 +36,50 @@ class me_ui_meets_requalifying_test(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        p = parameters(period).gov.states.me.dol.unemployment_insurance.eligibility
+         paid_in_prior_benefit_year = person(
+             "unemployment_insurance_received_in_prior_benefit_year", period
+         )
+-        new_wba = person("me_ui_weekly_benefit_amount", period)
+-        pay = person(
+-            "unemployment_insurance_insured_wages_since_prior_benefit_year", period
++        wages = whole_cents(
++            person(
++                "unemployment_insurance_insured_wages_since_prior_benefit_year", period
++            )
++        )
++
++        earnings = whole_cents(person("me_ui_gross_weekly_earnings", period))
++        annual = whole_cents(person("me_ui_weekly_benefit_amount", period))
++
++        def meets_requirement(tree, undated):
++            ui = tree.gov.states.me.dol.unemployment_insurance
++            p = ui.eligibility
++            cents = annual
++            if not undated:
++                claim = whole_cents(weekly_amount(person, period, ui.wba))
++                # Near exhaustion of the partial benefit, paying the
++                # annual rate can more than double the amount due.
++                disregard = whole_cents(
++                    parameters(
++                        period
++                    ).gov.states.me.dol.unemployment_insurance.partial.disregard
++                )
++                reduction = max_(earnings - disregard, 0)
++                due = np.floor(max_(claim - reduction, 0) / 100) * 100
++                cents = where(annual - claim > due, annual, claim)
++            meets_multiple = reaches_multiple(wages, p.requalifying_wba_multiple, cents)
++            return (cents > 0) & meets_multiple
++
++        return ~paid_in_prior_benefit_year | meets_at_start(
++            person,
++            period,
++            parameters,
++            "2023-06-01",
++            meets_requirement,
++            # An employer's form for a week of partial unemployment counts as the
++            # claim if it is "filed within 4 weeks from the week covered by such
++            # claim" (Rules 12-172, ch. 3, § 2(D)). Four weeks after that week's
++            # Saturday are 34 days after the start. A mailed claim has less time:
++            # the week of the postmark ends 13 days after the start (§ 1(G)(3)).
++            # A form can come later still within 14 days of pay day (§ 2(D)) or
++            # with good cause (§ 2(D)(1)). Those days are not covered here.
++            last_filing_day=34,
++            maximum="gov.states.me.dol.unemployment_insurance.wba.max_amount",
+         )
+-        # Multiply before rounding, so that no rounding error is multiplied.
+-        threshold = p.requalifying_wba_multiple * new_wba.astype(np.float64)
+-        threshold_cents = np.round(threshold * 100).astype(int)
+-        pay_cents = np.round(pay.astype(np.float64) * 100).astype(int)
+-        has_requalified = (threshold_cents > 0) & (pay_cents >= threshold_cents)
+-        return ~paid_in_prior_benefit_year | has_requalified
+diff --git a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_weekly_benefit_amount.py b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_weekly_benefit_amount.py
+index 5b6cecf276223bfa3c17ce979551ed594e76805b..aca5f690d4fe05b2bf2346d04b0832fdf427a05b 100644
+--- a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_weekly_benefit_amount.py
++++ b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui_weekly_benefit_amount.py
+@@ -15,9 +15,13 @@ class me_ui_weekly_benefit_amount(Variable):
+ 
+     def formula(person, period, parameters):
+         p = parameters(period).gov.states.me.dol.unemployment_insurance.wba
+-        two_quarter_average = (
+-            person("me_ui_high_quarter_wages", period)
+-            + person("me_ui_second_high_quarter_wages", period)
+-        ) / 2
+-        amount = np.floor(two_quarter_average / p.divisor)
+-        return min_(max_(amount, p.min_amount), p.max_amount)
++        return weekly_amount(person, period, p)
++
++
++def weekly_amount(person, period, p):
++    two_quarter_average = (
++        person("me_ui_high_quarter_wages", period)
++        + person("me_ui_second_high_quarter_wages", period)
++    ) / 2
++    amount = np.floor(two_quarter_average / p.divisor)
++    return min_(max_(amount, p.min_amount), p.max_amount)
+diff --git a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui.py b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui.py
+index 6c179f206896ff8b9866f0c40db367af553caa80..cafff37ff1ccead30a7168d33a1e46d4e9ae2b39 100644
+--- a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui.py
++++ b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui.py
+@@ -60,13 +60,14 @@ class ri_ui(Variable):
+       times the general minimum hourly wage in § 28-12-3. Chapter 12 also sets
+       lower rates for some workers and does not say which rate this test means.
+       The model reads it as the general one, as the state's FAQ does. Nor does
+-      the law say which date's wage applies. The model uses the wage on January
+-      1 of the modeled year, as it does for the tests in § 28-44-11(b)(1). That
++      the law say which date's wage applies.
++      The model uses the wage when the benefit year began for this test
++      and January 1 for the base-period tests in § 28-44-11(b)(1). That
+       is the model's choice. The state's FAQ likewise uses one current wage for
+       all of them. For a claim filed in January before the year's first Sunday,
+       the benefit year began in December, and no source found says which wage
+-      applies. Neither year's weekly benefit amount matters, so
+-      unemployment_insurance_prior_weekly_benefit_amount is not used and a
++      applies. The test does not use
++      unemployment_insurance_prior_weekly_benefit_amount, so a
+       correction to it changes nothing.
+     - Wages to count: pay for work done since that year began, in jobs that
+       Rhode Island's unemployment insurance law covers. That year began on the
+@@ -149,20 +150,26 @@ class ri_ui(Variable):
+       inputs to false and zero only if no earlier year paid benefits under
+       Rhode Island's law.
+ 
++    Enter unemployment_insurance_benefit_year_start_day for the later
++    benefit year, counting back from January 1 for a continuing claim.
++    Only the requalification test uses that date. Zero or a blank keeps
++    January 1. Payment still uses this year's weekly rate, which can be
++    too high. Enter only the remaining weeks in weeks_unemployed, including
++    any modeled waiting week. Enter zero if the claim is exhausted.
++    If weekly earnings are at or above the claim's own weekly amount, the claim
++    keeps the January 1 result. A waiting week needs earnings below that amount
++    (§ 28-44-14(a)), and no input shows whether the claimant has served one.
++
+     Claims that run past January 1. Each calendar year is worked out on its
+     own. The model charges a new waiting week and gives a new maximum benefit,
+     whatever the claim has already used, and it applies the new year's minimum
+     wage and weekly minimum and maximum.
+-    - If the wage in force when a claim began is the right one, the model
+-      wrongly refuses some continuing claims. For a claim that began in 2026
+-      and is modeled in 2027, these amounts fail: $1,280.00 to $1,359.99 of
+-      wages since the earlier year began, if this test applies; high-quarter
+-      wages of $3,200.00 to $3,399.99; base-period wages of $6,400.00 to
+-      $6,799.99; and base-period wages of $19,200.00 to $20,399.99 that are
+-      below 1.5 times high-quarter wages. For one that began in 2025 and is
+-      modeled in 2026, the first range is $1,200.00 to $1,279.99, and the
+-      others are $3,000.00 to $3,199.99, $6,000.00 to $6,399.99 and $18,000.00
+-      to $19,199.99.
++    - A 2025 start entered in 2026 requires 80 x $15 = $1,200 for
++      requalification. A 2026 start entered in 2027 requires $1,280. Claims
++      with the high earnings described above keep $1,280 and $1,360.
++      The earliest wage available is the 2025 wage. The other wage tests
++      can still refuse continuing claims. For example, a 2026 claim with
++      two $3,200 quarters and no other wages fails the 2027 minimums.
+     - The weekly minimum ($77 in 2025, $82 in 2026 and $87 from 2027) raises no
+       payment. A claim with enough wages to pass a year's wage tests already
+       has a weekly benefit amount at or above that year's minimum.
+diff --git a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_meets_requalifying_test.py b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_meets_requalifying_test.py
+index abddb7dbd5097d72f946e9e61395a34fe99b78af..0f8f884b359cb3cda1b6e289c3dcab95bf06b6da 100644
+--- a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_meets_requalifying_test.py
++++ b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_meets_requalifying_test.py
+@@ -1,4 +1,12 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states._ui_requalifying import meets_at_start
++from policyengine_us.variables.gov.states._ui_wage_records import (
++    reaches_multiple,
++    whole_cents,
++)
++from policyengine_us.variables.gov.states.ri.dlt.unemployment_insurance.ri_ui_weekly_benefit_amount import (
++    weekly_amount,
++)
+ 
+ 
+ class ri_ui_meets_requalifying_test(Variable):
+@@ -17,7 +25,9 @@ class ri_ui_meets_requalifying_test(Variable):
+ 
+     A claimant not marked as paid in an earlier benefit year, the default,
+     meets the test whatever the other inputs say. The model uses the general
+-    minimum wage on January 1 of the modeled year. The test reads neither
++    minimum wage at the benefit year start (January 1 by default). With a start
++    entered, a claim keeps the January 1 result if its weekly earnings are at or
++    above its own weekly benefit amount. Apart from that, the test reads neither
+     year's weekly benefit amount, nor pay from work that is not covered.
+     Amounts are compared in whole cents. ri_ui says what to enter, and which
+     earlier year to use if the most recent one paid nothing.
+@@ -30,14 +40,34 @@ class ri_ui_meets_requalifying_test(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        p = parameters(period).gov.states.ri.dlt.unemployment_insurance.eligibility
+         paid_in_prior_benefit_year = person(
+             "unemployment_insurance_received_in_prior_benefit_year", period
+         )
+-        wages = person(
+-            "unemployment_insurance_insured_wages_since_prior_benefit_year", period
++        wages = whole_cents(
++            person(
++                "unemployment_insurance_insured_wages_since_prior_benefit_year", period
++            )
++        )
++
++        earnings = whole_cents(person("ri_ui_gross_weekly_earnings", period))
++        january = parameters(period).gov.states.ri.dlt.unemployment_insurance
++
++        def meets_requirement(tree, undated):
++            ui = tree.gov.states.ri.dlt.unemployment_insurance
++            p = ui.eligibility
++            minimum_wage = whole_cents(p.minimum_wage)
++            if not undated:
++                # § 28-44-14(a): a waiting week needs earnings below the claim's
++                # own weekly amount. Payment compares them with this year's, which
++                # can be higher. Keep the January 1 result where they are not below.
++                claim = whole_cents(weekly_amount(person, period, ui.wba))
++                minimum_wage = where(
++                    earnings >= claim,
++                    whole_cents(january.eligibility.minimum_wage),
++                    minimum_wage,
++                )
++            return reaches_multiple(wages, p.requalifying_multiplier, minimum_wage)
++
++        return ~paid_in_prior_benefit_year | meets_at_start(
++            person, period, parameters, "2025-01-01", meets_requirement
+         )
+-        required = p.requalifying_multiplier * p.minimum_wage
+-        required_cents = np.round(required * 100).astype(int)
+-        wage_cents = np.round(wages.astype(np.float64) * 100).astype(int)
+-        return ~paid_in_prior_benefit_year | (wage_cents >= required_cents)
+diff --git a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_weekly_benefit_amount.py b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_weekly_benefit_amount.py
+index f511c192f2e0d84f92a815e01f6ca7076c765c4f..ad229db45ea1e8a8bf29d87cbba9980523b4d706 100644
+--- a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_weekly_benefit_amount.py
++++ b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_weekly_benefit_amount.py
+@@ -13,11 +13,15 @@ class ri_ui_weekly_benefit_amount(Variable):
+ 
+     def formula(person, period, parameters):
+         p = parameters(period).gov.states.ri.dlt.unemployment_insurance.wba
+-        high = person("ri_ui_high_quarter_wages", period)
+-        second = person("ri_ui_second_high_quarter_wages", period)
+-        # § 28-44-6(a)(4), (7): 3.85% of the average of the two highest
+-        # quarters, rounded down to a whole dollar, within agency limits.
+-        # Work in whole cents before taking the percentage.
+-        two_quarters_cents = whole_cents(high) + whole_cents(second)
+-        calculated = np.floor(np.round(two_quarters_cents * p.rate, 6) / 200)
+-        return clip(calculated, p.min_amount, p.max_amount)
++        return weekly_amount(person, period, p)
++
++
++def weekly_amount(person, period, p):
++    high = person("ri_ui_high_quarter_wages", period)
++    second = person("ri_ui_second_high_quarter_wages", period)
++    # § 28-44-6(a)(4), (7): 3.85% of the average of the two highest
++    # quarters, rounded down to a whole dollar, within agency limits.
++    # Work in whole cents before taking the percentage.
++    two_quarters_cents = whole_cents(high) + whole_cents(second)
++    calculated = np.floor(np.round(two_quarters_cents * p.rate, 6) / 200)
++    return clip(calculated, p.min_amount, p.max_amount)
+diff --git a/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py b/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py
+index e244c180f7ce09633546636e8e394246d2307fa5..b761b76467b813e8309a9686482f1d54ac65fc26 100644
+--- a/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py
++++ b/policyengine_us/variables/gov/states/unemployment_insurance_benefit_year_start_day.py
+@@ -16,15 +16,40 @@ class unemployment_insurance_benefit_year_start_day(Variable):
+         "Zero, the default, reads the period's first day, the same amounts an "
+         "annual period reads without it. A day after the end of the period "
+         "reads its last day. A start before the earliest amounts a state "
+-        "model holds reads those earliest amounts. The input does not model a "
+-        "benefit year that began in an earlier period, which also needs the "
+-        "earlier amounts and the benefits already paid; negative days are "
+-        "reserved for that and read the period's first day for now. They also "
+-        "matter for a repeat claim with no earlier weekly amount entered: "
+-        "Alaska then needs unemployment_insurance_benefits_already_paid (see "
+-        "ak_ui), Idaho, Mississippi, Nevada and South Carolina pay nothing, and "
++        "model holds reads those earliest amounts. "
++        "Alaska uses a negative day for some repeat claims, together with "
++        "unemployment_insurance_benefits_already_paid (see ak_ui). For a repeat "
++        "claim with no earlier weekly amount entered, a negative day means that "
++        "Idaho, Mississippi, Nevada and South Carolina pay nothing, and that "
+         "Utah tests pay against the new weekly amount alone. "
+-        "A value set for one year does not carry over to later years. It is the "
++        "For requalification in "
++        "Hawaii, Louisiana, Connecticut, Maine and Rhode Island, count a "
++        "negative day back from the first day. In 2027, -292 means January "
++        "1, 2027 less 292 days, or March 15, 2026. Other uses still treat "
++        "negative days as zero. In Hawaii, Louisiana and Rhode Island "
++        "payments still use the modeled year's rates. Connecticut and Maine pay "
++        "the rate of the claim's own benefit year. If the head and the spouse both "
++        "enter a day, Connecticut and Maine work out from the two days the "
++        "weeks in which only one of them is paid, for the allowances for "
++        "dependents. For 2021 Maine also reads from it whether a claim came "
++        "before the allowance rose on October 18. "
++        "Louisiana and Maine set the maximum by the day of filing, which can "
++        "be up to 20 days after the start in Louisiana and 34 in Maine. If it "
++        "changes within those days and that decides the test, the claim keeps "
++        "the January 1 result. "
++        "In Maine a claim that starts up to 34 days before a new maximum also "
++        "keeps January 1's maximum. "
++        "In Hawaii, Louisiana and Maine a continuing partial claim "
++        "keeps a January 1 refusal if paying at the annual rate could more "
++        "than double the regular weekly benefit. In Rhode Island a claim keeps "
++        "the January 1 result if weekly earnings are at or above its own weekly "
++        "benefit amount, the one at the start day's maximum. Enter "
++        "weeks_unemployed for the remaining weeks in this period, "
++        "including the modeled waiting week where applicable. Weeks after the "
++        "end of the benefit year don't count. Enter zero "
++        "when benefits are exhausted. No balance carries over, so a last "
++        "payment that the yearly maximum cuts short is paid in full. A value "
++        "set for one year does not carry over to later years. It is the "
+         "benefit year's start, not the day the claim was filed or determined; "
+         "a rule the law keys to one of those days needs its own input."
+     )
+@@ -43,8 +68,8 @@ def benefit_year_start_dates(days, period):
+     """Return the calendar date of each day-of-period number in a period.
+ 
+     Day 1 is the period's first day, and so is day 0, the default. Negative
+-    days also give the first day for now; they are reserved for benefit years
+-    that began in an earlier period. Days past the end give the last day. It
++    days give the first day here. The five requalification tests handle them
++    separately. Days past the end give the last day. It
+     serves any day-of-period input, such as a benefit-year start or a filing
+     day. It reads a single day or a one-dimensional array of integer days, an
+     ndarray subclass included, as plain integers. An array with more than one
