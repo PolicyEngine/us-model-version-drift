@@ -1,0 +1,1086 @@
+diff --git a/changelog.d/12047-followup.fixed.md b/changelog.d/12047-followup.fixed.md
+new file mode 100644
+index 000000000000..745ee66c7efa
+--- /dev/null
++++ b/changelog.d/12047-followup.fixed.md
+@@ -0,0 +1 @@
++Require a dependent child under 19 to be eligible for Medicaid in Montana and enrolled in Medicaid in Hawaii through model year 2016 for a caretaker to qualify in the Medicaid parent group. The child can be on another tax return in the home, such as the other parent's.
+diff --git a/policyengine_us/parameters/gov/hhs/medicaid/eligibility/categories/parent/dependent_child/hi_requires_enrollment.yaml b/policyengine_us/parameters/gov/hhs/medicaid/eligibility/categories/parent/dependent_child/hi_requires_enrollment.yaml
+new file mode 100644
+index 000000000000..c21de961593a
+--- /dev/null
++++ b/policyengine_us/parameters/gov/hhs/medicaid/eligibility/categories/parent/dependent_child/hi_requires_enrollment.yaml
+@@ -0,0 +1,12 @@
++description: Hawaii requires the dependent child to be enrolled in Medicaid for the parent and caretaker relative group.
++values:
++  2013-09-30: true
++  2016-11-10: false
++metadata:
++  unit: bool
++  label: Hawaii Medicaid parent group requires child enrollment
++  reference:
++    - title: HAR 17-1717-10(a)(1), adopted September 30, 2013
++      href: https://humanservices.hawaii.gov/wp-content/uploads/2013/10/HAR-17-1717-PARENTCARETAKER-RELATIVE-06.06.13-Final.pdf#page=3
++    - title: HAR 17-1717-10(a), amended November 10, 2016
++      href: https://humanservices.hawaii.gov/wp-content/uploads/2016/12/HAR-17-1717-PARENTCARETAKER-RELATIVE-Final-10-31-16-1.pdf#page=3
+diff --git a/policyengine_us/tests/erdc_formulas/change_formula.py b/policyengine_us/tests/erdc_formulas/change_formula.py
+new file mode 100644
+index 000000000000..9bb4c992bd0e
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/change_formula.py
+@@ -0,0 +1,47 @@
++from policyengine_us.model_api import *
++
++
++class is_parent_for_medicaid_nfc(Variable):
++    value_type = bool
++    entity = Person
++    label = "Medicaid parent non-financial criteria"
++    definition_period = YEAR
++    reference = (
++        "https://www.law.cornell.edu/cfr/text/42/435.110",
++        "https://www.law.cornell.edu/cfr/text/42/435.4",
++        "https://www.law.cornell.edu/regulations/montana/Mont-Admin-R-37-82-701",
++    )
++
++    def formula(person, period, parameters):
++        p = parameters(period).gov.hhs.medicaid.eligibility.categories.parent
++        state = person.household("state_code_str", period)
++        is_caretaker = person("is_medicaid_caretaker_of_dependent_child", period)
++        requires_deprivation = p.requires_deprivation[state].astype(bool)
++        is_single_parent = person("is_single_parent_household", period)
++        qualifies = is_caretaker & (~requires_deprivation | is_single_parent)
++        # Annual parameters use January 1, so Hawaii's November 10, 2016
++        # amendment first affects the 2017 calculation.
++        needs_enrollment = (state == "HI") & p.dependent_child.hi_requires_enrollment
++        needs_eligibility = state == "MT"
++        restricted = needs_enrollment | needs_eligibility
++        if not (qualifies & restricted).any():
++            return qualifies
++
++        # Both coverage variables evaluate the parent group for everyone.
++        # Hold this test fixed in a private branch. A dependent cannot be
++        # the caretaker filer, so its own Medicaid result is unchanged.
++        simulation = person.simulation
++        name = f"{simulation.branch_name}_medicaid_parent_child_{period}"
++        with temporary_override_branch(
++            simulation, name, period, {"is_parent_for_medicaid_nfc": qualifies}
++        ) as branch:
++            child_person = branch.populations["person"]
++            eligible = child_person("is_medicaid_eligible", period)
++            if needs_enrollment.any():
++                enrolled = child_person("medicaid_enrolled", period)
++                eligible = where(needs_enrollment, enrolled, eligible)
++
++        # The same child must meet both the relationship and coverage tests.
++        child = person("is_medicaid_dependent_child", period)
++        has_qualifying_child = person.tax_unit.any(child & eligible)
++        return qualifies & (~restricted | has_qualifying_child)
+diff --git a/policyengine_us/tests/erdc_formulas/main_formula.py b/policyengine_us/tests/erdc_formulas/main_formula.py
+new file mode 100644
+index 000000000000..c6c414d7020f
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/main_formula.py
+@@ -0,0 +1,20 @@
++from policyengine_us.model_api import *
++
++
++class is_parent_for_medicaid_nfc(Variable):
++    value_type = bool
++    entity = Person
++    label = "Medicaid parent non-financial criteria"
++    definition_period = YEAR
++    reference = (
++        "https://www.law.cornell.edu/cfr/text/42/435.110",
++        "https://www.law.cornell.edu/cfr/text/42/435.4",
++    )
++
++    def formula(person, period, parameters):
++        p = parameters(period).gov.hhs.medicaid.eligibility.categories.parent
++        state = person.household("state_code_str", period)
++        is_caretaker = person("is_medicaid_caretaker_of_dependent_child", period)
++        requires_deprivation = p.requires_deprivation[state].astype(bool)
++        is_single_parent = person("is_single_parent_household", period)
++        return is_caretaker & (~requires_deprivation | is_single_parent)
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..376f41186748
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,73 @@
++"""Main's two formula and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize("words", [("check-formulas",), ("rules", "guard")])
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/erdc_formulas/test_parent_compare.py b/policyengine_us/tests/erdc_formulas/test_parent_compare.py
+new file mode 100644
+index 000000000000..8e317a7c2f21
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_parent_compare.py
+@@ -0,0 +1,280 @@
++"""Main's, the change's and the repaired parent test side by side, against the law worked out from who lives with whom."""
++
++import importlib.util
++import pathlib
++import random
++import time
++import traceback
++from collections import Counter
++
++import numpy as np
++import pytest
++from policyengine_core.enums import Enum
++
++from policyengine_us import Simulation
++from policyengine_us.model_api import YEAR, Person, Variable
++from policyengine_us.spm import share_spm_policy
++
++HERE = pathlib.Path(__file__).resolve().parent
++BASE = Simulation.default_tax_benefit_system_instance
++TRUTH = {}
++
++
++@pytest.fixture(autouse=True)
++def loud(capsys):
++    with capsys.disabled():
++        yield
++
++
++def shown(test):
++    def wrapped():
++        try:
++            test()
++        except BaseException:
++            print(traceback.format_exc()[-4000:], flush=True)
++            raise
++
++    wrapped.__name__ = test.__name__
++    return wrapped
++
++
++def class_from(name):
++    spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module.is_parent_for_medicaid_nfc
++
++
++CHANGE = class_from("change_formula")
++MAIN = class_from("main_formula")
++
++
++class is_parent_for_medicaid_nfc(Variable):
++    value_type = bool
++    entity = Person
++    label = "law"
++    definition_period = YEAR
++
++    def formula(person, period, parameters):
++        return TRUTH["now"]
++
++
++def system_with(variable):
++    system = share_spm_policy(BASE)
++    system.update_variable(variable)
++    return system
++
++
++SYSTEMS = {
++    "main": system_with(MAIN),
++    "change": system_with(CHANGE),
++    "now": BASE,
++    "law": system_with(is_parent_for_medicaid_nfc),
++}
++HI, OTHER = "HI", "MT"
++
++
++def person(age, wages=0, dependent=False, **more):
++    p = {"age": age, "is_tax_unit_dependent": dependent, **more}
++    if wages:
++        p["employment_income_before_lsr"] = wages
++    return p
++
++
++def no_cover(state):
++    if state == HI:
++        return {"takes_up_medicaid_if_eligible": False}
++    return {"immigration_status": "UNDOCUMENTED"}
++
++
++STUDENT = {"is_full_time_student": True, "is_in_secondary_school": True}
++
++
++def make(kind, state, r=None, ids=True, bare=None):
++    """One home: people, returns, couples, and each adult's own children at home."""
++    w = (lambda: r.choice([r.randrange(0, 8_001), r.randrange(0, 22_001)])) if r else (lambda: 4_800)
++    if r:
++        age = lambda low=2, high=18: r.choice(
++            [r.randint(low, high), r.randint(low, high), 18, 18.99, 19]
++        )
++        cover = lambda: no_cover(state) if r.random() < 0.5 else {}
++        first, second = cover(), cover()
++        a1, a2 = age(), age()
++        study = STUDENT if r.random() < 0.5 else {}
++    else:
++        first, second, a1, a2, study = no_cover(state), {}, 18, 9, STUDENT
++    if bare is not None:
++        first = {} if bare == "covered" else first
++    x = {**(study if a1 >= 18 else {}), **first}
++    y = {**(study if a2 >= 18 else {}), **second}
++    home = lambda people, returns, couples, own, links: dict(
++        kind=kind, state=state, people=people, returns=returns, couples=couples, own=own, links=links if ids else {}, ids=ids
++    )
++    if kind == "one parent, one return":
++        return home({"A": person(40, w()), "x": person(a1, 0, True, **x)}, [["A", "x"]], [], {"A": ["x"]}, {"x": ["A"]})
++    if kind == "couple, one return":
++        return home(
++            {"A": person(40, w()), "B": person(38, w()), "x": person(a1, 0, True, **x), "y": person(a2, 0, True, **y)},
++            [["A", "B", "x", "y"]], [["A", "B"]], {"A": ["x", "y"], "B": ["x", "y"]}, {"x": ["A", "B"], "y": ["A", "B"]})
++    two = {"A": person(40, w()), "x": person(a1, 0, True, **x), "B": person(38, w()), "y": person(a2, 0, True, **y)}
++    returns = [["A", "x"], ["B", "y"]]
++    if kind == "unmarried parents of both, two returns":
++        return home(two, returns, [], {"A": ["x", "y"], "B": ["x", "y"]}, {"x": ["A", "B"], "y": ["A", "B"]})
++    if kind == "unmarried parents of the younger, two returns":
++        return home(two, returns, [], {"A": ["x", "y"], "B": ["y"]}, {"x": ["A"], "y": ["A", "B"]})
++    if kind == "two sisters, two returns":
++        return home(two, returns, [], {"A": ["x"], "B": ["y"]}, {"x": ["A"], "y": ["B"]})
++    if kind == "spouses with a child each, two returns":
++        return home(two, returns, [["A", "B"]], {"A": ["x", "y"], "B": ["x", "y"]}, {"x": ["A"], "y": ["B"]})
++    if kind == "grandmother and daughter, two returns":
++        two["A"]["age"], two["B"]["age"] = 58, 30
++        return home(two, returns, [], {"A": ["x"], "B": ["y"]}, {"x": ["A"], "y": ["B"], "B": ["A"]})
++    if kind == "child of 18 with an own return":
++        two = {"A": person(45, w()), "x": person(12, 0, True, **first), "y": person(18, 2_000, False, **{**study, **second})}
++        return home(two, [["A", "x"], ["y"]], [], {"A": ["x", "y"]}, {"x": ["A"], "y": ["A"]})
++    raise ValueError(kind)
++
++
++ONE = ["one parent, one return", "couple, one return"]
++TWO = ["unmarried parents of both, two returns", "unmarried parents of the younger, two returns", "two sisters, two returns",
++       "spouses with a child each, two returns", "grandmother and daughter, two returns", "child of 18 with an own return"]
++
++
++def situation(homes, year, fill=False):
++    s = {k: {} for k in ("people", "tax_units", "marital_units", "families", "spm_units", "households")}
++    for i, h in enumerate(homes):
++        number = {n: 10 * i + j + 1 for j, n in enumerate(h["people"])}
++        members = [f"{n}{i}" for n in h["people"]]
++        for n, p in h["people"].items():
++            q = {k: {year: v} for k, v in p.items()}
++            if h["ids"]:
++                q["person_id"] = {year: number[n]}
++                for k, parent in zip(("parent_1_id", "parent_2_id"), h["links"].get(n, [])):
++                    q[k] = {year: number[parent]}
++            s["people"][f"{n}{i}"] = q
++        for j, group in enumerate(h["returns"]):
++            s["tax_units"][f"t{i}_{j}"] = {"members": [f"{n}{i}" for n in group]}
++        paired = {n for c in h["couples"] for n in c}
++        for c in [*h["couples"], *([n] for n in h["people"] if n not in paired)]:
++            s["marital_units"][f"m{i}_{c[0]}"] = {"members": [f"{n}{i}" for n in c]}
++        s["families"][f"f{i}"] = {"members": members}
++        s["spm_units"][f"s{i}"] = {"members": members}
++        s["households"][f"h{i}"] = {"members": members, "state_code": {year: h["state"]}}
++    if fill:
++        groups = {"person": "people", "tax_unit": "tax_units", "marital_unit": "marital_units", "family": "families", "spm_unit": "spm_units", "household": "households"}
++        count = 0
++        for v in BASE.variables.values():
++            if not v.is_input_variable() or v.definition_period not in ("year", "month", "eternity"):
++                continue
++            value = v.default_value.name if isinstance(v.default_value, Enum) else v.default_value
++            for unit in s[groups[v.entity.key]].values():
++                if v.name not in unit:
++                    unit[v.name] = {year: value}
++                    count += 1
++        print("defaults entered:", count)
++    return s
++
++
++def run(homes, year, fill=False, net=True):
++    s = situation(homes, year, fill)
++    names = list(s["people"])
++    row = {n: k for k, n in enumerate(names)}
++    out = {}
++    for label, system in SYSTEMS.items():
++        start = time.time()
++        sim = Simulation(tax_benefit_system=system, situation=s)
++        get = lambda v: np.asarray(sim.calculate(v, year))
++        out[label] = {v: get(v) for v in ("is_parent_for_medicaid_nfc", "medicaid_enrolled", "medicaid_cost", "is_medicaid_eligible")}
++        out[label]["category"] = np.asarray(sim.calculate("medicaid_category", year).decode_to_str())
++        out[label]["net"] = get("household_net_income") if net else np.zeros(len(homes))
++        if label == "main":
++            m = out["main"]
++            law = m["is_parent_for_medicaid_nfc"].copy()
++            for i, h in enumerate(homes):
++                needs = m["medicaid_enrolled"] if h["state"] == HI and year < 2017 else m["is_medicaid_eligible"] if h["state"] == "MT" else None
++                if needs is None:
++                    continue
++                for n in h["people"]:
++                    if law[row[f"{n}{i}"]]:
++                        law[row[f"{n}{i}"]] = any(h["people"][c]["age"] < 19 and needs[row[f"{c}{i}"]] for c in h["own"].get(n, []))
++            TRUTH["now"] = law
++        print(f"  {year} {label}: {len(homes)} homes, {time.time() - start:.0f} s", flush=True)
++    assert (out["law"]["is_parent_for_medicaid_nfc"] == TRUTH["now"]).all()
++    result = []
++    for i, h in enumerate(homes):
++        at = [row[f"{n}{i}"] for n in h["people"]]
++        result.append({label: dict(cost=float(o["medicaid_cost"][at].sum()), net=float(o["net"][i]), nfc="".join("yn"[not o["is_parent_for_medicaid_nfc"][k]] for k in at),
++                                   on="".join("yn"[not o["medicaid_enrolled"][k]] for k in at), category="/".join(o["category"][at])) for label, o in out.items()})
++    return result
++
++
++def show(homes, year, fill=False):
++    print(f"\n##### named homes, {year}, defaults {'entered' if fill else 'left out'}: enrolled people in order; Medicaid cost and net income a year")
++    for h, r in zip(homes, run(homes, year, fill)):
++        print(f"{h['state']} {year} | {h['note']} | {'/'.join(h['people'])} | " + " | ".join(f"{k} {r[k]['on']} {r[k]['cost']:.2f} {r[k]['net']:.2f}" for k in SYSTEMS) + f" | now {r['now']['category']}")
++    return
++
++
++def named(state):
++    homes = []
++    def add(note, *a, change=None, **k):
++        h = make(*a, **k)
++        if change:
++            change(h)
++        homes.append({**h, "note": note})
++    add("one parent of a student of 18, covered", ONE[0], state, bare="covered")
++    add("one parent of a student of 18, not covered", ONE[0], state)
++    add("one parent of a student of 18, covered, no ids", ONE[0], state, bare="covered", ids=False)
++    add("one parent of a student of 18, not covered, no ids", ONE[0], state, ids=False)
++    def out_of_school(h):
++        for k in STUDENT:
++            h["people"]["x"].pop(k)
++    add("one parent of an 18-year-old out of school, covered, no ids", ONE[0], state, bare="covered", ids=False, change=out_of_school)
++    for kind in TWO:
++        for ids in (True, False):
++            add(kind + ("" if ids else ", no ids"), kind, state, ids=ids)
++    return homes
++
++
++@shown
++def test_named():
++    for year, states in ((2015, [HI]), (2016, [HI]), (2017, [HI]), (2026, [HI, "MT", "KS", "CA", "GA"])):
++        show([h for s in states for h in named(s)], year)
++
++
++@shown
++def test_named_with_defaults_entered():
++    for year, states in ((2016, [HI]), (2026, ["MT"])):
++        show([h for s in states for h in named(s)], year, fill=True)
++
++
++@shown
++def test_random():
++    r = random.Random(13378)
++    total = Counter()
++    for year, states, size in ((2015, [HI], 400), (2016, [HI], 400), (2017, [HI, "MT"], 300), (2026, ["MT", "MT", HI, "KS", "GA"], 700)):
++        homes = [make(r.choice(ONE + TWO + TWO), r.choice(states), r, ids=r.random() < 0.6) for _ in range(size)]
++        rows = run(homes, year, net=year == 2016)
++        t, worst = {}, []
++        for h, x in zip(homes, rows):
++            for old, new in (("main", "change"), ("main", "now"), ("change", "now")):
++                for what in ("cost", "net"):
++                    was, is_ = (abs(x[k][what] - x["law"][what]) for k in (old, new))
++                    side = "nearer" if is_ < was - 0.01 else "further" if is_ > was + 0.01 else "same"
++                    key = (old, new, what, h["state"], h["kind"], "ids" if h["ids"] else "no ids")
++                    t.setdefault(key, Counter())[side] += 1
++                    total[(old, new, what, side)] += 1
++                    if (old, new, side) == ("main", "now", "further"):
++                        worst.append((h, x))
++            total["right now", abs(x["now"]["cost"] - x["law"]["cost"]) < 0.01] += 1
++            total["right with ids", h["ids"] and h["kind"], abs(x["now"]["cost"] - x["law"]["cost"]) < 0.01] += 1
++        print(f"\n##### {size} made-up homes, {year}")
++        for key, c in sorted(t.items()):
++            if c["nearer"] or c["further"]:
++                print(*key, dict(c), sep=" | ")
++        for h, x in worst[:20]:
++            print("FURTHER THAN MAIN", h, x)
++    print("\n##### totals")
++    for key, n in sorted(total.items(), key=str):
++        print(key, n)
++    assert not any(n for key, n in total.items() if key[0:2] == ("main", "now") and key[-1] == "further")
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.yaml
+index 0bb4dadda902..660b9dcc36cf 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.yaml
+@@ -1210,3 +1210,512 @@
+         state_code: WY
+   output:
+     is_parent_for_medicaid_nfc: [false, false, false, false]
++
++# HAR 17-1717-10(a)(1) required enrollment. $20,000 / $18,330
++# = 109.11%, below 110%, but the only child declines Medicaid.
++# Without parent or adult coverage the parent retains the ACA credit.
++# $20,000 wages + $324 SNAP + $3,166.98 other refundable credits
++# + $2,611.83 premium credit - $2,473 taxes = $23,629.81.
++- name: Case 27, Hawaii requires enrollment of the only child in 2015.
++  period: 2015
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent:
++        age: 40
++        person_id: 471
++        is_tax_unit_head: true
++        employment_income: 20_000
++      child:
++        age: 18
++        person_id: 472
++        parent_1_id: 471
++        is_tax_unit_dependent: true
++        takes_up_medicaid_if_eligible: false
++    families:
++      family:
++        members: [parent, child]
++    spm_units:
++      unit:
++        members: [parent, child]
++    tax_units:
++      unit:
++        members: [parent, child]
++    households:
++      household:
++        members: [parent, child]
++        state_code: HI
++  output:
++    is_parent_for_medicaid_nfc: [false, false]
++    medicaid_category: [NONE, OLDER_CHILD]
++    is_medicaid_eligible: [false, true]
++    medicaid_enrolled: [false, false]
++    medicaid_cost: [0, 0]
++    premium_tax_credit: 2_611.83
++    household_net_income: 23_629.81
++
++# January 1 precedes the November 10, 2016 amendment. Only the
++# family whose child takes up coverage meets the requirement.
++- name: Case 28, Hawaii applies the enrollment test separately in each tax unit in 2016.
++  period: 2016
++  input:
++    people:
++      parent_a:
++        age: 40
++        is_tax_unit_head: true
++      child_a:
++        age: 18
++        is_tax_unit_dependent: true
++        takes_up_medicaid_if_eligible: false
++      parent_b:
++        age: 40
++        is_tax_unit_head: true
++      child_b:
++        age: 18
++        is_tax_unit_dependent: true
++        takes_up_medicaid_if_eligible: true
++    tax_units:
++      a:
++        members: [parent_a, child_a]
++      b:
++        members: [parent_b, child_b]
++    households:
++      a:
++        members: [parent_a, child_a]
++        state_code: HI
++      b:
++        members: [parent_b, child_b]
++        state_code: HI
++  output:
++    is_parent_for_medicaid_nfc: [false, false, true, false]
++
++- name: Case 29, Hawaii no longer requires child enrollment in 2017.
++  period: 2017
++  input:
++    people:
++      parent:
++        age: 40
++        is_tax_unit_head: true
++        employment_income: 20_000
++      child:
++        age: 18
++        is_tax_unit_dependent: true
++        takes_up_medicaid_if_eligible: false
++    tax_units:
++      unit:
++        members: [parent, child]
++    households:
++      household:
++        members: [parent, child]
++        state_code: HI
++  output:
++    medicaid_category: [PARENT, OLDER_CHILD]
++    medicaid_enrolled: [true, false]
++
++# ARM 37.82.701(1)(k) requires an eligible child. Both parents
++# earn $4,800 / $21,640 = 22.18% of poverty, below 29%. Emergency
++# coverage alone (CMA 301-3) does not qualify the first child.
++- name: Case 30, Montana requires child eligibility regardless of take-up.
++  period: 2026
++  input:
++    people:
++      parent_a:
++        age: 40
++        is_tax_unit_head: true
++        employment_income: 4_800
++      child_a:
++        age: 18
++        is_tax_unit_dependent: true
++        immigration_status: UNDOCUMENTED
++      parent_b:
++        age: 40
++        is_tax_unit_head: true
++        employment_income: 4_800
++      child_b:
++        age: 18
++        is_tax_unit_dependent: true
++        takes_up_medicaid_if_eligible: false
++    tax_units:
++      a:
++        members: [parent_a, child_a]
++      b:
++        members: [parent_b, child_b]
++    households:
++      a:
++        members: [parent_a, child_a]
++        state_code: MT
++      b:
++        members: [parent_b, child_b]
++        state_code: MT
++  output:
++    is_parent_for_medicaid_nfc: [false, false, true, false]
++    medicaid_category: [NONE, OLDER_CHILD, PARENT, OLDER_CHILD]
++    is_medicaid_eligible: [false, false, true, true]
++    medicaid_enrolled: [false, false, true, false]
++
++# Unmarried parents who live together, each with one child on their return.
++# Montana's rule asks for "an individual under age 19 who is eligible for
++# Medicaid" in their care (ARM 37.82.701(1)(k)), and 42 CFR 435.4 says a
++# caretaker may, but doesn't have to, claim the child. The 6-year-old is
++# undocumented and not eligible. The 9-year-old is the child of both, so
++# parent A keeps the group although parent B claims the child.
++# Parent A: $3,600 / $21,640 (2026 poverty guideline for two) = 16.6%.
++# Parent B: $2,200 / $21,640 = 10.2%. Both are below Montana's 29%.
++- name: Case 31, a Montana parent qualifies through an eligible child on the other parent's return.
++  period: 2026
++  input:
++    people:
++      parent_a:
++        person_id: 1
++        age: 39
++        is_tax_unit_head: true
++        employment_income: 3_600
++      child_6:
++        person_id: 2
++        age: 6
++        parent_1_id: 1
++        is_tax_unit_dependent: true
++        immigration_status: UNDOCUMENTED
++      parent_b:
++        person_id: 4
++        age: 38
++        is_tax_unit_head: true
++        employment_income: 2_200
++      child_9:
++        person_id: 3
++        age: 9
++        parent_1_id: 1
++        parent_2_id: 4
++        is_tax_unit_dependent: true
++    tax_units:
++      a:
++        members: [parent_a, child_6]
++      b:
++        members: [parent_b, child_9]
++    households:
++      household:
++        members: [parent_a, child_6, parent_b, child_9]
++        state_code: MT
++  output:
++    is_parent_for_medicaid_nfc: [true, false, true, false]
++    medicaid_category: [PARENT, OLDER_CHILD, PARENT, OLDER_CHILD]
++    medicaid_enrolled: [true, false, true, true]
++
++# The same home without parent ids. Nothing says whether the 9-year-old is
++# parent A's child too, so parent A keeps the group.
++- name: Case 32, without parent ids a Montana parent keeps the group beside an eligible child on another return.
++  period: 2026
++  input:
++    people:
++      parent_a:
++        age: 39
++        is_tax_unit_head: true
++        employment_income: 3_600
++      child_6:
++        age: 6
++        is_tax_unit_dependent: true
++        immigration_status: UNDOCUMENTED
++      parent_b:
++        age: 38
++        is_tax_unit_head: true
++        employment_income: 2_200
++      child_9:
++        age: 9
++        is_tax_unit_dependent: true
++    tax_units:
++      a:
++        members: [parent_a, child_6]
++      b:
++        members: [parent_b, child_9]
++    households:
++      household:
++        members: [parent_a, child_6, parent_b, child_9]
++        state_code: MT
++  output:
++    is_parent_for_medicaid_nfc: [true, false, true, false]
++    medicaid_category: [PARENT, OLDER_CHILD, PARENT, OLDER_CHILD]
++    medicaid_enrolled: [true, false, true, true]
++
++# Case 32 with the default value entered for everybody, as the website's API
++# does. A parent id of 0 means unknown, so nothing changes.
++- name: Case 33, entered default values give the same result as Case 32.
++  period: 2026
++  input:
++    people:
++      parent_a:
++        age: 39
++        is_tax_unit_head: true
++        employment_income: 3_600
++        parent_1_id: 0
++        parent_2_id: 0
++        own_children_in_household: 0
++        is_separated: false
++        is_in_foster_care: false
++        takes_up_medicaid_if_eligible: true
++      child_6:
++        age: 6
++        is_tax_unit_dependent: true
++        immigration_status: UNDOCUMENTED
++        parent_1_id: 0
++        parent_2_id: 0
++        own_children_in_household: 0
++        is_separated: false
++        is_in_foster_care: false
++        takes_up_medicaid_if_eligible: true
++        employment_income: 0
++      parent_b:
++        age: 38
++        is_tax_unit_head: true
++        employment_income: 2_200
++        parent_1_id: 0
++        parent_2_id: 0
++        own_children_in_household: 0
++        is_separated: false
++        is_in_foster_care: false
++        takes_up_medicaid_if_eligible: true
++      child_9:
++        age: 9
++        is_tax_unit_dependent: true
++        parent_1_id: 0
++        parent_2_id: 0
++        own_children_in_household: 0
++        is_separated: false
++        is_in_foster_care: false
++        takes_up_medicaid_if_eligible: true
++        employment_income: 0
++    tax_units:
++      a:
++        members: [parent_a, child_6]
++        cohabitating_spouses: false
++      b:
++        members: [parent_b, child_9]
++        cohabitating_spouses: false
++    households:
++      household:
++        members: [parent_a, child_6, parent_b, child_9]
++        state_code: MT
++  output:
++    is_parent_for_medicaid_nfc: [true, false, true, false]
++    medicaid_category: [PARENT, OLDER_CHILD, PARENT, OLDER_CHILD]
++    medicaid_enrolled: [true, false, true, true]
++
++# The home of Case 31 with two sisters. Each child's id names its own mother,
++# so parent A cares for no eligible child and leaves the group. The adult
++# group is closed to her too, because the 6-year-old has no coverage
++# (42 CFR 435.119(c)).
++- name: Case 34, an eligible child whose id names only the other adult does not count in Montana.
++  period: 2026
++  input:
++    people:
++      parent_a:
++        person_id: 1
++        age: 39
++        is_tax_unit_head: true
++        employment_income: 3_600
++      child_6:
++        person_id: 2
++        age: 6
++        parent_1_id: 1
++        is_tax_unit_dependent: true
++        immigration_status: UNDOCUMENTED
++      parent_b:
++        person_id: 4
++        age: 38
++        is_tax_unit_head: true
++        employment_income: 2_200
++      child_9:
++        person_id: 3
++        age: 9
++        parent_1_id: 4
++        is_tax_unit_dependent: true
++    tax_units:
++      a:
++        members: [parent_a, child_6]
++      b:
++        members: [parent_b, child_9]
++    households:
++      household:
++        members: [parent_a, child_6, parent_b, child_9]
++        state_code: MT
++  output:
++    is_parent_for_medicaid_nfc: [false, false, true, false]
++    medicaid_category: [NONE, OLDER_CHILD, PARENT, OLDER_CHILD]
++    medicaid_enrolled: [false, false, true, true]
++
++# Hawaii required "a child residing in their household" who is "enrolled in
++# Medicaid" (HAR 17-1717-10(a)(1), effective September 30, 2013). The
++# 6-year-old declines Medicaid and the 9-year-old of both parents has it.
++# Parent A: $3,600 / $18,430 (2016 Hawaii guideline for two) = 19.5%, below
++# Hawaii's 110%.
++- name: Case 35, a Hawaii parent qualifies in 2016 through an enrolled child on the other parent's return.
++  period: 2016
++  input:
++    people:
++      parent_a:
++        person_id: 1
++        age: 39
++        is_tax_unit_head: true
++        employment_income: 3_600
++      child_6:
++        person_id: 2
++        age: 6
++        parent_1_id: 1
++        is_tax_unit_dependent: true
++        takes_up_medicaid_if_eligible: false
++      parent_b:
++        person_id: 4
++        age: 38
++        is_tax_unit_head: true
++        employment_income: 2_200
++      child_9:
++        person_id: 3
++        age: 9
++        parent_1_id: 1
++        parent_2_id: 4
++        is_tax_unit_dependent: true
++    tax_units:
++      a:
++        members: [parent_a, child_6]
++      b:
++        members: [parent_b, child_9]
++    households:
++      household:
++        members: [parent_a, child_6, parent_b, child_9]
++        state_code: HI
++  output:
++    is_parent_for_medicaid_nfc: [true, false, true, false]
++    medicaid_category: [PARENT, OLDER_CHILD, PARENT, OLDER_CHILD]
++    medicaid_enrolled: [true, false, true, true]
++
++# The same Hawaii home when the 9-year-old declines Medicaid too. No child is
++# enrolled, so neither parent is in the group.
++- name: Case 36, no enrolled child on either return in Hawaii in 2016.
++  period: 2016
++  input:
++    people:
++      parent_a:
++        person_id: 1
++        age: 39
++        is_tax_unit_head: true
++        employment_income: 3_600
++      child_6:
++        person_id: 2
++        age: 6
++        parent_1_id: 1
++        is_tax_unit_dependent: true
++        takes_up_medicaid_if_eligible: false
++      parent_b:
++        person_id: 4
++        age: 38
++        is_tax_unit_head: true
++        employment_income: 2_200
++      child_9:
++        person_id: 3
++        age: 9
++        parent_1_id: 1
++        parent_2_id: 4
++        is_tax_unit_dependent: true
++        takes_up_medicaid_if_eligible: false
++    tax_units:
++      a:
++        members: [parent_a, child_6]
++      b:
++        members: [parent_b, child_9]
++    households:
++      household:
++        members: [parent_a, child_6, parent_b, child_9]
++        state_code: HI
++  output:
++    is_parent_for_medicaid_nfc: [false, false, false, false]
++    medicaid_category: [NONE, OLDER_CHILD, NONE, OLDER_CHILD]
++    medicaid_enrolled: [false, false, false, false]
++
++# An 18-year-old who files a return is still under 19 and in the parent's
++# home. The 12-year-old is undocumented. Parent: $5,642 / $21,640 = 26.1%,
++# below 29%. The 18-year-old: $3,000 / $15,960 (guideline for one) = 18.8%,
++# below Montana's 148% for older children.
++- name: Case 37, a Montana parent qualifies through an eligible 18-year-old who files their own return.
++  period: 2026
++  input:
++    people:
++      parent:
++        person_id: 1
++        age: 45
++        is_tax_unit_head: true
++        employment_income: 5_642
++      child_12:
++        person_id: 2
++        age: 12
++        parent_1_id: 1
++        is_tax_unit_dependent: true
++        immigration_status: UNDOCUMENTED
++      child_18:
++        person_id: 3
++        age: 18
++        parent_1_id: 1
++        is_tax_unit_head: true
++        employment_income: 3_000
++    tax_units:
++      parent:
++        members: [parent, child_12]
++      child:
++        members: [child_18]
++    households:
++      household:
++        members: [parent, child_12, child_18]
++        state_code: MT
++  output:
++    is_parent_for_medicaid_nfc: [true, false, false]
++    medicaid_category: [PARENT, OLDER_CHILD, OLDER_CHILD]
++    medicaid_enrolled: [true, false, true]
++
++# Spouses who file separately, each claiming a child of their own. "The spouse
++# of such parent" is a caretaker relative (42 CFR 435.4, paragraph (2)), so
++# parent A counts as a caretaker of parent B's eligible 9-year-old. Their
++# $5,800 together is 17.6% of $33,000 (guideline for four), and $3,600 alone
++# is 16.6% of $21,640. Both are below 29%.
++- name: Case 38, a Montana stepparent who files separately qualifies through the spouse's eligible child.
++  period: 2026
++  input:
++    people:
++      parent_a:
++        person_id: 1
++        age: 39
++        is_tax_unit_head: true
++        employment_income: 3_600
++      child_6:
++        person_id: 2
++        age: 6
++        parent_1_id: 1
++        is_tax_unit_dependent: true
++        immigration_status: UNDOCUMENTED
++      parent_b:
++        person_id: 4
++        age: 38
++        is_tax_unit_head: true
++        employment_income: 2_200
++      child_9:
++        person_id: 3
++        age: 9
++        parent_1_id: 4
++        is_tax_unit_dependent: true
++    tax_units:
++      a:
++        members: [parent_a, child_6]
++      b:
++        members: [parent_b, child_9]
++    marital_units:
++      couple:
++        members: [parent_a, parent_b]
++      child_6:
++        members: [child_6]
++      child_9:
++        members: [child_9]
++    households:
++      household:
++        members: [parent_a, child_6, parent_b, child_9]
++        state_code: MT
++  output:
++    is_parent_for_medicaid_nfc: [true, false, true, false]
++    medicaid_category: [PARENT, OLDER_CHILD, PARENT, OLDER_CHILD]
++    medicaid_enrolled: [true, false, true, true]
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.py
+index c6c414d7020f..3b2d8cd2de39 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    has_parent_ids,
++    linked_child_count,
++)
+ 
+ 
+ class is_parent_for_medicaid_nfc(Variable):
+@@ -9,6 +13,7 @@ class is_parent_for_medicaid_nfc(Variable):
+     reference = (
+         "https://www.law.cornell.edu/cfr/text/42/435.110",
+         "https://www.law.cornell.edu/cfr/text/42/435.4",
++        "https://www.law.cornell.edu/regulations/montana/Mont-Admin-R-37-82-701",
+     )
+ 
+     def formula(person, period, parameters):
+@@ -17,4 +22,51 @@ class is_parent_for_medicaid_nfc(Variable):
+         is_caretaker = person("is_medicaid_caretaker_of_dependent_child", period)
+         requires_deprivation = p.requires_deprivation[state].astype(bool)
+         is_single_parent = person("is_single_parent_household", period)
+-        return is_caretaker & (~requires_deprivation | is_single_parent)
++        qualifies = is_caretaker & (~requires_deprivation | is_single_parent)
++        # Annual parameters use January 1, so Hawaii's November 10, 2016
++        # amendment first affects the 2017 calculation.
++        needs_enrollment = (state == "HI") & p.dependent_child.hi_requires_enrollment
++        needs_eligibility = state == "MT"
++        restricted = needs_enrollment | needs_eligibility
++        if not (qualifies & restricted).any():
++            return qualifies
++
++        # Both coverage variables evaluate the parent group for everyone.
++        # Hold this test fixed in a private branch. A child's own Medicaid
++        # result is unchanged: a dependent cannot be the caretaker filer, and
++        # a child who files qualifies as a child up to a higher income.
++        simulation = person.simulation
++        name = f"{simulation.branch_name}_medicaid_parent_child_{period}"
++        with temporary_override_branch(
++            simulation, name, period, {"is_parent_for_medicaid_nfc": qualifies}
++        ) as branch:
++            child_person = branch.populations["person"]
++            eligible = child_person("is_medicaid_eligible", period)
++            if needs_enrollment.any():
++                enrolled = child_person("medicaid_enrolled", period)
++                eligible = where(needs_enrollment, enrolled, eligible)
++
++        # The same child must meet both the relationship and coverage tests.
++        child = person("is_medicaid_dependent_child", period)
++        claims_child = person.tax_unit.any(child & eligible)
++        # The child can be on another return: 42 CFR 435.4 asks for a child
++        # the caretaker lives with and doesn't require them to claim the
++        # child. Parent ids name the child's parents, and a parent's spouse
++        # at home is a caretaker too (paragraph (2) of the definition).
++        age_limit = p.dependent_child.age_limit[state]
++        covered = eligible & (person("age", period) < age_limit)
++        is_parent = linked_child_count(person, period, covered) > 0
++        home = person.household.reference_entity.members_entity_id
++        couple = person.marital_unit
++        couple_at_home = (couple.nb_persons() == 2) & (
++            couple.min(home) == couple.max(home)
++        )
++        is_parents_spouse = couple_at_home & couple.any(is_parent)
++        # Without ids, a child on another return in the home may be the
++        # caretaker's or somebody else's, so the caretaker keeps the group.
++        unnamed = covered & ~has_parent_ids(person, period)
++        may_be_parent = person.household.sum(unnamed) > person.tax_unit.sum(unnamed)
++        has_qualifying_child = (
++            claims_child | is_parent | is_parents_spouse | may_be_parent
++        )
++        return qualifies & (~restricted | has_qualifying_child)
+diff --git a/source_conflicts/candidates.yaml b/source_conflicts/candidates.yaml
+index bed673cec5ec..f0cfc8000995 100644
+--- a/source_conflicts/candidates.yaml
++++ b/source_conflicts/candidates.yaml
+@@ -8951,8 +8951,9 @@ candidates:
+     11889) and the plain age follows the state text, 19 (pull request 12047). The rule as
+     adopted effective 09/30/2013 set no age in 17-1717-10(a)(1), which required that the child be "enrolled in
+     Medicaid", but 17-1717-1 described the group as caretakers "living with a child under age nineteen"; the 11/10/2016
+-    amendment put "under age nineteen years" in 17-1717-10(a). The model applies 19 to every year from 2014 and does not
+-    model the 2013 enrollment condition. Case 12 of is_parent_for_medicaid_nfc.yaml pins this reading.'
++    amendment put "under age nineteen years" in 17-1717-10(a). The model applies 19 from 2014 and tests enrollment
++    on January 1, retaining the requirement for 2016 and dropping it from 2017. Case 12 of is_parent_for_medicaid_nfc.yaml
++    pins this reading.'
+ - id: us-il:medicaid-parent-student-option
+   program: medicaid
+   years:
+@@ -9221,7 +9222,8 @@ candidates:
+     (pull request 11889) and the plain age follows the state text, 19 (pull request 12047). Only
+     the current texts were read (the rule as last amended effective 09/21/2024, and FMA 201-1 effective 07/01/2016), and
+     the model applies the same reading to every year from 2014. ARM 37.82.701(1)(k) also requires that the child be
+-    eligible for Medicaid, which the model does not apply. Case 14 of is_parent_for_medicaid_nfc.yaml pins this reading.'
++    eligible for Medicaid. The parent group tests eligibility independently of enrollment. Case 14 of
++    is_parent_for_medicaid_nfc.yaml pins this reading.'
+ - id: us-nj:property-tax-credit-separate-filer-half
+   program: income-tax
+   years:
