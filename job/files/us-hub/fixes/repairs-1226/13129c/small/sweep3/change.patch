@@ -1,0 +1,1603 @@
+diff --git a/changelog.d/13129-followup.fixed.md b/changelog.d/13129-followup.fixed.md
+index 31c80089ac34..412b2ed66d1b 100644
+--- a/changelog.d/13129-followup.fixed.md
++++ b/changelog.d/13129-followup.fixed.md
+@@ -1 +1 @@
+-Compare income with the Basic Health Program's limits to the cent outside Minnesota, so a family one cent above 133% of the poverty line keeps its coverage and wages or interest that add up exactly to a limit fall on the right side of it. Return Minnesota, which has its own family and poverty line rules, to its earlier comparison.
++Test income for the Basic Health Program in New York, Oregon and DC against the family on the tax return, in dollars and cents, instead of the Medicaid household. The earlier ratio still decides if the entries don't settle that family or the cent, if the Medicaid ratio, income or household size is entered, and for relatives who are on no return. Return Minnesota, which has its own family and poverty line rules, to its earlier comparison, except at exactly 133% of the poverty line if that line didn't rise or if a bigger family claims the person on its return.
+diff --git a/policyengine_us/parameters/gov/hhs/basic_health_program/eligibility/own_income_rule_states.yaml b/policyengine_us/parameters/gov/hhs/basic_health_program/eligibility/own_income_rule_states.yaml
+index 54761c73745a..95d3d13cea72 100644
+--- a/policyengine_us/parameters/gov/hhs/basic_health_program/eligibility/own_income_rule_states.yaml
++++ b/policyengine_us/parameters/gov/hhs/basic_health_program/eligibility/own_income_rule_states.yaml
+@@ -5,7 +5,9 @@ values:
+   # if they file separately. 256L.04, subd. 7b: the limits change each January 1,
+   # to the poverty line in effect when open enrollment for that year started.
+   # The model has neither rule, so there the stored ratio of income to this
+-  # year's line decides, and a ratio of exactly 1.33 counts as above the floor.
++  # year's line decides. A ratio of exactly 1.33 counts as above the floor if the
++  # line of the year before was lower, but not for somebody whom a bigger family
++  # claims on its return.
+   2015-01-01:
+     - MN
+ 
+diff --git a/policyengine_us/tests/core/test_claimable_filer_ptc_invariants.py b/policyengine_us/tests/core/test_claimable_filer_ptc_invariants.py
+index 275fa6d8f018..e59051056111 100644
+--- a/policyengine_us/tests/core/test_claimable_filer_ptc_invariants.py
++++ b/policyengine_us/tests/core/test_claimable_filer_ptc_invariants.py
+@@ -36,11 +36,13 @@ premium cases:
+ 3. Monotonicity, for the drawn couples in every year and the seeded
+    population: marking another filer as claimable never raises the tax
+    family size, never raises the benchmark while the same people are
+-   enrolled, and never raises the credit, except in two intended cases:
++   enrolled, and never raises the credit, except in three intended cases:
+    income crosses the 100% floor (below it for two, above it for one, so IRC
+-   36B allows a credit that was not allowed), or dependents leave the family
++   36B allows a credit that was not allowed), dependents leave the family
+    and their countable MAGI leaves household income
+-   (identity 2 checks the amount removed).
++   (identity 2 checks the amount removed), or the income is above the Basic
++   Health Program's limit for the smaller family (42 CFR 600.5), so somebody
++   who had that program no longer does.
+ """
+ 
+ import numpy as np
+@@ -413,6 +415,8 @@ def check_monotone(units, year, require_removal=False):
+     if require_removal:
+         assert (removed > 0).any(), "no dependent income leaves household income"
+     enrollees = _enrollment_signature(sim, year).reshape(-1, 4)
++    basic_health = _tax_unit_sum(sim, "is_basic_health_program_eligible", year)
++    basic_health = basic_health.reshape(-1, 4)
+     for name in ("aca_tax_family_size", "aca_ptc_slcsp", "aca_ptc"):
+         values = _calc(sim, name, year).reshape(-1, 4)
+         for more, fewer, label in (
+@@ -427,7 +431,8 @@ def check_monotone(units, year, require_removal=False):
+             if name == "aca_ptc":
+                 crosses_floor = (fraction[:, fewer] < 1) & (fraction[:, more] >= 1)
+                 income_left = removed[:, more] > removed[:, fewer] + TOLERANCE
+-                rises &= ~crosses_floor & ~income_left
++                leaves_basic_health = basic_health[:, more] < basic_health[:, fewer]
++                rises &= ~crosses_floor & ~income_left & ~leaves_basic_health
+             assert not rises.any(), (
+                 f"{name} in {year} rises when the {label} is claimed "
+                 "elsewhere: "
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/basic_health_program/integration.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/basic_health_program/integration.yaml
+index ae8edda5cbe5..0132f5b94095 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/basic_health_program/integration.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/basic_health_program/integration.yaml
+@@ -633,3 +633,535 @@
+       return_household: {members: [return_worker, return_mother], state_code: OR, county_str: MULTNOMAH_COUNTY_OR}
+   output:
+     is_basic_health_program_eligible: [true, true, false, false]
++
++- name: A net capital loss counts to the cent at 133 percent of the poverty line
++  # 26 USC 1211(b): losses count up to the gains and then up to $3,000 a year.
++  # $71,000.05 - $70,000.02 = $1,000.03. Seven people: $50,040 x 1.33 = $66,553.20.
++  # At: $67,553.23 - $1,000.03 = $66,553.20. Below and above: one cent of wages.
++  period: 2026
++  input:
++    people:
++      below_parent1: {age: 40, is_tax_unit_head: true, employment_income: 67_553.22, short_term_capital_gains: -71_000.05, long_term_capital_gains: 70_000.02, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      below_parent2: {age: 38, is_tax_unit_spouse: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      below_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      below_child2: {age: 15, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      below_child3: {age: 14, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      below_child4: {age: 13, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      below_child5: {age: 12, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      at_parent1: {age: 40, is_tax_unit_head: true, employment_income: 67_553.23, short_term_capital_gains: -71_000.05, long_term_capital_gains: 70_000.02, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      at_parent2: {age: 38, is_tax_unit_spouse: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      at_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      at_child2: {age: 15, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      at_child3: {age: 14, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      at_child4: {age: 13, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      at_child5: {age: 12, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      above_parent1: {age: 40, is_tax_unit_head: true, employment_income: 67_553.24, short_term_capital_gains: -71_000.05, long_term_capital_gains: 70_000.02, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      above_parent2: {age: 38, is_tax_unit_spouse: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      above_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      above_child2: {age: 15, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      above_child3: {age: 14, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      above_child4: {age: 13, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      above_child5: {age: 12, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++    tax_units:
++      below_return: {members: [below_parent1, below_parent2, below_child1, below_child2, below_child3, below_child4, below_child5]}
++      at_return: {members: [at_parent1, at_parent2, at_child1, at_child2, at_child3, at_child4, at_child5]}
++      above_return: {members: [above_parent1, above_parent2, above_child1, above_child2, above_child3, above_child4, above_child5]}
++    marital_units:
++      below_couple: {members: [below_parent1, below_parent2]}
++      below_child1_alone: {members: [below_child1]}
++      below_child2_alone: {members: [below_child2]}
++      below_child3_alone: {members: [below_child3]}
++      below_child4_alone: {members: [below_child4]}
++      below_child5_alone: {members: [below_child5]}
++      at_couple: {members: [at_parent1, at_parent2]}
++      at_child1_alone: {members: [at_child1]}
++      at_child2_alone: {members: [at_child2]}
++      at_child3_alone: {members: [at_child3]}
++      at_child4_alone: {members: [at_child4]}
++      at_child5_alone: {members: [at_child5]}
++      above_couple: {members: [above_parent1, above_parent2]}
++      above_child1_alone: {members: [above_child1]}
++      above_child2_alone: {members: [above_child2]}
++      above_child3_alone: {members: [above_child3]}
++      above_child4_alone: {members: [above_child4]}
++      above_child5_alone: {members: [above_child5]}
++    spm_units:
++      below_spm_unit: {members: [below_parent1, below_parent2, below_child1, below_child2, below_child3, below_child4, below_child5]}
++      at_spm_unit: {members: [at_parent1, at_parent2, at_child1, at_child2, at_child3, at_child4, at_child5]}
++      above_spm_unit: {members: [above_parent1, above_parent2, above_child1, above_child2, above_child3, above_child4, above_child5]}
++    families:
++      below_family: {members: [below_parent1, below_parent2, below_child1, below_child2, below_child3, below_child4, below_child5]}
++      at_family: {members: [at_parent1, at_parent2, at_child1, at_child2, at_child3, at_child4, at_child5]}
++      above_family: {members: [above_parent1, above_parent2, above_child1, above_child2, above_child3, above_child4, above_child5]}
++    households:
++      below_household: {members: [below_parent1, below_parent2, below_child1, below_child2, below_child3, below_child4, below_child5], state_code: OR}
++      at_household: {members: [at_parent1, at_parent2, at_child1, at_child2, at_child3, at_child4, at_child5], state_code: OR}
++      above_household: {members: [above_parent1, above_parent2, above_child1, above_child2, above_child3, above_child4, above_child5], state_code: OR}
++  output:
++    # One line per family.
++    is_basic_health_program_eligible:
++      [false, false, false, false, false, false, false,
++       false, false, false, false, false, false, false,
++       true, true, false, false, false, false, false]
++
++- name: A net capital loss counts to the cent at 200 percent of the poverty line
++  # Four people: $33,000 x 2 = $66,000. $66,999.98 + $0.05 - $1,000.03 = $66,000.00.
++  # Seven people: $50,040 x 2 = $100,080. $101,079.98 + $0.05 - $1,000.03 = $100,080.00.
++  # Above and below: one cent of wages.
++  period: 2026
++  input:
++    people:
++      four_below_parent1: {age: 40, is_tax_unit_head: true, employment_income: 66_999.97, taxable_interest_income: 0.05, short_term_capital_gains: -71_000.05, long_term_capital_gains: 70_000.02, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      four_below_parent2: {age: 38, is_tax_unit_spouse: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      four_below_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      four_below_child2: {age: 15, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      four_at_parent1: {age: 40, is_tax_unit_head: true, employment_income: 66_999.98, taxable_interest_income: 0.05, short_term_capital_gains: -71_000.05, long_term_capital_gains: 70_000.02, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      four_at_parent2: {age: 38, is_tax_unit_spouse: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      four_at_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      four_at_child2: {age: 15, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      four_above_parent1: {age: 40, is_tax_unit_head: true, employment_income: 66_999.99, taxable_interest_income: 0.05, short_term_capital_gains: -71_000.05, long_term_capital_gains: 70_000.02, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      four_above_parent2: {age: 38, is_tax_unit_spouse: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      four_above_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      four_above_child2: {age: 15, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_below_parent1: {age: 40, is_tax_unit_head: true, employment_income: 101_079.97, taxable_interest_income: 0.05, short_term_capital_gains: -71_000.05, long_term_capital_gains: 70_000.02, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_below_parent2: {age: 38, is_tax_unit_spouse: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_below_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      seven_below_child2: {age: 15, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_below_child3: {age: 14, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_below_child4: {age: 13, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_below_child5: {age: 12, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_at_parent1: {age: 40, is_tax_unit_head: true, employment_income: 101_079.98, taxable_interest_income: 0.05, short_term_capital_gains: -71_000.05, long_term_capital_gains: 70_000.02, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_at_parent2: {age: 38, is_tax_unit_spouse: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_at_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      seven_at_child2: {age: 15, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_at_child3: {age: 14, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_at_child4: {age: 13, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_at_child5: {age: 12, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_above_parent1: {age: 40, is_tax_unit_head: true, employment_income: 101_079.99, taxable_interest_income: 0.05, short_term_capital_gains: -71_000.05, long_term_capital_gains: 70_000.02, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_above_parent2: {age: 38, is_tax_unit_spouse: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_above_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      seven_above_child2: {age: 15, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_above_child3: {age: 14, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_above_child4: {age: 13, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      seven_above_child5: {age: 12, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++    tax_units:
++      four_below_return: {members: [four_below_parent1, four_below_parent2, four_below_child1, four_below_child2]}
++      four_at_return: {members: [four_at_parent1, four_at_parent2, four_at_child1, four_at_child2]}
++      four_above_return: {members: [four_above_parent1, four_above_parent2, four_above_child1, four_above_child2]}
++      seven_below_return: {members: [seven_below_parent1, seven_below_parent2, seven_below_child1, seven_below_child2, seven_below_child3, seven_below_child4, seven_below_child5]}
++      seven_at_return: {members: [seven_at_parent1, seven_at_parent2, seven_at_child1, seven_at_child2, seven_at_child3, seven_at_child4, seven_at_child5]}
++      seven_above_return: {members: [seven_above_parent1, seven_above_parent2, seven_above_child1, seven_above_child2, seven_above_child3, seven_above_child4, seven_above_child5]}
++    marital_units:
++      four_below_couple: {members: [four_below_parent1, four_below_parent2]}
++      four_below_child1_alone: {members: [four_below_child1]}
++      four_below_child2_alone: {members: [four_below_child2]}
++      four_at_couple: {members: [four_at_parent1, four_at_parent2]}
++      four_at_child1_alone: {members: [four_at_child1]}
++      four_at_child2_alone: {members: [four_at_child2]}
++      four_above_couple: {members: [four_above_parent1, four_above_parent2]}
++      four_above_child1_alone: {members: [four_above_child1]}
++      four_above_child2_alone: {members: [four_above_child2]}
++      seven_below_couple: {members: [seven_below_parent1, seven_below_parent2]}
++      seven_below_child1_alone: {members: [seven_below_child1]}
++      seven_below_child2_alone: {members: [seven_below_child2]}
++      seven_below_child3_alone: {members: [seven_below_child3]}
++      seven_below_child4_alone: {members: [seven_below_child4]}
++      seven_below_child5_alone: {members: [seven_below_child5]}
++      seven_at_couple: {members: [seven_at_parent1, seven_at_parent2]}
++      seven_at_child1_alone: {members: [seven_at_child1]}
++      seven_at_child2_alone: {members: [seven_at_child2]}
++      seven_at_child3_alone: {members: [seven_at_child3]}
++      seven_at_child4_alone: {members: [seven_at_child4]}
++      seven_at_child5_alone: {members: [seven_at_child5]}
++      seven_above_couple: {members: [seven_above_parent1, seven_above_parent2]}
++      seven_above_child1_alone: {members: [seven_above_child1]}
++      seven_above_child2_alone: {members: [seven_above_child2]}
++      seven_above_child3_alone: {members: [seven_above_child3]}
++      seven_above_child4_alone: {members: [seven_above_child4]}
++      seven_above_child5_alone: {members: [seven_above_child5]}
++    spm_units:
++      four_below_spm_unit: {members: [four_below_parent1, four_below_parent2, four_below_child1, four_below_child2]}
++      four_at_spm_unit: {members: [four_at_parent1, four_at_parent2, four_at_child1, four_at_child2]}
++      four_above_spm_unit: {members: [four_above_parent1, four_above_parent2, four_above_child1, four_above_child2]}
++      seven_below_spm_unit: {members: [seven_below_parent1, seven_below_parent2, seven_below_child1, seven_below_child2, seven_below_child3, seven_below_child4, seven_below_child5]}
++      seven_at_spm_unit: {members: [seven_at_parent1, seven_at_parent2, seven_at_child1, seven_at_child2, seven_at_child3, seven_at_child4, seven_at_child5]}
++      seven_above_spm_unit: {members: [seven_above_parent1, seven_above_parent2, seven_above_child1, seven_above_child2, seven_above_child3, seven_above_child4, seven_above_child5]}
++    families:
++      four_below_family: {members: [four_below_parent1, four_below_parent2, four_below_child1, four_below_child2]}
++      four_at_family: {members: [four_at_parent1, four_at_parent2, four_at_child1, four_at_child2]}
++      four_above_family: {members: [four_above_parent1, four_above_parent2, four_above_child1, four_above_child2]}
++      seven_below_family: {members: [seven_below_parent1, seven_below_parent2, seven_below_child1, seven_below_child2, seven_below_child3, seven_below_child4, seven_below_child5]}
++      seven_at_family: {members: [seven_at_parent1, seven_at_parent2, seven_at_child1, seven_at_child2, seven_at_child3, seven_at_child4, seven_at_child5]}
++      seven_above_family: {members: [seven_above_parent1, seven_above_parent2, seven_above_child1, seven_above_child2, seven_above_child3, seven_above_child4, seven_above_child5]}
++    households:
++      four_below_household: {members: [four_below_parent1, four_below_parent2, four_below_child1, four_below_child2], state_code: OR}
++      four_at_household: {members: [four_at_parent1, four_at_parent2, four_at_child1, four_at_child2], state_code: OR}
++      four_above_household: {members: [four_above_parent1, four_above_parent2, four_above_child1, four_above_child2], state_code: OR}
++      seven_below_household: {members: [seven_below_parent1, seven_below_parent2, seven_below_child1, seven_below_child2, seven_below_child3, seven_below_child4, seven_below_child5], state_code: OR}
++      seven_at_household: {members: [seven_at_parent1, seven_at_parent2, seven_at_child1, seven_at_child2, seven_at_child3, seven_at_child4, seven_at_child5], state_code: OR}
++      seven_above_household: {members: [seven_above_parent1, seven_above_parent2, seven_above_child1, seven_above_child2, seven_above_child3, seven_above_child4, seven_above_child5], state_code: OR}
++  output:
++    # One line per family.
++    is_basic_health_program_eligible:
++      [true, true, false, false,
++       true, true, false, false,
++       false, false, false, false,
++       true, true, false, false, false, false, false,
++       true, true, false, false, false, false, false,
++       false, false, false, false, false, false, false]
++
++- name: Capital losses entered as a total stay as entered
++  # Two people: $21,640 x 2 = $43,280. $44,280.03 - $1,000.03 = $43,280.00.
++  period: 2026
++  input:
++    people:
++      at_parent1: {age: 40, is_tax_unit_head: true, employment_income: 44_280.03, capital_losses: 1_000.03, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      at_parent2: {age: 38, is_tax_unit_spouse: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      above_parent1: {age: 40, is_tax_unit_head: true, employment_income: 44_280.04, capital_losses: 1_000.03, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      above_parent2: {age: 38, is_tax_unit_spouse: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++    tax_units:
++      at_return: {members: [at_parent1, at_parent2]}
++      above_return: {members: [above_parent1, above_parent2]}
++    marital_units:
++      at_couple: {members: [at_parent1, at_parent2]}
++      above_couple: {members: [above_parent1, above_parent2]}
++    spm_units:
++      at_spm_unit: {members: [at_parent1, at_parent2]}
++      above_spm_unit: {members: [above_parent1, above_parent2]}
++    families:
++      at_family: {members: [at_parent1, at_parent2]}
++      above_family: {members: [above_parent1, above_parent2]}
++    households:
++      at_household: {members: [at_parent1, at_parent2], state_code: OR}
++      above_household: {members: [above_parent1, above_parent2], state_code: OR}
++  output:
++    # One line per family.
++    is_basic_health_program_eligible:
++      [true, true,
++       false, false]
++
++- name: A deductible net capital loss entered for the return stays as entered
++  # The same two families, with the loss of the return entered.
++  period: 2026
++  input:
++    people:
++      at_parent1: {age: 40, is_tax_unit_head: true, employment_income: 44_280.03, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      at_parent2: {age: 38, is_tax_unit_spouse: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      above_parent1: {age: 40, is_tax_unit_head: true, employment_income: 44_280.04, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      above_parent2: {age: 38, is_tax_unit_spouse: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++    tax_units:
++      at_return: {members: [at_parent1, at_parent2], limited_capital_loss: 1_000.03}
++      above_return: {members: [above_parent1, above_parent2], limited_capital_loss: 1_000.03}
++    marital_units:
++      at_couple: {members: [at_parent1, at_parent2]}
++      above_couple: {members: [above_parent1, above_parent2]}
++    spm_units:
++      at_spm_unit: {members: [at_parent1, at_parent2]}
++      above_spm_unit: {members: [above_parent1, above_parent2]}
++    families:
++      at_family: {members: [at_parent1, at_parent2]}
++      above_family: {members: [above_parent1, above_parent2]}
++    households:
++      at_household: {members: [at_parent1, at_parent2], state_code: OR}
++      above_household: {members: [above_parent1, above_parent2], state_code: OR}
++  output:
++    # One line per family.
++    is_basic_health_program_eligible:
++      [true, true,
++       false, false]
++
++- name: A spouse who files separately deducts at most $1,500 of net capital loss
++  # 26 USC 1211(b)(1). The net loss is $4,000.30. One person: $15,960 x 2 = $31,920.
++  # At: $33,420.00 - $1,500 = $31,920.00. The second spouse has a cent more than that.
++  period: 2026
++  input:
++    people:
++      at_parent1: {age: 40, is_tax_unit_head: true, employment_income: 33_420, short_term_capital_gains: -5_000.55, long_term_capital_gains: 1_000.25, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      at_parent2: {age: 38, is_tax_unit_head: true, employment_income: 31_920.01, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      above_parent1: {age: 40, is_tax_unit_head: true, employment_income: 33_420.01, short_term_capital_gains: -5_000.55, long_term_capital_gains: 1_000.25, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      above_parent2: {age: 38, is_tax_unit_head: true, employment_income: 31_920.01, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++    tax_units:
++      at_return1: {members: [at_parent1], filing_status: SEPARATE, cohabitating_spouses: true}
++      at_return2: {members: [at_parent2], filing_status: SEPARATE, cohabitating_spouses: true}
++      above_return1: {members: [above_parent1], filing_status: SEPARATE, cohabitating_spouses: true}
++      above_return2: {members: [above_parent2], filing_status: SEPARATE, cohabitating_spouses: true}
++    marital_units:
++      at_couple: {members: [at_parent1, at_parent2]}
++      above_couple: {members: [above_parent1, above_parent2]}
++    spm_units:
++      at_spm_unit: {members: [at_parent1, at_parent2]}
++      above_spm_unit: {members: [above_parent1, above_parent2]}
++    families:
++      at_family: {members: [at_parent1, at_parent2]}
++      above_family: {members: [above_parent1, above_parent2]}
++    households:
++      at_household: {members: [at_parent1, at_parent2], state_code: OR}
++      above_household: {members: [above_parent1, above_parent2], state_code: OR}
++  output:
++    # One line per family.
++    is_basic_health_program_eligible:
++      [true, false,
++       false, false]
++
++- name: Minnesota's floor is not below 133 percent if the poverty line stayed the same
++  # Minn. Stat. 256L.04, subd. 7b: the state uses the line of the year before. For
++  # seven people and more, the lines of 2015 and 2016 are the same.
++  # Eight: $40,890 x 1.33 = $54,383.70. Nine: $45,050 x 1.33 = $59,916.50, and one
++  # cent more is above. Eleven: $53,370 x 1.33 = $70,982.10.
++  # Three: the line rose from $20,090 to $20,160, so $20,160 x 1.33 = $26,812.80 is
++  # above the state's own floor of $26,719.70.
++  period: 2016
++  input:
++    people:
++      eight_parent1: {age: 40, is_tax_unit_head: true, employment_income: 54_383.70, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eight_parent2: {age: 38, is_tax_unit_spouse: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eight_child1: {age: 16, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eight_child2: {age: 15, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eight_child3: {age: 14, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eight_child4: {age: 13, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eight_child5: {age: 12, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eight_child6: {age: 11, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_parent1: {age: 40, is_tax_unit_head: true, employment_income: 59_916.50, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_parent2: {age: 38, is_tax_unit_spouse: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_child1: {age: 16, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_child2: {age: 15, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_child3: {age: 14, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_child4: {age: 13, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_child5: {age: 12, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_child6: {age: 11, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_child7: {age: 10, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_above_parent1: {age: 40, is_tax_unit_head: true, employment_income: 59_916.51, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_above_parent2: {age: 38, is_tax_unit_spouse: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_above_child1: {age: 16, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_above_child2: {age: 15, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_above_child3: {age: 14, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_above_child4: {age: 13, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_above_child5: {age: 12, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_above_child6: {age: 11, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      nine_above_child7: {age: 10, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eleven_parent1: {age: 40, is_tax_unit_head: true, employment_income: 70_982.10, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eleven_parent2: {age: 38, is_tax_unit_spouse: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eleven_child1: {age: 16, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eleven_child2: {age: 15, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eleven_child3: {age: 14, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eleven_child4: {age: 13, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eleven_child5: {age: 12, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eleven_child6: {age: 11, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eleven_child7: {age: 10, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eleven_child8: {age: 9, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      eleven_child9: {age: 8, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      three_parent1: {age: 40, is_tax_unit_head: true, employment_income: 26_812.80, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      three_parent2: {age: 38, is_tax_unit_spouse: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      three_child1: {age: 16, is_tax_unit_dependent: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++    tax_units:
++      eight_return: {members: [eight_parent1, eight_parent2, eight_child1, eight_child2, eight_child3, eight_child4, eight_child5, eight_child6]}
++      nine_return: {members: [nine_parent1, nine_parent2, nine_child1, nine_child2, nine_child3, nine_child4, nine_child5, nine_child6, nine_child7]}
++      nine_above_return: {members: [nine_above_parent1, nine_above_parent2, nine_above_child1, nine_above_child2, nine_above_child3, nine_above_child4, nine_above_child5, nine_above_child6, nine_above_child7]}
++      eleven_return: {members: [eleven_parent1, eleven_parent2, eleven_child1, eleven_child2, eleven_child3, eleven_child4, eleven_child5, eleven_child6, eleven_child7, eleven_child8, eleven_child9]}
++      three_return: {members: [three_parent1, three_parent2, three_child1]}
++    marital_units:
++      eight_couple: {members: [eight_parent1, eight_parent2]}
++      eight_child1_alone: {members: [eight_child1]}
++      eight_child2_alone: {members: [eight_child2]}
++      eight_child3_alone: {members: [eight_child3]}
++      eight_child4_alone: {members: [eight_child4]}
++      eight_child5_alone: {members: [eight_child5]}
++      eight_child6_alone: {members: [eight_child6]}
++      nine_couple: {members: [nine_parent1, nine_parent2]}
++      nine_child1_alone: {members: [nine_child1]}
++      nine_child2_alone: {members: [nine_child2]}
++      nine_child3_alone: {members: [nine_child3]}
++      nine_child4_alone: {members: [nine_child4]}
++      nine_child5_alone: {members: [nine_child5]}
++      nine_child6_alone: {members: [nine_child6]}
++      nine_child7_alone: {members: [nine_child7]}
++      nine_above_couple: {members: [nine_above_parent1, nine_above_parent2]}
++      nine_above_child1_alone: {members: [nine_above_child1]}
++      nine_above_child2_alone: {members: [nine_above_child2]}
++      nine_above_child3_alone: {members: [nine_above_child3]}
++      nine_above_child4_alone: {members: [nine_above_child4]}
++      nine_above_child5_alone: {members: [nine_above_child5]}
++      nine_above_child6_alone: {members: [nine_above_child6]}
++      nine_above_child7_alone: {members: [nine_above_child7]}
++      eleven_couple: {members: [eleven_parent1, eleven_parent2]}
++      eleven_child1_alone: {members: [eleven_child1]}
++      eleven_child2_alone: {members: [eleven_child2]}
++      eleven_child3_alone: {members: [eleven_child3]}
++      eleven_child4_alone: {members: [eleven_child4]}
++      eleven_child5_alone: {members: [eleven_child5]}
++      eleven_child6_alone: {members: [eleven_child6]}
++      eleven_child7_alone: {members: [eleven_child7]}
++      eleven_child8_alone: {members: [eleven_child8]}
++      eleven_child9_alone: {members: [eleven_child9]}
++      three_couple: {members: [three_parent1, three_parent2]}
++      three_child1_alone: {members: [three_child1]}
++    spm_units:
++      eight_spm_unit: {members: [eight_parent1, eight_parent2, eight_child1, eight_child2, eight_child3, eight_child4, eight_child5, eight_child6]}
++      nine_spm_unit: {members: [nine_parent1, nine_parent2, nine_child1, nine_child2, nine_child3, nine_child4, nine_child5, nine_child6, nine_child7]}
++      nine_above_spm_unit: {members: [nine_above_parent1, nine_above_parent2, nine_above_child1, nine_above_child2, nine_above_child3, nine_above_child4, nine_above_child5, nine_above_child6, nine_above_child7]}
++      eleven_spm_unit: {members: [eleven_parent1, eleven_parent2, eleven_child1, eleven_child2, eleven_child3, eleven_child4, eleven_child5, eleven_child6, eleven_child7, eleven_child8, eleven_child9]}
++      three_spm_unit: {members: [three_parent1, three_parent2, three_child1]}
++    families:
++      eight_family: {members: [eight_parent1, eight_parent2, eight_child1, eight_child2, eight_child3, eight_child4, eight_child5, eight_child6]}
++      nine_family: {members: [nine_parent1, nine_parent2, nine_child1, nine_child2, nine_child3, nine_child4, nine_child5, nine_child6, nine_child7]}
++      nine_above_family: {members: [nine_above_parent1, nine_above_parent2, nine_above_child1, nine_above_child2, nine_above_child3, nine_above_child4, nine_above_child5, nine_above_child6, nine_above_child7]}
++      eleven_family: {members: [eleven_parent1, eleven_parent2, eleven_child1, eleven_child2, eleven_child3, eleven_child4, eleven_child5, eleven_child6, eleven_child7, eleven_child8, eleven_child9]}
++      three_family: {members: [three_parent1, three_parent2, three_child1]}
++    households:
++      eight_household: {members: [eight_parent1, eight_parent2, eight_child1, eight_child2, eight_child3, eight_child4, eight_child5, eight_child6], state_code: MN}
++      nine_household: {members: [nine_parent1, nine_parent2, nine_child1, nine_child2, nine_child3, nine_child4, nine_child5, nine_child6, nine_child7], state_code: MN}
++      nine_above_household: {members: [nine_above_parent1, nine_above_parent2, nine_above_child1, nine_above_child2, nine_above_child3, nine_above_child4, nine_above_child5, nine_above_child6, nine_above_child7], state_code: MN}
++      eleven_household: {members: [eleven_parent1, eleven_parent2, eleven_child1, eleven_child2, eleven_child3, eleven_child4, eleven_child5, eleven_child6, eleven_child7, eleven_child8, eleven_child9], state_code: MN}
++      three_household: {members: [three_parent1, three_parent2, three_child1], state_code: MN}
++  output:
++    # One line per family.
++    is_basic_health_program_eligible:
++      [false, false, false, false, false, false, false, false,
++       false, false, false, false, false, false, false, false, false,
++       true, true, false, false, false, false, false, false, false,
++       false, false, false, false, false, false, false, false, false, false, false,
++       true, true, false]
++
++- name: A claimed mother's own ratio says nothing about her family in Minnesota
++  # Minn. Stat. 256L.01, subd. 3a: the family is the one on the return, two people.
++  # Medicaid counts the mother alone, at $15,960 x 1.33 = $21,226.80. The worker's
++  # $46,000 are above the state's limit of 2 x $21,150 = $42,300, so neither is in.
++  # $30,000 are between $21,150 x 1.33 = $28,129.50 and that limit, so by the state's
++  # rule both are in. The model gives Basic Health to the worker only.
++  # The credit as the model works it out: 17,742.24 - 46,000 x 0.0723.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      higher_worker: {age: 40, is_tax_unit_head: true, employment_income: 46_000, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      higher_mother: {age: 62, is_tax_unit_dependent: true, social_security_retirement: 21_226.80, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      lower_worker: {age: 40, is_tax_unit_head: true, employment_income: 30_000, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++      lower_mother: {age: 62, is_tax_unit_dependent: true, social_security_retirement: 21_226.80, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true, is_medicaid_eligible: false, is_chip_eligible: false, is_aca_eshi_eligible: false, is_medicare_eligible: false}
++    tax_units:
++      higher_return: {members: [higher_worker, higher_mother]}
++      lower_return: {members: [lower_worker, lower_mother]}
++    marital_units:
++      higher_worker_alone: {members: [higher_worker]}
++      higher_mother_alone: {members: [higher_mother]}
++      lower_worker_alone: {members: [lower_worker]}
++      lower_mother_alone: {members: [lower_mother]}
++    spm_units:
++      higher_spm_unit: {members: [higher_worker, higher_mother]}
++      lower_spm_unit: {members: [lower_worker, lower_mother]}
++    families:
++      higher_family: {members: [higher_worker, higher_mother]}
++      lower_family: {members: [lower_worker, lower_mother]}
++    households:
++      higher_household: {members: [higher_worker, higher_mother], state_code: MN}
++      lower_household: {members: [lower_worker, lower_mother], state_code: MN}
++  output:
++    # One line per family.
++    is_basic_health_program_eligible:
++      [false, false,
++       true, false]
++    aca_ptc: [14_416.44, 11_190.69]
++
++- name: Spouses who file separately are in or out each by their own return
++  # 42 CFR 600.5 and 26 CFR 1.36B-1(d) and (e)(1). First return: the parent and the
++  # child, $21,640 x 1.33 = $28,781.20, so $21,579.86 is too low. Second return: one
++  # person, and $21,700.15 is between $15,960 x 1.33 = $21,226.80 and x 2 = $31,920.
++  # The payment as the model works it out:
++  # (8,264.4395 - 21,700.15 x 0.0345) x 0.9454 x 0.95 = 6,750.15.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      family_parent1: {age: 40, is_tax_unit_head: true, employment_income: 21_579.86}
++      family_child1: {age: 12, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      family_parent2: {age: 38, is_tax_unit_head: true, employment_income: 21_700.15}
++    tax_units:
++      family_return1: {members: [family_parent1, family_child1], filing_status: SEPARATE, cohabitating_spouses: true}
++      family_return2: {members: [family_parent2], filing_status: SEPARATE, cohabitating_spouses: true}
++    marital_units:
++      family_couple: {members: [family_parent1, family_parent2]}
++      family_child1_alone: {members: [family_child1]}
++    spm_units:
++      family_spm_unit: {members: [family_parent1, family_child1, family_parent2]}
++    families:
++      family_family: {members: [family_parent1, family_child1, family_parent2]}
++    households:
++      family_household: {members: [family_parent1, family_child1, family_parent2], state_code: DC, county_str: DISTRICT_OF_COLUMBIA_DC}
++  output:
++    is_basic_health_program_eligible: [false, false, true]
++    basic_health_program: [0, 6_750.15]
++
++- name: The second of two Oregon spouses who file separately has Basic Health
++  # As in the case before, with $27,320 each: below $28,781.20 for the first parent
++  # and the child, and between the limits for the second parent.
++  # The payment as the model works it out:
++  # (8,699.6406 - 27,320 x 0.0535) x 0.9454 x 0.95 = 6,500.68.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      family_parent1: {age: 40, is_tax_unit_head: true, employment_income: 27_320}
++      family_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      family_parent2: {age: 38, is_tax_unit_head: true, employment_income: 27_320}
++    tax_units:
++      family_return1: {members: [family_parent1, family_child1], filing_status: SEPARATE, cohabitating_spouses: true}
++      family_return2: {members: [family_parent2], filing_status: SEPARATE, cohabitating_spouses: true}
++    marital_units:
++      family_couple: {members: [family_parent1, family_parent2]}
++      family_child1_alone: {members: [family_child1]}
++    spm_units:
++      family_spm_unit: {members: [family_parent1, family_child1, family_parent2]}
++    families:
++      family_family: {members: [family_parent1, family_child1, family_parent2]}
++    households:
++      family_household: {members: [family_parent1, family_child1, family_parent2], state_code: OR}
++  output:
++    is_basic_health_program_eligible: [false, false, true]
++    basic_health_program: [0, 6_500.68]
++
++- name: No step a few cents below the floor of a family with an expected child
++  # Three people: $27,320 x 1.33 = $36,335.60 and x 2 = $54,640. All three incomes are
++  # between them. $43,890 is 133% of Medicaid's line for four. The payment as the
++  # model works it out: (8,923.0947 - 43,890 x 0.0486) x 0.9454 x 0.95 = 6,098.34.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      lower_parent1: {age: 40, is_tax_unit_head: true, employment_income: 43_889.90, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      lower_parent2: {age: 38, is_tax_unit_spouse: true, is_pregnant: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      lower_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      middle_parent1: {age: 40, is_tax_unit_head: true, employment_income: 43_889.91, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      middle_parent2: {age: 38, is_tax_unit_spouse: true, is_pregnant: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      middle_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++      upper_parent1: {age: 40, is_tax_unit_head: true, employment_income: 43_890, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      upper_parent2: {age: 38, is_tax_unit_spouse: true, is_pregnant: true, takes_up_medicaid_if_eligible: true, takes_up_chip_if_eligible: true}
++      upper_child1: {age: 16, is_tax_unit_dependent: true, takes_up_medicaid_if_eligible: false, takes_up_chip_if_eligible: false}
++    tax_units:
++      lower_return: {members: [lower_parent1, lower_parent2, lower_child1]}
++      middle_return: {members: [middle_parent1, middle_parent2, middle_child1]}
++      upper_return: {members: [upper_parent1, upper_parent2, upper_child1]}
++    marital_units:
++      lower_couple: {members: [lower_parent1, lower_parent2]}
++      lower_child1_alone: {members: [lower_child1]}
++      middle_couple: {members: [middle_parent1, middle_parent2]}
++      middle_child1_alone: {members: [middle_child1]}
++      upper_couple: {members: [upper_parent1, upper_parent2]}
++      upper_child1_alone: {members: [upper_child1]}
++    spm_units:
++      lower_spm_unit: {members: [lower_parent1, lower_parent2, lower_child1]}
++      middle_spm_unit: {members: [middle_parent1, middle_parent2, middle_child1]}
++      upper_spm_unit: {members: [upper_parent1, upper_parent2, upper_child1]}
++    families:
++      lower_family: {members: [lower_parent1, lower_parent2, lower_child1]}
++      middle_family: {members: [middle_parent1, middle_parent2, middle_child1]}
++      upper_family: {members: [upper_parent1, upper_parent2, upper_child1]}
++    households:
++      lower_household: {members: [lower_parent1, lower_parent2, lower_child1], state_code: OR}
++      middle_household: {members: [middle_parent1, middle_parent2, middle_child1], state_code: OR}
++      upper_household: {members: [upper_parent1, upper_parent2, upper_child1], state_code: OR}
++  output:
++    # One line per family.
++    is_basic_health_program_eligible:
++      [true, false, false,
++       true, false, false,
++       true, false, false]
++    basic_health_program: [6_098.34, 6_098.34, 6_098.34]
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/basic_health_program/is_basic_health_program_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/basic_health_program/is_basic_health_program_eligible.yaml
+index 75e1077fea33..12a75bb9e670 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/basic_health_program/is_basic_health_program_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/basic_health_program/is_basic_health_program_eligible.yaml
+@@ -446,9 +446,10 @@
+     is_basic_health_program_eligible: [true]
+ 
+ - name: Minnesota keeps a stored ratio of exactly 133 percent above the floor
+-  # Minn. Stat. 256L.04, subd. 7b, uses the poverty line of the year before, so
+-  # 133% of this year's line is above the state's own floor. The model doesn't
+-  # have that rule yet and compares the stored ratio, 1.33 included.
++  # Minn. Stat. 256L.04, subd. 7b, uses the poverty line of the year before. The
++  # one for 2026 is lower than the projected one for 2027, so here 133% of this
++  # year's line is above the state's own floor. In a year whose line didn't rise,
++  # it isn't.
+   # Projected one-person guideline = $15,960 * 331.359 / 321.943.
+   # One cent on either side gives ratios of 1.33 +/- 0.01 / 16,426.79.
+   period: 2027
+diff --git a/policyengine_us/tests/policy/sweep_basic_health.py b/policyengine_us/tests/policy/sweep_basic_health.py
+new file mode 100644
+index 000000000000..e993c72355bc
+--- /dev/null
++++ b/policyengine_us/tests/policy/sweep_basic_health.py
+@@ -0,0 +1,567 @@
++"""Scratch: made-up homes for the Basic Health Program's income test, drawn and compared on the runner. Prints counts and at most 200 losers.
++
++Versions: before #13129, main, live (the pull request before this step), new (this commit), window (this commit with the ten-cent window left in).
++The lawful answer is worked out here in whole cents, apart from the model: the family on the tax return (42 CFR 600.5, 26 CFR 1.36B-1(d), (e)(1)),
++above 133% and up to 200% (New York 250% in 2025 and 2026) of the year's guideline. Minnesota: its own family and the line of the year before.
++Other coverage (Medicaid and so on) is taken from the model, or set to none in half of the homes."""
++import collections, json, os, pathlib, random, re, shutil, subprocess, sys
++
++HERE = pathlib.Path(__file__).resolve()
++TREE = next(p for p in HERE.parents if (p / "policyengine_us").is_dir() and (p / "pyproject.toml").exists())
++SHAS = {"before": "2f217d579bc1e607d6059068f35233ffb791c384", "main": "9f5549229f935a41f765af9a9b60c86d54e94508", "live": "943ecdb0ad2778ac144fc7b7c6391dcc2ac9887c"}
++FPL = {2015: (11770, 4160), 2019: (12490, 4420), 2021: (12880, 4540), 2022: (13590, 4720), 2023: (14580, 5140), 2024: (15060, 5380), 2025: (15650, 5500), 2026: (15960, 5680)}
++Y2016 = [0, 11880, 16020, 20160, 24300, 28440, 32580, 36730, 40890]
++YEARS = {"NY": [2019, 2022, 2024, 2025, 2026, 2026, 2026, 2026], "OR": [2025, 2026, 2026, 2026], "DC": [2026], "MN": [2016, 2022, 2023, 2024, 2025, 2026, 2026, 2026]}
++COUNTY = {"OR": "MULTNOMAH_COUNTY_OR", "NY": "ALBANY_COUNTY_NY", "DC": "DISTRICT_OF_COLUMBIA_DC", "MN": "HENNEPIN_COUNTY_MN"}
++R = random.Random(133251)
++OFF = [-1, 0, 1, -1, 0, 1, -1, 0, 1, -9, -5, 5, 9, -12, 12, -11, 11]
++NONE = dict(is_medicaid_eligible=False, is_chip_eligible=False, is_aca_eshi_eligible=False, is_medicare_eligible=False)
++OTHER = ["is_medicaid_eligible", "is_chip_eligible", "is_aca_eshi_eligible", "is_medicare_eligible", "or_healthier_oregon_eligible"]
++OUT = ["is_basic_health_program_eligible", *OTHER, "basic_health_program", "aca_ptc", "marketplace_csr_eligible", "marketplace_csr_actuarial_value", "medicaid_expects_to_file", "medicaid_household_income", "medicaid_household_size", "medicaid_income_level", "aca_magi", "aca_tax_family_size"]
++
++
++def d(cents):
++    return round(cents / 100, 2)
++
++
++def line(n, y):  # the guideline in dollars
++    if y == 2016:
++        return Y2016[n] if n <= 8 else Y2016[8] + 4160 * (n - 8)
++    a, b = FPL[y]
++    return a + b * (n - 1)
++
++
++def top(s, y):
++    return 250 if s == "NY" and y in (2025, 2026) else 200
++
++
++def at(n, pct, y):  # in cents
++    return line(n, y) * pct
++
++
++def in_range(T, n, s, y, alien=False):
++    z = y - 1 if s == "MN" else y
++    return T <= at(n, top(s, y), z) and (alien or T > at(n, 133, z))
++
++
++def part(t, lo=0.2, hi=0.8):
++    x = int(t * R.uniform(lo, hi))
++    return x, t - x
++
++
++def kid(i):
++    return dict(age=16 - i % 15, is_tax_unit_dependent=True)
++
++
++def earn(T, cap=300000, plain=False):
++    """One adult whose lawful income is T cents."""
++    k = "wage" if plain else R.choice(["wage", "wage", "wage", "interest", "401(k)", "dividends", "gains", "gains", "loss", "pension"])
++    if k == "interest" and T > 400000:
++        i, j = R.randrange(100, 90000), R.randrange(100, 40000)
++        return dict(age=40, employment_income=d(T - i - j), taxable_interest_income=d(i), tax_exempt_interest_income=d(j))
++    if k == "401(k)":
++        c = R.randrange(50000, 900000)
++        return dict(age=40, employment_income=d(T + c), traditional_401k_contributions=d(c))
++    if k == "dividends" and T > 400000:
++        i = R.randrange(100, 90000)
++        return dict(age=40, employment_income=d(T - i), qualified_dividend_income=d(i))
++    if k == "gains":
++        g = R.randrange(100000, 9000000); l = max(0, g + R.randrange(-200000, 500000)); net = max(g - l, -cap)
++        if T - net > 0:
++            a, b = R.sample(["short_term_capital_gains", "long_term_capital_gains"], 2)
++            return {"age": 40, "employment_income": d(T - net), a: d(g), b: d(-l)}
++    if k == "loss":
++        l = R.randrange(100000, 2000000)
++        return dict(age=40, employment_income=d(T + l), self_employment_income=d(-l))
++    if k == "pension" and T > 400000:
++        i = R.randrange(100, 50000)
++        return dict(age=61, taxable_private_pension_income=d(T - i), taxable_interest_income=d(i))
++    return dict(age=40, employment_income=d(T))
++
++
++def head(T, cap=300000, **k):
++    return dict(earn(T, cap), is_tax_unit_head=True, **k)
++
++
++def two(T):
++    """A couple on one return with T cents together."""
++    how = R.choice(["one", "both", "both", "gain and loss", "Social Security"])
++    a, b = dict(age=40), dict(age=38)
++    if how == "one":
++        a = earn(T)
++    elif how == "both":
++        x, z = part(T); a, b = earn(x), earn(z, plain=True); b["age"] = 38
++    elif how == "gain and loss":
++        g = R.randrange(100000, 9000000); l = max(0, g + R.randrange(-200000, 500000)); net = max(g - l, -300000)
++        a.update(employment_income=d(T - net), long_term_capital_gains=d(g)); b["long_term_capital_gains"] = d(-l)
++    else:
++        x, z = part(T, 0.2, 0.45); a, b = dict(age=63, social_security_retirement=d(x)), dict(age=62, employment_income=d(z))
++    return dict(a, is_tax_unit_head=True), dict(b, is_tax_unit_spouse=True)
++
++
++def pick(n, s, y, others=()):
++    """An income in cents: near a limit for n people, near one for another size, or anywhere."""
++    L = R.choice([y, y - 1]) if s == "MN" else y; u = R.random(); o = R.choice(OFF)
++    if u < 0.3:
++        return at(n, R.choice([133, top(s, y)]), L) + o
++    if u < 0.5 and others:
++        return at(R.choice(others), R.choice([133, top(s, y)]), L) + o
++    return int(at(n, 100, y) * R.uniform(0.9, 2.8))
++
++
++def home(group, s, y, units, law, note="", **more):
++    """law: for each person the lawful income in cents and family size, or None for somebody who can't have Basic Health by age."""
++    people = [p for u in units for p in u]
++    assert len(law) == len(people), (group, len(law), len(people))
++    kids = [p for p in people if p["age"] < 19]
++    if R.random() < 0.08 and not any(p.get("is_pregnant") or 19 <= p["age"] < 21 for p in people) and "alien" not in more and "unwed" not in more:
++        more["alien"] = True
++        for p in people:
++            if p["age"] >= 19:
++                p["immigration_status"] = "TPS"
++    f = dict(group=group, state=s, year=y, units=units, law=law, note=note, free=R.random() < 0.5, **more)
++    if f["free"]:
++        for p in people:
++            p.update(takes_up_medicaid_if_eligible=True, takes_up_chip_if_eligible=True)
++        if kids and R.random() < 0.7:
++            kids[0].update(takes_up_medicaid_if_eligible=False, takes_up_chip_if_eligible=False)
++    return f
++
++
++def place(s):
++    return s, R.choice(YEARS[s])
++
++
++def apart(s):
++    s, y = place(s); k = R.choice([0, 0, 0, 1, 1, 2, 3]); mn = s == "MN"
++    if R.random() < 0.45:  # together near a limit of the household that Medicaid counts
++        a, b = part(pick(2 + k, s, y, (2,)), 0.3, 0.7)
++    else:
++        a, b = pick(1 + k, s, y), pick(1, s, y)
++    e = R.random() < 0.12
++    P = [[head(a, 150000), *map(kid, range(k))], [dict(head(b, 150000), age=38, **(dict(is_pregnant=True, current_pregnancies=1) if e else {}))]]
++    law = [(a + b, 2 + k) if mn else (a, 1 + k)] + [None] * k + [(a + b, 2) if mn else (b, 1)]
++    return home("a return each, " + ("no child" if not k else "with children") + (", one expected" if e else ""), s, y, P, law, f"{d(a)} and {d(b)}, {k} children", apart=True)
++
++
++def expecting(s):
++    s, y = place(s); k = R.randrange(0, 4); e = R.choice([1, 1, 1, 2]); alone = R.random() < 0.25
++    n = 1 + k if alone else 2 + k; T = pick(n, s, y, (n + e,)); w = dict(is_pregnant=True, current_pregnancies=e)
++    P = [head(T, **w)] if alone else list(two(T))
++    if alone:
++        P[0]["age"] = 33
++    else:
++        P[1].update(w, age=33)
++        if "social_security_retirement" in P[0]:
++            P[0]["age"] = 63
++    return home("expecting, " + ("one adult" if alone else "a couple"), s, y, [P + list(map(kid, range(k)))], [(T, n)] * len(P) + [None] * k, f"{n} people, {d(T)}, {e} expected")
++
++
++def parent(s):
++    s, y = place(s); wed = R.random() < 0.2; k = R.choice([0, 0, 0, 1, 2]); n = 2 + wed + k; low = 3300000 if wed else 2600000
++    ss = pick(1, s, y); pension = R.randrange(160000, 400000) if R.random() < 0.25 else 0
++    if pension:
++        ss = min(ss, 3600000)
++    while True:
++        T = pick(n, s, y); w = T - (ss + pension if pension else 0)
++        if w >= low:
++            break
++        ss = int(ss * 0.8) if pension else ss
++    P = list(two(w)) if wed else [head(w)]
++    if any("social_security_retirement" in p for p in P):
++        P = [dict(age=40, employment_income=d(w), is_tax_unit_head=True), dict(age=38, is_tax_unit_spouse=True)]
++    mum = dict(age=R.choice([57, 60, 62, 64, 67]), is_tax_unit_dependent=True, social_security_retirement=d(ss), **(dict(taxable_private_pension_income=d(pension)) if pension else {}))
++    if pension:
++        mum["age"] = 62
++    return home("a worker who claims a parent" + (" with a pension" if pension else ""), s, y, [P + [mum] + list(map(kid, range(k)))], [(T, n)] * (len(P) + 1) + [None] * k, f"{n} people, {d(T)}, hers {d(ss)} and {d(pension)}")
++
++
++def grown(s, own=False):
++    while True:
++        s, y = place(s); wed = R.random() < 0.6; k = R.choice([0, 0, 1, 2]); n = 2 + wed + k; files = R.random() < 0.6
++        w = R.randrange(1700000, 2600000) if files else R.randrange(50000, 1100000); T = pick(n, s, y, (n - 1,)); rest = T - (w if files else 0)
++        if rest >= (3300000 if wed else 2600000):
++            break
++    P = list(two(rest)) if wed else [head(rest)]
++    if any("social_security_retirement" in p for p in P):
++        P = [dict(age=40, employment_income=d(rest), is_tax_unit_head=True), dict(age=38, is_tax_unit_spouse=True)]
++    g = dict(age=20, is_full_time_college_student=True, employment_income=d(w)); K = list(map(kid, range(k))); law = [(T, n)] * len(P); note = f"{n} people, {d(T)}, the child's {d(w)}"
++    if own:
++        g.update(is_tax_unit_head=True, claimed_as_dependent_on_another_return=True)
++        return home("a claimed student with a tax unit of their own", s, y, [P + K, [g]], law + [None] * k + [(T, n)], note, own=True, away=R.random() < 0.5)
++    return home("parents who claim a grown child", s, y, [P + [dict(g, is_tax_unit_dependent=True)] + K], law + [(T, n)] + [None] * k, note)
++
++
++def student(s):
++    return grown(s, own=True)
++
++
++def unmarried(s):
++    s, y = place(s); k = R.randrange(1, 4); j = R.choice([0, 0, 0, 1]) if k > 1 else 0; e = R.random() < 0.15
++    a, b = pick(1 + k - j, s, y), pick(1 + j, s, y); K = list(map(kid, range(k)))
++    P = [[head(a)] + K[: k - j], [dict(head(b), **(dict(is_pregnant=True, current_pregnancies=1) if e else {}))] + K[k - j :]]
++    return home("unmarried parents", s, y, P, [(a, 1 + k - j)] + [None] * (k - j) + [(b, 1 + j)] + [None] * j, f"{d(a)} with {k - j}, {d(b)} with {j}", linked=R.random() < 0.5, unwed=True)
++
++
++def same(s):
++    s, y = place(s); k = R.randrange(0, 7); alone = R.random() < 0.35; n = 1 + k if alone else 2 + k; T = pick(n, s, y); tps = s in ("NY", "DC") and k == 0 and R.random() < 0.5
++    P = [head(T)] if alone else list(two(T))
++    if tps:
++        for p in P:
++            p["immigration_status"] = "TPS"
++    return home("Medicaid counts the same people" + (", TPS" if tps else ""), s, y, [P + list(map(kid, range(k)))], [(T, n)] * len(P) + [None] * k, f"{n} people, {d(T)}", **(dict(alien=True) if tps else {}))
++
++
++def profit(s):  # half of the self-employment tax has fractions of a cent; drawn only where both readings agree
++    half = 0.9235 * 0.153 / 2
++    while True:
++        s, y = place(s); k = R.randrange(0, 6); n = 2 + k; T = pick(n, s, y); w = R.randrange(200000, int(T * 0.6)); p = round((T - w) / (1 - half)); raw, whole = w + p - p * half, w + p - int(p * half + 0.5)
++        if in_range(raw, n, s, y) == in_range(whole, n, s, y):
++            break
++    return home("self-employed", s, y, [[dict(age=40, is_tax_unit_head=True, employment_income=d(w)), dict(age=38, is_tax_unit_spouse=True, self_employment_income=d(p))] + list(map(kid, range(k)))], [(whole, n)] * 2 + [None] * k, f"{n} people, {d(whole)}")
++
++
++def no_return(s):  # a wage below the filing level, and a parent with Social Security in the tax unit
++    s, y = place(s); lowest = {2016: 13350, 2019: 18350, 2022: 19400, 2023: 20800, 2024: 21900, 2025: 23625, 2026: 24150}[y] * 100
++    w = R.randrange(500000, lowest - 5000); ss = pick(1, s, y); L = R.choice([y, y - 1]) if s == "MN" else y
++    if R.random() < 0.4 and at(1, 133, L) + 1 < lowest:
++        w = at(1, 133, L) + R.choice([-1, 0, 1])
++    f = home("a low wage and a parent, no return", s, y, [[dict(age=40, is_tax_unit_head=True, employment_income=d(w)), dict(age=62, is_tax_unit_dependent=True, social_security_retirement=d(ss))]], [(w, 1), (ss, 1)], f"wage {d(w)}, hers {d(ss)}")
++    return dict(f, on_return=[(w, 2)] * 2)
++
++
++PLAN = [(apart, 1000), (expecting, 500), (parent, 480), (grown, 300), (student, 300), (unmarried, 320), (same, 420), (profit, 60), (no_return, 90)]
++
++
++def lower_line(s):  # Minnesota at exactly 133% of this year's line, and a cent either side
++    y = R.choice([2016, 2016, 2016, 2022, 2024, 2025, 2026]); n = R.randrange(1, 12); T = at(n, 133, y) + R.choice([-1, 0, 0, 0, 1])
++    if n == 1:
++        P = [dict(age=40, is_tax_unit_head=True, employment_income=d(T))]
++    else:
++        P = [dict(age=40, is_tax_unit_head=True, employment_income=d(T)), dict(age=38, is_tax_unit_spouse=True)]
++    f = home("exactly at 133% of this year's line", s, y, [P + [kid(i) for i in range(n - 2)]], [(T, n)] * len(P) + [None] * max(n - 2, 0), f"{n} people, {d(T)}")
++    return f
++
++
++def claimed_there(s):  # Minnesota: a claimed parent alone at exactly 133% of this year's line
++    y = R.choice([2016, 2022, 2024, 2025, 2026, 2026]); w = R.randrange(2600000, 6000000); ss = at(1, 133, y) + R.choice([-1, 0, 0, 0, 1])
++    return home("a claimed parent at 133% of one person's line", s, y, [[dict(age=40, is_tax_unit_head=True, employment_income=d(w)), dict(age=62, is_tax_unit_dependent=True, social_security_retirement=d(ss))]], [(w, 2)] * 2, f"wage {d(w)}, hers {d(ss)}")
++
++
++def draw():
++    out = [make(s) for s in ("OR", "NY", "DC") for make, n in PLAN for _ in range(n)]
++    out += [make("MN") for make, n in PLAN for _ in range(n // 4)] + [make("MN") for make in (lower_line, claimed_there) for _ in range(150)]
++    # The reader's kind of case: gains and losses that nearly cancel, at the limits, cent by cent. Oregon, 2026.
++    for n in (4, 7, 10):
++        for pct in (133, 200):
++            for o in (-100, -1, 0, 1, 100):
++                for g, l in ((7000002, 7100005), (6512347, 6612353), (3333333, 3500010)):
++                    for i in (0, 5):
++                        T = at(n, pct, 2026) + o; w = T - i + l - g
++                        P = [dict(age=40, is_tax_unit_head=True, employment_income=d(w), taxable_interest_income=d(i), short_term_capital_gains=d(-l), long_term_capital_gains=d(g)), dict(age=38, is_tax_unit_spouse=True)]
++                        f = home("the reader's capital losses", "OR", 2026, [P + [kid(z) for z in range(n - 2)]], [(T, n)] * 2 + [None] * (n - 2), f"{n} people, {pct}% {o:+}, wage {d(w)}, {d(g)} and {d(-l)}, interest {d(i)}")
++                        for p in f["units"][0]:
++                            p.update(takes_up_medicaid_if_eligible=True, takes_up_chip_if_eligible=True)
++                        f["units"][0][2].update(takes_up_medicaid_if_eligible=False, takes_up_chip_if_eligible=False); out.append(dict(f, free=True, reader=True))
++    for _ in range(1500):
++        n = R.randrange(1, 11); s = R.choice(["OR", "OR", "NY", "DC"]); sep = n == 1 and R.random() < 0.5; cap = 150000 if sep else 300000
++        T = at(n, R.choice([133, top(s, 2026)]), 2026) + R.choice([-2, -1, 0, 1, 2]); g = R.randrange(0, 12000000); l = max(0, g + R.randrange(-100000, 700000)); net = max(g - l, -cap); i = R.choice([0, 5, R.randrange(100, 9000)])
++        if T - i - net <= 0:
++            continue
++        x = R.random(); a, b = dict(age=40, is_tax_unit_head=True, employment_income=d(T - i - net), taxable_interest_income=d(i)), dict(age=38)
++        if n > 1 and x < 0.4:
++            a["long_term_capital_gains"] = d(g); b["short_term_capital_gains"] = d(-l)
++        else:
++            a.update(short_term_capital_gains=d(-l), long_term_capital_gains=d(g))
++        units = [[a]] if n == 1 else [[a, dict(b, is_tax_unit_spouse=True)] + [kid(z) for z in range(n - 2)]]
++        law = [(T, n)] * min(n, 2) + [None] * max(n - 2, 0)
++        if sep:
++            units.append([dict(b, is_tax_unit_head=True, employment_income=d(at(1, 100, 2026)))]); law.append((at(1, 100, 2026), 1))
++        f = home("capital losses near a limit", s, 2026, units, law, f"{n} people, {d(T)}, {d(g)} and {d(-l)}, interest {d(i)}" + (", a return each" if sep else ""), thick=True, alien=False, **(dict(apart=True) if sep else {}))
++        f["one entry above $131,072"] = max(T - i - net, g, l) >= 13107200; out.append(f)
++    return out
++
++
++def situation(group, flags=True):
++    S = {k: {} for k in ("people", "tax_units", "marital_units", "spm_units", "families", "households")}; first = True; count = 0
++    for i, f in enumerate(group):
++        ids, couple = [], []
++        for u, P in enumerate(f["units"]):
++            q = [f"p{i}u{u}x{j}" for j in range(len(P))]; ids.append(q)
++            for z, p in zip(q, P):
++                p = dict(p); count += 1
++                if p.get("is_tax_unit_spouse") or (p.get("is_tax_unit_head") and (f.get("apart") or any(x.get("is_tax_unit_spouse") for x in P))):
++                    couple.append(z)
++                if f.get("own") and u == 1:
++                    p["medicaid_claiming_tax_unit_id"] = i + 1
++                if flags and not f.get("free") and first:  # one entry sets everybody else's to false
++                    p.update(NONE); first = False
++                if f.get("linked"):
++                    p["person_id"] = 1000 * (i + 1) + 10 * u + int(z.split("x")[1]) + 1
++                    if p["age"] < 19:
++                        p.update(parent_1_id=1000 * (i + 1) + 1, parent_2_id=1000 * (i + 1) + 11)
++                S["people"][z] = p
++            extra = dict(filing_status="SEPARATE", cohabitating_spouses=True) if f.get("apart") else {}
++            S["tax_units"][f"t{i}u{u}"] = dict(members=q, tax_unit_id=i + 1 + 100000 * u, **extra, **f.get("unit", {}))
++        if couple:
++            assert len(couple) == 2, (f["group"], couple)
++            S["marital_units"][f"m{i}"] = dict(members=couple)
++        flat = [z for q in ids for z in q]
++        for z in flat:
++            if z not in couple:
++                S["marital_units"][f"m{z}"] = dict(members=[z])
++        for w, some in enumerate(ids if f.get("away") else [flat]):
++            S["spm_units"][f"s{i}w{w}"] = dict(members=some); S["families"][f"f{i}w{w}"] = dict(members=some)
++            S["households"][f"h{i}w{w}"] = dict(members=some, state_code=f["state"], **({} if f.get("no_county") else dict(county_str=COUNTY[f["state"]])))
++    return S
++
++
++H = lambda **k: dict(age=40, is_tax_unit_head=True, **k)
++W = lambda **k: dict(age=38, is_tax_unit_spouse=True, **k)
++YES, NOT = dict(takes_up_medicaid_if_eligible=True, takes_up_chip_if_eligible=True), dict(takes_up_medicaid_if_eligible=False, takes_up_chip_if_eligible=False)
++KIDS = lambda *ages: [dict(age=a, is_tax_unit_dependent=True, **(YES if i else NOT)) for i, a in enumerate(ages)]
++CAP = lambda w, i, *ages: [[H(employment_income=w, taxable_interest_income=i, short_term_capital_gains=-71000.05, long_term_capital_gains=70000.02, **YES), W(**YES)] + KIDS(*ages)]
++SEP = lambda a, b, *ages, **x: [[H(employment_income=a, **x)] + [dict(k, **x) for k in KIDS(*ages)], [dict(age=38, is_tax_unit_head=True, employment_income=b, **x)]]
++MOM = lambda w, ss, **x: [[H(employment_income=w, **x), dict(age=62, is_tax_unit_dependent=True, social_security_retirement=ss, **x)]]
++MN16 = lambda w, n: [[H(employment_income=w, **NONE), W(**NONE)] + [dict(age=16 - i, is_tax_unit_dependent=True, **NONE) for i in range(n - 2)]]
++BABY = lambda w: [[H(employment_income=w, **YES), W(is_pregnant=True, **YES)] + KIDS(16)]
++AP, NC = dict(apart=True), dict(no_county=True)
++HAND = [(f"OR four, wage {w}, interest 0.05", 2026, "OR", CAP(w, 0.05, 16, 15), NC) for w in (66999.97, 66999.98, 66999.99)]
++HAND += [(f"OR seven, wage {w}", 2026, "OR", CAP(w, 0, 16, 15, 14, 13, 12), NC) for w in (67553.22, 67553.23, 67553.24)]
++HAND += [(f"OR seven, wage {w}, interest 0.05", 2026, "OR", CAP(w, 0.05, 16, 15, 14, 13, 12), NC) for w in (101079.97, 101079.98, 101079.99)]
++HAND += [(f"MN {n} people, {w}", 2016, "MN", MN16(w, n), NC) for n, w in ((5, 37825.20), (7, 48850.90), (8, 54383.70), (9, 59916.50), (9, 59916.51), (10, 65449.30), (11, 70982.10))]
++HAND += [(f"MN worker {w} who claims a mother with 21,226.80, outside other coverage", 2026, "MN", MOM(w, 21226.80, **NONE, **YES), NC) for w in (30000, 46000)]
++HAND += [(f"MN worker {w} who claims a mother with 21,226.80", 2026, "MN", MOM(w, 21226.80), {}) for w in (30000, 46000)]
++HAND += [("DC couple, a return each, 21,579.86 and 21,700.15, a child of 12", 2026, "DC", SEP(21579.86, 21700.15, 12), x) for x in (AP, dict(AP, **NC))]
++HAND += [("DC the same, the child covered", 2026, "DC", [[H(employment_income=21579.86), dict(age=12, is_tax_unit_dependent=True)], [dict(age=38, is_tax_unit_head=True, employment_income=21700.15)]], AP)]
++HAND += [("OR couple, a return each, 27,320 and 27,320, a child of 16", 2026, "OR", SEP(27320, 27320, 16), x) for x in (AP, dict(AP, **NC))]
++HAND += [(f"OR couple, a child of 16, one expected, {w}", 2026, "OR", BABY(w), NC) for w in (43889.90, 43889.91, 43890.00)]
++HAND += [
++    ("OR couple, a return each, 21,985.68 and 21,294.41, a child", 2026, "OR", SEP(21985.68, 21294.41, 16), AP), ("OR couple, a return each, 26,791.13 and 27,848.87, a child", 2026, "OR", SEP(26791.13, 27848.87, 16), AP),
++    ("OR couple, a return each, 30,000 and 9,000", 2026, "OR", SEP(30000, 9000), AP), ("OR couple, a return each, 30,000 and 28,000", 2026, "OR", SEP(30000, 28000), AP),
++    ("OR worker 45,000 who claims a mother with 30,000", 2026, "OR", MOM(45000, 30000), {}), ("OR worker 40,000 who claims a mother with 15,000", 2026, "OR", MOM(40000, 15000), {}), ("OR worker 27,000 who claims a mother with 30,000", 2026, "OR", MOM(27000, 30000), {}),
++    ("OR worker 35,000 who claims a mother with 31,920.01", 2026, "OR", MOM(35000, 31920.01), {}), ("OR worker 23,000, no return, mother with 31,920", 2026, "OR", MOM(23000, 31920), {}),
++    ("MN one person, 21,226.80, outside other coverage", 2026, "MN", [[H(employment_income=21226.80, **NONE)]], {}), ("MN one person, 31,500", 2026, "MN", [[H(employment_income=31500)]], {}),
++    ("MN worker 35,000 who claims a mother with 33,000", 2026, "MN", MOM(35000, 33000), {}),
++]
++T = "policyengine_us/tests/policy/baseline/gov/hhs/basic_health_program/"
++MUTANTS = {
++    "without 1, the stored capital loss": [("_income.py", "    return against_gains + beyond_gains\n", "    return sum(cents(tax_unit(name, period), side) for name in ['capital_losses_allowed_against_gains', 'limited_capital_loss'])\n")],
++    "without 2, any poverty line in Minnesota": [("_income.py", "at_floor & (last_year < this_year) & ~in_bigger_family", "at_floor & ~in_bigger_family")],
++    "without 3, claimed people in Minnesota too": [("_income.py", "at_floor & (last_year < this_year) & ~in_bigger_family", "at_floor & (last_year < this_year)")],
++    "without the rule for relatives who are on no return": [("_income.py", "settled = settled & (on_return | same_people)", "settled = settled & True")],
++    "without the exception for Minnesota": [("is_basic_health_program_eligible.py", "own_income_rules = np.isin(state, p.own_income_rule_states)", "own_income_rules = np.isin(state, [])")],
++}
++WINDOW = [("_income.py", "        where(settled, lowest > limit, stored)\n", "        where(near & settled, lowest > limit, stored)\n"),
++          ("_income.py", "    tax_unit = person.tax_unit.reference_entity\n    files = person(", "    near = np.zeros(person.count, dtype=bool)\n    for limit in limits(person(\"medicaid_household_size\", period)):\n        near |= np.abs(person(\"medicaid_household_income\", period) - limit) < STORED_ERROR\n    tax_unit = person.tax_unit.reference_entity\n    files = person(")]
++
++
++def worker(core, tree, source, target):
++    sys.path[:0] = [core, tree]; os.chdir(tree)
++    import policyengine_us
++    from policyengine_core.simulations import SimulationBuilder
++    assert str(pathlib.Path(policyengine_us.__file__).resolve()).startswith(str(pathlib.Path(tree).resolve())), policyengine_us.__file__
++    system = policyengine_us.CountryTaxBenefitSystem(); out = []
++    for case in json.loads(pathlib.Path(source).read_text()):
++        builder = SimulationBuilder(); builder.set_default_period(case["year"])
++        sim = builder.build_from_dict(system, case["situation"]); sim.default_calculation_period = builder.default_period
++        out.append({v: [round(float(x), 4) for x in sim.calculate(v, case["year"])] for v in case["variables"] if v in system.variables}); system.simulation = None
++    pathlib.Path(target).write_text(json.dumps(out))
++
++
++def new_tests(core, tree, *files):
++    sys.path[:0] = [core, tree]; os.chdir(tree)
++    from policyengine_core.tools.test_runner import run_tests
++    from policyengine_us import CountryTaxBenefitSystem
++    sys.exit(run_tests(CountryTaxBenefitSystem(), list(files), {"verbose": False}))
++
++
++def test_new_cases(capsys):
++    """The two changed test files on every version."""
++    core = next(p for p in sys.path if "/runtime/core-" in p); D = TREE.parent / "cases"; D.mkdir(exist_ok=True); trees = {}
++    for name, sha in SHAS.items():
++        t = trees[name] = D / name
++        for a in (["init", "-q", t], ["-C", t, "fetch", "-q", "--depth", "1", "https://github.com/PolicyEngine/policyengine-us", sha], ["-C", t, "checkout", "-q", "FETCH_HEAD"]):
++            subprocess.run(["git", *map(str, a)], check=True)
++    for i, (name, edits) in enumerate({**MUTANTS, "with the ten-cent window": WINDOW, "new": []}.items()):
++        t = trees[name] = D / f"m{i}"; shutil.copytree(TREE, t, ignore=shutil.ignore_patterns(".git", "tests"), symlinks=True)
++        for file, old, new in edits:
++            q = t / "policyengine_us/variables/gov/hhs/basic_health_program" / file; s = q.read_text(); assert s.count(old) == 1, old; q.write_text(s.replace(old, new))
++    bad = []
++    for name, t in trees.items():
++        files = []
++        for f in ("integration.yaml", "is_basic_health_program_eligible.yaml"):
++            (t / T).mkdir(parents=True, exist_ok=True); shutil.copy(TREE / T / f, t / T / f); files.append(str(t / T / f))
++        r = subprocess.run([sys.executable, "-I", "-B", str(HERE), "new_tests", core, str(t), *files], capture_output=True, text=True); said = (r.stdout + r.stderr).splitlines()
++        with capsys.disabled():
++            print("\n#### cases:", name, "rc", r.returncode, [l for l in said if " passed" in l or " failed" in l][-1:]); print("".join(f"   fails: {n}\n" for n in dict.fromkeys(re.findall(r"Test '([^\n]+)':", r.stdout))), end="")
++        if name == "new" and r.returncode:
++            bad.append(name)
++    assert not bad
++
++
++def test_formulas(capsys):
++    """policyengine-core check-formulas with core 3.54.0, against main and against the pull request before this step."""
++    C = TREE.parent / "core354"; git = lambda *a: subprocess.run(["git", "-C", str(TREE), *a], capture_output=True, text=True)
++    r = subprocess.run(["uv", "pip", "install", "-q", "--python", sys.executable, "--no-deps", "--target", str(C), "policyengine-core==3.54.0"], capture_output=True, text=True)
++    said = [r.stderr[-300:]]; HERE.rename(TREE.parent / "sweep_basic_health.py")
++    try:
++        git("add", "-A"); said.append(git("-c", "user.name=x", "-c", "user.email=x@example.com", "commit", "-q", "-m", "state").stderr[-200:])
++        entry = next(l for l in next(C.glob("policyengine_core-*.dist-info")).joinpath("entry_points.txt").read_text().splitlines() if l.startswith("policyengine-core")).split("=")[1].strip()
++        module, name = entry.split(":")
++        for what, sha in (("main", SHAS["main"]), ("live", SHAS["live"])):
++            git("fetch", "-q", "--depth", "4", "https://github.com/PolicyEngine/policyengine-us", SHAS["live"]); git("fetch", "-q", "--depth", "2", "https://github.com/PolicyEngine/policyengine-us", sha)
++            r = subprocess.run([sys.executable, "-I", "-B", "-c", f"import sys\nsys.path[:0] = [{str(C)!r}, {str(TREE)!r}]\nsys.argv = ['policyengine-core', 'check-formulas', '--base-ref', {sha!r}]\nfrom {module} import {name}\nsys.exit({name}())"], cwd=TREE, capture_output=True, text=True)
++            said.append(f"##### check-formulas, core 3.54.0, against {what} {sha}: rc {r.returncode}\n{(r.stdout + r.stderr)[-3500:]}")
++    finally:
++        (TREE.parent / "sweep_basic_health.py").rename(HERE)
++        with capsys.disabled():
++            print("\n" + "\n".join(said))
++
++
++def test_sweep(capsys):
++    core = next(p for p in sys.path if "/runtime/core-" in p); D = TREE.parent / "sweep"; D.mkdir(exist_ok=True); trees = {"new": TREE}
++    for name, sha in SHAS.items():
++        t = trees[name] = D / name
++        for a in (["init", "-q", t], ["-C", t, "fetch", "-q", "--depth", "1", "https://github.com/PolicyEngine/policyengine-us", sha], ["-C", t, "checkout", "-q", "FETCH_HEAD"]):
++            subprocess.run(["git", *map(str, a)], check=True)
++    t = trees["window"] = D / "window"; shutil.copytree(TREE, t, ignore=shutil.ignore_patterns(".git", "tests"), symlinks=True)
++    for name, old, new in WINDOW:
++        q = t / "policyengine_us/variables/gov/hhs/basic_health_program" / name; s = q.read_text(); assert s.count(old) == 1, old; q.write_text(s.replace(old, new))
++    fams = draw(); cases, where = [], []; key = lambda f: (f["year"], bool(f.get("free")), bool(f.get("apart")), bool(f.get("linked")), bool(f.get("own")))
++    for k in sorted({key(f) for f in fams}):
++        chunk, count = [], 0
++        for f in [f for f in fams if key(f) == k] + [None]:
++            size = sum(map(len, f["units"])) if f else 0
++            if chunk and (f is None or count + size > 2500):
++                cases.append(dict(year=k[0], situation=situation(chunk), variables=OUT)); where.append(chunk); chunk, count = [], 0
++            if f:
++                chunk.append(f); count += size
++    sweeps = len(cases); run = {}; order = ["before", "main", "live", "window", "new"]
++    for name, y, s, units, more in HAND:
++        cases.append(dict(year=y, situation=situation([dict(units=units, state=s, group=name, **more)], flags=False), variables=OUT + ["basic_health_program_adjusted_reference_premium", "aca_required_contribution_percentage"]))
++    (D / "cases.json").write_text(json.dumps(cases))
++
++    def go(jobs):
++        jobs = [(n, open(D / f"{n}.txt", "w"), t, c) for n, t, c in jobs]
++        jobs = [(n, h, subprocess.Popen([sys.executable, "-I", "-B", str(HERE), "worker", core, str(t), str(D / f"{c}.json"), str(D / f"{n}.json")], stdout=h, stderr=subprocess.STDOUT)) for n, h, t, c in jobs]
++        for n, h, p in jobs:
++            code = p.wait(); h.close()
++            if code:
++                with capsys.disabled():
++                    print(n, "rc", code, (D / f"{n}.txt").read_text()[-3000:])
++            assert code == 0
++            run[n] = json.loads((D / f"{n}.json").read_text())
++
++    go([(n, trees[n], "cases") for n in ("main", "live")])
++    # The lawful answer for each person, and the model's amounts with it entered.
++    lawful = []
++    for c, chunk in enumerate(where):
++        g = run["main"][c]; i = t = 0; L = []
++        for f in chunk:
++            people = [p for u in f["units"] for p in u]; files = g["medicaid_expects_to_file"][t] > 0.5; law = f["law"]
++            if f.get("on_return") and files:
++                law = f["on_return"]; f["group"] = "a low wage and a parent, on a return"
++            f["answer"] = []
++            for j, (p, x) in enumerate(zip(people, law)):
++                other = any(g[v][i + j] > 0.5 for v in OTHER)
++                f["answer"].append(bool(x and 19 <= p["age"] < 65 and not other and in_range(x[0], x[1], f["state"], f["year"], f.get("alien"))))
++            L += f["answer"]; i += len(people); t += len(f["units"])
++        S = json.loads(json.dumps(cases[c]["situation"])); assert len(L) == len(S["people"])
++        for p, x in zip(S["people"].values(), L):
++            p["is_basic_health_program_eligible"] = x
++        lawful.append(dict(year=cases[c]["year"], situation=S, variables=["basic_health_program", "aca_ptc", "marketplace_csr_eligible", "marketplace_csr_actuarial_value"]))
++    (D / "lawful.json").write_text(json.dumps(lawful))
++    go([("new", TREE, "cases"), ("law", TREE, "lawful")])
++    go([(n, trees[n], "cases") for n in ("before", "window")])
++    rows, changed = [], 0
++    for c, chunk in enumerate(where):
++        i = t = 0
++        for f in chunk:
++            n, u = sum(map(len, f["units"])), len(f["units"]); r = {}
++            changed += any(run["new"][c][v][i : i + n] != run["main"][c][v][i : i + n] for v in OTHER)
++            for v in [*order, "law"]:
++                g = run[v][c]; S = lambda x: sum(g[x][t : t + u])
++                r[v] = dict(who=f["answer"] if v == "law" else [x > 0.5 for x in g["is_basic_health_program_eligible"][i : i + n]], bhp=S("basic_health_program"), ptc=S("aca_ptc"), csr=[round(x, 2) for x in g["marketplace_csr_actuarial_value"][t : t + u]])
++                r[v]["sum"] = r[v]["bhp"] + r[v]["ptc"]
++            g = run["new"][c]; r["more"] = {v: g[v][i : i + n] for v in ("medicaid_household_income", "medicaid_household_size", "medicaid_income_level")} | {v: g[v][t : t + u] for v in ("aca_magi", "aca_tax_family_size", "medicaid_expects_to_file")}
++            i += n; t += u; rows.append((f, r))
++        assert i == len(run["new"][c]["is_basic_health_program_eligible"]) and t == len(run["new"][c]["basic_health_program"])
++
++    yn = lambda x: "".join("ny"[z] for z in x)
++
++    def show(f, r, *vs):
++        return f"{f['group']} | {f['state']} {f['year']} {'free' if f.get('free') else 'set'} | {f['note']} | " + " ".join(f"{v} {yn(r[v]['who'])} {r[v]['bhp']:.2f}+{r[v]['ptc']:.2f};" for v in vs)
++
++    def judge(f, r, now, old):
++        L, a, b = r["law"], r[old], r[now]; person = sum(x == l != z for x, z, l in zip(a["who"], b["who"], L["who"])); gap = lambda v: abs(v["sum"] - L["sum"])
++        csr = lambda v: sum(x != z for x, z in zip(v["csr"], L["csr"]))
++        return person, gap(b) > gap(a) + 0.02, csr(b) > csr(a), gap(a), gap(b)
++
++    def table(sel, title, now="new", old="main"):
++        c = collections.Counter(); up = down = most = left = was = 0
++        for f, r in rows:
++            if not sel(f):
++                continue
++            a, b, L = r[old]["who"], r[now]["who"], r["law"]["who"]; p, money, csr, x, z = judge(f, r, now, old)
++            c[a == L, b == L] += 1; c["moved"] += a != b; c["person"] += p > 0; c["money"] += money; c["csr"] += csr; c["was right"] += x < 0.02; c["is right"] += z < 0.02; c["amount moved"] += abs(r[now]["sum"] - r[old]["sum"]) > 0.02 or abs(r[now]["bhp"] - r[old]["bhp"]) > 0.02
++            up, down = max(up, r[now]["bhp"] - r[old]["bhp"]), min(down, r[now]["bhp"] - r[old]["bhp"]); most = max(most, abs(r[now]["sum"] - r[old]["sum"])); left = max(left, z); was = max(was, x)
++        n = c[True, True] + c[False, True] + c[True, False] + c[False, False]
++        if n:
++            print(f"{title:62} n={n:5} both={c[True, True]:5} only now={c[False, True]:5} only {old}={c[True, False]:3} neither={c[False, False]:4} | moved={c['moved']} amounts={c['amount moved']} | further: person={c['person']} money={c['money']} csr={c['csr']} | BHP {down:,.2f} to +{up:,.2f}, sum moves up to {most:,.2f}, sum right {c['was right']} -> {c['is right']}, gap was {was:,.2f} is {left:,.2f}")
++
++    three = lambda f: f["state"] != "MN" and not f.get("reader") and not f.get("thick"); mn = lambda f: f["state"] == "MN"; groups = sorted({f["group"] for f, _ in rows if three(f)})
++    with capsys.disabled():
++        print(f"\n##### {len(rows)} homes, " + ", ".join(f"{s} {sum(three(f) and f['state'] == s for f, _ in rows)}" for s in ("OR", "NY", "DC")) + f", MN {sum(mn(f) for f, _ in rows)}, the reader's {sum(bool(f.get('reader')) for f, _ in rows)}; {sweeps} cases; homes whose other coverage differs between main and new: {changed}")
++        wrong = [(f, r, x) for f, r in rows for x in [(f["on_return"] if "on a return" in f["group"] else f["law"])] if not f.get("apart") or f["state"] != "MN"]
++        off = [(f, r) for f, r, law in wrong if "no return" not in f["group"] and abs(next(z for z in law if z)[0] / 100 - r["more"]["aca_magi"][0]) > 0.02]
++        print("income of the first tax unit: homes where the model's differs from the one worked out here (claimed student's wages are outside it):", dict(collections.Counter(f["group"] for f, _ in off)))
++        for f, r in [x for x in off if not x[0].get("own")][:8]:
++            print("   ", show(f, r, "main", "new", "law"), json.dumps(f["units"]), json.dumps(r["more"]))
++        for now, old in (("new", "main"), ("new", "live"), ("window", "main"), ("live", "main"), ("new", "before"), ("main", "before")):
++            print(f"### {now} against {old}: New York, Oregon, DC"); table(three, "all", now, old)
++            for s in ("OR", "NY", "DC") if (now, old) != ("main", "before") else ():
++                table(lambda f: three(f) and f["state"] == s, s, now, old)
++            if now == "new" and old == "main" or now == "window":
++                for g in groups:
++                    table(lambda f: three(f) and f["group"] == g, g, now, old)
++                table(lambda f: three(f) and f["free"], "coverage as the model has it", now, old); table(lambda f: three(f) and f["year"] == 2026, "2026", now, old)
++        print("### the reader's capital losses: before, main, live, new right or wrong", dict(collections.Counter(" ".join("yes" if r[v]["who"] == r["law"]["who"] else "NO" for v in ("before", "main", "live", "new")) for f, r in rows if f.get("reader"))))
++        for f, r in rows:
++            if f.get("reader") and r["new"]["who"] != r["law"]["who"]:
++                print("   ", show(f, r, "before", "main", "live", "new", "law"))
++        print("### 1,500 homes with capital losses within two cents of a limit")
++        for title, big in (("every entry below $131,072", False), ("one entry from $131,072", True)):
++            for now, old in (("new", "main"), ("live", "main"), ("new", "live")):
++                table(lambda f: f.get("thick") and f["one entry above $131,072"] == big, f"{title}: {now} against {old}", now, old)
++        for f, r in [x for x in rows if x[0].get("thick") and x[1]["new"]["who"] != x[1]["law"]["who"]][:12]:
++            print("   ", show(f, r, "before", "main", "live", "new", "law"))
++        print("### homes in New York, Oregon and DC further from the law than on main or before (at most 200)"); shown = 0
++        for f, r in rows:
++            for old in ("main", "before"):
++                p, money, csr, x, z = judge(f, r, "new", old)
++                if three(f) and (p or money or csr) and shown < 200:
++                    shown += 1; print(f"   than {old}: persons {p} money {money} csr {csr} |", show(f, r, "before", "main", "new", "law"), json.dumps(f["units"]), json.dumps(r["more"]))
++        print("### still wrong with the new commit (the first 5 of each group)")
++        for g in groups:
++            bad = [(f, r) for f, r in rows if three(f) and f["group"] == g and r["new"]["who"] != r["law"]["who"]]; print(g, len(bad))
++            for f, r in bad[:5]:
++                print("   ", show(f, r, "before", "main", "new", "law"), json.dumps(f["units"]), json.dumps(r["more"]))
++        print("### Minnesota")
++        for now, old in (("new", "main"), ("new", "before"), ("new", "live"), ("main", "before")):
++            print(f"# {now} against {old}"); table(mn, "all", now, old)
++            for g in sorted({f["group"] for f, _ in rows if mn(f)}):
++                m = [(f, r) for f, r in rows if mn(f) and f["group"] == g and r[now]["who"] != r[old]["who"]]
++                if m:
++                    table(lambda f: mn(f) and f["group"] == g, g, now, old)
++                    for f, r in m[:3]:
++                        print("     ", show(f, r, "before", "main", "live", "new", "law"))
++        print("### by hand: eligible | Basic Health | credit | cost sharing")
++        for (name, y, s, units, more), *g in zip(HAND, *(run[v][sweeps:] for v in order)):
++            print(name, y, more)
++            for v, x in zip(order, g):
++                print(f"   {v:7}", yn([e > 0.5 for e in x["is_basic_health_program_eligible"]]), "| BHP", x["basic_health_program"], "| PTC", x["aca_ptc"], "| CSR", x["marketplace_csr_eligible"], "| Medicaid", yn([e > 0.5 for e in x["is_medicaid_eligible"]]), "size", x["medicaid_household_size"], "ratio", x["medicaid_income_level"][:2], "premium", x["basic_health_program_adjusted_reference_premium"], "rate", x["aca_required_contribution_percentage"], "magi", x["aca_magi"])
++
++
++if __name__ == "__main__":
++    {"worker": worker, "new_tests": new_tests}[sys.argv[1]](*sys.argv[2:])
+diff --git a/policyengine_us/tests/policy/sweep_two_readings.py b/policyengine_us/tests/policy/sweep_two_readings.py
+new file mode 100644
+index 000000000000..d271362920fa
+--- /dev/null
++++ b/policyengine_us/tests/policy/sweep_two_readings.py
+@@ -0,0 +1,135 @@
++"""Scratch: self-employed families whose unrounded income and income in cents fall on different sides of a limit, on the runner.
++Uses the drawing and the worker of sweep_basic_health.py beside it."""
++import importlib.util, json, pathlib, subprocess, sys
++
++HERE = pathlib.Path(__file__).resolve()
++spec = importlib.util.spec_from_file_location("sweep_basic_health", HERE.with_name("sweep_basic_health.py")); B = importlib.util.module_from_spec(spec); spec.loader.exec_module(B)
++R, HALF = B.R, 0.9235 * 0.153 / 2
++
++
++def draw(count):
++    out = []
++    while len(out) < count:
++        s = R.choice(["OR", "NY", "DC"]); y = 2026 if R.random() < 0.7 else R.choice(B.YEARS[s]); k = R.randrange(0, 7); n = 2 + k; L = B.at(n, R.choice([133, 133, B.top(s, y)]), y)
++        w = R.randrange(500000, int(L * 0.6)); p = round((L - w) / (1 - HALF)) + R.choice([-2, -1, 0, 1, 2]); raw, whole = w + p - p * HALF, w + p - int(p * HALF + 0.5)
++        if max(w, p) >= 13000000 or B.in_range(raw, n, s, y) == B.in_range(whole, n, s, y):
++            continue
++        f = B.home("two readings", s, y, [[dict(age=40, is_tax_unit_head=True, employment_income=B.d(w)), dict(age=38, is_tax_unit_spouse=True, self_employment_income=B.d(p))] + [B.kid(i) for i in range(k)]], [(whole, n)] * 2 + [None] * k, f"{n} people, wage {B.d(w)}, profit {B.d(p)}, unrounded {raw / 100:.4f}, in cents {B.d(whole)}, limit {B.d(L)}", alien=False)
++        f.update(free=False, other=[(raw, n)] * 2 + [None] * k); [p.pop(v, None) for p in f["units"][0] for v in ("takes_up_medicaid_if_eligible", "takes_up_chip_if_eligible")]; out.append(f)
++    return out
++
++
++W = B.W
++PAIR = lambda a, b: [[B.H(employment_income=a, **B.YES), W(employment_income=b, **B.YES)] + B.KIDS(*range(16, 8, -1))]
++HAND = [("OR ten, two wages", 2026, "OR", PAIR(81614.48, 52545.53), {}), ("OR ten, two wages a cent less", 2026, "OR", PAIR(81614.48, 52545.52), {}), ("DC ten, two wages", 2026, "DC", PAIR(125295.23, 8864.78), {}), ("DC ten, two wages a cent less", 2026, "DC", PAIR(125295.23, 8864.77), {}),
++        ("OR ten, one wage", 2026, "OR", PAIR(134160.01, 0), {}), ("OR worker 23,000 who files no return, mother with 31,920", 2026, "OR", B.MOM(23000, 31920), {})]
++
++
++def claimable(count):
++    """Couples on a joint return, one of whom can be claimed on somebody else's return: the family is the other spouse alone (26 CFR 1.36B-1(d)(2))."""
++    out = []
++    for _ in range(count):
++        s = R.choice(["OR", "NY", "DC"]); y = R.choice(B.YEARS[s]); k = R.choice([0, 0, 1, 2]); T = B.pick(1, s, y, (2 + k,)); a, b = B.two(T); who = R.randrange(2); [a, b][who].update(claimed_as_dependent_on_another_return=True, claimable_as_dependent_on_another_return=True)
++        f = B.home("one spouse can be claimed elsewhere", s, y, [[a, b] + [B.kid(i) for i in range(k)]], [None if i == who else (T, 1) for i in range(2)] + [None] * k, f"{2 + k} people, {B.d(T)}, spouse {who + 1} can be claimed", alien=False)
++        f.update(free=False, who=who); [p.pop(v, None) for p in f["units"][0] for v in ("takes_up_medicaid_if_eligible", "takes_up_chip_if_eligible")]; out.append(f)
++    return out
++
++
++def test_claimable(capsys):
++    core = next(p for p in sys.path if "/runtime/core-" in p); D = B.TREE.parent / "claimable"; D.mkdir(exist_ok=True); t = D / "main"
++    for a in (["init", "-q", t], ["-C", t, "fetch", "-q", "--depth", "1", "https://github.com/PolicyEngine/policyengine-us", B.SHAS["main"]], ["-C", t, "checkout", "-q", "FETCH_HEAD"]):
++        subprocess.run(["git", *map(str, a)], check=True)
++    fams = claimable(600); years = sorted({f["year"] for f in fams}); where = [[f for f in fams if f["year"] == y] for y in years]
++    cases = [dict(year=y, situation=B.situation(c), variables=B.OUT) for y, c in zip(years, where)]; (D / "cases.json").write_text(json.dumps(cases)); run = {}
++
++    def go(name, tree, source):
++        r = subprocess.run([sys.executable, "-I", "-B", str(B.HERE), "worker", core, str(tree), str(D / f"{source}.json"), str(D / f"{name}.out")], capture_output=True, text=True); assert r.returncode == 0, r.stderr[-2000:]
++        run[name] = json.loads((D / f"{name}.out").read_text())
++
++    go("main", t, "cases"); go("new", B.TREE, "cases"); L = []
++    for k, (case, chunk) in enumerate(zip(cases, where)):  # the other spouse's own family isn't known, so main's answer stands there
++        S = json.loads(json.dumps(case["situation"])); people = iter(S["people"].values()); i = 0
++        for f in chunk:
++            f["answer"] = [bool(x and B.in_range(x[0], x[1], f["state"], f["year"])) if j != f["who"] else run["main"][k]["is_basic_health_program_eligible"][i + j] > 0.5 for j, x in enumerate(f["law"])]
++            for x in f["answer"]:
++                next(people)["is_basic_health_program_eligible"] = x
++            i += len(f["law"])
++        L.append(dict(case, situation=S))
++    (D / "lawful.json").write_text(json.dumps(L)); go("law", B.TREE, "lawful"); c = dict(homes=0, right_on_main_and_now=0, only_now=0, only_main=0, neither=0, moved=0, sum_further=0); shown = []; most = 0
++    for k, chunk in enumerate(where):
++        i = t_ = 0
++        for f in chunk:
++            n = len(f["law"]); who = {v: [x > 0.5 for x in run[v][k]["is_basic_health_program_eligible"][i : i + n]] for v in ("main", "new")}; s = {v: run[v][k]["basic_health_program"][t_] + run[v][k]["aca_ptc"][t_] for v in ("main", "new", "law")}
++            m, w = who["main"] == f["answer"], who["new"] == f["answer"]; c["homes"] += 1; c["moved"] += who["main"] != who["new"]; c["right_on_main_and_now" if m and w else "only_now" if w else "only_main" if m else "neither"] += 1; c["sum_further"] += abs(s["new"] - s["law"]) > abs(s["main"] - s["law"]) + 0.02; most = max(most, abs(s["new"] - s["main"]))
++            if not w and len(shown) < 10:
++                shown.append((f["state"], f["year"], f["note"], who, f["answer"], s, {v: run["new"][k][v][i : i + n] for v in ("medicaid_household_income", "medicaid_household_size")}, run["new"][k]["aca_magi"][t_], run["new"][k]["aca_tax_family_size"][t_]))
++            i += n; t_ += 1
++    with capsys.disabled():
++        print("\n##### one spouse can be claimed elsewhere", c, "sum moves up to", round(most, 2)); print("\n".join(map(str, shown)))
++
++
++def test_couple(capsys):
++    """The New York couples of the credit's invariant."""
++    import numpy as np
++    from policyengine_us import Simulation
++    from policyengine_us.tests.core import test_claimable_filer_ptc_invariants as I
++    from policyengine_us.tests.core.test_dependent_elsewhere_head_spouse_swap_invariance import _monotone_variants, _seeded_couples, _situation
++    units = [u for u in I._with_dependent_income(_seeded_couples(I.STATES, per_state=2)) if u["state"] == "NY"]
++    with capsys.disabled():
++        for year in (2025, 2026):
++            sim = Simulation(situation=_situation(units, year, _monotone_variants, explicit_claimability=True)); per = lambda v: np.asarray(sim.calculate(v, year), dtype=float).round(4).tolist(); i = 0
++            print("\n##### New York couples", year)
++            for u, unit in enumerate(units):
++                print(json.dumps(unit)); n = 2 + len(unit["dependents"])
++                for copy, name in enumerate(("nobody", "first", "second", "both")):
++                    z = 4 * u + copy; print("  ", name, "Basic Health", per("is_basic_health_program_eligible")[i : i + n], "Medicaid", per("is_medicaid_eligible")[i : i + n], "ratio", per("medicaid_income_level")[i : i + n], "| magi", per("aca_magi")[z], "family", per("aca_tax_family_size")[z], "credit", per("aca_ptc")[z], "Basic Health paid", per("basic_health_program")[z]); i += n
++
++
++def test_two(capsys):
++    core = next(p for p in sys.path if "/runtime/core-" in p); D = B.TREE.parent / "two"; D.mkdir(exist_ok=True); trees = {"new": B.TREE}
++    for name in ("before", "main"):
++        t = trees[name] = D / name
++        for a in (["init", "-q", t], ["-C", t, "fetch", "-q", "--depth", "1", "https://github.com/PolicyEngine/policyengine-us", B.SHAS[name]], ["-C", t, "checkout", "-q", "FETCH_HEAD"]):
++            subprocess.run(["git", *map(str, a)], check=True)
++    fams = draw(400); years = sorted({f["year"] for f in fams}); where = [[f for f in fams if f["year"] == y] for y in years]
++    cases = [dict(year=y, situation=B.situation(c), variables=B.OUT) for y, c in zip(years, where)] + [dict(year=y, situation=B.situation([dict(units=u, state=s, group=n, **m)], flags=False), variables=B.OUT) for n, y, s, u, m in HAND]
++    (D / "cases.json").write_text(json.dumps(cases))
++    for name, key in (("cents", "law"), ("raw", "other")):
++        L = []
++        for case, chunk in zip(cases, where):
++            S = json.loads(json.dumps(case["situation"])); people = iter(S["people"].values())
++            for f in chunk:
++                f[name] = [bool(x and B.in_range(x[0], x[1], f["state"], f["year"])) for x in f[key]]
++                for x in f[name]:
++                    next(people)["is_basic_health_program_eligible"] = x
++            L.append(dict(case, situation=S))
++        (D / f"{name}.json").write_text(json.dumps(L))
++    run = {}
++    for some in ([("before", trees["before"], "cases"), ("main", trees["main"], "cases")], [("new", B.TREE, "cases"), ("law1", B.TREE, "cents")], [("law2", B.TREE, "raw")]):
++        jobs = [(n, open(D / f"{n}.txt", "w"), t, c) for n, t, c in some]
++        jobs = [(n, subprocess.Popen([sys.executable, "-I", "-B", str(B.HERE), "worker", core, str(t), str(D / f"{c}.json"), str(D / f"{n}.out")], stdout=h, stderr=subprocess.STDOUT)) for n, h, t, c in jobs]
++        for n, p in jobs:
++            code = p.wait()
++            if code:
++                with capsys.disabled():
++                    print(n, code, (D / f"{n}.txt").read_text()[-2000:])
++            assert code == 0
++            run[n] = json.loads((D / f"{n}.out").read_text())
++    with capsys.disabled():
++        c = dict(homes=0, moved=0, cents_right=0, raw_right=0, raw_right_before_wrong_now=0, cents_right_before_wrong_now=0); worst = {"cents": (0, ""), "raw": (0, "")}
++        for k, chunk in enumerate(where):
++            i = t = 0
++            for f in chunk:
++                n = len(f["units"][0]); who = {v: [x > 0.5 for x in run[v][k]["is_basic_health_program_eligible"][i : i + n]] for v in ("before", "main", "new")}; pay = {v: (run[v][k]["basic_health_program"][t], run[v][k]["aca_ptc"][t]) for v in ("before", "main", "new", "law1", "law2")}
++                c["homes"] += 1; c["moved"] += who["main"] != who["new"]; c["cents_right"] += who["new"] == f["cents"]; c["raw_right"] += who["new"] == f["raw"]
++                c["raw_right_before_wrong_now"] += who["before"] == f["raw"] != who["new"]; c["cents_right_before_wrong_now"] += who["before"] == f["cents"] != who["new"]
++                for name, law in (("cents", "law1"), ("raw", "law2")):
++                    gap = abs(pay["new"][0] - pay[law][0])
++                    if f["year"] == 2026 and gap > worst[name][0]:
++                        worst[name] = (gap, f"{f['state']} {f['note']} new {pay['new']} law {pay[law]}")
++                i += n; t += 1
++        print("\n##### two readings", c, len([f for f in fams if f["year"] == 2026]), "of 2026"); print("largest payment difference in 2026", worst)
++        for (name, *_), *g in zip(HAND, *(run[v][len(where):] for v in ("before", "main", "new"))):
++            print(name)
++            for v, x in zip(("before", "main", "new"), g):
++                print("  ", v, "".join("ny"[e > 0.5] for e in x["is_basic_health_program_eligible"]), "BHP", x["basic_health_program"], "PTC", x["aca_ptc"], "magi", x["aca_magi"])
+diff --git a/policyengine_us/variables/gov/hhs/basic_health_program/_income.py b/policyengine_us/variables/gov/hhs/basic_health_program/_income.py
+index 7c62edf27076..ed217a8bc147 100644
+--- a/policyengine_us/variables/gov/hhs/basic_health_program/_income.py
++++ b/policyengine_us/variables/gov/hhs/basic_health_program/_income.py
+@@ -2,7 +2,7 @@
+ 
+ import numpy as np
+ 
+-from policyengine_us.model_api import add, max_, tax_unit_non_dep_add, where
++from policyengine_us.model_api import add, max_, min_, tax_unit_non_dep_add, where
+ from policyengine_us.tools.general import has_input_for_period
+ from policyengine_us.variables.gov.hhs.medicaid.income._claiming_tax_unit import (
+     medicaid_claiming_tax_unit_value,
+@@ -10,7 +10,7 @@ from policyengine_us.variables.gov.hhs.medicaid.income._claiming_tax_unit import
+ )
+ from policyengine_us.variables.gov.hhs.tax_unit_fpg import fpg
+ 
+-# Adding and dividing in 32 bits moves an income by less than this.
++# An income added again is the stored one if the two differ by less than this.
+ STORED_ERROR = 0.1
+ # Stands in for an income whose cents the entries don't settle.
+ UNSETTLED = 1e9
+@@ -50,6 +50,37 @@ def yearly(person, period, name, side):
+     return where(np.abs(total - stored) < STORED_ERROR, total, cents(stored, side))
+ 
+ 
++def capital_loss_deduction(tax_unit, period, parameters, gains, side):
++    """The capital losses that 26 USC 1211(b) allows, added again in cents.
++
++    Losses count up to the filers' gains and then up to a yearly limit, as in
++    capital_losses_allowed_against_gains and limited_capital_loss. Those two are
++    differences of stored sums, so they can miss a cent. Entered amounts stay.
++    """
++    person = tax_unit.members
++    irs = parameters(period).gov.irs
++    if "capital_gains" not in irs.gross_income.sources:
++        return 0
++
++    def entered_or(name, amount):
++        entered = has_input_for_period(tax_unit.simulation, name, period)
++        return cents(tax_unit(name, period), side) if entered else amount
++
++    if has_input_for_period(tax_unit.simulation, "capital_losses", period):
++        losses = cents(person("capital_losses", period), side)
++    else:
++        losses = max_(-yearly(person, period, "capital_gains", -side), 0)
++    losses = tax_unit.sum(~person("is_tax_unit_dependent", period) * losses)
++    against_gains = entered_or(
++        "capital_losses_allowed_against_gains", min_(losses, gains)
++    )
++    limit = irs.ald.loss.capital.max[tax_unit("filing_status", period)]
++    beyond_gains = entered_or(
++        "limited_capital_loss", min_(losses - against_gains, limit)
++    )
++    return against_gains + beyond_gains
++
++
+ def tax_family_income(tax_unit, period, parameters, side):
+     """aca_magi, the income of 26 CFR 1.36B-1(e)(1), added again in cents."""
+     person = tax_unit.members
+@@ -61,19 +92,24 @@ def tax_family_income(tax_unit, period, parameters, side):
+         + yearly(person, period, "tax_exempt_interest_income", side)
+         - cents(person("excluded_medicaid_waiver_payments", period), -side)
+     )
++    gains = 0
+     for source in irs.gross_income.sources:
+         if source not in ["taxable_social_security", "other_net_gain_gross_income"]:
+             amount = yearly(person, period, source, side)
+             # Business losses count here, and capital losses as a deduction.
+-            own = own + (max_(amount, 0) if source == "capital_gains" else amount)
++            if source in ["capital_gains", "non_sch_d_capital_gains"]:
++                amount = max_(amount, 0)
++                gains = gains + amount
++            own = own + amount
+     total = (
+         tax_unit.sum(filer * own)
+         + cents(tax_unit("other_net_gain", period), side)
+         + cents(tax_unit("section_911_excluded_income", period), side)
+     )
+-    deductions = [name for name in irs.ald.deductions if name != "loss_ald"]
+-    capital_losses = ["capital_losses_allowed_against_gains", "limited_capital_loss"]
+-    for name in deductions + capital_losses:
++    total = total - capital_loss_deduction(
++        tax_unit, period, parameters, tax_unit.sum(filer * gains), -side
++    )
++    for name in [name for name in irs.ald.deductions if name != "loss_ald"]:
+         amount = tax_unit_non_dep_add(
+             tax_unit,
+             period,
+@@ -93,12 +129,69 @@ def tax_family_income(tax_unit, period, parameters, side):
+     return where(matches, total, side * UNSETTLED)
+ 
+ 
++def with_claims(person, period, own, brought):
++    """A tax unit's amount and what people claimed from other tax units bring.
++
++    Somebody claimed from another tax unit gets the amount of the unit that
++    claims them.
++    """
++    total = own + medicaid_external_claimed_sum(
++        person, period, person.tax_unit("tax_unit_id", period), brought
++    )
++    total = np.round(total, 6)  # without the noise of adding
++    return where(
++        person("medicaid_has_known_claiming_tax_unit", period),
++        medicaid_claiming_tax_unit_value(person, period, total),
++        total,
++    )
++
++
++def tax_family_size(person, period):
++    """The people of 26 CFR 1.36B-1(d), without expected children."""
++    own = person.tax_unit("aca_tax_family_size", period)
++    return with_claims(person, period, own, np.ones(person.count))
++
++
++def medicaid_household_members(person, period):
++    """The people in the Medicaid household, without expected children."""
++    size = person("medicaid_household_size", period)
++    return size - person("medicaid_household_pregnancies", period)
++
++
++def exceeds_own_floor(person, period, parameters, floor):
++    """Whether the stored ratio is above a state's own floor.
++
++    Minnesota uses the poverty line of the year before (Minn. Stat. 256L.04,
++    subd. 7b). So a ratio at the floor is above the state's own floor if that
++    line was lower than this year's. For somebody whom a bigger family claims on
++    its return, the ratio of their own Medicaid household doesn't tell.
++    """
++    level = person("medicaid_income_level", period)
++    above = level > floor
++    at_floor = (level >= floor) & ~above
++    if not at_floor.any():
++        return above
++    size = person("medicaid_household_size", period)
++    state_group = person.household("state_group_str", period)
++    this_year, last_year = [
++        fpg(size, state_group, period, parameters, year_lag=lag) for lag in [0, 1]
++    ]
++    claimed = person("medicaid_has_known_claiming_tax_unit", period) | (
++        person("is_tax_unit_dependent", period)
++        & person.tax_unit("medicaid_expects_to_file", period)
++    )
++    members = medicaid_household_members(person, period)
++    in_bigger_family = claimed & (members < tax_family_size(person, period))
++    return above | (at_floor & (last_year < this_year) & ~in_bigger_family)
++
++
+ def income_exceeds(person, period, parameters, *shares):
+     """Whether income is above each of these shares of the poverty line.
+ 
+-    The stored ratio decides, except where income is so close to a limit that
+-    32 bits can't tell a cent. There, compare dollars for the family and the
+-    income that 42 CFR 600.5 names: those of 26 CFR 1.36B-1(d) and (e)(1).
++    Compares dollars, to the cent, for the family and the income that 42 CFR
++    600.5 names: those of 26 CFR 1.36B-1(d) and (e)(1). The stored ratio of the
++    Medicaid household decides if the entries don't settle that family or the
++    side of a limit on which its income falls.
+     """
+     level = person("medicaid_income_level", period)
+     exceeds = [level > share for share in shares]
+@@ -115,36 +208,11 @@ def income_exceeds(person, period, parameters, *shares):
+         guideline = fpg(size, state_group, period, parameters)
+         return [np.round(share * guideline, 6) for share in shares]
+ 
+-    income = person("medicaid_household_income", period)
+-    size = person("medicaid_household_size", period)
+-    members = size - person("medicaid_household_pregnancies", period)
+-    near = np.zeros(person.count, dtype=bool)
+-    for limit in limits(size):
+-        near |= np.abs(income - limit) < STORED_ERROR
+-    if not near.any():
+-        return exceeds
+-
+-    claimed_elsewhere = person("medicaid_has_known_claiming_tax_unit", period)
+-
+-    def with_claims(own, brought):
+-        """Add what people claimed from another tax unit bring to this one."""
+-        total = own + medicaid_external_claimed_sum(
+-            person, period, person.tax_unit("tax_unit_id", period), brought
+-        )
+-        total = np.round(total, 6)  # without the noise of adding
+-        return where(
+-            claimed_elsewhere,
+-            medicaid_claiming_tax_unit_value(person, period, total),
+-            total,
+-        )
+-
+     tax_unit = person.tax_unit.reference_entity
+     files = person("medicaid_person_is_required_to_file", period)
+-    size = with_claims(
+-        person.tax_unit("aca_tax_family_size", period), np.ones(person.count)
+-    )
++    size = tax_family_size(person, period)
+     lowest, highest = [
+-        with_claims(income, files * income)
++        with_claims(person, period, income, files * income)
+         for income in [
+             tax_unit.project(tax_family_income(tax_unit, period, parameters, side))
+             for side in [-1, 1]
+@@ -152,10 +220,15 @@ def income_exceeds(person, period, parameters, *shares):
+     ]
+     # 26 CFR 1.36B-1(d) counts only relatives who are on a return. Without a return,
+     # the ratio's answer stays if Medicaid counts other people than the tax unit.
+-    claims = with_claims(np.zeros(person.count), np.ones(person.count)) > 0
++    nobody, everybody = np.zeros(person.count), np.ones(person.count)
++    claims = with_claims(person, period, nobody, everybody) > 0
++    claimed_elsewhere = person("medicaid_has_known_claiming_tax_unit", period)
+     expects = person.tax_unit("medicaid_expects_to_file", period)
+     on_return = claimed_elsewhere | claims | expects
+-    same_people = (size == members) & (np.abs(lowest - income) < STORED_ERROR)
++    income = person("medicaid_household_income", period)
++    same_people = (size == medicaid_household_members(person, period)) & (
++        np.abs(lowest - income) < STORED_ERROR
++    )
+     # It also stays without a known tax family, or if the range of incomes
+     # includes a limit.
+     settled = claimed_elsewhere | person("is_aca_tax_family_member", period)
+@@ -163,6 +236,6 @@ def income_exceeds(person, period, parameters, *shares):
+     for limit in limits(size):
+         settled = settled & ((lowest > limit) == (highest > limit))
+     return [
+-        where(near & settled, lowest > limit, stored)
++        where(settled, lowest > limit, stored)
+         for limit, stored in zip(limits(size), exceeds)
+     ]
+diff --git a/policyengine_us/variables/gov/hhs/basic_health_program/is_basic_health_program_eligible.py b/policyengine_us/variables/gov/hhs/basic_health_program/is_basic_health_program_eligible.py
+index c3c5bad5c95e..95db1fe09640 100644
+--- a/policyengine_us/variables/gov/hhs/basic_health_program/is_basic_health_program_eligible.py
++++ b/policyengine_us/variables/gov/hhs/basic_health_program/is_basic_health_program_eligible.py
+@@ -1,5 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.hhs.basic_health_program._income import (
++    exceeds_own_floor,
+     income_exceeds,
+ )
+ 
+@@ -66,12 +67,13 @@ class is_basic_health_program_eligible(Variable):
+             person, period, parameters, p.income_floor, income_limit
+         )
+         # Minnesota has its own rules for the family and for the year of the
+-        # poverty line, and the model has neither. There the stored ratio decides,
+-        # and a ratio at the floor counts as above it.
++        # poverty line, and the model has neither. There the stored ratio decides.
+         income_level = person("medicaid_income_level", period)
+         own_income_rules = np.isin(state, p.own_income_rule_states)
+         above_floor = where(
+-            own_income_rules, income_level >= p.income_floor, above_floor
++            own_income_rules,
++            exceeds_own_floor(person, period, parameters, p.income_floor),
++            above_floor,
+         )
+         above_limit = where(own_income_rules, income_level > income_limit, above_limit)
+         standard_income_range = above_floor & ~above_limit
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/income/medicaid_income_level.py b/policyengine_us/variables/gov/hhs/medicaid/income/medicaid_income_level.py
+index 5c139ecca574..75556a797345 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/income/medicaid_income_level.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/income/medicaid_income_level.py
+@@ -39,7 +39,8 @@ def medicaid_income_eligible(
+     and other direct consumers of medicaid_income_level (state programs and
+     CHIP premiums) are unchanged and compare the raw ratio against their
+     limits; a follow-up issue tracks them. The Basic Health Program compares
+-    the raw ratio too, except within cents of its limits outside Minnesota.
++    the raw ratio in Minnesota, and elsewhere only if it can't tell the income
++    of the tax family.
+ 
+     States apply those standards through published monthly dollar tables.
+     Missouri's MAGI Appendix A converts each FPL percentage to a monthly
