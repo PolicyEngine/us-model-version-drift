@@ -1,0 +1,44 @@
+from policyengine_us.model_api import *
+
+
+class ok_ccs_enrolled(Variable):
+    value_type = bool
+    entity = SPMUnit
+    definition_period = MONTH
+    label = "Whether the family is already enrolled in the Oklahoma Child Care Subsidy"
+    documentation = (
+        "Enter true for a family that is renewing, and false for a family "
+        "that is applying. It defaults to false, so from February 2027 a "
+        "family that applies gets the lower limit for new families. "
+        "Enter each application or renewal month in ok_ccs_certified_assets. "
+        "In the later months of an approval, the family stays eligible up to "
+        "the Appendix C-4 limit, 85% of the state median income (45 CFR "
+        "98.21(a)(1)), if it passed every test in the month it applied or "
+        "renewed. If it did not, the family is a new applicant in the months "
+        "that follow. "
+        "A month recorded exactly 12 months after such an approval counts as a "
+        "renewal if this input has no entry in that month (OAC 340:40-9-1(b)) "
+        "and the family's income was never over the Appendix C-4 limit between "
+        "the two. If the family left the program and applies again in that "
+        "month, enter false for it. An entry between the two months that is "
+        "false for every family also means that the family left. "
+        "In every other case, enter true if the family is still enrolled: if it "
+        "renewed and no month is recorded, if it renews in another month, or if "
+        "its case was closed over the limit and reopened within 30 days (OAC "
+        "340:40-9-2(g)). "
+        "A family that closed its case itself and comes back within the 12 "
+        "months is reopened (OAC 340:40-9-2(g)). Do not record that month. "
+        "The model reads this input in the month of an application or renewal, "
+        "and in a month with no application or renewal recorded in the last 12. "
+        "An entry for one family sets this input for every family in the "
+        "simulation from that month on, and families without an entry in that "
+        "month get false. So in each month with an entry, enter true again for "
+        "every family that is still enrolled. After a refusal, enter false."
+    )
+    defined_for = StateCode.OK
+    reference = (
+        "https://oklahoma.gov/okdhs/newsroom/2026/september/comm252026.html",
+        "https://www.ecfr.gov/current/title-45/section-98.21#p-98.21(a)(1)",
+        # OAC 340:40-9-1 and 340:40-9-2, as amended effective 9-15-26
+        "https://prod-ok-administrativerules.tecuity.com/api/BlobStorageGetFile?storageContainer=TitleHtml&name=Title_340.html",
+    )
