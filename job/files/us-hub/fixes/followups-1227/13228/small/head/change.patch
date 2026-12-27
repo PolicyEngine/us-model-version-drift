@@ -1,0 +1,781 @@
+diff --git a/changelog.d/13228-repair.fixed.md b/changelog.d/13228-repair.fixed.md
+new file mode 100644
+index 000000000000..70e0b7a060f7
+--- /dev/null
++++ b/changelog.d/13228-repair.fixed.md
+@@ -0,0 +1 @@
++Fixed Kansas unemployment claims from the year before that enter the amount already paid, last year's start day and last year's weekly earnings, but not last year's weeks out of work. They now use up as many of their 16 weeks as it takes to add up to exactly that amount, in full and reduced payments. Before, each payment counted as a full one, so such a claim could get up to $7,956 a year too much.
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..376f41186748
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,73 @@
++"""Main's two formula and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize("words", [("check-formulas",), ("rules", "guard")])
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/erdc_formulas/test_ks_count.py b/policyengine_us/tests/erdc_formulas/test_ks_count.py
+new file mode 100644
+index 000000000000..6454cbb71d90
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_ks_count.py
+@@ -0,0 +1,240 @@
++"""Made-up Kansas claims that began the year before. The law is worked out week by week, apart from the model."""
++
++import datetime as dt
++import random
++from collections import Counter
++
++from policyengine_core.simulations import SimulationBuilder
++
++from policyengine_us import CountryTaxBenefitSystem
++from policyengine_us.variables.gov.states.ks.dol.unemployment_insurance import (
++    _weekly_payable,
++)
++
++SYSTEM = CountryTaxBenefitSystem()
++ENTERED = "ks_ui_benefits_already_paid_reported"
++IS_NEW = hasattr(_weekly_payable, "fewest_weeks_paid")
++LIMITS = {2024: (153, 612), 2025: (159, 637), 2026: (165, 663)}
++
++
++def limits(day):
++    return LIMITS[day.year if day >= dt.date(day.year, 7, 1) else day.year - 1]
++
++
++def weekly_amount(c, day):
++    low, high = limits(day)
++    return max(min(c["hq"] * 425 // 1_000_000, high), low)
++
++
++def total(c, week):
++    return min(16 * week, c["bpw"] // 300)
++
++
++def pay(week, earned):
++    """Whole dollars for one week, with earnings in cents."""
++    if earned >= 100 * week:
++        return 0
++    return (100 * week - max(earned - 25 * week, 0)) // 100
++
++
++def by_law(c):
++    """What the law pays in each of the two years and the paid weeks of the first, one week after the other."""
++    week = weekly_amount(c, c["start"])
++    paid, waited, weeks, first = [0, 0], False, 0, 0
++    if c["bpw"] < 3_000 * week:
++        return 0, 0, 0
++    most = total(c, week)
++    for year, earned in [(0, e) for e in c["last"]] + [(1, 0)] * c["now"]:
++        amount = pay(week, earned)
++        if amount == 0:
++            continue
++        if not waited:
++            waited = True
++            continue
++        if weeks == 16 or sum(paid) == most:
++            continue
++        weeks += 1
++        first += year == 0
++        paid[year] += min(amount, most - sum(paid))
++    return paid[0], paid[1], first
++
++
++def before_13228(c):
++    """January's limits, a waiting week and the whole maximum."""
++    week = weekly_amount(c, dt.date(c["year"], 1, 1))
++    if c["bpw"] < 3_000 * week:
++        return 0
++    return min(min(max(c["now"] - 1, 0), 16) * week, total(c, week))
++
++
++def numbers(paid, week, reduced):
++    """Every number of paid weeks up to 16 that gives exactly the amount."""
++    return sorted({a + b for a in range(17) for b in range(17 - a) if a * week + b * reduced == paid and (reduced or not b)})
++
++
++def with_weeks(c, paid, weeks):
++    week = weekly_amount(c, c["start"])
++    if c["bpw"] < 3_000 * week:
++        return 0
++    return min(min(c["now"], max(16 - weeks, 0)) * week, max(total(c, week) - paid, 0))
++
++
++def on_main(c, paid):
++    """Every payment as a full one, rounded up."""
++    return with_weeks(c, paid, -(-paid // weekly_amount(c, c["start"])))
++
++
++def by_rule(c, paid):
++    """The fewest weeks that give exactly the amount."""
++    week = weekly_amount(c, c["start"])
++    ways = numbers(paid, week, pay(week, c["earned"]))
++    return with_weeks(c, paid, ways[0]) if ways else on_main(c, paid)
++
++
++def keep_older(c, paid):
++    """The other way: the result from before #13228, held at what is left after the fewest full weeks."""
++    return min(before_13228(c), on_main(c, paid))
++
++
++def draw(r, kind):
++    while True:
++        start = dt.date(2025, 1, 5) + dt.timedelta(7 * r.randrange(103))
++        year = start.year + 1
++        room = (dt.date(year, 1, 1) - start).days // 7
++        c = {"start": start, "year": year, "hq": r.randrange(330_000, 1_900_000), "wages": r.random() < 0.5}
++        c["bpw"] = c["hq"] + r.randrange(c["hq"] // 5, 2 * c["hq"])
++        c["now"] = r.randrange(1, 19)
++        n = r.randrange(1, min(room, 20) + 1) if room else 0
++        week = weekly_amount(c, start)
++        c["earned"] = r.randrange(25 * week + 100, 100 * week - 100)
++        if kind == "small earnings":
++            c["earned"] = r.randrange(1, 25 * week + 1)
++        if kind in ("half", "half mixed"):
++            if week % 2:
++                continue
++            c["earned"] = 75 * week
++        whole = r.randrange(1, n) if kind in ("mixed", "half mixed") and n > 2 else 0
++        c["last"] = [0] * whole + [c["earned"]] * (n - whole)
++        if kind == "uneven":
++            # as the input's note says: weeks at the weekly amount or more left out, the others at least a quarter, their average
++            c["last"] = [r.randrange(0, 100 * week) for _ in range(n)]
++            c["earned"] = round(sum(max(e, 25 * week) for e in c["last"]) / n) if n else 0
++        if kind == "none":
++            c["last"], c["earned"] = [0] * n, 0
++        r.shuffle(c["last"])
++        if by_law(c)[0] > 0 and (kind not in ("mixed", "half mixed") or whole):
++            return c
++
++
++def model(claims, entries, others=False, blanks=False):
++    """The model's ks_ui. ``entries`` names what is entered for last year besides the start day."""
++    out = [None] * len(claims)
++    for year in (2026, 2027):
++        at = [i for i, c in enumerate(claims) if c["year"] == year]
++        people = {}
++        for i in at:
++            c, last = claims[i], year - 1
++            both = lambda v: {last: v, year: v} if c["wages"] else {year: v}
++            p = {
++                "ks_ui_high_quarter_wages": both(c["hq"] / 100),
++                "ks_ui_base_period_wages": both(c["bpw"] / 100),
++                "ks_ui_quarters_with_wages": both(3),
++                "weeks_unemployed": {year: c["now"]},
++                "ks_ui_gross_weekly_earnings": {year: 0},
++                "unemployment_insurance_benefit_year_start_day": {
++                    last: c["start"].timetuple().tm_yday,
++                    year: -(dt.date(year, 1, 1) - c["start"]).days,
++                },
++                ENTERED: {year: by_law(c)[0]},
++            }
++            if "earnings" in entries:
++                p["ks_ui_gross_weekly_earnings"][last] = c["earned"] / 100
++            if "weeks" in entries or blanks:
++                p["weeks_unemployed"][last] = len(c["last"]) if "weeks" in entries else 0
++            people[f"p{i}"] = p
++        if others:
++            people["other"] = {
++                "ks_ui_high_quarter_wages": {year - 1: 9_000, year: 9_000},
++                "ks_ui_base_period_wages": {year - 1: 20_000, year: 20_000},
++                "ks_ui_quarters_with_wages": {year - 1: 2, year: 2},
++                "weeks_unemployed": {year - 1: 3, year: 3},
++            }
++        builder = SimulationBuilder()
++        builder.set_default_period(year)
++        home = {"members": list(people), "state_code": {year - 1: "KS", year: "KS"}}
++        simulation = builder.build_from_dict(SYSTEM, {"people": people, "households": {"household": home}})
++        for i, amount in zip(at, simulation.calculate("ks_ui", year)):
++            out[i] = float(amount)
++    return out
++
++
++def tally(claims, new, old):
++    """New against old, both against the law."""
++    t, nearer, further, low, high = Counter(), 0, 0, 0, 0
++    for c, a, b in zip(claims, new, old):
++        law = by_law(c)[1]
++        right, was = abs(a - law) < 0.01, abs(b - law) < 0.01
++        t["right on both" if right and was else "only now" if right else "only before" if was else "neither"] += 1
++        far = abs(a - law) - abs(b - law)
++        t["further"] += far > 0.01
++        t["nearer"] += far < -0.01
++        t["$ nearer"] += round(max(-far, 0))
++        t["$ further"] += round(max(far, 0))
++        nearer, further = max(nearer, -far), max(further, far)
++        low, high = max(low, law - a), max(high, a - law)
++    names = ("right on both", "only now", "only before", "neither", "nearer", "further", "$ nearer", "$ further")
++    return f"{len(claims)} | " + " | ".join(f"{k} {t[k]}" for k in names) + f" | largest step nearer {nearer:.0f}, further {further:.0f} | too low {low:.0f}, too high {high:.0f}"
++
++
++def test_claims(capsys):
++    r, lines, bad = random.Random(13228), [], []
++    kinds = ("reduced", "mixed", "small earnings", "half", "half mixed", "uneven", "none")
++    everyone, results = [], []
++    for kind in kinds:
++        claims = [draw(r, kind) for _ in range(1_000)]
++        paid = [by_law(c)[0] for c in claims]
++        main, rule, older = ([f(c, p) for c, p in zip(claims, paid)] for f in (on_main, by_rule, keep_older))
++        way = ("earnings",) if kind != "none" else ()
++        amounts = model(claims, way)
++        hand = rule if IS_NEW else main
++        off = sum(abs(a - h) > 0.01 for a, h in zip(amounts, hand))
++        beside = sum(abs(a - b) > 0.01 for a, b in zip(amounts, model(claims, way, others=True)))
++        zeros = sum(abs(a - b) > 0.01 for a, b in zip(amounts, model(claims, way, blanks=True)))
++        full = model(claims, (*way, "weeks"))
++        settled = sum(abs(a - by_law(c)[1]) < 0.01 for a, c in zip(full, claims))
++        ways = Counter(min(len(numbers(p, weekly_amount(c, c["start"]), pay(weekly_amount(c, c["start"]), c["earned"]))), 2) for c, p in zip(claims, paid))
++        more = Counter()
++        for c, p in zip(claims, paid):
++            week = weekly_amount(c, c["start"])
++            ns = numbers(p, week, pay(week, c["earned"]))
++            if ns:
++                more["counted weeks above the paid ones"] += ns[0] > by_law(c)[2]
++        lines += [
++            f"== {kind}: model differs from the hand rule {off}, beside someone with weeks {beside}, with zeros entered {zeros}, right with last year's weeks {settled} | numbers of weeks that fit (0, 1, 2+): {[ways[k] for k in (0, 1, 2)]} | {dict(more)}",
++            f"   the model against main by hand:  {tally(claims, amounts, main)}",
++            f"   the model against the version before #13228 by hand:  {tally(claims, amounts, before := [before_13228(c) for c in claims])}",
++            f"   main against the version before #13228:  {tally(claims, main, before)}",
++            f"   the older result kept, against main:  {tally(claims, older, main)}",
++        ]
++        several = [i for i, (c, p) in enumerate(zip(claims, paid)) if len(numbers(p, weekly_amount(c, c["start"]), pay(weekly_amount(c, c["start"]), c["earned"]))) > 1]
++        if several:
++            pick = lambda xs: [xs[i] for i in several]
++            lines.append(f"   more than one number fits, fewest: {tally(pick(claims), pick(rule), pick(main))}")
++            lines.append(f"   more than one number fits, older result kept: {tally(pick(claims), pick(older), pick(main))}")
++        shown = 0
++        for c, a, m, p in zip(claims, amounts, main, paid):
++            law = by_law(c)[1]
++            if abs(a - law) > abs(m - law) + 0.01 and shown < 15:
++                shown += 1
++                lines.append(f"   FURTHER: start {c['start']}, weekly {weekly_amount(c, c['start'])}, earned {c['earned'] / 100}, paid {p} in {by_law(c)[2]} weeks, now {c['now']} weeks: main {m}, model {a}, law {law}")
++        if off or beside or zeros:
++            bad.append(kind)
++        everyone += claims
++        results.append((claims, amounts, main))
++    for name, picked in (("all but none", results[:-1]), ("reduced and mixed", results[:2])):
++        a, b, c = (sum((list(x[i]) for x in picked), []) for i in range(3))
++        lines.append(f"== {name}: {tally(a, b, c)}")
++    with capsys.disabled():
++        print("\n##### COUNT, the change is in:", IS_NEW)
++        print("\n".join(lines))
++    assert not bad, bad
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid.yaml b/policyengine_us/tests/policy/baseline/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid.yaml
+index 29e596177cdf..2b8868d5bdcc 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid.yaml
+@@ -11,7 +11,10 @@
+ # already paid beside weekly earnings for last year, the claim gets no more than is left after the
+ # fewest weeks that can have paid it (Cases 31 to 35). Zero weeks can be a blank, so they show
+ # nothing either (Cases 6 and 23). The same goes for a payment without weeks beside weekly
+-# earnings, because dollars alone don't show how many weeks paid them (Cases 28 to 30). Claims
++# earnings, because dollars alone don't show how many weeks paid them (Cases 28 to 30). But an
++# amount entered as already paid counts if last year's start day is entered too. The model then
++# takes the fewest weeks that give exactly that amount, some in full and some reduced by the
++# earnings (Cases 25 and 36 to 38). Claims
+ # with the same entries can then get different amounts by law. Such a claim gets what a blank
+ # start day gives this year, but no more than its own amounts pay for all its weeks. The same goes
+ # for an entered zero, but then it gets no less than its own amounts pay after a waiting week.
+@@ -1858,3 +1861,234 @@
+     ks_ui_benefits_already_paid: 2_640
+     ks_ui_weeks_already_paid: 4
+     ks_ui: 7_920
++
++- name: Case 36, an amount beside last year's weekly earnings, last year's weeks out of work left out.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      person1:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2026: 7}
++        ks_ui_gross_weekly_earnings: {2025: 307, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 2_030}
++      person2:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2026: 9}
++        ks_ui_gross_weekly_earnings: {2025: 307, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 2_442}
++      person3:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2026: 9}
++        ks_ui_gross_weekly_earnings: {2025: 306, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 1_632}
++      person4:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2026: 13}
++        ks_ui_gross_weekly_earnings: {2025: 102, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 1_632}
++      person5:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2026: 13}
++        ks_ui_gross_weekly_earnings: {2025: 307, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 2_000}
++      person6:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2026: 13}
++        ks_ui_gross_weekly_earnings: {2025: 408, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 1_632}
++    households:
++      household1:
++        members: [person1]
++        state_code: {2025: KS, 2026: KS}
++      household2:
++        members: [person2]
++        state_code: {2025: KS, 2026: KS}
++      household3:
++        members: [person3]
++        state_code: {2025: KS, 2026: KS}
++      household4:
++        members: [person4]
++        state_code: {2025: KS, 2026: KS}
++      household5:
++        members: [person5]
++        state_code: {2025: KS, 2026: KS}
++      household6:
++        members: [person6]
++        state_code: {2025: KS, 2026: KS}
++  output:
++    # A claim of Sunday, June 1, 2025: 4.25% of 9,600 is 408 a week, for at most 16 weeks: 6,528. The
++    # start day and the weekly earnings of 2025 are entered, but not its weeks out of work. Earnings
++    # above 25% of 408, 102, come off a payment (K.S.A. 44-704(f)). So a week with earnings of 307
++    # pays 408 - (307 - 102) = 203, and one with 306 pays 204. The model counts the fewest weeks that
++    # give exactly the amount.
++    # 1: 2,030 is 10 x 203, and nothing else gives it. 6 weeks are left: 6 x 408 = 2,448.
++    # 2: 2,442 is 3 x 408 + 6 x 203, and nothing else gives it. 7 weeks are left: 7 x 408 = 2,856.
++    # 3: 1,632 is 4 x 408, 8 x 204 or a mix of both. The model takes 4 weeks, and 12 are left:
++    #    9 x 408 = 3,672. That is right for up to 7 paid weeks. After 8 the law gives 8 x 408 = 3,264.
++    #    The weeks out of work of 2025 settle it, as in Case 37.
++    # 4: earnings of 102 don't lower a payment. 4 weeks were paid, and 12 are left: 12 x 408 = 4,896.
++    # 5: no number of weeks at 408 and 203 gives 2,000. So the model counts full payments, rounded up:
++    #    5. Then 11 weeks are left: 11 x 408 = 4,488. They are within the 6,528 - 2,000 = 4,528 left.
++    # 6: a week with earnings of 408 pays nothing (44-703(m)). So 4 full weeks were paid, and 12 are
++    #    left: 12 x 408 = 4,896.
++    ks_ui_benefits_already_paid: [2_030, 2_442, 1_632, 1_632, 2_000, 1_632]
++    ks_ui_weeks_already_paid: [10, 9, 4, 4, 5, 4]
++    ks_ui: [2_448, 2_856, 3_672, 4_896, 4_488, 4_896]
++
++- name: Case 37, claims of Case 36 beside the same claims with last year's weeks out of work entered.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      person1:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2026: 7}
++        ks_ui_gross_weekly_earnings: {2025: 307, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 2_030}
++      person2:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2025: 11, 2026: 7}
++        ks_ui_gross_weekly_earnings: {2025: 307, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 2_030}
++      person3:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2026: 9}
++        ks_ui_gross_weekly_earnings: {2025: 306, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 1_632}
++      person4:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2025: 9, 2026: 9}
++        ks_ui_gross_weekly_earnings: {2025: 306, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 1_632}
++      person5:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2025: 6, 2026: 9}
++        ks_ui_gross_weekly_earnings: {2025: 306, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 1_632}
++    households:
++      household1:
++        members: [person1]
++        state_code: {2025: KS, 2026: KS}
++      household2:
++        members: [person2]
++        state_code: {2025: KS, 2026: KS}
++      household3:
++        members: [person3]
++        state_code: {2025: KS, 2026: KS}
++      household4:
++        members: [person4]
++        state_code: {2025: KS, 2026: KS}
++      household5:
++        members: [person5]
++        state_code: {2025: KS, 2026: KS}
++  output:
++    # 1 and 3: the first and the third claim of Case 36. The others have weeks entered for 2025, so
++    #    these two blanks read as zero. A zero can be a blank, so they get the same as in Case 36.
++    # 2: the 11 weeks less the waiting week are 10 weeks at 203: 2,030. 6 are left: 6 x 408 = 2,448.
++    # 4: the 9 weeks less the waiting week are 8 weeks at 204: 1,632. 8 are left: 8 x 408 = 3,264.
++    # 5: the 6 weeks less the waiting week are 5: 3 full weeks and 2 at 204 give 1,632. 11 are left,
++    #    and 9 x 408 = 3,672.
++    ks_ui_benefits_already_paid: [2_030, 2_030, 1_632, 1_632, 1_632]
++    ks_ui_weeks_already_paid: [10, 10, 4, 8, 5]
++    ks_ui: [2_448, 2_448, 3_672, 3_264, 3_672]
++
++- name: Case 38, the first three claims of Case 36 with the default value in every other entry.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      person1:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2025: 0, 2026: 7}
++        ks_ui_gross_weekly_earnings: {2025: 307, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 2_030}
++        unemployment_insurance_has_prior_benefit_year: {2025: false, 2026: false}
++        unemployment_insurance_received_in_prior_benefit_year: {2025: false, 2026: false}
++        unemployment_insurance_insured_wages_since_prior_benefit_year: {2025: 0, 2026: 0}
++        unemployment_insurance_wages_since_prior_benefit_year: {2025: 0, 2026: 0}
++        ks_ui_high_quarter_wages_after_removal: {2025: 0, 2026: 0}
++        ks_ui_base_period_wages_after_removal: {2025: 0, 2026: 0}
++        ks_ui_quarters_with_wages_after_removal: {2025: 0, 2026: 0}
++      person2:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2025: 0, 2026: 9}
++        ks_ui_gross_weekly_earnings: {2025: 307, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 2_442}
++        unemployment_insurance_has_prior_benefit_year: {2025: false, 2026: false}
++        unemployment_insurance_received_in_prior_benefit_year: {2025: false, 2026: false}
++        unemployment_insurance_insured_wages_since_prior_benefit_year: {2025: 0, 2026: 0}
++        unemployment_insurance_wages_since_prior_benefit_year: {2025: 0, 2026: 0}
++        ks_ui_high_quarter_wages_after_removal: {2025: 0, 2026: 0}
++        ks_ui_base_period_wages_after_removal: {2025: 0, 2026: 0}
++        ks_ui_quarters_with_wages_after_removal: {2025: 0, 2026: 0}
++      person3:
++        ks_ui_high_quarter_wages: {2025: 9_600, 2026: 9_600}
++        ks_ui_base_period_wages: {2025: 28_800, 2026: 28_800}
++        ks_ui_quarters_with_wages: {2025: 3, 2026: 3}
++        weeks_unemployed: {2025: 0, 2026: 9}
++        ks_ui_gross_weekly_earnings: {2025: 306, 2026: 0}
++        unemployment_insurance_benefit_year_start_day: {2025: 152, 2026: -214}
++        ks_ui_benefits_already_paid_reported: {2026: 1_632}
++        unemployment_insurance_has_prior_benefit_year: {2025: false, 2026: false}
++        unemployment_insurance_received_in_prior_benefit_year: {2025: false, 2026: false}
++        unemployment_insurance_insured_wages_since_prior_benefit_year: {2025: 0, 2026: 0}
++        unemployment_insurance_wages_since_prior_benefit_year: {2025: 0, 2026: 0}
++        ks_ui_high_quarter_wages_after_removal: {2025: 0, 2026: 0}
++        ks_ui_base_period_wages_after_removal: {2025: 0, 2026: 0}
++        ks_ui_quarters_with_wages_after_removal: {2025: 0, 2026: 0}
++    households:
++      household1:
++        members: [person1]
++        state_code: {2025: KS, 2026: KS}
++      household2:
++        members: [person2]
++        state_code: {2025: KS, 2026: KS}
++      household3:
++        members: [person3]
++        state_code: {2025: KS, 2026: KS}
++  output:
++    # A program can fill every blank entry with its default value. Here that is zero weeks out of
++    # work in 2025, no earlier benefit year and no wages left. The claims get the same as in Case 36.
++    ks_ui_benefits_already_paid: [2_030, 2_442, 1_632]
++    ks_ui_weeks_already_paid: [10, 9, 4]
++    ks_ui: [2_448, 2_856, 3_672]
+diff --git a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/_benefit_year.py b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/_benefit_year.py
+index 791bcdb658b2..9db3b6f5a078 100644
+--- a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/_benefit_year.py
++++ b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/_benefit_year.py
+@@ -85,6 +85,31 @@ def continues_last_years_claim(person, period):
+     )
+ 
+ 
++def has_earnings_without_weeks(person, year):
++    """Return whether each person's inputs give weekly earnings but no weeks out of work.
++
++    Zero weeks count as left out, as has_weeks_entered says.
++    """
++    earnings = "ks_ui_gross_weekly_earnings"
++    has_earnings = has_input_for_period(person.simulation, earnings, year)
++    lacks_weeks = ~has_weeks_entered(person, year)
++    return has_earnings & (person(earnings, year) > 0) & lacks_weeks
++
++
++def leaves_out_last_years_weeks(person, period):
++    """Return whether last year has the claim's start day and earnings, but not its weeks.
++
++    Then its earnings show what a week with earnings paid, but not how many such weeks
++    there were.
++    """
++    return is_last_years_claim(
++        person,
++        period,
++        LONGEST_BENEFIT_YEAR_DAYS,
++        is_entered=has_earnings_without_weeks,
++    )
++
++
+ def leaves_paid_weeks_open(person, period):
+     """Return whether nothing shows how many weeks paid an amount entered as paid.
+ 
+diff --git a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/_weekly_payable.py b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/_weekly_payable.py
+index 4dc829ddbfd8..15ac3b4812f0 100644
+--- a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/_weekly_payable.py
++++ b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/_weekly_payable.py
+@@ -17,3 +17,23 @@ def weekly_payable(weekly_benefit_amount, gross_weekly_earnings, disregard_rate)
+         np.floor(np.maximum(weekly_benefit_amount - reduction, 0)),
+         0,
+     )
++
++
++def fewest_weeks_paid(amount, full, reduced, max_weeks):
++    """Return the fewest weeks that can have paid ``amount``.
++
++    Each week paid ``full`` or, with earnings, ``reduced``, which is never more. If no
++    number of such weeks up to ``max_weeks`` gives exactly the amount, this is the number
++    of full payments it takes, rounded up.
++    """
++    fewest = np.ceil(amount / full)
++    # The more reduced weeks an amount has, the more weeks it takes in all. So count
++    # them down, and the last fit has the fewest weeks.
++    for reduced_weeks in range(int(np.max(max_weeks, initial=0)), -1, -1):
++        paid_reduced = reduced_weeks * reduced
++        full_weeks = np.round((amount - paid_reduced) / full)
++        weeks = full_weeks + reduced_weeks
++        is_exact = np.abs(full_weeks * full + paid_reduced - amount) < 0.01
++        fits = is_exact & (full_weeks >= 0) & (weeks <= max_weeks)
++        fewest = np.where(fits, weeks, fewest)
++    return fewest
+diff --git a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui.py b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui.py
+index 477a3fb0f755..3e7675d6da58 100644
+--- a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui.py
++++ b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui.py
+@@ -277,6 +277,10 @@ class ks_ui(Variable):
+       it describes no claim either, because the zero can be a blank. A benefit
+       entered in ks_ui for that year counts without weeks if the year has no weekly
+       earnings. ks_ui_weeks_already_paid says how the model counts the weeks.
++    - If some of those weeks had earnings, enter last year's
++      ks_ui_gross_weekly_earnings too. Left blank, every week counts as paid in full.
++      Then the model takes off too much money if it works out last year's benefit
++      itself, and too few weeks if only the amount paid is entered.
+     - The waiting week counts as served by January 1 only if something shows it:
+       a payment before then, or last year's inputs with a week out of work in
+       which the claimant was eligible. If nothing does, the model takes the week
+diff --git a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid.py b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid.py
+index 5dadd37a914a..fac59095a3b1 100644
+--- a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid.py
++++ b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid.py
+@@ -27,7 +27,9 @@ class ks_ui_benefits_already_paid(Variable):
+     it. If last year has zero weeks, it describes no claim either. The zero can be a
+     blank, because a blank reads as zero once anybody
+     in the simulation has weeks entered for that year. Without weeks, a payment entered
+-    in ks_ui for last year counts if last year has no ks_ui_gross_weekly_earnings. If the
++    in ks_ui for last year counts if last year has no ks_ui_gross_weekly_earnings. It
++    then counts as full payments. If some weeks had earnings, enter those earnings and
++    the weeks too. If the
+     year before is not entered, or describes no claim or another one, the amount is zero,
+     and ks_ui says what the claim gets.
+     """
+diff --git a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid_reported.py b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid_reported.py
+index b8b3b94359f8..50a33ebea2bb 100644
+--- a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid_reported.py
++++ b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_benefits_already_paid_reported.py
+@@ -18,7 +18,8 @@ class ks_ui_benefits_already_paid_reported(Variable):
+ 
+     The amount alone shows only the fewest weeks that can have paid it. After partial
+     payments, more of the claim's weeks are used up. ks_ui_weeks_already_paid says how
+-    last year's inputs show the number, if that year's start day is entered.
++    last year's inputs show the number, if that year's start day is entered. To settle
++    it, enter last year's start day, weeks_unemployed and ks_ui_gross_weekly_earnings.
+     """
+ 
+     value_type = float
+diff --git a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_gross_weekly_earnings.py b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_gross_weekly_earnings.py
+index 289a9c27242b..c8a68041187d 100644
+--- a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_gross_weekly_earnings.py
++++ b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_gross_weekly_earnings.py
+@@ -15,7 +15,8 @@ class ks_ui_gross_weekly_earnings(Variable):
+     week pays the same $600, while the plain average of $150 pays $700.
+ 
+     For a claim that continues past January 1, enter the new year's amount even
+-    if it has not changed. Left out, it grows with incomes.
++    if it has not changed. Left out, it grows with incomes. Enter the old year's
++    amount too. Left out, the weeks before January 1 count as paid in full.
+ 
+     Direct input; annual data cannot derive earnings for a claimed week.
+     """
+diff --git a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_weeks_already_paid.py b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_weeks_already_paid.py
+index e47600f8ff53..4355c814f675 100644
+--- a/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_weeks_already_paid.py
++++ b/policyengine_us/variables/gov/states/ks/dol/unemployment_insurance/ks_ui_weeks_already_paid.py
+@@ -2,9 +2,11 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states.ks.dol.unemployment_insurance._benefit_year import (
+     continues_last_years_claim,
+     has_weeks_entered,
++    leaves_out_last_years_weeks,
+     read_last_year,
+ )
+ from policyengine_us.variables.gov.states.ks.dol.unemployment_insurance._weekly_payable import (
++    fewest_weeks_paid,
+     weekly_payable,
+ )
+ 
+@@ -35,8 +37,16 @@ class ks_ui_weeks_already_paid(Variable):
+     counts no more weeks than last year's weeks_unemployed after the waiting week.
+     Without those weeks, the dollars alone don't show how many weeks paid them. So
+     last year's ks_ui beside weekly earnings then describes no claim, and ks_ui says
+-    what the claim gets. An amount in ks_ui_benefits_already_paid_reported still
+-    counts, with the fewest weeks that can have paid it.
++    what the claim gets.
++
++    An amount in ks_ui_benefits_already_paid_reported still counts without those
++    weeks. If last year has the claim's start day and weekly earnings, the model counts
++    the fewest weeks that give exactly the amount, some paid in full and some reduced
++    by those earnings. At $408 a week, a week with earnings of $307 pays $203. Then
++    $2,030 is 10 reduced weeks, because no other number of weeks gives it. If no number
++    does, the model counts full payments, rounded up. If more than one does, it counts
++    the fewest: at $408 and $204, $1,632 is 4 full weeks or 8 reduced ones, and the
++    model takes 4. Last year's weeks_unemployed settles it.
+ 
+     If last year's start day is blank, that year's weeks_unemployed and
+     ks_ui_gross_weekly_earnings can be those of an earlier claim, so they count for
+@@ -60,10 +70,26 @@ class ks_ui_weeks_already_paid(Variable):
+         full_weeks = np.ceil(already_paid / weekly_benefit_amount)
+         weeks = where(is_entered, full_weeks, 0)
+         same_claim = continues_last_years_claim(person, period)
++        lacks_weeks = is_entered & leaves_out_last_years_weeks(person, period)
++        last_year = period.last_year
+         # As in benefits_already_paid, ask for the year before only if a claim runs
+         # over from it.
++        if np.any(same_claim | lacks_weeks):
++            # What a week with last year's earnings pays at the claim's own weekly
++            # amount.
++            p = parameters(last_year).gov.states.ks.dol.unemployment_insurance
++            reduced = weekly_payable(
++                weekly_benefit_amount,
++                person("ks_ui_gross_weekly_earnings", last_year),
++                p.partial.disregard_rate,
++            )
++        if np.any(lacks_weeks):
++            max_weeks = person("ks_ui_max_weeks", period)
++            fewest = fewest_weeks_paid(
++                already_paid, weekly_benefit_amount, reduced, max_weeks
++            )
++            weeks = where(lacks_weeks, fewest, weeks)
+         if np.any(same_claim):
+-            last_year = period.last_year
+             # An entered amount replaces the model's own, so a smaller one takes
+             # fewer weeks.
+             paid_by_model = read_last_year(
+@@ -84,12 +110,6 @@ class ks_ui_weeks_already_paid(Variable):
+             )
+             # Without last year's wages, take last year's earnings off the claim's own
+             # weekly amount.
+-            p = parameters(last_year).gov.states.ks.dol.unemployment_insurance
+-            reduced = weekly_payable(
+-                weekly_benefit_amount,
+-                person("ks_ui_gross_weekly_earnings", last_year),
+-                p.partial.disregard_rate,
+-            )
+             uses_reduced = same_claim & (payable <= 0) & (reduced > 0)
+             reduced_weeks = np.ceil(
+                 already_paid / where(uses_reduced, reduced, weekly_benefit_amount)
