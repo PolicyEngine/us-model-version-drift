@@ -1,0 +1,1139 @@
+diff --git a/changelog.d/12252-followup.fixed.md b/changelog.d/12252-followup.fixed.md
+new file mode 100644
+index 000000000000..78a8943a7d64
+--- /dev/null
++++ b/changelog.d/12252-followup.fixed.md
+@@ -0,0 +1 @@
++Indiana again gives the $1,500 additional exemption ($3,000 for a newborn from 2023) to a married person who files separately and claims the child of the spouse they live with. A widowed person under 62 can now enter which part of a federal civil service pension is inherited (`in_civil_service_survivor_annuity`), and only that part is deducted. Zero means that the whole pension is the person's own. Without the entry the whole pension still counts as inherited. If it is the person's own, state and county tax is then too low, by $795.20 in 2026 in Marion County and by up to $952 in Randolph County, or $996.80 there in 2022.
+diff --git a/policyengine_us/tests/count_homes/calc.py b/policyengine_us/tests/count_homes/calc.py
+new file mode 100644
+index 000000000000..e3fbf96a8c6f
+--- /dev/null
++++ b/policyengine_us/tests/count_homes/calc.py
+@@ -0,0 +1,102 @@
++"""Calculates made-up Indiana homes with one version of the model: calc.py <core> <tree> <homes> <results>."""
++
++import json
++import sys
++
++CORE, TREE, SOURCE, TARGET = sys.argv[1:]
++sys.path[:0] = [CORE, TREE]
++
++import policyengine_us  # noqa: E402
++from policyengine_us import Simulation  # noqa: E402
++from policyengine_us.system import system  # noqa: E402
++
++assert policyengine_us.__file__.startswith(TREE), policyengine_us.__file__
++ENTRY = "in_civil_service_survivor_annuity"
++HAS_ENTRY = ENTRY in system.variables
++AMOUNTS = [
++    "in_civil_service_annuity_deduction",
++    "in_additional_exemptions",
++    "in_agi_tax",
++    "in_county_tax",
++    "in_lake_county_residential_income_tax_credit",
++]
++FEDERAL = ["income_tax", "adjusted_gross_income"]
++
++
++def situation(batch):
++    year, entered = str(batch["year"]), str(batch["entered"])
++    s = {
++        k: {}
++        for k in (
++            "people",
++            "tax_units",
++            "marital_units",
++            "families",
++            "spm_units",
++            "households",
++        )
++    }
++    for n, home in enumerate(batch["homes"]):
++        names = {}
++        roles = {}
++        for unit in home["returns"]:
++            for i, who in enumerate(unit["filers"]):
++                roles[who] = "SPOUSE" if i else "HEAD"
++            for who in unit["deps"]:
++                roles[who] = "DEPENDENT"
++        for p in home["people"]:
++            names[p["id"]] = f"p{p['id']}"
++            d = {
++                "person_id": {year: p["id"]},
++                "age": {year: p["age"]},
++                "tax_unit_role_input": {year: roles[p["id"]]},
++                "employment_income": {year: p["wages"]},
++                "is_surviving_spouse": {year: p["widowed"]},
++                "is_full_time_student": {year: p["student"]},
++                "social_security_survivors": {year: p["ss"]},
++                "railroad_benefits": {year: p["rr"]},
++                "home_mortgage_interest": {year: p["mortgage"]},
++                "real_estate_taxes": {year: p["ptax"]},
++                "parent_1_id": {year: p["p1"]},
++                "parent_2_id": {year: p["p2"]},
++                "taxable_public_pension_income": {entered: p["pension"]},
++                "taxable_federal_pension_income": {entered: p["pension"]},
++            }
++            if HAS_ENTRY and not batch["blank"]:
++                d[ENTRY] = {entered: -1 if p["entry"] is None else p["entry"]}
++            s["people"][names[p["id"]]] = d
++        for i, unit in enumerate(home["returns"]):
++            s["tax_units"][f"t{n}_{i}"] = {
++                "members": [names[w] for w in unit["filers"] + unit["deps"]],
++                "filing_status": {year: unit["status"]},
++                "cohabitating_spouses": {year: unit["box"]},
++            }
++        married = {w for c in home["couples"] for w in c}
++        groups = home["couples"] + [[w] for w in names if w not in married]
++        for i, g in enumerate(groups):
++            s["marital_units"][f"m{n}_{i}"] = {"members": [names[w] for w in g]}
++        everybody = list(names.values())
++        s["families"][f"f{n}"] = {"members": everybody}
++        s["spm_units"][f"s{n}"] = {"members": everybody}
++        s["households"][f"h{n}"] = {
++            "members": everybody,
++            "state_code_str": {year: "IN"},
++            "county_str": {year: home["county"]},
++            "household_vehicles_value": {year: 0},
++        }
++    return s
++
++
++out = []
++for batch in json.load(open(SOURCE)):
++    sim = Simulation(situation=situation(batch))
++    wanted = AMOUNTS + (FEDERAL if batch["federal"] else [])
++    amounts = {v: sim.calculate(v, batch["year"]).tolist() for v in wanted}
++    rows, at = [], 0
++    for home in batch["homes"]:
++        k = len(home["returns"])
++        rows.append({v: a[at : at + k] for v, a in amounts.items()})
++        at += k
++    out.append(rows)
++json.dump(out, open(TARGET, "w"))
++print(TREE, "entry:", HAS_ENTRY, "batches:", len(out), flush=True)
+diff --git a/policyengine_us/tests/count_homes/test_count.py b/policyengine_us/tests/count_homes/test_count.py
+new file mode 100644
+index 000000000000..ada7f4d44487
+--- /dev/null
++++ b/policyengine_us/tests/count_homes/test_count.py
+@@ -0,0 +1,689 @@
++"""Main against the change on made-up Indiana homes. The lawful amounts are worked out here, without the model."""
++
++import collections
++import json
++import pathlib
++import random
++import subprocess
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++HERE = pathlib.Path(__file__).resolve().parent
++WORK = pathlib.Path("/tmp/count-in")
++CENT = 0.02
++# 2026 Schedule CT-40, page 2, and Form IT-40, line 8.
++COUNTY = {
++    "MARION_COUNTY_IN": 0.0202,
++    "RANDOLPH_COUNTY_IN": 0.03,
++    "HAMILTON_COUNTY_IN": 0.011,
++    "ALLEN_COUNTY_IN": 0.0159,
++    "WABASH_COUNTY_IN": 0.029,
++    "LAKE_COUNTY_IN": 0.015,
++}
++STATE = 0.0295
++# Taxable pensions: IRS Publication 1304, Table 1.4 ($1,000); CBO, February 2026 ($ billion); people (1,000).
++SOI = {2019: 784497673, 2022: 911698884, 2023: 932130236}
++CBO = {
++    2023: 1381.2,
++    2024: 1522.5,
++    2025: 1818.9,
++    2026: 1981.4,
++    2027: 2053.2,
++    2030: 2121.0,
++}
++PEOPLE = {
++    2019: 335329,
++    2022: 339654,
++    2023: 342835,
++    2024: 346588,
++    2025: 349806,
++    2026: 352304,
++    2027: 354301,
++    2030: 358624,
++}
++
++
++def per_head(year):
++    total = SOI[year] if year <= 2023 else SOI[2023] * CBO[year] / CBO[2023]
++    return total / PEOPLE[year]
++
++
++def growth(entered, year):
++    return 1 if entered == year else per_head(year) / per_head(entered)
++
++
++def person(id, age, **k):
++    d = dict(
++        id=id,
++        age=age,
++        wages=0,
++        pension=0,
++        inherited=0,
++        entry=None,
++        widowed=False,
++        ss=0,
++        rr=0,
++        student=False,
++        mortgage=0,
++        ptax=0,
++        p1=0,
++        p2=0,
++    )
++    assert not set(k) - set(d), k
++    return {**d, **k}
++
++
++def unit(filers, deps=(), status="SINGLE", box=False):
++    return dict(filers=list(filers), deps=list(deps), status=status, box=box)
++
++
++def home(kind, people, returns, couples=(), county="MARION_COUNTY_IN"):
++    return dict(
++        kind=kind,
++        people=people,
++        returns=returns,
++        couples=[list(c) for c in couples],
++        county=county,
++    )
++
++
++def law(h, year, entered):
++    """IC 6-3-2-3.7, IC 6-3-1-3.5(a)(3)-(5), IC 6-3.1-20-4 and 20-5, Bulletins 6 and 117; the taxes for 2026 only."""
++    g = growth(entered, year)
++    who = {p["id"]: p for p in h["people"]}
++    spouse = {a: b for x, y in h["couples"] for a, b in ((x, y), (y, x))}
++    cap = 8000 if year == 2015 else 16000
++    rows = []
++    for u in h["returns"]:
++        filers = [who[i] for i in u["filers"]]
++        deduction = 0
++        for p in filers:
++            counted = p["pension"] * g
++            if p["age"] < 62:
++                counted = min(p["inherited"] * g, counted) if p["widowed"] else 0
++            deduction += max(0, min(counted, cap) - p["ss"] - p["rr"])
++        extra = 0
++        for p in (who[i] for i in u["deps"]):
++            parents = {i for i in (p["p1"], p["p2"]) if i}
++            parents |= {spouse[i] for i in parents if i in spouse}
++            young = p["age"] < 19 or (p["student"] and p["age"] < 24)
++            if young and parents & set(u["filers"]):
++                extra += 3000 if p["age"] < 1 and year >= 2023 else 1500
++        row = dict(deduction=deduction, extra=extra)
++        if year == 2026 and not any(p["ss"] or p["rr"] for p in filers):
++            income = sum(p["wages"] + p["pension"] * g for p in filers)
++            aged = sum(p["age"] >= 65 for p in filers)
++            exemptions = 1000 * (len(filers) + len(u["deps"]) + aged)
++            if income < (20000 if u["status"] == "SEPARATE" else 40000):
++                exemptions += 500 * aged
++            if u["status"] == "SEPARATE":
++                other = who[spouse[u["filers"][0]]]
++                exemptions += 1000 * (not other["wages"] and not other["pension"])
++            separate = 0.5 if u["status"] == "SEPARATE" else 1
++            paid = sum(p["ptax"] for p in filers)
++            left = 18600 * separate - (income - exemptions - extra)
++            credit = 0
++            if h["county"] == "LAKE_COUNTY_IN" and paid and left > 0:
++                credit = min(paid, 300 * separate, left / 2)
++                paid = 0
++            home_tax = min(paid, 2500 * separate)
++            base = max(0, income - deduction - home_tax - exemptions - extra)
++            c = COUNTY[h["county"]]
++            row |= dict(
++                income=income, state=STATE * base, county=c * base, credit=credit
++            )
++            row["withheld"] = STATE * max(0, income - 1000)
++        rows.append(row)
++    return rows
++
++
++def federal(row, mortgage, state):
++    """Rev. Proc. 2025-32, Table 3 and section 4.14, for a single person."""
++    taxable = max(0, row["income"] - max(16100, mortgage + state + row["county"]))
++    tax, low = 0, 0
++    for high, rate in ((12400, 0.10), (50400, 0.12), (105700, 0.22), (201775, 0.24)):
++        tax += rate * max(0, min(taxable, high) - low)
++        low = high
++    assert taxable <= 201775
++    return tax
++
++
++R = random.Random(202612271343)
++cents = lambda a, b: round(R.uniform(a, b), 2)
++ids = iter(range(1, 2_000_000_000))
++
++
++def annuitant(id, year, young=0.7, widow=0.7, **k):
++    age = R.randint(45, 61) if R.random() < young else R.randint(62, 75)
++    widowed = R.random() < widow
++    pension = R.choice(
++        [0, cents(500, 30000), cents(500, 30000), cents(500, 30000), 16000, 18000.5]
++    )
++    inherited, entry = 0, R.choice([None, 0])
++    if widowed:
++        edge = 8000 if year == 2015 else 16000
++        near = min(pension, R.choice([edge - 0.01, edge, edge + 0.01, edge - 500.37]))
++        inherited = R.choice([0, pension, cents(0, pension), cents(0, pension), near])
++        entry = R.choice([None, inherited, inherited, inherited])
++    d = dict(
++        pension=pension,
++        inherited=inherited,
++        entry=entry,
++        widowed=widowed,
++        wages=R.choice([0, cents(5000, 90000), cents(5000, 90000)]),
++        ss=R.choice([0, 0, 0, 0, cents(300, 14000)]),
++        rr=R.choice([0, 0, 0, 0, 0, cents(300, 14000)]),
++    )
++    return person(id, age, **{**d, **k})
++
++
++def pension_home(year):
++    a, b, c = next(ids), next(ids), next(ids)
++    county = R.choice(list(COUNTY))
++    joint, dependent = R.random() < 0.35, R.random() < 0.08
++    people = [annuitant(a, year)]
++    if joint:
++        people.append(annuitant(b, year))
++    filers = [p["id"] for p in people]
++    if dependent:
++        few = dict(wages=0, ss=0, rr=0)
++        d = annuitant(c, year, **few)
++        d["pension"] = min(d["pension"], cents(500, 5000))
++        d["inherited"] = min(d["inherited"], d["pension"])
++        d["entry"] = d["entry"] if d["entry"] is None else d["inherited"]
++        people.append(d)
++    blank = [p for p in people if p["entry"] is None and p["widowed"] and p["pension"]]
++    kind = "a pension without an entry" if blank else "pensions entered in full"
++    if dependent:
++        kind += ", one of a dependent"
++    status = "JOINT" if joint else "SINGLE"
++    deps = [c] if dependent else []
++    return home(
++        kind,
++        people,
++        [unit(filers, deps, status, joint)],
++        [filers] if joint else [],
++        county,
++    )
++
++
++def child(year, p1, p2=0):
++    age = R.choice([0, 0, R.randint(1, 17), R.randint(1, 17), 18, 19, 23, 24])
++    slots = R.choice([(p1, p2), (p2, p1)])
++    return person(
++        next(ids), age, student=age > 18 and R.random() < 0.5, p1=slots[0], p2=slots[1]
++    )
++
++
++def couple_home(year, kind):
++    s, p, x = next(ids), next(ids), next(ids)
++    county = R.choice(list(COUNTY))
++    pay = lambda: cents(8000, 90000)
++    a, b = person(s, R.randint(25, 61), wages=pay()), person(p, 37, wages=pay())
++    if kind == "separate returns, widowed before, with a pension":
++        a = annuitant(s, year, young=1, widow=1, ss=0, rr=0)
++        a["wages"], a["entry"] = pay(), a["inherited"]
++    if "widowed" not in kind:
++        for q in (a, b):
++            q["ptax"] = R.choice([0, cents(50, 4000)])
++        if R.random() < 0.3:
++            county = "LAKE_COUNTY_IN"
++            a["wages"], a["ptax"] = cents(8000, 17000), cents(50, 4000)
++    absent = R.choice([0, x])
++    if kind == "the other parent lives there too":
++        absent = x
++    kids = [child(year, p, absent) for _ in range(R.choice([1, 1, 2]))]
++    if R.random() < 0.3:
++        kids.append(child(year, s, 0))
++    if R.random() < 0.2:
++        kids.append(child(year, s, p))
++    k = [c["id"] for c in kids]
++    box = kind != "separate returns, cohabitating_spouses left out"
++    claims = R.random() < 0.7
++    people, couples = [a, b, *kids], [[s, p]]
++    if kind == "joint return":
++        returns = [unit([s, p], k, "JOINT", True)]
++    elif kind == "unmarried partner claims the child":
++        returns, couples = [unit([s], k), unit([p])], []
++    else:
++        returns = [
++            unit([s], k if claims else [], "SEPARATE", box),
++            unit([p], [] if claims else k, "SEPARATE", box),
++        ]
++    if kind == "the other parent lives there too":
++        people.append(person(x, 39, wages=pay()))
++        returns.append(unit([x]))
++    return home(kind, people, returns, couples, county)
++
++
++def grandmother_home(year):
++    g, m, d = next(ids), next(ids), next(ids)
++    c = child(year, d, R.choice([0, next(ids)]))
++    people = [
++        person(g, 58, wages=cents(9000, 80000)),
++        person(m, 60, wages=cents(9000, 80000)),
++        person(d, 24, wages=cents(1000, 5000), p1=g),
++        c,
++    ]
++    returns = [
++        unit([g], [c["id"]], "SEPARATE", True),
++        unit([m], [], "SEPARATE", True),
++        unit([d]),
++    ]
++    return home("grandmother claims the child", people, returns, [[g, m]])
++
++
++def two_families(year):
++    one = couple_home(year, "separate returns")
++    two = couple_home(year, "separate returns")
++    return home(
++        "two families in one home",
++        one["people"] + two["people"],
++        one["returns"] + two["returns"],
++        one["couples"] + two["couples"],
++        one["county"],
++    )
++
++
++def itemizer(year):
++    a = annuitant(next(ids), year, young=1, widow=1, ss=0, rr=0)
++    a["pension"] = a["pension"] or cents(500, 30000)
++    a["inherited"] = R.choice(
++        [0, a["pension"], cents(0, a["pension"]), cents(0, a["pension"])]
++    )
++    a |= dict(
++        entry=a["inherited"], wages=cents(40000, 120000), mortgage=cents(8000, 35000)
++    )
++    kind = "itemizer, " + (
++        "own pension"
++        if not a["inherited"]
++        else "inherited pension"
++        if a["inherited"] == a["pension"]
++        else "some of each"
++    )
++    return home(kind, [a], [unit([a["id"]])], [], R.choice(list(COUNTY)))
++
++
++def batch(name, year, entered, homes, blank=False, federal=False):
++    return dict(
++        name=name,
++        year=year,
++        entered=entered,
++        homes=homes,
++        blank=blank,
++        federal=federal,
++    )
++
++
++def draws():
++    out = []
++    years = [2015, 2016, 2019, 2022, 2023, 2024, 2025, 2026, 2027, 2030]
++    for y in years:
++        n = 600 if y == 2026 else 200
++        out.append(batch("PENSION", y, y, [pension_home(y) for _ in range(n)]))
++    pairs = [(2019, 2022), (2023, 2026), (2024, 2025), (2024, 2026)]
++    pairs += [(2025, 2026), (2026, 2027), (2026, 2030)]
++    for e, y in pairs:
++        n = 200 if y == 2026 else 100
++        homes = [pension_home(y) for _ in range(n)]
++        out.append(batch("PENSION FROM AN EARLIER YEAR", y, e, homes))
++    kinds = ["separate returns"] * 5 + [
++        "separate returns, widowed before, with a pension",
++        "separate returns, cohabitating_spouses left out",
++        "the other parent lives there too",
++        "joint return",
++        "joint return",
++        "unmarried partner claims the child",
++        "GRANDMOTHER",
++        "TWO",
++    ]
++    for y in (2015, 2017, 2019, 2021, 2022, 2023, 2024, 2025, 2026, 2027, 2030):
++        homes = []
++        for _ in range(600 if y == 2026 else 180):
++            k = R.choice(kinds)
++            make = {"GRANDMOTHER": grandmother_home, "TWO": two_families}.get(k)
++            homes.append(make(y) if make else couple_home(y, k))
++        out.append(batch("CHILD", y, y, homes))
++    out.append(
++        batch("ITEMIZER", 2026, 2026, [itemizer(2026) for _ in range(500)], False, True)
++    )
++    return out
++
++
++def blank_batches(batches):
++    """The homes that enter nothing, once more with the new entry left out for everybody."""
++    out = []
++    for b in batches:
++        if b["name"].startswith("PENSION"):
++            homes = [
++                h for h in b["homes"] if all(p["entry"] is None for p in h["people"])
++            ]
++            out.append(batch("BLANK", b["year"], b["entered"], homes, True))
++    return out
++
++
++def by_hand():
++    M, F = "MARION_COUNTY_IN", "RANDOLPH_COUNTY_IN"
++    out = []
++
++    def add(text, h, year=2026, entered=None):
++        blank = all(p["entry"] is None for p in h["people"])
++        out.append(batch(text, year, entered or year, [h], blank, True))
++
++    def widow(age, pension, inherited, entry, county=M, wages=0, **k):
++        k = {"widowed": True, **k}
++        a = person(
++            1,
++            age,
++            pension=pension,
++            inherited=inherited,
++            entry=entry,
++            wages=wages,
++            **k,
++        )
++        return home("", [a], [unit([1])], [], county)
++
++    def pair(children, wages=(48000, 22000), box=True, more=(), county=M, **k):
++        a, b = person(1, 40, wages=wages[0], **k), person(2, 37, wages=wages[1], **k)
++        c = [person(10 + i, age, **v) for i, (age, v) in enumerate(children)]
++        r = [
++            unit([1], [x["id"] for x in c], "SEPARATE", box),
++            unit([2], [], "SEPARATE", box),
++        ]
++        r += [unit([x["id"]]) for x in more]
++        return home("", [a, b, *c, *more], r, [[1, 2]], county)
++
++    step = dict(p1=2, p2=4)
++    w = dict(wages=30000)
++    add("widow 60, own pension, zero entered", widow(60, 18000, 0, 0, **w))
++    add("the same, nothing entered", widow(60, 18000, 0, None, **w))
++    add("the same, all inherited, nothing entered", widow(60, 18000, 18000, None, **w))
++    add("the same, all inherited and entered", widow(60, 18000, 18000, 18000, **w))
++    add("Randolph, own, zero entered", widow(60, 18000, 0, 0, F, **w))
++    add("Randolph, own, nothing entered", widow(60, 18000, 0, None, F, **w))
++    add("Randolph 2022, own, zero entered", widow(60, 18000, 0, 0, F, **w), 2022)
++    add("61, 20,000, 15,999.99 inherited", widow(61, 20000, 15999.99, 15999.99))
++    add("61, 20,000, 16,000.01 inherited", widow(61, 20000, 16000.01, 16000.01))
++    add(
++        "61, 18,000, 10,000 inherited, benefits 2,200",
++        widow(61, 18000, 10000, 10000, ss=1200, rr=1000),
++    )
++    add("61, 20,000, 12,000 inherited, 2019", widow(61, 20000, 12000, 12000), 2019)
++    add("62, own 18,000, zero entered", widow(62, 18000, 0, 0))
++    add("not widowed, 60, own 18,000", widow(60, 18000, 0, None, widowed=False))
++    she = person(
++        1, 61, pension=12000.75, inherited=8000.33, entry=8000.33, widowed=True
++    )
++    he = person(2, 63, pension=9000.67, entry=0)
++    add(
++        "remarried couple",
++        home("", [she, he], [unit([1, 2], [], "JOINT", True)], [[1, 2]]),
++    )
++    both = [
++        person(i, 60, pension=17000, entry=0, widowed=True, wages=30000) for i in (1, 2)
++    ]
++    add(
++        "two widowed before, own pensions, Randolph",
++        home("", both, [unit([1, 2], [], "JOINT", True)], [[1, 2]], F),
++    )
++    for e, amount in ((2024, 12000), (2025, 14000)):
++        add(
++            f"inherited {amount}, entered for {e}, read for 2026",
++            widow(60, amount, amount, amount, **w),
++            2026,
++            e,
++        )
++    for y in (2027, 2030):
++        add(
++            f"inherited 10000, entered for 2026, read for {y}",
++            widow(60, 10000, 10000, 10000, **w),
++            y,
++            2026,
++        )
++    add("stepchild 9", pair([(9, step)]))
++    add("stepchild 9, Randolph", pair([(9, step)], county=F))
++    add("newborn stepchild", pair([(0, step)]))
++    add("newborn stepchild, Randolph", pair([(0, step)], county=F))
++    add("newborn stepchild, 2022", pair([(0, step)]), 2022)
++    add("newborn stepchild, 2023", pair([(0, step)]), 2023)
++    add("newborn stepchild, spouse without income", pair([(0, step)], (48000, 0)))
++    for age, student in ((18, False), (23, True), (19, False), (24, True)):
++        add(
++            f"stepchild {age}, student {student}",
++            pair([(age, {**step, "student": student})]),
++        )
++    add("own child 7 and stepchild 9", pair([(7, dict(p1=1)), (9, step)]))
++    h = pair([(9, step)], box=False)
++    add("cohabitating_spouses left out", h)
++    h = pair([(9, step)], box=False)
++    h["couples"] = []
++    for u in h["returns"]:
++        u["status"] = "SINGLE"
++    add("unmarried partner claims the child", h)
++    ex = person(4, 41, wages=20000)
++    add("the other parent lives there too", pair([(9, step)], more=[ex]))
++    g = [
++        person(1, 58, wages=48000),
++        person(2, 60, wages=22000),
++        person(3, 24, wages=4000, p1=1),
++        person(10, 3, p1=3),
++    ]
++    r = [
++        unit([1], [10], "SEPARATE", True),
++        unit([2], [], "SEPARATE", True),
++        unit([3]),
++    ]
++    add("grandmother claims the child", home("", g, r, [[1, 2]]))
++    a = [person(1, 45, wages=48000), person(10, 9, p1=4)]
++    add("the child's named parent has died", home("", a, [unit([1], [10])]))
++    add("61 in 2015, own 0, inherited 20,000", widow(61, 20000, 20000, 20000), 2015)
++    add("66 in 2015, 20,000", widow(66, 20000, 0, 0, widowed=False), 2015)
++    d = [person(1, 40, wages=48000), person(2, 63, pension=4000)]
++    add("a dependent parent's pension of 4,000", home("", d, [unit([1], [2])]))
++    add(
++        "60, 10,000 inherited, is_surviving_spouse left out",
++        widow(60, 10000, 10000, 10000, widowed=False),
++    )
++    LAKE = "LAKE_COUNTY_IN"
++    add(
++        "Lake County, stepchild 9, tax 150",
++        pair([(9, step)], (12400, 22000), county=LAKE, ptax=150),
++    )
++    add(
++        "Lake County, newborn stepchild, tax 150",
++        pair([(0, step)], (13900, 22000), county=LAKE, ptax=150),
++    )
++    add(
++        "Lake County, newborn stepchild, tax 1,250",
++        pair([(0, step)], (13900, 22000), county=LAKE, ptax=1250),
++    )
++    add(
++        "Lake County 2019, stepchild 9, tax 300",
++        pair([(9, step)], (21400, 40000), county=LAKE, ptax=300),
++        2019,
++    )
++    i = dict(wages=60000, mortgage=20000)
++    add("itemizer, own 18,000, zero entered", widow(60, 18000, 0, 0, **i))
++    add("itemizer, own 18,000, nothing entered", widow(60, 18000, 0, None, **i))
++    add("itemizer, 10,000 of 18,000 inherited", widow(60, 18000, 10000, 10000, **i))
++    add("itemizer, 18,000 inherited", widow(60, 18000, 18000, 18000, **i))
++    add(
++        "itemizing couple, stepchild 9",
++        pair([(9, step)], (90000, 70000), mortgage=16000),
++    )
++    return out
++
++
++def place(main, now, lawful):
++    a = all(abs(x - y) <= CENT for x, y in zip(main, lawful))
++    b = all(abs(x - y) <= CENT for x, y in zip(now, lawful))
++    return ["neither", "only now", "only on main", "both"][2 * a + b]
++
++
++def distance(got, lawful):
++    return sum(abs(x - y) for x, y in zip(got, lawful))
++
++
++def test_count(capsys):
++    WORK.mkdir(exist_ok=True)
++    main_tree = WORK / "main"
++    main_tree.mkdir(exist_ok=True)
++    subprocess.run(
++        f"git -C {ROOT} archive HEAD policyengine_us pyproject.toml | tar -x -C {main_tree}",
++        shell=True,
++        check=True,
++    )
++    base = draws()
++    blank, hand = blank_batches(base), by_hand()
++    everything = base + blank + hand
++    (WORK / "homes.json").write_text(json.dumps(everything))
++    got = {}
++    with capsys.disabled():
++        head = subprocess.run(
++            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
++            capture_output=True,
++            text=True,
++        )
++        print("\n##### main is", head.stdout.strip(), "core", CORE.rsplit("-", 1)[1])
++        for name, tree in (("main", main_tree), ("now", ROOT)):
++            target = WORK / f"{name}.json"
++            line = [
++                sys.executable,
++                "-I",
++                "-B",
++                str(HERE / "calc.py"),
++                CORE,
++                str(tree),
++                str(WORK / "homes.json"),
++                str(target),
++            ]
++            done = subprocess.run(line, capture_output=True, text=True, cwd=str(WORK))
++            print(name, done.returncode, done.stdout[-300:], done.stderr[-1500:])
++            assert not done.returncode
++            got[name] = json.loads(target.read_text())
++        report(everything, len(base), len(blank), got)
++
++
++D, X = "in_civil_service_annuity_deduction", "in_additional_exemptions"
++S, C = "in_agi_tax", "in_county_tax"
++L = "in_lake_county_residential_income_tax_credit"
++
++
++def report(batches, n_base, n_blank, got):
++    table = collections.defaultdict(collections.Counter)
++    largest = collections.defaultdict(float)
++    losers = []
++    for b, main, now in list(zip(batches, got["main"], got["now"]))[:n_base]:
++        for h, m, n in zip(b["homes"], main, now):
++            lawful = law(h, b["year"], b["entered"])
++            measures = [
++                (
++                    "deduction and exemption",
++                    [m[D] + m[X], n[D] + n[X]],
++                    [r["deduction"] for r in lawful] + [r["extra"] for r in lawful],
++                )
++            ]
++            if all("state" in r for r in lawful):
++                measures.append(
++                    (
++                        "state and county tax, 2026",
++                        [m[S] + m[C] + m[L], n[S] + n[C] + n[L]],
++                        [r[k] for k in ("state", "county", "credit") for r in lawful],
++                    )
++                )
++            if b["federal"]:
++                mortgage = h["people"][0]["mortgage"]
++                for text, key in (
++                    ("state part as owed", "state"),
++                    ("state part as withheld", "withheld"),
++                ):
++                    r = lawful[0]
++                    f = federal(r, mortgage, r[key])
++                    measures.append(
++                        (
++                            f"federal tax, {text}",
++                            [m["income_tax"], n["income_tax"]],
++                            [f],
++                        )
++                    )
++                    total = lambda z: [z["income_tax"][0] + z[S][0] + z[C][0]]
++                    measures.append(
++                        (
++                            f"all three taxes, {text}",
++                            [total(m), total(n)],
++                            [f + r["state"] + r["county"]],
++                        )
++                    )
++            for text, (a, z), l in measures:
++                key = (b["name"], text)
++                where = place(a, z, l)
++                moved = distance(a, z) > CENT
++                before, after = distance(a, l), distance(z, l)
++                for k in (key + ("ALL",), key + (h["kind"],)):
++                    t = table[k]
++                    t["homes"] += 1
++                    t[where] += 1
++                    t["moved"] += moved
++                    t["nearer"] += after < before - CENT
++                    t["FURTHER"] += after > before + CENT
++                if after > before + CENT:
++                    largest[key] = max(largest[key], after - before)
++                    losers.append(
++                        (round(after - before, 2), key, h, b["entered"], a, z, l)
++                    )
++    print("\n##### COUNTS")
++    for k, t in sorted(table.items()):
++        print(" | ".join(k), dict(t))
++    print("\n##### FURTHER", len(losers), "largest", dict(largest))
++    shown = collections.Counter()
++    for d, key, h, e, a, z, l in sorted(losers, key=lambda x: -x[0]):
++        shown[key] += 1
++        if shown[key] <= 12:
++            few = [
++                {k: v for k, v in p.items() if v not in (0, False, None)}
++                for p in h["people"]
++            ]
++            print(d, key, h["kind"], h["county"], e, few, "main", a, "now", z, "law", l)
++    print("\n##### NOTHING ENTERED")
++    seen = collections.Counter()
++    zipped = list(zip(batches, got["main"], got["now"]))
++    dash = {}
++    for b, main, now in zipped[:n_base]:
++        for h, m, n in zip(b["homes"], main, now):
++            dash[h["people"][0]["id"]] = n
++    for b, main, now in zipped[n_base : n_base + n_blank]:
++        for h, m, n in zip(b["homes"], main, now):
++            seen["homes"] += 1
++            seen["now is main"] += m == n
++            seen["-1 for everybody is main"] += dash[h["people"][0]["id"]] == m
++            l = [r["deduction"] for r in law(h, b["year"], b["entered"])]
++            seen["lawful: " + str(distance(m[D], l) <= CENT)] += 1
++    print(dict(seen))
++    print("\n##### BY HAND: deduction, exemption, state + county tax, federal tax")
++    for b, main, now in zipped[n_base + n_blank :]:
++        lawful = law(b["homes"][0], b["year"], b["entered"])
++        show = lambda z: [
++            [round(x, 2) for x in z[D]],
++            [round(x, 2) for x in z[X]],
++            round(sum(z[S] + z[C]) - sum(z[L]), 2),
++            [round(x, 2) for x in z["income_tax"]],
++        ]
++        l = [
++            [round(r["deduction"], 2) for r in lawful],
++            [r["extra"] for r in lawful],
++            round(sum(r["state"] + r["county"] - r["credit"] for r in lawful), 2)
++            if all("state" in r for r in lawful)
++            else None,
++        ]
++        if b["homes"][0]["people"][0]["mortgage"] and len(lawful) == 1:
++            mortgage = b["homes"][0]["people"][0]["mortgage"]
++            l.append(
++                [
++                    round(federal(lawful[0], mortgage, lawful[0][k]), 2)
++                    for k in ("state", "withheld")
++                ]
++            )
++        print(
++            f"{b['name']} ({b['year']}): main {show(main[0])} now {show(now[0])} law {l}"
++        )
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/in/tax/income/deductions/in_civil_service_annuity_deduction.yaml b/policyengine_us/tests/policy/baseline/gov/states/in/tax/income/deductions/in_civil_service_annuity_deduction.yaml
+index 953f4cb60f55..31ea4f5ac9f1 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/in/tax/income/deductions/in_civil_service_annuity_deduction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/in/tax/income/deductions/in_civil_service_annuity_deduction.yaml
+@@ -216,3 +216,158 @@
+         state_code: IN
+   output:
+     in_civil_service_annuity_deduction: 10_000
++
++- name: A 60-year-old widow's own civil service pension remains age restricted.
++  period: 2026
++  input:
++    people:
++      widow:
++        person_id: 11
++        tax_unit_role_input: HEAD
++        age: 60
++        is_surviving_spouse: true
++        in_civil_service_survivor_annuity: 0
++        real_estate_taxes: 0
++        employment_income: 30_000
++        taxable_public_pension_income: 18_000
++        taxable_federal_pension_income: 18_000
++    tax_units:
++      return:
++        members: [widow]
++        filing_status: SINGLE
++    households:
++      home:
++        members: [widow]
++        state_code_str: IN
++        county_str: MARION_COUNTY_IN
++        household_vehicles_value: 0
++  output:
++    # ($48,000 - $1,000) x (2.95% + 2.02%).
++    in_civil_service_annuity_deduction: 0
++    in_agi: 47_000
++    in_agi_tax: 1_386.50
++    in_county_tax: 949.40
++    in_income_tax: 1_386.50
++
++- name: Under 62, an entered survivor portion applies only to its recipient.
++  period: 2026
++  input:
++    people:
++      mixed:
++        age: 61
++        is_surviving_spouse: true
++        taxable_public_pension_income: 18_000
++        taxable_federal_pension_income: 18_000
++        in_civil_service_survivor_annuity: 10_000
++        social_security_survivors: 1_200
++        railroad_benefits: 1_000
++      unspecified:
++        age: 61
++        is_surviving_spouse: true
++        taxable_public_pension_income: 18_000
++        taxable_federal_pension_income: 18_000
++    families:
++      first:
++        members: [mixed]
++      second:
++        members: [unspecified]
++    tax_units:
++      first:
++        members: [mixed]
++      second:
++        members: [unspecified]
++    households:
++      first:
++        members: [mixed]
++        state_code: IN
++      second:
++        members: [unspecified]
++        state_code: IN
++  output:
++    # $10,000 - $1,200 - $1,000. The other return retains the $16,000 cap.
++    in_civil_service_annuity_deduction: [7_800, 16_000]
++
++- name: An inherited pension entered for 2024 grows with the pension until 2026.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      widow:
++        age: 60
++        is_surviving_spouse: true
++        taxable_public_pension_income:
++          2024: 12_000
++        taxable_federal_pension_income:
++          2024: 12_000
++        in_civil_service_survivor_annuity:
++          2024: 12_000
++    tax_units:
++      return:
++        members: [widow]
++    households:
++      home:
++        members: [widow]
++        state_code: IN
++  output:
++    # Taxable pensions per head in 2024: $1,522.5 billion / 346.588 million.
++    # In 2026: $1,981.4 billion / 352.304 million.
++    in_civil_service_annuity_deduction: 15_363.57
++
++- name: An inherited pension entered for 2025 grows with the pension until 2026.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      widow:
++        age: 60
++        is_surviving_spouse: true
++        taxable_public_pension_income:
++          2025: 14_000
++        taxable_federal_pension_income:
++          2025: 14_000
++        in_civil_service_survivor_annuity:
++          2025: 14_000
++    tax_units:
++      return:
++        members: [widow]
++    households:
++      home:
++        members: [widow]
++        state_code: IN
++  output:
++    # Taxable pensions per head in 2025: $1,818.9 billion / 349.806 million.
++    # In 2026: $1,981.4 billion / 352.304 million.
++    in_civil_service_annuity_deduction: 15_142.62
++
++- name: The default of -1 for everybody in the home equals no entry.
++  period: 2026
++  input:
++    people:
++      remarried:
++        age: 61
++        is_surviving_spouse: true
++        taxable_public_pension_income: 12_000
++        taxable_federal_pension_income: 12_000
++        in_civil_service_survivor_annuity: -1
++      spouse:
++        age: 63
++        taxable_public_pension_income: 9_000
++        taxable_federal_pension_income: 9_000
++        in_civil_service_survivor_annuity: -1
++      never_widowed:
++        age: 60
++        taxable_public_pension_income: 10_000
++        taxable_federal_pension_income: 10_000
++        in_civil_service_survivor_annuity: -1
++    tax_units:
++      couple:
++        members: [remarried, spouse]
++      single:
++        members: [never_widowed]
++    households:
++      home:
++        members: [remarried, spouse, never_widowed]
++        state_code: IN
++  output:
++    # $12,000 counts as inherited, $9,000 is deductible from age 62.
++    in_civil_service_annuity_deduction: [21_000, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/in/tax/income/exemptions/in_is_child_or_ward_of_filer.yaml b/policyengine_us/tests/policy/baseline/gov/states/in/tax/income/exemptions/in_is_child_or_ward_of_filer.yaml
+index 044533c1902f..dd805cec8d19 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/in/tax/income/exemptions/in_is_child_or_ward_of_filer.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/in/tax/income/exemptions/in_is_child_or_ward_of_filer.yaml
+@@ -167,3 +167,51 @@
+         state_code: IN
+   output:
+     in_additional_exemptions: 0
++
++- name: Case 8, a separate filer claims the child of a co-resident spouse.
++  period: 2026
++  input:
++    people:
++      stepparent:
++        person_id: 1
++        age: 40
++        employment_income: 48_000
++        tax_unit_role_input: HEAD
++      parent:
++        person_id: 2
++        age: 37
++        employment_income: 22_000
++        tax_unit_role_input: HEAD
++      child:
++        person_id: 3
++        age: 9
++        parent_1_id: 2
++        parent_2_id: 4
++        tax_unit_role_input: DEPENDENT
++    marital_units:
++      couple:
++        members: [stepparent, parent]
++      minor:
++        members: [child]
++    tax_units:
++      a:
++        members: [stepparent, child]
++        filing_status: SEPARATE
++        cohabitating_spouses: true
++      b:
++        members: [parent]
++        filing_status: SEPARATE
++        cohabitating_spouses: true
++    households:
++      home:
++        members: [stepparent, parent, child]
++        state_code_str: IN
++        county_str: MARION_COUNTY_IN
++        household_vehicles_value: 0
++  output:
++    # ($48,000 - $2,000 - $1,500) and ($22,000 - $1,000) at 4.97%.
++    in_additional_exemptions: [1_500, 0]
++    in_agi: [44_500, 21_000]
++    in_agi_tax: [1_312.75, 619.50]
++    in_county_tax: [898.90, 424.20]
++    in_income_tax: [1_312.75, 619.50]
+diff --git a/policyengine_us/tests/policy/baseline/parameters/test_uprating_extensions.py b/policyengine_us/tests/policy/baseline/parameters/test_uprating_extensions.py
+index 893946473174..ec1ac1c96046 100644
+--- a/policyengine_us/tests/policy/baseline/parameters/test_uprating_extensions.py
++++ b/policyengine_us/tests/policy/baseline/parameters/test_uprating_extensions.py
+@@ -329,6 +329,7 @@ def test_retirement_distribution_inputs_use_pension_upraters():
+ 
+     for variable_name in [
+         "csrs_retirement_pay",
++        "in_civil_service_survivor_annuity",
+         "keogh_distributions",
+         "military_retirement_pay",
+         "military_retirement_pay_survivors",
+diff --git a/policyengine_us/variables/gov/states/in/tax/income/deductions/in_civil_service_annuity_deduction.py b/policyengine_us/variables/gov/states/in/tax/income/deductions/in_civil_service_annuity_deduction.py
+index 7ccbbac6dda8..f0f82220809b 100644
+--- a/policyengine_us/variables/gov/states/in/tax/income/deductions/in_civil_service_annuity_deduction.py
++++ b/policyengine_us/variables/gov/states/in/tax/income/deductions/in_civil_service_annuity_deduction.py
+@@ -8,10 +8,8 @@ class in_civil_service_annuity_deduction(Variable):
+     unit = USD
+     definition_period = YEAR
+     documentation = (
+-        "Schedule 2 code 601. A surviving spouse has no age requirement. No "
+-        "input splits a person's own federal annuity from a survivor annuity, "
+-        "so a surviving spouse's whole taxable federal pension is treated as "
+-        "a survivor annuity."
++        "Schedule 2 code 601. Only the survivor portion of the annuity is "
++        "exempt from the age requirement for a surviving spouse."
+     )
+     reference = (
+         "https://iga.in.gov/laws/2026/ic/titles/6#6-3-2-3.7",
+@@ -32,7 +30,6 @@ class in_civil_service_annuity_deduction(Variable):
+         # IC 6-3-2-3.7(b): the age test does not apply to the annuitant's
+         # surviving spouse.
+         surviving_spouse = person("is_surviving_spouse", period)
+-        meets_age = (age >= p.min_age) | surviving_spouse
+         # IC 6-3-2-3.7 allows a deduction for a federal civil service annuity
+         # included in federal AGI, up to $16,000 per qualifying individual (age
+         # 62+ or a surviving spouse),
+@@ -44,9 +41,16 @@ class in_civil_service_annuity_deduction(Variable):
+             person("taxable_federal_pension_income", period),
+             person("taxable_public_pension_income", period),
+         )
++        survivor = person("in_civil_service_survivor_annuity", period)
++        survivor_amount = where(
++            survivor < 0, qualifying_annuity, min_(survivor, qualifying_annuity)
++        )
++        qualifying_annuity = where(
++            age >= p.min_age, qualifying_annuity, surviving_spouse * survivor_amount
++        )
+         ss_and_rr = person("social_security", period) + person(
+             "railroad_benefits", period
+         )
+         capped_annuity = min_(qualifying_annuity, p.cap)
+-        person_deduction = meets_age * max_(0, capped_annuity - ss_and_rr)
++        person_deduction = max_(0, capped_annuity - ss_and_rr)
+         return tax_unit.sum(person_deduction)
+diff --git a/policyengine_us/variables/gov/states/in/tax/income/deductions/in_civil_service_survivor_annuity.py b/policyengine_us/variables/gov/states/in/tax/income/deductions/in_civil_service_survivor_annuity.py
+new file mode 100644
+index 000000000000..12f5ec312dda
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/in/tax/income/deductions/in_civil_service_survivor_annuity.py
+@@ -0,0 +1,17 @@
++from policyengine_us.model_api import *
++
++
++class in_civil_service_survivor_annuity(Variable):
++    value_type = float
++    entity = Person
++    label = "Indiana taxable federal civil service survivor annuity"
++    unit = USD
++    definition_period = YEAR
++    uprating = "calibration.gov.irs.soi.taxable_pension_income"
++    default_value = -1
++    documentation = (
++        "Part of taxable federal pension income received as the annuitant's "
++        "surviving spouse. Enter zero for an entirely own pension. If omitted "
++        "(-1), the whole pension of a surviving spouse is presumed inherited."
++    )
++    reference = "https://iga.in.gov/laws/2026/ic/titles/6#6-3-2-3.7"
+diff --git a/policyengine_us/variables/gov/states/in/tax/income/exemptions/in_is_child_or_ward_of_filer.py b/policyengine_us/variables/gov/states/in/tax/income/exemptions/in_is_child_or_ward_of_filer.py
+index 49030bcade3b..5fa8d374b368 100644
+--- a/policyengine_us/variables/gov/states/in/tax/income/exemptions/in_is_child_or_ward_of_filer.py
++++ b/policyengine_us/variables/gov/states/in/tax/income/exemptions/in_is_child_or_ward_of_filer.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.hhs.medicaid.income._medicaid_parents import (
++    medicaid_step_parent_index,
++)
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     has_parent_ids,
+     tax_unit_parent_indices,
+@@ -16,7 +19,7 @@ class in_is_child_or_ward_of_filer(Variable):
+         "(including an adopted child or a foster child who lived with the "
+         "filer all year) of the head or, on a joint return, the spouse, or a "
+         "child for whom a filer is the legal guardian. Defaults to whether a "
+-        "parent id names a head or spouse of the tax unit or the person is "
++        "named parent or their co-resident spouse is a filer, or the person is "
+         "an adopted child of a filer, and to true when the person has no "
+         "parent ids (the relationship is unknown). Set this to true for a "
+         "full-year foster child or a ward whose parent ids name someone else."
+@@ -36,5 +39,9 @@ class in_is_child_or_ward_of_filer(Variable):
+         names_filer = np.where(first >= 0, filer[first], False) | np.where(
+             second >= 0, filer[second], False
+         )
++        # A named parent may file separately from the claiming stepparent.
++        step = medicaid_step_parent_index(person, period)
++        unit = person.tax_unit.reference_entity.members_entity_id
++        step_filer = (step >= 0) & filer[step] & (unit[step] == unit)
+         adopted = person("in_is_adopted_child_of_filer", period)
+-        return names_filer | adopted | ~has_parent_ids(person, period)
++        return names_filer | step_filer | adopted | ~has_parent_ids(person, period)
