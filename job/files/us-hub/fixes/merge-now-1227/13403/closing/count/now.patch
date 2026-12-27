@@ -1,0 +1,122 @@
+diff --git a/changelog.d/13168-followup.fixed.md b/changelog.d/13168-followup.fixed.md
+new file mode 100644
+index 000000000000..7aa3d868bff6
+--- /dev/null
++++ b/changelog.d/13168-followup.fixed.md
+@@ -0,0 +1 @@
++Restore the FCC poverty ratio for years before 2015 where a missing parameter stopped the calculation and IRS gross income is entered. No other result changes.
+diff --git a/policyengine_us/tests/policy/baseline/gov/fcc/lifeline/fcc_fpg_ratio.yaml b/policyengine_us/tests/policy/baseline/gov/fcc/lifeline/fcc_fpg_ratio.yaml
+new file mode 100644
+index 000000000000..07f594cf0d91
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/fcc/lifeline/fcc_fpg_ratio.yaml
+@@ -0,0 +1,51 @@
++- name: Entered gross income counts for both family members before IRS source lists begin
++  period: 2009
++  input:
++    people:
++      parent: {age: 40, irs_gross_income: 10_000}
++      child: {age: 12, irs_gross_income: 200}
++    spm_units:
++      family: {members: [parent, child], spm_unit_fpg: 20_000}
++  output:
++    # (10,000 + 200) / 20,000
++    fcc_fpg_ratio: 0.51
++
++- name: In 2014 entered gross income suffices for a family with a dependent
++  period: 2014
++  input:
++    people:
++      parent: {age: 40, irs_gross_income: 10_000}
++      child: {age: 15, irs_gross_income: 0, is_tax_unit_dependent: true}
++    spm_units:
++      family: {members: [parent, child], spm_unit_fpg: 20_000}
++    households:
++      home: {members: [parent, child], state_code: NV}
++  output:
++    # 10,000 / 20,000
++    fcc_fpg_ratio: 0.5
++
++- name: In 2015 a dependent's wages still count when entered IRS gross income is zero
++  period: 2015
++  input:
++    people:
++      parent: {age: 40, irs_gross_income: 10_000}
++      child: {age: 15, irs_gross_income: 0, is_tax_unit_dependent: true, employment_income: 200}
++    spm_units:
++      family: {members: [parent, child], spm_unit_fpg: 20_000}
++    households:
++      home: {members: [parent, child], state_code: NV}
++  output:
++    # (10,000 + 200) / 20,000
++    fcc_fpg_ratio: 0.51
++
++- name: Ordinary wage and rent inputs still give the family poverty ratio
++  period: 2025
++  absolute_error_margin: 0.000001
++  input:
++    people:
++      parent: {age: 40, employment_income: 30_000, rent: 12_000}
++      child: {age: 10}
++  output:
++    # 30,000 / 21,150
++    fcc_fpg_ratio: 1.418440
++    lifeline: 0
+diff --git a/policyengine_us/variables/gov/fcc/fcc_gross_income_person.py b/policyengine_us/variables/gov/fcc/fcc_gross_income_person.py
+index 130278926432..3253fff76070 100644
+--- a/policyengine_us/variables/gov/fcc/fcc_gross_income_person.py
++++ b/policyengine_us/variables/gov/fcc/fcc_gross_income_person.py
+@@ -1,9 +1,25 @@
++from policyengine_core.errors import ParameterNotFoundError
++
+ from policyengine_us.model_api import *
++from policyengine_us.tools.general import has_input_for_period
+ from policyengine_us.variables.gov.irs.income.dependent_gross_income import (
+     dependent_positive_income,
+ )
+ 
+ 
++def gross_income_with_dependents(person, period, parameters):
++    dependent = person("is_tax_unit_dependent", period)
++    filer_income = person("irs_gross_income", period)
++    # A dependent can also be an inferred head, for whom
++    # dependent_gross_income would return zero.
++    own = dependent_positive_income(person, period, parameters)
++    if "taxable_social_security" in parameters(period).gov.irs.gross_income.sources:
++        own += person("dependent_taxable_social_security", period)
++    # IRC 131 is a Part III exclusion under 47 CFR 54.400(f).
++    own -= person("excluded_medicaid_waiver_payments", period)
++    return where(dependent, max_(filer_income, own), filer_income)
++
++
+ class fcc_gross_income_person(Variable):
+     value_type = float
+     entity = Person
+@@ -19,13 +35,17 @@ class fcc_gross_income_person(Variable):
+     reference = "https://www.ecfr.gov/current/title-47/section-54.400#p-54.400(f)"
+ 
+     def formula(person, period, parameters):
+-        dependent = person("is_tax_unit_dependent", period)
+-        filer_income = person("irs_gross_income", period)
+-        # A dependent can also be an inferred head, for whom
+-        # dependent_gross_income would return zero.
+-        own = dependent_positive_income(person, period, parameters)
+-        if "taxable_social_security" in parameters(period).gov.irs.gross_income.sources:
+-            own += person("dependent_taxable_social_security", period)
+-        # IRC 131 is a Part III exclusion under 47 CFR 54.400(f).
+-        own -= person("excluded_medicaid_waiver_payments", period)
+-        return where(dependent, max_(filer_income, own), filer_income)
++        # Before 2015 some parameters have no value. A source of income that
++        # needs one stops the calculation, unless the source itself is entered.
++        # Only then does the gross income entered for each person count alone.
++        # A calculated irs_gross_income leaves dependents out, so it can't
++        # stand in.
++        try:
++            return gross_income_with_dependents(person, period, parameters)
++        except ParameterNotFoundError:
++            if has_input_for_period(person.simulation, "irs_gross_income", period):
++                return person("irs_gross_income", period)
++            raise
++
++    def formula_2015(person, period, parameters):
++        return gross_income_with_dependents(person, period, parameters)
