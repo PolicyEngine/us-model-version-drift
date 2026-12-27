@@ -1,0 +1,421 @@
+diff --git a/changelog.d/12828-followup.fixed.md b/changelog.d/12828-followup.fixed.md
+new file mode 100644
+index 000000000000..777d70755c0d
+--- /dev/null
++++ b/changelog.d/12828-followup.fixed.md
+@@ -0,0 +1 @@
++Receiving a qualifying benefit only after May 2024 no longer qualifies a household for the 2024 Affordable Connectivity Program discount. Affected households' net income falls by the lost discount, up to $360 for the year or $900 on Tribal land.
+diff --git a/policyengine_us/tests/erdc_formulas/test_arcs.py b/policyengine_us/tests/erdc_formulas/test_arcs.py
+new file mode 100644
+index 000000000000..7018f472f4de
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_arcs.py
+@@ -0,0 +1,63 @@
++"""Which way each branch of is_acp_eligible.py goes, without and with the last case of acp.yaml. For the runner only."""
++
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CASES = ROOT / "policyengine_us/tests/policy/baseline/gov/fcc/acp/acp.yaml"
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++from policyengine_core.tools.test_runner import run_tests
++from policyengine_us import CountryTaxBenefitSystem
++system = CountryTaxBenefitSystem()
++formula = next(iter(system.variables["is_acp_eligible"].formulas.values()))
++codes = [formula.__code__, formula.__globals__["_received_during_acp"].__code__]
++last, arcs = {{}}, set()
++def line(code, number):
++    if last.get(code):
++        arcs.add((last[code], number))
++    last[code] = number
++def start(code, offset):
++    last[code] = None
++def leave(code, offset, value):
++    arcs.add((last.get(code), "return"))
++m = sys.monitoring
++m.use_tool_id(4, "arcs")
++m.register_callback(4, m.events.LINE, line)
++m.register_callback(4, m.events.PY_START, start)
++m.register_callback(4, m.events.PY_RETURN, leave)
++for code in codes:
++    m.set_local_events(4, code, m.events.LINE | m.events.PY_START | m.events.PY_RETURN)
++result = run_tests(system, [{cases!r}], {{"verbose": False}})
++text = open(formula.__code__.co_filename).read().splitlines()
++for number, words in enumerate(text, 1):
++    if words.strip().startswith(("if ", "for ")):
++        print("ARC", number, words.strip(), "->", sorted(str(b) for a, b in arcs if a == number))
++sys.exit(result)
++"""
++
++
++@pytest.mark.parametrize("which", ["without", "with"])
++def test_arcs(which, tmp_path, capsys):
++    text = CASES.read_text()
++    if which == "without":
++        text = text[: text.rindex("\n- name: ") + 1]
++    cases = tmp_path / "acp.yaml"
++    cases.write_text(text)
++    code = CODE.format(path=[p for p in sys.path if p], cases=str(cases))
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=1500,
++    )
++    with capsys.disabled():
++        print("##### branches", which, "the new case, exit", done.returncode)
++        print("\n".join(l for l in done.stdout.splitlines() if l.startswith("ARC") or " passed" in l or " failed" in l))
++        print(done.stderr[-1500:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..376f41186748
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,73 @@
++"""Main's two formula and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize("words", [("check-formulas",), ("rules", "guard")])
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/fcc/acp/acp.yaml b/policyengine_us/tests/policy/baseline/gov/fcc/acp/acp.yaml
+index 3e4fb969a432..365d1768e05c 100644
+--- a/policyengine_us/tests/policy/baseline/gov/fcc/acp/acp.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/fcc/acp/acp.yaml
+@@ -30,3 +30,149 @@
+         members: person
+   output:
+     acp: 75 * 12
++
++- name: Only January and May WIC qualify, not June or October after ACP ended
++  period: 2024
++  input:
++    state_code: [OH, OH, OH, OH]
++    age: [29, 29, 29, 29]
++    is_pregnant: [true, true, true, true]
++    employment_income: [56_000, 56_000, 56_000, 56_000]
++    broadband_cost: [720, 720, 720, 720]
++    receives_wic:
++      2024-01: [true, false, false, false]
++      2024-02: [false, false, false, false]
++      2024-05: [false, true, false, false]
++      2024-06: [false, false, true, false]
++      2024-07: [false, false, false, false]
++      2024-10: [false, false, false, true]
++      2024-11: [false, false, false, false]
++  output:
++    # FCC DOC-399712A1 ends ACP June 1. The annual cap still uses $30 x 12.
++    acp: [360, 360, 0, 0]
++
++- name: March WIC in one household cannot qualify another with October WIC
++  period: 2024
++  input:
++    age: [29, 29]
++    state_code: [OH, OH]
++    employment_income: [56_000, 56_000]
++    broadband_cost: [720, 720]
++    receives_wic:
++      2024-03: [true, false]
++      2024-04: [false, false]
++      2024-10: [false, true]
++      2024-11: [false, false]
++  output:
++    acp: [360, 0]
++
++- name: October SNAP qualifies for Lifeline alone while May SNAP qualifies for both
++  period: 2024
++  input:
++    state_code: [OH, OH]
++    age: [39, 39]
++    employment_income: [48_000, 48_000]
++    broadband_cost: [720, 720]
++    receives_snap:
++      2024-05: [false, true]
++      2024-06: [false, false]
++      2024-10: [true, false]
++      2024-11: [false, false]
++  output:
++    lifeline: [111, 111]
++    acp: [0, 360]
++
++- name: SNAP payments from October through December cannot qualify through Lifeline
++  period: 2024
++  input:
++    state_code: OH
++    age: 39
++    employment_income: 48_000
++    broadband_cost: 720
++    snap:
++      2024-01: 0
++      2024-10: 100
++      2024-11: 100
++      2024-12: 100
++  output:
++    lifeline: 111
++    acp: 0
++
++- name: August SSI or Tribal TANF receipt alone is too late for ACP on Tribal land
++  period: 2024
++  input:
++    state_code: [OH, OH]
++    age: [39, 39]
++    employment_income: [48_000, 48_000]
++    broadband_cost: [720, 720]
++    is_on_tribal_land: [true, true]
++    receives_ssi:
++      2024-08: [true, false]
++      2024-09: [false, false]
++    receives_tanf:
++      2024-08: [false, true]
++      2024-09: [false, false]
++  output:
++    acp: [0, 0]
++
++- name: Income below twice the poverty guideline qualifies without program receipt
++  period: 2024
++  input:
++    state_code: OH
++    age: 39
++    employment_income: 30_119
++    broadband_cost: 720
++  output:
++    acp: 360
++
++- name: Entered Lifeline without any listed program still qualifies
++  period: 2024
++  input:
++    state_code: OH
++    age: 39
++    employment_income: 48_000
++    broadband_cost: 720
++    lifeline: 1
++  output:
++    acp: 360
++
++- name: October WIC alone qualifies in 2022 when ACP ran all year
++  period: 2022
++  input:
++    state_code: OH
++    age: 29
++    is_pregnant: true
++    employment_income: 56_000
++    broadband_cost: 720
++    receives_wic:
++      2022-10: true
++      2022-11: false
++  output:
++    acp: 360
++
++- name: October WIC alone qualifies in 2023 when ACP ran all year
++  period: 2023
++  input:
++    state_code: OH
++    age: 29
++    is_pregnant: true
++    employment_income: 56_000
++    broadband_cost: 720
++    receives_wic:
++      2023-10: true
++      2023-11: false
++  output:
++    acp: 360
++
++- name: Entered Lifeline no longer qualifies if a reform takes Lifeline off the ACP list
++  period: 2024
++  input:
++    # 47 USC 1752(a)(6)(A) is the Lifeline route. The other routes stay on the list.
++    gov.fcc.acp.categorical_eligibility: [is_approved_for_free_or_reduced_price_school_meals, pell_grant, wic, receives_wic]
++    state_code: OH
++    age: 39
++    employment_income: 48_000
++    broadband_cost: 720
++    lifeline: 1
++  output:
++    acp: 0
+diff --git a/policyengine_us/tests/policy/baseline/gov/fcc/test_vectorization.py b/policyengine_us/tests/policy/baseline/gov/fcc/test_vectorization.py
+index 0f6a182c2c5a..aa04430dc9e0 100644
+--- a/policyengine_us/tests/policy/baseline/gov/fcc/test_vectorization.py
++++ b/policyengine_us/tests/policy/baseline/gov/fcc/test_vectorization.py
+@@ -1,4 +1,5 @@
+ import numpy as np
++from policyengine_core.periods import period
+ 
+ from policyengine_us.variables.gov.fcc.acp import is_acp_eligible as acp_module
+ from policyengine_us.variables.gov.fcc.ebb import is_ebb_eligible as ebb_module
+@@ -27,6 +28,9 @@ def _parameter_tree():
+     gov = Node()
+     gov.fcc = Node()
+     gov.fcc.acp = Node()
++    gov.fcc.acp.amount = Node()
++    gov.fcc.acp.amount.standard = 30
++    gov.fcc.acp.amount.tribal = 75
+     gov.fcc.acp.categorical_eligibility = ["lifeline", "wic"]
+     gov.fcc.acp.fpg_limit = 2
+     gov.fcc.ebb = Node()
+@@ -60,7 +64,9 @@ def test_acp_lifeline_categorical_eligibility_is_vectorized(monkeypatch):
+         acp_module, "any_month", lambda *arguments: fake_add(*arguments) > 0
+     )
+ 
+-    result = acp_module.is_acp_eligible.formula(spm_unit, "2022", _parameter_tree())
++    result = acp_module.is_acp_eligible.formula(
++        spm_unit, period(2022), _parameter_tree()
++    )
+ 
+     # Household 2 is on Tribal land and enrolled in Medicaid: 47 CFR 54.409(b)
+     # keeps the standard routes for Tribal households, so it is eligible.
+diff --git a/policyengine_us/variables/gov/fcc/acp/is_acp_eligible.py b/policyengine_us/variables/gov/fcc/acp/is_acp_eligible.py
+index 60793c309a46..4efbbeac529a 100644
+--- a/policyengine_us/variables/gov/fcc/acp/is_acp_eligible.py
++++ b/policyengine_us/variables/gov/fcc/acp/is_acp_eligible.py
+@@ -16,12 +16,14 @@ class is_acp_eligible(Variable):
+ 
+     def formula(spm_unit, period, parameters):
+         fcc = parameters(period).gov.fcc
+-        # The law asks which benefits the household receives. The enrollment month is
+-        # not an input, so any month counts.
+-        categorically_eligible = any_month(
+-            spm_unit, period, fcc.acp.categorical_eligibility
+-        )
+-        # ACP categorical eligibility points includes Lifeline categorical eligibility.
++        months = period.get_subperiods(MONTH)
++        # Both caps expire together. Keep the annual test when no month
++        # is payable, since eligibility cannot produce a payment then.
++        payable = []
++        for month in months:
++            amount = parameters(month).gov.fcc.acp.amount
++            if amount.standard > 0 or amount.tribal > 0:
++                payable.append(month)
+         household = spm_unit.household
+         is_on_tribal_land = household("is_on_tribal_land", period)
+         non_tribal_lifeline_programs = any_month(
+@@ -36,9 +38,55 @@ class is_acp_eligible(Variable):
+             is_on_tribal_land & tribal_lifeline_programs
+         )
+ 
++        programs = fcc.acp.categorical_eligibility
++        if 0 < len(payable) < len(months):
++            # Lifeline runs all year even for a benefit first received after
++            # ACP ended. Keep independent Lifeline receipt and test the
++            # underlying programs directly during the payable months.
++            categorically_eligible = _received_during_acp(
++                spm_unit, period, payable, [p for p in programs if p != "lifeline"]
++            )
++            if "lifeline" in programs:
++                categorically_eligible |= (
++                    spm_unit("lifeline", period) > 0
++                ) & ~lifeline_categorically_eligible
++            lifeline_categorically_eligible = _received_during_acp(
++                spm_unit, period, payable, fcc.lifeline.categorical_eligibility
++            ) | (
++                is_on_tribal_land
++                & _received_during_acp(
++                    spm_unit,
++                    period,
++                    payable,
++                    fcc.lifeline.tribal_categorical_eligibility,
++                )
++            )
++        else:
++            categorically_eligible = any_month(spm_unit, period, programs)
++
+         fpg_eligible = spm_unit("fcc_fpg_ratio", period) <= fcc.acp.fpg_limit
+         # Cannot be simultaneously enrolled in Emergency Broadband Benefit.
+         ebb_enrolled = spm_unit("ebb", period) > 0
+         return (
+             categorically_eligible | fpg_eligible | lifeline_categorically_eligible
+         ) & ~ebb_enrolled
++
++
++def _received_during_acp(spm_unit, period, payable, programs):
++    # Annual records give no month of receipt. Restrict only the monthly
++    # amounts and receipt flags on the three FCC lists.
++    monthly = {
++        "wic",
++        "receives_wic",
++        "snap",
++        "receives_snap",
++        "ssi",
++        "receives_ssi",
++        "receives_tanf",
++    }
++    annual_programs = [p for p in programs if p not in monthly]
++    monthly_programs = [p for p in programs if p in monthly]
++    received = add(spm_unit, period, annual_programs) > 0
++    for month in payable:
++        received |= add(spm_unit, month, monthly_programs) > 0
++    return received
