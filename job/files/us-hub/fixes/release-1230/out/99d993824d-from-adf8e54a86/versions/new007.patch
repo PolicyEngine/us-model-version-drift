@@ -1,0 +1,685 @@
+diff --git a/policyengine_us/parameters/gov/irs/gross_income/pre_tax_contributions.yaml b/policyengine_us/parameters/gov/irs/gross_income/pre_tax_contributions.yaml
+index 568a2406fb297052c1a1e9680ee635efedc016b0..1f01b12e14094a7824d7751f1d426cb673ba5a36 100644
+--- a/policyengine_us/parameters/gov/irs/gross_income/pre_tax_contributions.yaml
++++ b/policyengine_us/parameters/gov/irs/gross_income/pre_tax_contributions.yaml
+@@ -11,8 +11,9 @@ values:
+     # HSA contributions can be either through pre-tax.
+     - health_savings_account_payroll_contributions
+     # Dependent care assistance (W-2 box 10, Form 2441 line 12) is excluded
+-    # from gross income under IRC 129(a) and left out of box 1. Any part
+-    # above the filer's own exclusion returns as taxable_dependent_care_benefits.
++    # from gross income under IRC 129(a) and left out of box 1. The part
++    # received (line 15) above the exclusion returns as
++    # taxable_dependent_care_benefits.
+     - dependent_care_employer_benefits
+ metadata:
+   label: Pre-tax contributions
+diff --git a/policyengine_us/variables/gov/irs/income/dependent_gross_income.py b/policyengine_us/variables/gov/irs/income/dependent_gross_income.py
+index fc11bfd913d312879befede4978fc6c3ab9698a3..6e9440dd235c1b4095d6d3b27572f2e60d037104 100644
+--- a/policyengine_us/variables/gov/irs/income/dependent_gross_income.py
++++ b/policyengine_us/variables/gov/irs/income/dependent_gross_income.py
+@@ -17,10 +17,17 @@ DEPENDENT_GROSS_INCOME_SOURCE_OVERRIDES = {
+     # Gross income includes gains but not losses (computed below). Modified
+     # AGI nets them, subject to the IRC 1211(b) limit.
+     "capital_gains": [],
+-    # Dependent care benefits above the IRC 129 exclusion depend on the
+-    # exclusion's filing-status cap, and filing status depends on this
+-    # variable. Excluded benefits are already out of irs_employment_income;
+-    # the taxable excess is left out here to break that cycle.
++    # Dependent care benefits above the IRC 129 exclusion are gross income,
++    # but this measure leaves them out. In general, a relative with a child of
++    # their own can exclude benefits only if they aren't a dependent (IRC
++    # 152(b)(1)), and that depends on the gross income test. The statute
++    # doesn't say where to start. There are exceptions: a dependent who is the
++    # child's custodial parent (IRC 21(e)(5); Treas. Reg. 1.21-1(b)(5)), or
++    # who pays for the care of someone who can't care for themselves (IRC
++    # 21(b)(1)(B)), can exclude benefits too, and no input holds which case
++    # applies. Measures of a dependent's own return add the taxable
++    # benefits with dependent_line_1e. Excluded benefits are already out of
++    # irs_employment_income.
+     "taxable_dependent_care_benefits": [],
+ }
+ 
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py
+index d778d38b21a13877a2916ecad0a9d456f2d928b7..1a39a346165cf5da5a1410a8e687386553832246 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py
+@@ -5,6 +5,10 @@ from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_inco
+ from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.social_security.dependent_taxable_social_security import (
+     dependent_taxable_social_security_amount,
+ )
++from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.taxable_dependent_care_benefits import (
++    care_benefits_are_open,
++    dependent_line_1e,
++)
+ from policyengine_us.variables.household.expense.retirement.ira_compensation import (
+     dependent_ira_compensation,
+ )
+@@ -43,8 +47,7 @@ class dependent_traditional_ira_deduction(Variable):
+         retirement = parameters(period).gov.irs.gross_income.retirement_contributions
+         catch_up = person("age", period) >= retirement.catch_up.age_threshold
+         dollar_limit = retirement.limit.ira + catch_up * retirement.catch_up.limit.ira
+-        # A dependent's own line 1e would need the filer's filing status.
+-        compensation = dependent_ira_compensation(person, period)
++        compensation = dependent_ira_compensation(person, period, parameters)
+         # The spousal rule never reaches a dependent, so their contributions
+         # are figured on their own limit. This avoids the filer's filing
+         # status, which itself depends on who is a dependent.
+@@ -58,18 +61,35 @@ class dependent_traditional_ira_deduction(Variable):
+         # IRC 219(g)(3)(A): modified AGI is figured without this deduction and
+         # after IRC 86, so it includes the taxable Social Security figured
+         # before the IRA deduction (Pub. 590-A, Appendix B, Worksheet 1).
+-        income, deductions = dependent_income_and_deductions(person, period, parameters)
+-        other_deductions = [
+-            d for d in deductions if d != "dependent_traditional_ira_deduction"
+-        ]
+-        agi_before_ira = income - add(person, period, other_deductions)
+-        taxable_social_security = dependent_taxable_social_security_amount(
+-            person,
+-            period,
+-            parameters,
+-            agi_before_ira + person("tax_exempt_interest_income", period),
+-        )
+-        magi = (agi_before_ira + taxable_social_security).astype(np.float64)
++
++        def modified_agi(with_line_1e):
++            # Whole cents, because the phaseout moves in $10 steps.
++            income, deductions = dependent_income_and_deductions(
++                person, period, parameters, whole_cents=with_line_1e
++            )
++            other_deductions = [
++                d for d in deductions if d != "dependent_traditional_ira_deduction"
++            ]
++            deducted = add(person, period, other_deductions)
++            if with_line_1e:
++                # Line 1e counts, because 219(g)(3)(A)(ii) does not set IRC 129
++                # aside.
++                income = income + dependent_line_1e(person, period, parameters)
++                deducted = np.round(np.float64(deducted), 2)
++            agi_before_ira = income - deducted
++            taxable_social_security = dependent_taxable_social_security_amount(
++                person,
++                period,
++                parameters,
++                agi_before_ira + person("tax_exempt_interest_income", period),
++            )
++            magi = np.float64(agi_before_ira + taxable_social_security)
++            return np.round(magi, 2) if with_line_1e else magi
++
++        magi = modified_agi(with_line_1e=True)
++        is_open = care_benefits_are_open(person, period, parameters)
++        if is_open.any():
++            magi = where(is_open, modified_agi(with_line_1e=False), magi)
+         fraction = clip((magi - start) / width, 0, 1)
+         # Section 219(g)(2)(C) rounds the reduction down to a multiple of $10.
+         reduction = (
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/dependent_adjusted_gross_income.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/dependent_adjusted_gross_income.py
+index be473209da1ae95b834df8c09dd446ebd626559e..9c4ce2077b9fc80384b7379fe7cb15f12d6a181f 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/dependent_adjusted_gross_income.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/dependent_adjusted_gross_income.py
+@@ -19,11 +19,10 @@ class dependent_adjusted_gross_income(Variable):
+     It starts from dependent_taxable_ss_magi's income measure and takes out
+     the unemployment compensation the dependent excludes under IRC 85(c),
+     which applied only in 2020. It adds the dependent's own taxable dependent
+-    care benefits (Form 1040 line 1e), which that measure leaves out, so the
+-    taxable Social Security here is figured without them. As in that measure,
+-    the model attributes no above-the-line deduction it records only for the
+-    tax unit (health savings account contributions, which IRC 223(b)(6)
+-    denies to dependents anyway).
++    care benefits (Form 1040 line 1e). As in that measure, the model
++    attributes no above-the-line deduction it records only for the tax unit
++    (health savings account contributions, which IRC 223(b)(6) denies to
++    dependents anyway).
+     """
+     definition_period = YEAR
+     defined_for = "is_tax_unit_dependent"
+@@ -57,9 +56,7 @@ class dependent_adjusted_gross_income(Variable):
+             - add(person, period, deductions)
+             + taxable_social_security
+         )
+-        # The income measure leaves out line 1e because filing status depends
+-        # on it through the qualifying relative test. Nothing here feeds
+-        # filing status.
++        # dependent_income_and_deductions leaves out line 1e.
+         if "taxable_dependent_care_benefits" in sources:
+             agi = agi + person("taxable_dependent_care_benefits", period)
+         return agi
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_tax_exempt_social_security.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_tax_exempt_social_security.py
+index 1579ff01749c1d7816613453abfebc4e87d76ab7..e05952241ec1ad488e1c739ff70c3092b15cf8c2 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_tax_exempt_social_security.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_tax_exempt_social_security.py
+@@ -2,6 +2,10 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.social_security.dependent_taxable_social_security import (
+     dependent_taxable_social_security_amount,
+ )
++from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.taxable_dependent_care_benefits import (
++    care_benefits_are_open,
++    dependent_line_1e,
++)
+ 
+ 
+ def dependent_magi_taxable_social_security(person, period, parameters):
+@@ -10,13 +14,18 @@ def dependent_magi_taxable_social_security(person, period, parameters):
+     if "taxable_social_security" not in sources:
+         return person.filled_array(0.0)
+ 
+-    # The qualifying-relative calculation cannot read taxable care benefits
+-    # because their exclusion depends on filing status. For Form 8962 we
+-    # can include line 1e and exclude Schedule 1 line 8s before applying
+-    # Pub. 915 Worksheet 1 to the dependent's own income.
++    # For Form 8962 we include line 1e and exclude Schedule 1 line 8s before
++    # applying Pub. 915 Worksheet 1 to the dependent's own income.
++    # dependent_taxable_ss_magi holds line 1e already, except for a dependent
++    # whose care_benefits_are_open.
+     adjustment = person.filled_array(0.0)
+     if "taxable_dependent_care_benefits" in sources:
+-        adjustment += person("taxable_dependent_care_benefits", period)
++        benefits = person("taxable_dependent_care_benefits", period)
++        adjustment += where(
++            care_benefits_are_open(person, period, parameters),
++            benefits,
++            np.round(benefits - dependent_line_1e(person, period, parameters), 2),
++        )
+     if "irs_employment_income" in sources:
+         adjustment -= person("excluded_medicaid_waiver_payments", period)
+     taxable = person("dependent_taxable_social_security", period)
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py
+index 509ca6d8d5aded28f108572ad4045f2353e8783d..b44355f7158cd566369a54545abbcefd1fe8e80b 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py
+@@ -2,6 +2,13 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.irs.income.dependent_gross_income import (
+     DEPENDENT_GROSS_INCOME_SOURCE_OVERRIDES,
+ )
++from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.taxable_dependent_care_benefits import (
++    care_benefits_are_open,
++    dependent_line_1e,
++)
++from policyengine_us.variables.household.expense.retirement._ira_supplied_contributions import (
++    _is_supplied,
++)
+ 
+ # Gross income sources whose losses loss_ald deducts from gross income.
+ BUSINESS_LOSS_SOURCES = [
+@@ -33,14 +40,93 @@ PERSON_ABOVE_THE_LINE_DEDUCTIONS = {
+     "charitable_contributions_ald": "dependent_charitable_contributions_ald",
+ }
+ 
++# Income amounts that the model adds up from other amounts, with their parts.
++# amount_in_whole_cents adds the parts again, and has irs_employment_income and
++# pre_tax_contributions itself. An amount that isn't here stays as it is.
++AMOUNTS_WITH_PARTS = {
++    "employment_income": [
++        "employment_income_before_lsr",
++        "employment_income_behavioral_response",
++        "employer_payroll_tax_fixed_employer_cost_change",
++    ],
++    "self_employment_income": [
++        "self_employment_income_before_lsr",
++        "self_employment_income_behavioral_response",
++    ],
++    "sstb_self_employment_income": [
++        "sstb_self_employment_income_before_lsr",
++        "sstb_self_employment_income_behavioral_response",
++    ],
++    "partnership_s_corp_income": ["partnership_income", "s_corp_income"],
++    "capital_gains": ["short_term_capital_gains", "long_term_capital_gains"],
++    "long_term_capital_gains": [
++        "long_term_capital_gains_before_response",
++        "capital_gains_behavioral_response",
++    ],
++    "dividend_income": ["ordinary_dividend_income"],
++    "ordinary_dividend_income": [
++        "qualified_dividend_income",
++        "non_qualified_dividend_income",
++    ],
++    "taxable_pension_income": [
++        "taxable_public_pension_income",
++        "taxable_private_pension_income",
++    ],
++    "taxable_retirement_distributions": [
++        "taxable_ira_distributions",
++        "taxable_401k_distributions",
++        "taxable_sep_distributions",
++        "taxable_403b_distributions",
++        "keogh_distributions",
++    ],
++    "military_retirement_income": [
++        "military_retirement_pay",
++        "military_retirement_pay_survivors",
++    ],
++}
++
++
++def amount_in_whole_cents(person, period, parameters, name):
++    """A person's amount in whole cents, in 64 bits.
++
++    An entered amount counts as entered. Wages after payroll deductions, and
++    sums such as dividends, are worked out again from their parts, each in
++    whole cents, because 32 bits can move a calculated amount by a cent. The
++    result is used only if it is within five cents of the calculated amount,
++    so a reform that changes the calculation keeps its own amount.
++    """
++    amount = np.round(np.float64(person(name, period)), 2)
++    if _is_supplied(person.simulation, name, period):
++        return amount
++
++    def total(names):
++        return sum(
++            amount_in_whole_cents(person, period, parameters, part) for part in names
++        )
++
++    if name == "irs_employment_income":
++        wages = total(["employment_income"]) - total(["pre_tax_contributions"])
++        parts = max_(0, wages) + total(["md_famli_employer_pickup"])
++    elif name == "pre_tax_contributions":
++        parts = total(parameters(period).gov.irs.gross_income.pre_tax_contributions)
++    elif name in AMOUNTS_WITH_PARTS:
++        parts = total(AMOUNTS_WITH_PARTS[name])
++    else:
++        return amount
++    return where(np.abs(parts - amount) < 0.05, np.round(parts, 2), amount)
+ 
+-def dependent_income_and_deductions(person, period, parameters):
++
++def dependent_income_and_deductions(person, period, parameters, whole_cents=False):
+     """A dependent's own-return income before above-the-line deductions, and
+     the person-level above-the-line deductions to subtract from it.
+ 
+     Income nets business losses (within the IRC 461(l) limit) and capital
+     losses (within the IRC 1211(b) limit) and leaves out Social Security, as
+-    IRC 86(b)(2) requires.
++    IRC 86(b)(2) requires. It also leaves out taxable dependent care benefits
++    (Form 1040 line 1e), which callers add with dependent_line_1e.
++
++    With whole_cents, each source comes from amount_in_whole_cents and is
++    added in 64 bits, for callers that compare the income with a limit.
+     """
+     p = parameters(period).gov.irs
+     sources = p.gross_income.sources
+@@ -67,6 +153,8 @@ def dependent_income_and_deductions(person, period, parameters):
+             if net_distributions and component == "non_sch_d_capital_gains":
+                 continue
+             amount = add(person, period, [component])
++            if whole_cents:
++                amount = amount_in_whole_cents(person, period, parameters, component)
+             if deduct_losses and component in BUSINESS_LOSS_SOURCES:
+                 business_income += max_(0, amount)
+                 business_loss += max_(0, -amount)
+@@ -99,6 +187,17 @@ def dependent_income_and_deductions(person, period, parameters):
+             capital_gains = capital_gains + max_(
+                 0, person("non_sch_d_capital_gains", period)
+             )
++        if whole_cents:
++            capital_gains = amount_in_whole_cents(
++                person, period, parameters, "capital_gains"
++            )
++            if net_distributions:
++                capital_gains = capital_gains + max_(
++                    0,
++                    amount_in_whole_cents(
++                        person, period, parameters, "non_sch_d_capital_gains"
++                    ),
++                )
+         income += max_(capital_gains, -loss_limit)
+ 
+     if parameters(period).gov.contrib.ubi_center.basic_income.taxable:
+@@ -140,6 +239,16 @@ class dependent_taxable_ss_magi(Variable):
+ 
+     def formula(person, period, parameters):
+         income, deductions = dependent_income_and_deductions(person, period, parameters)
+-        adjusted_gross_income = income - add(person, period, deductions)
+-        # IRC 86(b)(2)(B): tax-exempt interest is added back.
+-        return adjusted_gross_income + person("tax_exempt_interest_income", period)
++
++        def modified_agi(income):
++            adjusted_gross_income = income - add(person, period, deductions)
++            # IRC 86(b)(2)(B): tax-exempt interest is added back.
++            return adjusted_gross_income + person("tax_exempt_interest_income", period)
++
++        # IRC 129(a)(2)(B) puts taxable dependent care benefits in gross
++        # income, and IRC 86(b)(2)(A) does not set them aside.
++        return where(
++            care_benefits_are_open(person, period, parameters),
++            modified_agi(income),
++            modified_agi(income + dependent_line_1e(person, period, parameters)),
++        )
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/taxable_dependent_care_benefits.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/taxable_dependent_care_benefits.py
+index 6141d244053e2a170753d40eb2aa27d22d1f234c..674ff3ee1590d2de30edf54400904f053601eb03 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/taxable_dependent_care_benefits.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/taxable_dependent_care_benefits.py
+@@ -1,8 +1,101 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++    linked_child_count,
++)
+ from policyengine_us.variables.household.income.person.dependent_care_employer_benefits import (
+     form_2441_line_15,
+     form_2441_part_iii_line_15,
+ )
++from policyengine_us.variables.household.expense.retirement._ira_supplied_contributions import (
++    supplied_amount,
++)
++
++
++def may_have_own_qualifying_person(person, period, parameters):
++    """Whether someone in the home could be a dependent's own qualifying person.
++
++    IRC 152(b)(1) treats a dependent as having no dependents, so a dependent
++    can exclude benefits only for the care of:
++    - someone who can't care for themselves, because IRC 21(b)(1)(B)
++      disregards IRC 152(b)(1), and 21(b)(1)(C) covers a spouse;
++    - their own child under 13, if the child gets over half of their support
++      from parents who are divorced, separated or living apart (IRC 21(e)(5);
++      Treas. Reg. 1.21-1(b)(5)).
++    No input holds whose care the benefits pay for, or how much of a child's
++    support comes from the parents. A child isn't the person's own here if the
++    ids name two other parents, or if a parent they name lives in the home: the
++    parents then don't live apart. One id that names somebody elsewhere leaves
++    the other parent open, so the child can still be the person's own.
++    """
++    p = parameters(period).gov.irs.credits.cdcc.eligibility
++    child = person("age", period) < p.child_age
++    parent_1 = person("parent_1_id", period)
++    parent_2 = person("parent_2_id", period)
++    has_two_ids = (parent_1 != 0) & (parent_2 != 0) & (parent_1 != parent_2)
++    first, second = co_resident_parent_indices(person, period)
++    has_parent_at_home = (first >= 0) | (second >= 0)
++    possible = person("is_incapable_of_self_care", period) | (
++        child & ~has_two_ids & ~has_parent_at_home
++    )
++    others = person.household.sum(possible) > possible.astype(int)
++    return others | (linked_child_count(person, period, child) > 0)
++
++
++def care_benefits_are_open(person, period, parameters):
++    """Whether a tax unit dependent received care benefits that may be excluded.
++
++    If someone in the home could be the dependent's own qualifying person, the
++    benefits may be excluded, and the model does not figure that exclusion. The
++    question stays open until line 26 of Form 2441 is reported or the taxable
++    amount is supplied. Until then the dependent's IRA deduction, taxable
++    Social Security and 2020 unemployment compensation exclusion leave line 1e
++    out, and add the income in 32 bits. Added in whole cents without the
++    benefits, it could fall just below a limit that the income with the
++    benefits is above.
++    """
++    waits = (
++        person("is_tax_unit_dependent", period)
++        & (form_2441_line_15(person, period) > 0)
++        & (person("taxable_dependent_care_benefits_reported", period) < 0)
++    )
++    if (
++        not waits.any()
++        or supplied_amount(person, "taxable_dependent_care_benefits", period)
++        is not None
++    ):
++        return person.filled_array(False)
++    return waits & may_have_own_qualifying_person(person, period, parameters)
++
++
++def dependent_line_1e(person, period, parameters):
++    """A tax unit dependent's own Form 1040 line 1e, in whole cents.
++
++    This is the dependent's taxable_dependent_care_benefits: the amount the
++    caller supplied, their reported Form 2441 line 26, or their own line 15.
++    That variable's formula also figures the filer's exclusion, which needs
++    the filing status. The filing status in turn depends on the measures that
++    read the amount here.
++
++    One group differs. The amount here is zero for a dependent whose
++    care_benefits_are_open, even if their IRA deduction could take out all
++    their compensation. Their adjusted gross income would then be the same
++    either way, but the deduction itself wouldn't, and Oklahoma's sales tax
++    credit reads it.
++    """
++    name = "taxable_dependent_care_benefits"
++    if name not in parameters(period).gov.irs.gross_income.sources:
++        return person.filled_array(0.0)
++    amount = supplied_amount(person, name, period)
++    if amount is None:
++        computed = where(
++            care_benefits_are_open(person, period, parameters),
++            0,
++            form_2441_line_15(person, period),
++        )
++        reported = person("taxable_dependent_care_benefits_reported", period)
++        amount = where(reported >= 0, reported, computed)
++    return np.round(np.float64(max_(amount, 0)), 2)
+ 
+ 
+ class taxable_dependent_care_benefits(Variable):
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/unemployment_insurance/dependent_taxable_uc_agi.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/unemployment_insurance/dependent_taxable_uc_agi.py
+index 16f167e22346538e8984881610112e6b96fb546e..7d4270dcf62e47d35e11d1376088b3eae89e1564 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/unemployment_insurance/dependent_taxable_uc_agi.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/unemployment_insurance/dependent_taxable_uc_agi.py
+@@ -2,6 +2,10 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.social_security.dependent_taxable_ss_magi import (
+     dependent_income_and_deductions,
+ )
++from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.taxable_dependent_care_benefits import (
++    care_benefits_are_open,
++    dependent_line_1e,
++)
+ 
+ 
+ class dependent_taxable_uc_agi(Variable):
+@@ -36,11 +40,24 @@ class dependent_taxable_uc_agi(Variable):
+         # exclusions for the filer (gov.irs.ald.filer_amounts_recorded_on_
+         # dependents), and IRC 221(c) denies a dependent the student loan
+         # interest deduction.
+-        income, deductions = dependent_income_and_deductions(person, period, parameters)
+-        # IRC 85(c)(2)(B): without regard to section 85, so without the
+-        # compensation (worksheet line 2 leaves out Schedule 1, line 7).
+-        income -= max_(0, person("total_unemployment_compensation", period))
+-        # IRC 85(c)(2)(A): after section 86 (worksheet line 1 includes Form
+-        # 1040, line 6b).
+-        income += person("dependent_taxable_social_security", period)
+-        return income - add(person, period, deductions)
++        def exclusion_agi(with_line_1e):
++            income, deductions = dependent_income_and_deductions(
++                person, period, parameters, whole_cents=with_line_1e
++            )
++            if with_line_1e:
++                # The dependent's own taxable dependent care benefits are part
++                # of it.
++                income = income + dependent_line_1e(person, period, parameters)
++            # IRC 85(c)(2)(B): without regard to section 85, so without the
++            # compensation (worksheet line 2 leaves out Schedule 1, line 7).
++            income -= max_(0, person("total_unemployment_compensation", period))
++            # IRC 85(c)(2)(A): after section 86 (worksheet line 1 includes Form
++            # 1040, line 6b).
++            income += person("dependent_taxable_social_security", period)
++            return income - add(person, period, deductions)
++
++        agi = exclusion_agi(with_line_1e=True)
++        is_open = care_benefits_are_open(person, period, parameters)
++        if is_open.any():
++            agi = where(is_open, exclusion_agi(with_line_1e=False), agi)
++        return agi
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/credits/mt_elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_gross_household_income.py b/policyengine_us/variables/gov/states/mt/tax/income/credits/mt_elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_gross_household_income.py
+index fe0724d774bba15c9a189f3e99cebb63a0c23393..0683571b139e44a4c72cebcbe289cd871eeeb37b 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/credits/mt_elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_gross_household_income.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/credits/mt_elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_gross_household_income.py
+@@ -2,6 +2,10 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.social_security.dependent_taxable_ss_magi import (
+     PERSON_ABOVE_THE_LINE_DEDUCTIONS,
+ )
++from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.taxable_dependent_care_benefits import (
++    care_benefits_are_open,
++    dependent_line_1e,
++)
+ 
+ 
+ class mt_elderly_homeowner_or_renter_credit_gross_household_income(Variable):
+@@ -60,9 +64,11 @@ class mt_elderly_homeowner_or_renter_credit_gross_household_income(Variable):
+         # remain with the filer under the existing convention.
+         own_deductions = add(person, period, deduction_variables)
+         is_dependent = person("is_tax_unit_dependent", period)
+-        dependent_income = is_dependent * (
+-            person("dependent_gross_income", period) - own_deductions
+-        )
++        # dependent_gross_income leaves out the dependent's own taxable care
++        # benefits (Form 1040 line 1e). Their federal AGI holds them, and
++        # their IRA deduction can come out of them.
++        dependent_gross_income = person("dependent_gross_income", period)
++        line_1e = is_dependent * dependent_line_1e(person, period, parameters)
+         # The income above counts only the taxable portion of Social
+         # Security: a filer's in federal AGI (irs_gross_income counts people
+         # who are not dependents), a dependent's in their own gross income
+@@ -151,11 +157,25 @@ class mt_elderly_homeowner_or_renter_credit_gross_household_income(Variable):
+         )
+         counted_by_a_path = ~(is_dependent & head_or_spouse)
+         lost_capital_gains = counted_by_a_path * (gains_without_losses - counted_gains)
+-        return (
+-            sources
+-            + dependent_income
+-            + untaxed_social_security
+-            + losses
+-            + excluded_foreign_income
+-            + lost_capital_gains
++
++        def household_income(own_gross_income):
++            return (
++                sources
++                + is_dependent * (own_gross_income - own_deductions)
++                + untaxed_social_security
++                + losses
++                + excluded_foreign_income
++                + lost_capital_gains
++            )
++
++        # In the home of a dependent whose care_benefits_are_open, the income of
++        # everybody without line 1e is added in 32 bits, as in
++        # dependent_taxable_ss_magi.
++        home_is_open = person.household.any(
++            care_benefits_are_open(person, period, parameters)
++        )
++        return where(
++            home_is_open & (line_1e == 0),
++            household_income(dependent_gross_income),
++            household_income(dependent_gross_income + line_1e),
+         )
+diff --git a/policyengine_us/variables/gov/states/ok/tax/income/credits/ok_stc_gross_income.py b/policyengine_us/variables/gov/states/ok/tax/income/credits/ok_stc_gross_income.py
+index 9067e34218db7bd3dac4faafb0a1fd771c1a67c1..3f684e95c87afcf66f6a13d4ac97b9e63931bc3e 100644
+--- a/policyengine_us/variables/gov/states/ok/tax/income/credits/ok_stc_gross_income.py
++++ b/policyengine_us/variables/gov/states/ok/tax/income/credits/ok_stc_gross_income.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.taxable_dependent_care_benefits import (
++    dependent_line_1e,
++)
+ 
+ 
+ class ok_stc_gross_income(Variable):
+@@ -36,5 +39,13 @@ class ok_stc_gross_income(Variable):
+         # every member's income.
+         person = tax_unit.members
+         deferred = add(person, period, p.deferred_income_sources)
+-        household_deferred = person.household.sum(deferred)
++        # ok_gross_income counts the care benefits in box 10 of Form W-2. A
++        # dependent's IRA deduction can also come out of taxable care benefits
++        # that box 10 doesn't hold, such as last year's benefits used this
++        # year (Form 2441 line 13). The household received those too.
++        box_10 = max_(person("dependent_care_employer_benefits", period), 0)
++        benefits_outside_box_10 = person("is_tax_unit_dependent", period) * max_(
++            dependent_line_1e(person, period, parameters) - box_10, 0
++        )
++        household_deferred = person.household.sum(deferred - benefits_outside_box_10)
+         return max_(0, income - tax_unit.value_from_first_person(household_deferred))
+diff --git a/policyengine_us/variables/household/expense/retirement/_ira_supplied_contributions.py b/policyengine_us/variables/household/expense/retirement/_ira_supplied_contributions.py
+index bfe335385db17940d7d8f0b673cf13108acf7de1..4486c1eafd53a21281936c0e1b8f98f9e1605482 100644
+--- a/policyengine_us/variables/household/expense/retirement/_ira_supplied_contributions.py
++++ b/policyengine_us/variables/household/expense/retirement/_ira_supplied_contributions.py
+@@ -24,6 +24,18 @@ def _is_supplied(simulation, name, period):
+     )
+ 
+ 
++def supplied_amount(person, name, period):
++    """The values the caller set for ``name`` as an input, or ``None``.
++
++    This never runs a formula, so it can be read where the formula of ``name``
++    is still being calculated.
++    """
++    simulation = person.simulation
++    if not _is_supplied(simulation, name, period):
++        return None
++    return simulation.get_array(name, period)
++
++
+ def supplied_ira_contributions(person, period):
+     """Actual IRA contributions the caller supplied as inputs, by variable.
+ 
+@@ -36,14 +48,10 @@ def supplied_ira_contributions(person, period):
+     ``None``. Core stores an input for every person once any person sets it,
+     so a supplied variable replaces its formula for the whole population.
+     """
+-    simulation = person.simulation
+-    supplied = {}
+-    for name in IRA_CONTRIBUTION_VARIABLES:
+-        array = None
+-        if _is_supplied(simulation, name, period):
+-            array = simulation.get_array(name, period)
+-        supplied[name] = array
+-    return supplied
++    return {
++        name: supplied_amount(person, name, period)
++        for name in IRA_CONTRIBUTION_VARIABLES
++    }
+ 
+ 
+ def traditional_ira_contributions_without_spousal_rule(person, period, own_limit):
+diff --git a/policyengine_us/variables/household/expense/retirement/ira_compensation.py b/policyengine_us/variables/household/expense/retirement/ira_compensation.py
+index 1b77993d2b8925190eb81d5dae60b97f54f78b5c..8543b2843218a7bcc2bd4d0abde4d8d699d42445 100644
+--- a/policyengine_us/variables/household/expense/retirement/ira_compensation.py
++++ b/policyengine_us/variables/household/expense/retirement/ira_compensation.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.taxable_dependent_care_benefits import (
++    dependent_line_1e,
++)
+ from policyengine_us.variables.household.expense.retirement._ira_supplied_contributions import (
+     _is_supplied,
+ )
+@@ -92,12 +95,16 @@ def ira_compensation_without_line_1e(person, period):
+     return max_(wages, 0) + max_(alimony, 0) + max_(self_employment_earnings, 0)
+ 
+ 
+-def dependent_ira_compensation(person, period):
++def dependent_ira_compensation(person, period, parameters):
+     """IRA compensation for a tax unit dependent's own return.
+ 
+-    A supplied ira_compensation is used as given. Otherwise this leaves out
+-    the dependent's own line 1e, which would need the filer's filing status.
++    A supplied ira_compensation is used as given. Otherwise this is the
++    ira_compensation formula with the dependent's line 1e read without the
++    filer's filing status. The same benefits are in the dependent's gross
++    income, and Treas. Reg. 1.219-1(c)(1) counts includible pay for services.
+     """
+     if _is_supplied(person.simulation, "ira_compensation", period):
+         return person("ira_compensation", period)
+-    return ira_compensation_without_line_1e(person, period)
++    return ira_compensation_without_line_1e(person, period) + dependent_line_1e(
++        person, period, parameters
++    )
+diff --git a/policyengine_us/variables/household/income/person/dependent_care_employer_benefits.py b/policyengine_us/variables/household/income/person/dependent_care_employer_benefits.py
+index e2bc37dcc99b47ac8edec39e9121ab9ba80f2751..0fc6ea150b6570bc13e61c033b13ad2d506290da 100644
+--- a/policyengine_us/variables/household/income/person/dependent_care_employer_benefits.py
++++ b/policyengine_us/variables/household/income/person/dependent_care_employer_benefits.py
+@@ -42,10 +42,11 @@ class dependent_care_employer_benefits(Variable):
+         "included in employment_income, like a dependent care flexible "
+         "spending account salary reduction: it is subtracted from income tax "
+         "wages (irs_employment_income) and from FICA and FUTA wages "
+-        "(payroll_tax_gross_wages), and any part above the filer's IRC 129 "
+-        "exclusion returns as taxable_dependent_care_benefits. Report "
+-        "amounts later forfeited or carried forward here too, as box 10 "
+-        "does, and also in "
++        "(payroll_tax_gross_wages). The part received, which is what is left "
++        "after amounts forfeited or carried forward, returns as "
++        "taxable_dependent_care_benefits to the extent it is above the IRC "
++        "129 exclusion. Report amounts later forfeited or carried forward "
++        "here too, as box 10 does, and also in "
+         "dependent_care_employer_benefits_forfeited_or_carried_forward "
+         "(Form 2441 line 14)."
+     )
