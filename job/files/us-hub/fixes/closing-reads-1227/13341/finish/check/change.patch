@@ -1,0 +1,319 @@
+diff --git a/changelog.d/12321-followup.fixed.md b/changelog.d/12321-followup.fixed.md
+new file mode 100644
+index 000000000000..a9ac1ca5106f
+--- /dev/null
++++ b/changelog.d/12321-followup.fixed.md
+@@ -0,0 +1 @@
++Rhode Island unemployment claimants whose second-highest quarter of wages isn't entered are paid again instead of getting $0, at the lowest weekly rate that fits the wages entered. A negative entry now counts as not entered, and an entered zero still counts as zero. Without the entry the amount is an estimate, usually below the law. In the largest cases found, a family with children gets $702 a year too much, and a couple with children who both claim, with the first claimant's entry missing, ends $1,580 a year further from the law than before. Entering `ri_ui_second_high_quarter_wages` settles both.
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..376f41186748
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,73 @@
++"""Main's two formula and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize("words", [("check-formulas",), ("rules", "guard")])
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ri/dlt/unemployment_insurance/ri_ui.yaml b/policyengine_us/tests/policy/baseline/gov/states/ri/dlt/unemployment_insurance/ri_ui.yaml
+index 58fe9b90ac4c..c36281042bd1 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ri/dlt/unemployment_insurance/ri_ui.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ri/dlt/unemployment_insurance/ri_ui.yaml
+@@ -338,3 +338,88 @@
+     # 80 x 15 = 1,200 qualifies, but no weeks remain.
+     ri_ui_meets_requalifying_test: true
+     ri_ui: 0
++
++- name: Missing second quarter leaves the annual wage cap binding
++  period: 2026
++  input:
++    state_code: RI
++    ri_ui_high_quarter_wages: 15_000
++    ri_ui_base_period_wages: 20_000
++    weeks_unemployed: 26
++  output:
++    # $20,000 >= $19,200. The remaining $5,000 requires at least
++    # $1,666.67. floor(.0385 * 16,666.67 / 2) = $320.
++    # min(25 * $320, .33 * $20,000) = $6,600.
++    ri_ui_monetarily_eligible: true
++    ri_ui_weekly_benefit_amount: 320
++    ri_ui: 6_600
++
++- name: A reported zero cannot account for the remaining wages
++  period: 2026
++  input:
++    state_code: RI
++    ri_ui_high_quarter_wages: 15_000
++    ri_ui_second_high_quarter_wages: 0
++    ri_ui_base_period_wages: 20_000
++    weeks_unemployed: 26
++  output:
++    ri_ui_monetarily_eligible: false
++    ri_ui: 0
++
++- name: Four equal quarters determine the missing second quarter
++  period: 2026
++  input:
++    state_code: RI
++    ri_ui_high_quarter_wages: 40_000
++    ri_ui_base_period_wages: 160_000
++    weeks_unemployed: 26
++  output:
++    # .0385 * $40,000 exceeds $745, so 25 weeks pay $18,625.
++    ri_ui_weekly_benefit_amount: 745
++    ri_ui: 18_625
++
++- name: Reporting the equal second quarter preserves the capped weekly rate
++  period: 2026
++  input:
++    state_code: RI
++    ri_ui_high_quarter_wages: 40_000
++    ri_ui_second_high_quarter_wages: 40_000
++    ri_ui_base_period_wages: 160_000
++    weeks_unemployed: 26
++  output:
++    ri_ui_weekly_benefit_amount: 745
++    ri_ui: 18_625
++
++- name: Reporting a second quarter affects only that claimant
++  period: 2026
++  input:
++    people:
++      a:
++        ri_ui_high_quarter_wages: 15_000
++        ri_ui_base_period_wages: 20_000
++        weeks_unemployed: 26
++      b:
++        ri_ui_high_quarter_wages: 15_000
++        ri_ui_second_high_quarter_wages: 2_000
++        ri_ui_base_period_wages: 20_000
++        weeks_unemployed: 26
++    families:
++      f1: {members: [a]}
++      f2: {members: [b]}
++    marital_units:
++      m1: {members: [a]}
++      m2: {members: [b]}
++    tax_units:
++      t1: {members: [a]}
++      t2: {members: [b]}
++    spm_units:
++      s1: {members: [a]}
++      s2: {members: [b]}
++    households:
++      h1: {members: [a], state_code: RI}
++      h2: {members: [b], state_code: RI}
++  output:
++    # B's floor(.0385 * $17,000 / 2) = $327. Both hit the 33% cap.
++    ri_ui_monetarily_eligible: [true, true]
++    ri_ui_weekly_benefit_amount: [320, 327]
++    ri_ui: [6_600, 6_600]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ri/dlt/unemployment_insurance/ri_ui_monetarily_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/ri/dlt/unemployment_insurance/ri_ui_monetarily_eligible.yaml
+index 005aa4872cd7..688e9abb5d2e 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ri/dlt/unemployment_insurance/ri_ui_monetarily_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ri/dlt/unemployment_insurance/ri_ui_monetarily_eligible.yaml
+@@ -198,7 +198,7 @@
+     ri_ui_weekly_benefit_amount: 423
+     ri_ui: 7_260
+ 
+-- name: Second-highest quarter wages one cent below zero are rejected
++- name: Negative second-highest quarter wages count as unreported
+   period: 2026
+   input:
+     people:
+@@ -212,11 +212,13 @@
+         members: [person1]
+         state_code: RI
+   output:
+-    # $22,000 >= $19,200 passes the alternate test, but S = -$0.01.
+-    # The eligibility gate zeros benefits and payable weeks.
+-    ri_ui_monetarily_eligible: false
+-    ri_ui: 0
+-    ri_ui_payable_weeks: 0
++    # Negative means missing. B = H = $22,000 meets the $19,200 test
++    # and leaves $0 in all other quarters. WBA = floor(.0385 * 11,000)
++    # = $423. The 33% cap pays $7,260 over ceil(7,260 / 423) = 18 weeks.
++    ri_ui_monetarily_eligible: true
++    ri_ui_weekly_benefit_amount: 423
++    ri_ui: 7_260
++    ri_ui_payable_weeks: 18
+ 
+ - name: Second-highest quarter wages can equal the high quarter
+   period: 2026
+diff --git a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui.py b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui.py
+index cafff37ff1cc..413165f524c6 100644
+--- a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui.py
++++ b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui.py
+@@ -140,7 +140,7 @@ class ri_ui(Variable):
+       weeks_unemployed and ri_ui_gross_weekly_earnings too. The earnings also
+       grow when carried over, which can lower the payments.
+     - With several people in one simulation, once any of them has a value of an
+-      input for the later year, a blank for another counts as zero or false,
++      input for the later year, a blank for another takes the default,
+       and the earlier value is lost. That includes the claim history. So enter
+       that input for all of them.
+     - For a different claim, enter that claim's own history. If the claim
+@@ -198,8 +198,9 @@ class ri_ui(Variable):
+ 
+     Parameter values start in 2025, so periods before 2025 are not modeled.
+ 
+-    Microsimulation limitation: the wage, quarter and claim-history inputs
+-    default to zero or false and are not imputed, so this program is inert in
++    Microsimulation limitation: second-highest quarter wages default to
++    unreported. Other wage and claim-history inputs default to zero or false
++    and are not imputed, so this program is inert in
+     dataset runs unless its direct inputs are supplied through the household
+     calculator.
+     """
+diff --git a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_monetarily_eligible.py b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_monetarily_eligible.py
+index a85d77a839b9..73f2e09531f2 100644
+--- a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_monetarily_eligible.py
++++ b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_monetarily_eligible.py
+@@ -16,8 +16,8 @@ class ri_ui_monetarily_eligible(Variable):
+     must meet the necessary conditions listed in the _ui_wage_records module
+     docstring. This is an input-consistency check, not a statutory test.
+     High-quarter wages left at zero make the claimant ineligible.
+-    Second-highest quarter wages left at zero while base-period wages exceed
+-    high-quarter wages also make the claimant ineligible.
++    An omitted or negative second quarter leaves only the total and high
++    quarter to check. A reported zero requires them to be equal.
+     """
+ 
+     value_type = bool
+@@ -41,10 +41,11 @@ class ri_ui_monetarily_eligible(Variable):
+         alternate_test = (
+             base_period >= p.alternate_base_period_multiplier * p.minimum_wage
+         )
+-        wage_record_fits = ui_wage_record_fits(
+-            base_period,
+-            high_quarter,
+-            second_high_quarter_wages=person("ri_ui_second_high_quarter_wages", period),
++        second = person("ri_ui_second_high_quarter_wages", period)
++        wage_record_fits = where(
++            second < 0,
++            ui_wage_record_fits(base_period, high_quarter),
++            ui_wage_record_fits(base_period, high_quarter, second),
+         )
+         return (
+             wage_record_fits
+diff --git a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_second_high_quarter_wages.py b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_second_high_quarter_wages.py
+index 241f0f8abd4e..0d046fdf9bf1 100644
+--- a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_second_high_quarter_wages.py
++++ b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_second_high_quarter_wages.py
+@@ -8,6 +8,8 @@ class ri_ui_second_high_quarter_wages(Variable):
+     Laws § 28-42-3(3)). ri_ui_base_period_wages says which wages to enter,
+     including federal service and wages transferred from other states. This is
+     a direct input that PolicyEngine cannot derive from annual data.
++    Leave blank if unknown. Any negative value means unreported. Enter zero
++    only if all wages were paid in one quarter.
+     """
+ 
+     value_type = float
+@@ -15,7 +17,7 @@ class ri_ui_second_high_quarter_wages(Variable):
+     label = "Rhode Island UI second high quarter wages"
+     unit = USD
+     definition_period = YEAR
+-    default_value = 0
++    default_value = -1
+     defined_for = StateCode.RI
+     reference = (
+         "https://webserver.rilegislature.gov/Statutes/TITLE28/28-42/28-42-3.htm",
+diff --git a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_weekly_benefit_amount.py b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_weekly_benefit_amount.py
+index ad229db45ea1..7669c1f9b2f1 100644
+--- a/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_weekly_benefit_amount.py
++++ b/policyengine_us/variables/gov/states/ri/dlt/unemployment_insurance/ri_ui_weekly_benefit_amount.py
+@@ -3,6 +3,12 @@ from policyengine_us.variables.gov.states._ui_wage_records import whole_cents
+ 
+ 
+ class ri_ui_weekly_benefit_amount(Variable):
++    documentation = """
++    Without a reported second-highest quarter, use the lowest possible weekly
++    rate. The largest of the three remaining quarters must be at least their
++    average, rounded up to the next cent, and cannot exceed the high quarter.
++    """
++
+     value_type = float
+     entity = Person
+     label = "Rhode Island UI weekly benefit amount"
+@@ -22,6 +28,11 @@ def weekly_amount(person, period, p):
+     # § 28-44-6(a)(4), (7): 3.85% of the average of the two highest
+     # quarters, rounded down to a whole dollar, within agency limits.
+     # Work in whole cents before taking the percentage.
+-    two_quarters_cents = whole_cents(high) + whole_cents(second)
++    high_cents = whole_cents(high)
++    remaining = whole_cents(person("ri_ui_base_period_wages", period)) - high_cents
++    minimum_second = clip(np.ceil(remaining / 3), 0, high_cents)
++    two_quarters_cents = high_cents + where(
++        second < 0, minimum_second, whole_cents(second)
++    )
+     calculated = np.floor(np.round(two_quarters_cents * p.rate, 6) / 200)
+     return clip(calculated, p.min_amount, p.max_amount)
