@@ -36,4 +36,4 @@ for name, case in cases.items():
         r = COUNTRIES.get(c).calculate(h, None)
         res[f"{way}/{name}/{y}"] = {"household": r.household, "warnings": list(r.warnings)}
         print(way, name, y, round(time.time() - t), "s", flush=True)
-json.dump({"versions": {p: version(p) for p in ("policyengine", "policyengine-us", "policyengine-uk", "policyengine-core")}, "results": res}, open(out, "w"), sort_keys=True)
+json.dump({"versions": {p: version(p) for p in ("policyengine", "policyengine-us", "policyengine-uk", "policyengine-core")}, "results": res}, open(out, "w"), sort_keys=True, default=lambda v: f"{type(v).__name__} {v}")  # a few inputs are dates
