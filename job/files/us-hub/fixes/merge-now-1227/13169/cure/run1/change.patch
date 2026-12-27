@@ -1,0 +1,1387 @@
+diff --git a/changelog.d/complete-missing-tax-unit-roles.fixed.md b/changelog.d/complete-missing-tax-unit-roles.fixed.md
+new file mode 100644
+index 000000000000..eeb181a5ff02
+--- /dev/null
++++ b/changelog.d/complete-missing-tax-unit-roles.fixed.md
+@@ -0,0 +1 @@
++Fill missing dependent roles for children under 18 without pay who have a potential filer, and missing head roles for lone adults, when another person has that role input.
+diff --git a/docs/usage/microsimulation.md b/docs/usage/microsimulation.md
+index c7701cded646..3b298d6c7034 100644
+--- a/docs/usage/microsimulation.md
++++ b/docs/usage/microsimulation.md
+@@ -52,10 +52,12 @@ The fourth step reads the same inputs and parameters as the role formulas, so
+ the units it builds agree with the inferred tax roles in the years the inputs
+ are dated for: a couple sent without marriage information is a couple for SSI
+ and Medicaid as well as for tax, and
+-a parent's adult child who meets the age test is neither. When anyone in a
+-situation supplies a role, student or age input for a year, Core gives everyone
+-else that variable's default for the year instead of running its formula, and
+-the fourth step reads the same defaults. The fourth step checks the years the
++a parent's adult child who meets the age test is neither. Before marital
++pairing, the model fills missing roles for lone adults and children as
++described under [Tax-unit roles](#tax-unit-roles). When anyone supplies a
++role, student or age input for a year, Core gives people still missing that
++input its default for the year instead of running its formula. The fourth
++step reads those defaults. The fourth step checks the years the
+ inputs are dated for, so a payload dated for a year other
+ than the simulation's default input year pairs the same couple. Under a reform,
+ it uses the reform's dependent age limits.
+@@ -264,6 +266,37 @@ follow it and `is_tax_unit_dependent` covers everyone else. Explicitly set
+ `is_tax_unit_head`, `is_tax_unit_spouse` or `is_tax_unit_dependent` inputs
+ still take precedence.
+ 
++In household situations, an input for one person affects everyone in that
++year, even in another household. The model fills two gaps before Core applies
++defaults. A null value leaves a gap. An explicit false settles only that flag.
++
++- If anyone supplies `is_tax_unit_head`, the only adult in a unit without a
++  head becomes its head if their head flag is missing, they are not marked
++  as a spouse and nobody in the unit has a specified `tax_unit_role_input`.
++  An adult without pay who is alone in a unit and lives with a couple whose
++  head and spouse flags are both true keeps Core's defaults, because they may
++  be the couple's relative.
++- If anyone supplies `is_tax_unit_dependent`, a child under 18 missing that
++  flag becomes a dependent if someone else in the unit is an adult, a head
++  or explicitly marked as a nondependent, and isn't marked as a dependent.
++  This skips people entered as a head or a spouse and people with a
++  specified `tax_unit_role_input`. It also skips a minor who may file: one
++  with wages or self-employment or farm income, one who shares a supplied
++  two-person marital unit, and one whose unit has a JOINT `filing_status`
++  input but fewer than two adults. Enter false for a minor who files alone,
++  and true for each adult dependent and each minor with pay who is a
++  dependent.
++
++An `is_child` input overrides the age test. Age 18 is the model's cutoff for
++inferring these roles. [26 USC 152(c)](https://www.law.cornell.edu/uscode/text/26/152)
++also allows some older children to qualify. With two or more adults the
++model leaves a missing head unresolved when another unit supplies a head.
++Supply the roles of both adults, including any spouse. These rules skip
++datasets, flat inputs and sweeps over age, monthly age, child status or roles.
++A person whose pay is swept counts as having pay.
++They do not restore complete `tax_unit_role_input` roles overridden by another
++unit's head or dependent flags.
++
+ Without supplied roles, a unit falls back to age ordering. The oldest adult is
+ the head, skipping adults input as tax-unit dependents unless every adult in
+ the unit is one. When two such adults share a two-person marital unit within
+diff --git a/policyengine_us/system.py b/policyengine_us/system.py
+index 88faafc70c65..fbdd98935638 100644
+--- a/policyengine_us/system.py
++++ b/policyengine_us/system.py
+@@ -54,6 +54,7 @@ from .tools.default_uprating import add_default_uprating
+ from .tools.general import record_model_variable_classes
+ from .tools.marital_units import infer_missing_marital_units
+ from .tools.only_household import put_everyone_in_only_household
++from .tools.tax_unit_roles import complete_missing_tax_unit_roles
+ from .tools.tob import TobCalculationMixin
+ from .tools.social_security_inputs import (
+     SOCIAL_SECURITY_COMPONENTS,
+@@ -1400,6 +1401,7 @@ class CountryTaxBenefitSystem(TaxBenefitSystem):
+ 
+         situation = name_msp_months(situation)
+         situation = put_everyone_in_only_household(situation)
++        situation = complete_missing_tax_unit_roles(situation, default_period)
+         situation = infer_missing_marital_units(situation, default_period, self)
+         people = situation.get("people")
+         if isinstance(people, dict):
+diff --git a/policyengine_us/tests/core/test_complete_missing_tax_unit_roles.py b/policyengine_us/tests/core/test_complete_missing_tax_unit_roles.py
+new file mode 100644
+index 000000000000..3641d1c69980
+--- /dev/null
++++ b/policyengine_us/tests/core/test_complete_missing_tax_unit_roles.py
+@@ -0,0 +1,121 @@
++"""Year, axis and caller isolation contracts for partial role inputs."""
++
++from copy import deepcopy
++
++import pytest
++
++from policyengine_us import Simulation
++from policyengine_us.tools.tax_unit_roles import complete_missing_tax_unit_roles
++
++
++def test_completion_is_local_to_each_year_and_preserves_the_caller():
++    situation = {
++        "people": {
++            "parent": {"age": {"2024": 40, "2025": 41}},
++            "sibling": {
++                "age": {"2024": 8, "2025": 9},
++                "is_tax_unit_dependent": {"2024": True, "2025": True},
++            },
++            "child": {"age": {"2024": 17, "2025": 18}},
++        },
++        "households": {
++            "home": {
++                "members": ["parent", "sibling", "child"],
++                "state_code": {"2024": "NV", "2025": "NV"},
++            }
++        },
++    }
++    original = deepcopy(situation)
++    sim = Simulation(situation=situation)
++    assert situation == original
++    assert sim.calculate("is_tax_unit_dependent", 2024).tolist() == [False, True, True]
++    assert sim.calculate("is_tax_unit_dependent", 2025).tolist() == [False, True, False]
++
++
++def test_income_axis_repeats_completed_null_and_age_axis_skips_completion():
++    axis = {
++        "name": "employment_income",
++        "period": "2025",
++        "index": 0,
++        "min": 20000,
++        "max": 60000,
++        "count": 3,
++    }
++    situation = {
++        "people": {
++            "parent": {"age": {"2025": 40}},
++            "older": {"age": {"2025": 8}, "is_tax_unit_dependent": {"2025": True}},
++            "younger": {"age": {"2025": 6}, "is_tax_unit_dependent": {"2025": None}},
++        },
++        "households": {
++            "home": {
++                "members": ["parent", "older", "younger"],
++                "state_code": {"2025": "NV"},
++            }
++        },
++        "axes": [[axis]],
++    }
++    original = deepcopy(situation)
++    sim = Simulation(situation=situation)
++    assert situation == original
++    assert sim.calculate("tax_unit_dependents", 2025).tolist() == [2, 2, 2]
++    axis.update(name="age", index=2, min=17, max=19)
++    assert complete_missing_tax_unit_roles(situation) is situation
++
++
++@pytest.mark.parametrize(
++    "last_month, expected", [(17, True), (18, False), (None, False)]
++)
++def test_monthly_age_requires_twelve_consistent_months(last_month, expected):
++    months = {f"2025-{month:02}": 17 for month in range(1, 12)}
++    months["2025-12"] = last_month
++    situation = {
++        "people": {
++            "parent": {"is_tax_unit_dependent": False},
++            "child": {"monthly_age": months},
++        }
++    }
++    result = complete_missing_tax_unit_roles(situation, "2025")
++    assert ("is_tax_unit_dependent" in result["people"]["child"]) is expected
++
++
++def test_unlisted_adult_preserves_scalar_in_other_year_and_supplied_roles():
++    situation = {
++        "people": {
++            "head": {"is_tax_unit_head": {"2025": True}},
++            "other": {"is_tax_unit_head": False},
++            "assigned": {"tax_unit_role_input": {"2024": "HEAD", "2025": "HEAD"}},
++        },
++        "tax_units": {"first": {"members": ["head"]}},
++    }
++    original = deepcopy(situation)
++    result = complete_missing_tax_unit_roles(situation, "2024")
++    assert situation == original
++    assert result["people"]["other"]["is_tax_unit_head"] == {
++        "2024": False,
++        "2025": True,
++    }
++    assert result["people"]["assigned"] == situation["people"]["assigned"]
++
++
++@pytest.mark.parametrize(
++    "pay, index, filled",
++    [
++        ({}, 0, True),
++        ({}, 2, False),
++        ({"employment_income": {"2024": 500}}, 0, False),
++        ({"employment_income": {"2026": 500}}, 0, True),
++    ],
++)
++def test_swept_or_carried_pay_leaves_a_minor_to_the_caller(pay, index, filled):
++    axis = {"name": "employment_income", "period": "2025", "index": index}
++    situation = {
++        "people": {
++            "parent": {"age": {"2025": 40}},
++            "older": {"age": {"2025": 8}, "is_tax_unit_dependent": {"2025": True}},
++            "younger": {"age": {"2025": 16}, **pay},
++        },
++        "axes": [[{**axis, "min": 0, "max": 5000, "count": 2}]],
++    }
++    result = complete_missing_tax_unit_roles(situation, "2025")
++    assert ("is_tax_unit_dependent" in result["people"]["younger"]) is filled
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..376f41186748
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,73 @@
++"""Main's two formula and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize("words", [("check-formulas",), ("rules", "guard")])
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/household/demographic/tax_unit/is_tax_unit_dependent.yaml b/policyengine_us/tests/policy/baseline/household/demographic/tax_unit/is_tax_unit_dependent.yaml
+index a195825359e6..ddb4e690c4e0 100644
+--- a/policyengine_us/tests/policy/baseline/household/demographic/tax_unit/is_tax_unit_dependent.yaml
++++ b/policyengine_us/tests/policy/baseline/household/demographic/tax_unit/is_tax_unit_dependent.yaml
+@@ -135,3 +135,272 @@
+   output:
+     tax_unit_dependents: 1
+     az_dependent_tax_credit_potential: 25
++
++# 26 USC 152(c). Assume the children live with their parents all year,
++# provide less than half their own support and do not file jointly.
++- name: A different filer's flags do not put a child's Social Security on the parent's return.
++  period: 2025
++  input:
++    people:
++      parent: {age: 40, employment_income: 40000, is_tax_unit_head: true}
++      child: {age: 12, social_security: 12000}
++      teen: {age: 17, employment_income: 16000, is_tax_unit_head: false, is_tax_unit_spouse: false, is_tax_unit_dependent: false}
++    tax_units:
++      family: {members: [parent, child]}
++      separate: {members: [teen]}
++    households:
++      home: {members: [parent, child, teen], state_code: NV}
++  output:
++    is_tax_unit_dependent: [false, true, false]
++    # Each return has only its filer's wages. The child's $12,000 is excluded.
++    tax_unit_taxable_social_security: [0, 0]
++    adjusted_gross_income: [40000, 16000]
++
++- name: Without the teen's flags the parent's return still excludes the child's benefits.
++  period: 2025
++  input:
++    people:
++      parent: {age: 40, employment_income: 40000, is_tax_unit_head: true}
++      child: {age: 12, social_security: 12000}
++      teen: {age: 17, employment_income: 16000}
++    tax_units:
++      family: {members: [parent, child]}
++      separate: {members: [teen]}
++    households:
++      home: {members: [parent, child, teen], state_code: NV}
++  output:
++    tax_units:
++      family:
++        tax_unit_taxable_social_security: 0
++        adjusted_gross_income: 40000
++
++- name: One child's flag preserves both siblings and the child in another household.
++  period: 2025
++  input:
++    people:
++      parent: {age: 40, employment_income: 40000}
++      older: {age: 8, is_tax_unit_dependent: true}
++      younger: {age: 6}
++      other: {age: 40, employment_income: 40000}
++      child: {age: 6}
++    tax_units:
++      first: {members: [parent, older, younger]}
++      second: {members: [other, child]}
++    households:
++      a: {members: [parent, older, younger], state_code: NV}
++      b: {members: [other, child], state_code: NV}
++  output:
++    tax_unit_dependents: [2, 1]
++    ctc_qualifying_children: [2, 1]
++    # 26 USC 24. Two children x $2,200 and one x $2,200.
++    ctc: [4400, 2200]
++
++- name: The age 18 inference boundary leaves older dependents for callers to specify.
++  period: 2025
++  input:
++    people:
++      parent: {age: 40, employment_income: 40000}
++      sibling: {age: 8, is_tax_unit_dependent: true}
++      below: {age: 17}
++      at: {age: 18}
++      above: {age: 19}
++      declined: {age: 6, is_tax_unit_dependent: false}
++      nonhead: {age: 6, is_tax_unit_head: false}
++    households:
++      home: {members: [parent, sibling, below, at, above, declined, nonhead], state_code: NV}
++  output:
++    is_tax_unit_dependent: [false, true, true, false, false, false, true]
++
++- name: An explicit child classification overrides age.
++  period: 2025
++  input:
++    people:
++      parent: {age: 40, employment_income: 40000}
++      sibling: {age: 8, is_tax_unit_dependent: true}
++      adult: {age: 17, is_child: false}
++      child: {age: 18, is_child: true}
++    households:
++      home: {members: [parent, sibling, adult, child], state_code: NV}
++  output:
++    is_tax_unit_dependent: [false, true, false, true]
++
++- name: A minor alone keeps their wages while a minor parent can claim a baby.
++  period: 2025
++  input:
++    people:
++      parent: {age: 40, is_tax_unit_dependent: false}
++      alone: {age: 16, employment_income: 16000}
++      teen: {age: 17, is_tax_unit_head: true, is_tax_unit_dependent: false}
++      baby: {age: 1}
++    tax_units:
++      first: {members: [parent]}
++      second: {members: [alone]}
++      third: {members: [teen, baby]}
++    households:
++      home: {members: [parent, alone, teen, baby], state_code: NV}
++  output:
++    is_tax_unit_dependent: [false, false, false, true]
++    adjusted_gross_income: [0, 16000, 0]
++
++- name: A lone adult heads their return regardless of a dependency flag. Two adults remain unresolved.
++  period: 2025
++  input:
++    people:
++      first: {age: 40, is_tax_unit_head: true}
++      lone: {age: 35, employment_income: 40000}
++      independent: {age: 35, employment_income: 40000, is_tax_unit_dependent: false}
++      dependent: {age: 35, employment_income: 40000, is_tax_unit_dependent: true}
++      older: {age: 35, employment_income: 40000}
++      younger: {age: 33}
++    tax_units:
++      a: {members: [first]}
++      b: {members: [lone]}
++      c: {members: [independent]}
++      d: {members: [dependent]}
++      e: {members: [older, younger]}
++    households:
++      home: {members: [first, lone, independent, dependent, older, younger], state_code: NV}
++  output:
++    is_tax_unit_head: [true, true, true, true, false, false]
++    is_tax_unit_spouse: [false, false, false, false, true, false]
++    filing_status: [SINGLE, SINGLE, SINGLE, SINGLE, JOINT]
++    tax_units:
++      b:
++        # 26 USC 63 and 1. $40,000 - $15,750 = $24,250.
++        # $11,925 x 10% + $12,325 x 12% = $1,192.50 + $1,479.
++        standard_deduction: 15750
++        taxable_income: 24250
++        income_tax_before_credits: 2671.50
++
++- name: An explicit false for one sibling stands while a null requests completion.
++  period: 2025
++  input:
++    people:
++      first: {age: 40, employment_income: 40000}
++      older: {age: 8, is_tax_unit_dependent: true}
++      younger: {age: 6, is_tax_unit_dependent: false}
++      second: {age: 40, employment_income: 40000}
++      sibling: {age: 8, is_tax_unit_dependent: true}
++      child: {age: 6, is_tax_unit_dependent: {'2025': null}}
++    tax_units:
++      one: {members: [first, older, younger]}
++      two: {members: [second, sibling, child]}
++    households:
++      home: {members: [first, older, younger, second, sibling, child], state_code: NV}
++  output:
++    tax_unit_dependents: [1, 2]
++
++- name: An inferred annual flag preserves the sibling's month-dated input.
++  period: 2025-01
++  input:
++    people:
++      parent: {age: 40}
++      older: {age: 8, is_tax_unit_dependent: true}
++      younger: {age: 6}
++    households:
++      home: {members: [parent, older, younger], state_code: NV}
++  output:
++    is_tax_unit_dependent: {2025: [false, true, true]}
++
++- name: A married minor with wages and no spouse entry stays on the joint return.
++  period: 2025
++  input:
++    people:
++      older: {age: 20, employment_income: 150000, is_tax_unit_head: true, is_tax_unit_dependent: false}
++      younger: {age: 17, employment_income: 24000}
++    tax_units:
++      joint: {members: [older, younger], filing_status: JOINT}
++    households:
++      home: {members: [older, younger], state_code: NV}
++  output:
++    # 26 USC 152(b)(2). Somebody who files a joint return is nobody's dependent.
++    is_tax_unit_dependent: [false, false]
++    # 26 USC 63 and 1. $174,000 - $31,500 = $142,500.
++    # $23,850 x 10% + $73,100 x 12% + $45,550 x 22% = $21,178.
++    income_tax: 21178
++
++- name: A marital unit or a joint return keeps a spouse under 18 without pay from becoming a dependent.
++  period: 2025
++  input:
++    people:
++      parent: {age: 19, employment_income: 40000}
++      partner: {age: 17}
++      baby: {age: 1, is_tax_unit_dependent: true}
++    tax_units:
++      family: {members: [parent, partner, baby]}
++    marital_units:
++      couple: {members: [parent, partner]}
++      baby: {members: [baby]}
++    households:
++      home: {members: [parent, partner, baby], state_code: NV}
++  output:
++    is_tax_unit_dependent: [false, false, true]
++
++- name: A joint return entered for one adult and a minor leaves the minor's role to the caller.
++  period: 2025
++  input:
++    people:
++      parent: {age: 19, employment_income: 40000}
++      partner: {age: 17}
++      baby: {age: 1, is_tax_unit_dependent: true}
++    tax_units:
++      family: {members: [parent, partner, baby], filing_status: JOINT}
++    households:
++      home: {members: [parent, partner, baby], state_code: NV}
++  output:
++    is_tax_unit_dependent: [false, false, true]
++
++- name: A minor with pay is left to the caller, while zero pay and benefits are not pay.
++  period: 2025
++  input:
++    people:
++      parent: {age: 40, employment_income: 40000}
++      sibling: {age: 8, is_tax_unit_dependent: true}
++      worker: {age: 17, employment_income: 800}
++      business: {age: 16, self_employment_income: 500}
++      zero: {age: 16, employment_income: 0, self_employment_income: 0}
++      benefits: {age: 12, social_security: 6000}
++      entered: {age: 17, employment_income: 800, is_tax_unit_dependent: true}
++    households:
++      home: {members: [parent, sibling, worker, business, zero, benefits, entered], state_code: NV}
++  output:
++    is_tax_unit_dependent: [false, true, false, false, true, true, true]
++
++- name: A parent who is entered as a dependent does not make the minor beside them one.
++  period: 2025
++  input:
++    people:
++      teen: {age: 17}
++      parent: {age: 45, is_tax_unit_head: true, is_tax_unit_dependent: true}
++    households:
++      home: {members: [teen, parent], state_code: NV}
++  output:
++    is_tax_unit_dependent: [false, true]
++
++- name: An adult without pay who lives with an entered couple is left to the caller, and other lone adults head their returns.
++  period: 2025
++  input:
++    people:
++      head: {age: 67, is_tax_unit_head: true}
++      spouse: {age: 67, is_tax_unit_spouse: true}
++      relative: {age: 50, pension_income: 15000}
++      worker: {age: 50, employment_income: 30000}
++      mother: {age: 30}
++      child: {age: 5}
++      elsewhere: {age: 50, pension_income: 15000}
++    tax_units:
++      a: {members: [head, spouse]}
++      b: {members: [relative]}
++      c: {members: [worker]}
++      d: {members: [mother, child]}
++      e: {members: [elsewhere]}
++    households:
++      home: {members: [head, spouse, relative, worker, mother, child], state_code: NV}
++      other: {members: [elsewhere], state_code: NV}
++  output:
++    is_tax_unit_head: [true, false, false, true, true, false, true]
++    tax_units:
++      c:
++        adjusted_gross_income: 30000
++      e:
++        adjusted_gross_income: 15000
+diff --git a/policyengine_us/tests/role_draws/roles_old.py b/policyengine_us/tests/role_draws/roles_old.py
+new file mode 100644
+index 000000000000..8bbddae527a5
+--- /dev/null
++++ b/policyengine_us/tests/role_draws/roles_old.py
+@@ -0,0 +1,179 @@
++"""Complete unambiguous tax roles before Core defaults missing inputs."""
++
++from .marital_units import (
++    _ADULT_AGE,
++    _LeaveToCore,
++    _dated_values,
++    _enum_name,
++    _is_true,
++    _membership,
++    _to_age_number,
++    _value_in_year,
++)
++
++_HEAD = "is_tax_unit_head"
++_SPOUSE = "is_tax_unit_spouse"
++_DEPENDENT = "is_tax_unit_dependent"
++_ROLE = "tax_unit_role_input"
++_INPUTS = (_HEAD, _SPOUSE, _DEPENDENT, _ROLE, "age", "monthly_age", "is_child")
++
++
++def complete_missing_tax_unit_roles(situation, default_period=None):
++    """Restore a lone head and minor dependents only in years with partial flags."""
++    if not isinstance(situation, dict):
++        return situation
++    for key in ("people", "tax_units"):
++        groups = situation.get(key, {})
++        if not isinstance(groups, dict) or any(
++            not isinstance(group, dict) for group in groups.values()
++        ):
++            return situation
++    axes = situation.get("axes") or []
++    if not isinstance(axes, (list, tuple)) or any(
++        not isinstance(dimension, (list, tuple))
++        or any(
++            not isinstance(axis, dict) or axis.get("name") in _INPUTS
++            for axis in dimension
++        )
++        for dimension in axes
++    ):
++        return situation
++
++    people = situation.get("people", {})
++    try:
++        years = {
++            variable: {
++                start.year
++                for person in people.values()
++                for start, _ in _dated_values(person, variable, default_period)
++                if start is not None
++            }
++            for variable in (_HEAD, _DEPENDENT)
++        }
++        if not any(years.values()):
++            return situation
++        membership = _membership(situation, "tax_units", people)
++        units = {}
++        for name in people:
++            units.setdefault(membership[name], []).append(name)
++
++        changed = {}
++        for year in years[_HEAD] | years[_DEPENDENT]:
++            inputs = {
++                name: {
++                    variable: value
++                    for variable in _INPUTS
++                    for start, value in _dated_values(person, variable, default_period)
++                    if start is None or start.year == year
++                }
++                for name, person in people.items()
++            }
++            supplied = set().union(*(row.keys() for row in inputs.values()))
++            adults = {
++                name: _adult(person, inputs[name], supplied, year, default_period)
++                for name, person in people.items()
++            }
++            additions = {}
++            for members in units.values():
++                for name, variable in _missing_roles(
++                    members, inputs, adults, years, year
++                ):
++                    additions.setdefault(variable, {})[name] = True
++
++            for variable, flags in additions.items():
++                # Core loads monthly keys first. A new annual array would
++                # otherwise overwrite those people's flags with false.
++                for name, row in inputs.items():
++                    if variable not in row:
++                        continue
++                    original = people[name][variable]
++                    if isinstance(original, dict):
++                        if (
++                            original.get(str(year)) is not None
++                            or original.get(year) is not None
++                        ):
++                            continue
++                    elif str(default_period) == str(year):
++                        continue
++                    flags[name] = row[variable]
++                for name, flag in flags.items():
++                    person = changed.setdefault(name, people[name].copy())
++                    values = person.get(variable, {})
++                    if not isinstance(values, dict):
++                        values = {default_period: values} if values is not None else {}
++                    person[variable] = {**values, str(year): flag}
++    except _LeaveToCore:
++        return situation
++    if not changed:
++        return situation
++    return {**situation, "people": {**people, **changed}}
++
++
++def _adult(person, row, supplied, year, default_period):
++    """Read the same year-wide defaults as marital inference."""
++
++    def value(variable, default, carries=False):
++        if variable in supplied:
++            return row.get(variable, default)
++        return _value_in_year(person, variable, year, default_period, default, carries)
++
++    if "is_child" in supplied:
++        return not _is_true(row.get("is_child", False))
++    child = value("is_child", None)
++    if child is not None:
++        return not _is_true(child)
++    if "age" not in row and "monthly_age" in row:
++        months = {
++            start.month: _to_age_number(raw)
++            for start, raw in _dated_values(person, "monthly_age", default_period)
++            if start is not None and start.year == year
++        }
++        if len(months) != 12 or None in months.values():
++            return None
++        sides = {age >= _ADULT_AGE for age in months.values()}
++        return sides.pop() if len(sides) == 1 else None
++    age = _to_age_number(value("age", 40, carries=True))
++    if age is None:
++        raise _LeaveToCore
++    return age >= _ADULT_AGE
++
++
++def _missing_roles(members, inputs, adults, years, year):
++    """Yield only positive flags. An explicit false settles just its own role."""
++    assigned = {
++        name
++        for name in members
++        if _enum_name(inputs[name].get(_ROLE, "UNSPECIFIED")) != "UNSPECIFIED"
++    }
++    heads = {name for name in members if _is_true(inputs[name].get(_HEAD))}
++    grown = [name for name in members if adults[name]]
++    if year in years[_HEAD] and len(grown) == 1 and not heads and not assigned:
++        adult = grown[0]
++        if _HEAD not in inputs[adult] and not _is_true(inputs[adult].get(_SPOUSE)):
++            heads.add(adult)
++            yield adult, _HEAD
++            if _is_true(inputs[adult].get(_DEPENDENT)):
++                yield adult, "inferred_tax_unit_head"
++
++    if year not in years[_DEPENDENT]:
++        return
++    # A potential recipient has none of these three traits, so the filer
++    # must be a different member.
++    if not (
++        grown
++        or heads
++        or any(
++            _DEPENDENT in inputs[name] and not _is_true(inputs[name][_DEPENDENT])
++            for name in members
++        )
++    ):
++        return
++    for name in members:
++        if (
++            adults[name] is False
++            and name not in assigned
++            and name not in heads
++            and _DEPENDENT not in inputs[name]
++            and not _is_true(inputs[name].get(_SPOUSE))
++        ):
++            yield name, _DEPENDENT
+diff --git a/policyengine_us/tests/role_draws/test_role_draws.py b/policyengine_us/tests/role_draws/test_role_draws.py
+new file mode 100644
+index 000000000000..7975b8267440
+--- /dev/null
++++ b/policyengine_us/tests/role_draws/test_role_draws.py
+@@ -0,0 +1,313 @@
++"""Counts for a check, not for main: 2,000 made-up homes whose tax roles are entered for some people only.
++
++Four results for each home: main (no filling), the first rule, the corrected rule, and the home with every role entered.
++"""
++
++import importlib
++import importlib.util
++import pathlib
++import random
++from collections import Counter
++
++import numpy as np
++
++from policyengine_us import Simulation
++from policyengine_us.tools.tax_unit_roles import complete_missing_tax_unit_roles as new
++
++us_system = importlib.import_module("policyengine_us.system")
++spec = importlib.util.spec_from_file_location(
++    "policyengine_us.tools.roles_old", pathlib.Path(__file__).with_name("roles_old.py")
++)
++module = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(module)
++old = module.complete_missing_tax_unit_roles
++
++Y = "2025"
++FLAG = {
++    "head": "is_tax_unit_head",
++    "spouse": "is_tax_unit_spouse",
++    "dependent": "is_tax_unit_dependent",
++}
++STATES = "CA NY TX FL NV OH PA IL CO WA GA NC MN MA".split()
++
++
++def person(role, age, pay=0, **more):
++    entries = {"age": age, **more}
++    if pay:
++        entries["employment_income"] = pay
++    return role, entries
++
++
++def child(rng):
++    age = rng.randint(0, 17)
++    pay = rng.choice([800, 3000, 9000]) if age > 13 and rng.random() < 0.3 else 0
++    more = {"social_security_survivors": 9000} if rng.random() < 0.05 else {}
++    return person("dependent", age, pay, **more)
++
++
++def adult(rng, role, low=19, high=80):
++    age = rng.randint(low, high)
++    if age > 64:
++        more = {"social_security_retirement": rng.choice([9000, 18000, 30000])}
++        if rng.random() < 0.5:
++            more["taxable_pension_income"] = rng.choice([6000, 15000, 40000])
++        return person(role, age, 0, **more)
++    kind = rng.random()
++    if kind < 0.75:
++        return person(role, age, rng.randrange(8, 160) * 1000)
++    if kind < 0.85:
++        return person(role, age, 0, self_employment_income=rng.randrange(5, 90) * 1000)
++    if kind < 0.93:
++        return person(role, age, 0, taxable_pension_income=15000)
++    return person(role, age)
++
++
++KINDS = {
++    "single": 24,
++    "couple": 16,
++    "parent": 20,
++    "family": 20,
++    "with dependent adult": 6,
++    "student in the unit": 4,
++    "teen files alone": 3,
++    "teen parent": 2,
++    "couple with a minor": 3,
++    "teen with dependent parent": 2,
++}
++
++
++def unit(rng):
++    kind = rng.choices(list(KINDS), KINDS.values())[0]
++    kids = [child(rng) for _ in range(rng.choice([1, 1, 2, 2, 3]))]
++    if kind == "single":
++        people = [adult(rng, "head")]
++    elif kind == "couple":
++        people = [adult(rng, "head"), adult(rng, "spouse")]
++    elif kind == "parent":
++        people = [adult(rng, "head", 22, 60), *kids]
++    elif kind == "family":
++        people = [adult(rng, "head", 22, 60), adult(rng, "spouse", 22, 60), *kids]
++    elif kind == "with dependent adult":
++        people = [
++            adult(rng, "head", 30, 60),
++            *kids[: rng.randint(0, 2)],
++            person("dependent", rng.randint(50, 85)),
++        ]
++    elif kind == "student in the unit":
++        people = [
++            adult(rng, "head", 40, 60),
++            person("dependent", rng.randint(18, 22), rng.choice([0, 4000]), is_full_time_student=True),
++            *kids[:1],
++        ]
++    elif kind == "teen files alone":
++        people = [person("head", rng.randint(16, 17), rng.choice([0, 9000, 20000]))]
++    elif kind == "teen parent":
++        people = [person("head", rng.randint(16, 17), rng.choice([0, 9000, 20000])), person("dependent", 1)]
++    elif kind == "couple with a minor":
++        people = [
++            person("head", rng.randint(18, 22), rng.randrange(10, 60) * 1000),
++            person("spouse", rng.randint(16, 17), rng.choice([0, 0, 9000, 16000])),
++        ]
++        if rng.random() < 0.5:
++            people.append(person("dependent", 1))
++    else:
++        people = [
++            person("head", 17, rng.choice([0, 20000, 60000])),
++            person("dependent", rng.randint(38, 60)),
++        ]
++    return kind, people
++
++
++def home(rng, number):
++    """A home's truth, and what the caller enters of it."""
++    units = [unit(rng) for _ in range(rng.choice([1, 1, 2, 2, 2, 3]))]
++    places = [0]
++    for _ in units[1:]:
++        places.append(0 if rng.random() < 0.6 else max(places) + 1)
++    states = [rng.choice(STATES) for _ in range(max(places) + 1)]
++    everyone = [
++        (f"h{number}u{u}p{p}", u, role, entries)
++        for u, (_, people) in enumerate(units)
++        for p, (role, entries) in enumerate(people)
++    ]
++    how = rng.choice(
++        ["children true", "one child true", "first head", "first couple", "first unit",
++         "all but one person", "each entry at random", "true entries at random"]
++    )
++    flags = {name: {} for name, *_ in everyone}
++    skipped = rng.choice(everyone)[0]
++    chosen = [n for n, _, role, e in everyone if role == "dependent" and e["age"] < 18]
++    one = rng.choice(chosen) if chosen else None
++    for name, u, role, entries in everyone:
++        full = {word: role == word for word in FLAG}
++        mine = flags[name]
++        if how == "children true" and name in chosen:
++            # As the website does: every child, but not a partner under 18.
++            mine["dependent"] = True
++        elif how == "one child true" and name == one:
++            mine["dependent"] = True
++        elif how == "first head" and u == 0 and role == "head":
++            mine["head"] = True
++        elif how == "first couple" and u == 0 and role != "dependent":
++            mine[role] = True
++        elif how == "first unit" and u == 0:
++            mine.update(full)
++        elif how == "all but one person" and name != skipped:
++            mine.update(full)
++        elif how == "each entry at random":
++            mine.update({w: v for w, v in full.items() if rng.random() < 0.4})
++        elif how == "true entries at random" and rng.random() < 0.5:
++            mine[role] = True
++    return dict(
++        number=number, units=units, places=places, states=states, everyone=everyone,
++        how=how, flags=flags, marital=rng.random() < 0.5, status=rng.random() < 0.15,
++    )
++
++
++def status(kind, people):
++    roles = [role for role, _ in people]
++    if "spouse" in roles:
++        return "JOINT"
++    return "HEAD_OF_HOUSEHOLD" if "dependent" in roles else "SINGLE"
++
++
++def situation(h, label, everything=False):
++    """The home as a request of its own. Names start with the label."""
++    tag = label
++    name = {n: f"{tag}{n}" for n, *_ in h["everyone"]}
++    out = {k: {} for k in ("people", "tax_units", "families", "spm_units", "households")}
++    for n, u, role, entries in h["everyone"]:
++        flags = {w: role == w for w in FLAG} if everything else h["flags"][n]
++        out["people"][name[n]] = {
++            **{k: {Y: v} for k, v in entries.items()},
++            **{FLAG[w]: {Y: v} for w, v in flags.items()},
++        }
++    for u, (kind, people) in enumerate(h["units"]):
++        members = [name[n] for n, v, *_ in h["everyone"] if v == u]
++        out["tax_units"][f"{tag}h{h['number']}u{u}"] = {"members": members}
++        if h["status"]:
++            out["tax_units"][f"{tag}h{h['number']}u{u}"]["filing_status"] = {Y: status(kind, people)}
++    for place, state in enumerate(h["states"]):
++        members = [name[n] for n, u, *_ in h["everyone"] if h["places"][u] == place]
++        for group in ("families", "spm_units", "households"):
++            out[group][f"{tag}h{h['number']}c{place}"] = {"members": members}
++        out["households"][f"{tag}h{h['number']}c{place}"]["state_code"] = {Y: state}
++    if everything or h["marital"]:
++        out["marital_units"] = {}
++        for u in range(len(h["units"])):
++            here = [(n, role) for n, v, role, _ in h["everyone"] if v == u]
++            pair = [name[n] for n, role in here if role in ("head", "spouse")]
++            out["marital_units"][f"{tag}h{h['number']}m{u}"] = {"members": pair}
++            for n, role in here:
++                if role == "dependent":
++                    out["marital_units"][f"{tag}{n}m"] = {"members": [name[n]]}
++    return out
++
++
++def signature(s):
++    supplied = {v for p in s["people"].values() for v in p if v in FLAG.values()}
++    status_in = any("filing_status" in t for t in s["tax_units"].values())
++    return tuple(sorted(supplied)), "marital_units" in s, status_in
++
++
++def amounts(s):
++    """Federal tax and net income by request. The filling has been done before."""
++    sim = Simulation(situation=s)
++    people = list(s["people"])
++    result = {}
++
++    def put(names, values, place):
++        for n, v in zip(names, values):
++            row = result.setdefault(n.split("h")[0] + "h" + n.split("h")[1].split("u")[0].split("c")[0], [0.0, 0.0])
++            row[place] += float(v)
++
++    put(s["tax_units"], sim.calculate("income_tax", int(Y)), 0)
++    put(people, sim.calculate("dependent_income_tax", int(Y)), 0)
++    put(s["households"], sim.calculate("household_net_income", int(Y)), 1)
++    return result
++
++
++def test_two_thousand_homes(capsys, monkeypatch):
++    rng = random.Random(1316927)
++    homes = []
++    while len(homes) < 2000:
++        h = home(rng, len(homes))
++        words = {w for f in h["flags"].values() for w in f}
++        missing = any(len(f) < 3 for f in h["flags"].values())
++        if words & {"head", "dependent"} and missing:
++            homes.append(h)
++
++    batches = {}
++    filled = Counter()
++    changed = {}
++    for h in homes:
++        raw = situation(h, "M")
++        rows = {
++            "M": raw,
++            "O": old(situation(h, "O"), Y),
++            "N": new(situation(h, "N"), Y),
++        }
++        strip = lambda s: [p for p in s["people"].values()]
++        o, n = strip(rows["O"]) != strip(raw), strip(rows["N"]) != strip(raw)
++        filled["first rule fills"] += o
++        filled["corrected rule fills"] += n
++        filled["the two differ"] += strip(rows["O"]) != strip(rows["N"])
++        if not (o or n):
++            continue
++        changed[h["number"]] = h
++        rows["L"] = situation(h, "L", everything=True)
++        for s in rows.values():
++            batch = batches.setdefault(signature(s), {})
++            for group, members in s.items():
++                batch.setdefault(group, {}).update(members)
++
++    monkeypatch.setattr(us_system, "complete_missing_tax_unit_roles", lambda s, p=None: s)
++    got = {}
++    for batch in batches.values():
++        got.update(amounts(batch))
++
++    # The joined requests give what each request gives alone.
++    picked = rng.sample(sorted(changed), 6)
++    apart = []
++    for number in picked:
++        h = changed[number]
++        alone = amounts(situation(h, "M"))[f"Mh{number}"]
++        apart.append(np.abs(np.subtract(alone, got[f"Mh{number}"])).max())
++    monkeypatch.undo()
++    for number in picked:
++        alone = amounts(situation(changed[number], "N"))[f"Nh{number}"]
++        apart.append(np.abs(np.subtract(alone, got[f"Nh{number}"])).max())
++
++    counts, sums, losers, worse, by = Counter(), Counter(), [], Counter(), Counter()
++    for number, h in changed.items():
++        m, o, n, law = (got[f"{label}h{number}"] for label in "MONL")
++        kinds = "+".join(kind for kind, _ in h["units"])
++        for place, what in enumerate(("federal tax", "net income")):
++            for label, row in (("first rule", o), ("corrected", n)):
++                before, after = abs(m[place] - law[place]), abs(row[place] - law[place])
++                move = "nearer" if after < before - 1 else "further" if after > before + 1 else "same"
++                counts[label, what, move] += 1
++                sums[label, what, move] += abs(after - before)
++                if after > 1:
++                    counts[label, what, "still off"] += 1
++                if label == "corrected" and move == "further":
++                    losers.append((what, number, h["how"], kinds, h["marital"], h["status"], *(round(x[place]) for x in (m, o, n, law)), h["flags"], [e for *_, e in h["everyone"]]))
++                if label == "corrected" and move == "nearer":
++                    by[what, h["how"]] += 1
++                if label == "first rule" and move == "further":
++                    worse[what, kinds] += 1
++            if abs(n[place] - law[place]) > abs(o[place] - law[place]) + 1:
++                counts["corrected against first rule", what, "further"] += 1
++                sums["corrected against first rule", what, "further"] += abs(n[place] - law[place]) - abs(o[place] - law[place])
++    with capsys.disabled():
++        print("\nHOMES", len(homes), dict(filled), "calculated", len(changed), "in", len(batches), "requests")
++        print("LARGEST DIFFERENCE ALONE AGAINST JOINED", max(apart))
++        for key, count in sorted(counts.items()):
++            print("COUNT", *key, count, "sum of dollars", round(sums[key]))
++        print("NEARER BY ENTRY", dict(by))
++        print("FIRST RULE FURTHER BY KIND", dict(worse.most_common(25)))
++        print("FURTHER THAN MAIN, CORRECTED RULE:", len(losers))
++        for row in losers[:60]:
++            print("LOSER", row)
++    assert max(apart) < 1
++    assert not losers
+diff --git a/policyengine_us/tools/tax_unit_roles.py b/policyengine_us/tools/tax_unit_roles.py
+new file mode 100644
+index 000000000000..a4d2bc560972
+--- /dev/null
++++ b/policyengine_us/tools/tax_unit_roles.py
+@@ -0,0 +1,246 @@
++"""Complete unambiguous tax roles before Core defaults missing inputs."""
++
++from .marital_units import (
++    _ADULT_AGE,
++    _LeaveToCore,
++    _dated_values,
++    _enum_name,
++    _is_true,
++    _membership,
++    _to_age_number,
++    _value_in_year,
++)
++
++_HEAD = "is_tax_unit_head"
++_SPOUSE = "is_tax_unit_spouse"
++_DEPENDENT = "is_tax_unit_dependent"
++_ROLE = "tax_unit_role_input"
++_INPUTS = (_HEAD, _SPOUSE, _DEPENDENT, _ROLE, "age", "monthly_age", "is_child")
++_PAY = (
++    "employment_income",
++    "employment_income_before_lsr",
++    "self_employment_income",
++    "self_employment_income_before_lsr",
++    "sstb_self_employment_income",
++    "sstb_self_employment_income_before_lsr",
++    "farm_operations_income",
++)
++
++
++def complete_missing_tax_unit_roles(situation, default_period=None):
++    """Restore a lone head and minor dependents only in years with partial flags."""
++    if not isinstance(situation, dict):
++        return situation
++    for key in ("people", "tax_units", "households", "marital_units"):
++        groups = situation.get(key, {})
++        if not isinstance(groups, dict) or any(
++            not isinstance(group, dict) for group in groups.values()
++        ):
++            return situation
++    axes = situation.get("axes") or []
++    if not isinstance(axes, (list, tuple)) or any(
++        not isinstance(dimension, (list, tuple))
++        or any(
++            not isinstance(axis, dict) or axis.get("name") in _INPUTS
++            for axis in dimension
++        )
++        for dimension in axes
++    ):
++        return situation
++
++    people = situation.get("people", {})
++    try:
++        years = {
++            variable: {
++                start.year
++                for person in people.values()
++                for start, _ in _dated_values(person, variable, default_period)
++                if start is not None
++            }
++            for variable in (_HEAD, _DEPENDENT)
++        }
++        if not any(years.values()):
++            return situation
++        membership = _membership(situation, "tax_units", people)
++        units = {}
++        for name in people:
++            units.setdefault(membership[name], []).append(name)
++        homes = _membership(situation, "households", people)
++        pairs = _membership(situation, "marital_units", people)
++        partners = list(pairs.values())
++        swept = {
++            axis.get("index") or 0
++            for dimension in axes
++            for axis in dimension
++            if axis.get("name") in _PAY
++        }
++
++        changed = {}
++        for year in years[_HEAD] | years[_DEPENDENT]:
++            inputs = {
++                name: {
++                    variable: value
++                    for variable in _INPUTS
++                    for start, value in _dated_values(person, variable, default_period)
++                    if start is None or start.year == year
++                }
++                for name, person in people.items()
++            }
++            supplied = set().union(*(row.keys() for row in inputs.values()))
++            adults = {
++                name: _adult(person, inputs[name], supplied, year, default_period)
++                for name, person in people.items()
++            }
++            earners = {
++                name
++                for index, (name, person) in enumerate(people.items())
++                if index in swept or _has_pay(person, year, default_period)
++            }
++            # Homes of a couple whose head and spouse are both entered.
++            couple_homes = {
++                homes[name]
++                for members in units.values()
++                if any(_is_true(inputs[member].get(_HEAD)) for member in members)
++                for name in members
++                if _is_true(inputs[name].get(_SPOUSE))
++            }
++            additions = {}
++            for unit, members in units.items():
++                # An adult without pay may be the couple's relative.
++                if (
++                    len(members) == 1
++                    and members[0] not in earners
++                    and homes[members[0]] in couple_homes
++                ):
++                    continue
++                # A minor with pay or a spouse may file (26 USC 152(b)(2)).
++                may_file = earners | {
++                    name
++                    for name in members
++                    if pairs[name] and partners.count(pairs[name]) == 2
++                }
++                couple = sum(bool(adults[name]) for name in members) > 1
++                if not couple and _files_jointly(situation, unit, year, default_period):
++                    may_file.update(members)
++                for name, variable in _missing_roles(
++                    members, inputs, adults, years, year, may_file
++                ):
++                    additions.setdefault(variable, {})[name] = True
++
++            for variable, flags in additions.items():
++                # Core loads monthly keys first. A new annual array would
++                # otherwise overwrite those people's flags with false.
++                for name, row in inputs.items():
++                    if variable not in row:
++                        continue
++                    original = people[name][variable]
++                    if isinstance(original, dict):
++                        if (
++                            original.get(str(year)) is not None
++                            or original.get(year) is not None
++                        ):
++                            continue
++                    elif str(default_period) == str(year):
++                        continue
++                    flags[name] = row[variable]
++                for name, flag in flags.items():
++                    person = changed.setdefault(name, people[name].copy())
++                    values = person.get(variable, {})
++                    if not isinstance(values, dict):
++                        values = {default_period: values} if values is not None else {}
++                    person[variable] = {**values, str(year): flag}
++    except _LeaveToCore:
++        return situation
++    if not changed:
++        return situation
++    return {**situation, "people": {**people, **changed}}
++
++
++def _adult(person, row, supplied, year, default_period):
++    """Read the same year-wide defaults as marital inference."""
++
++    def value(variable, default, carries=False):
++        if variable in supplied:
++            return row.get(variable, default)
++        return _value_in_year(person, variable, year, default_period, default, carries)
++
++    if "is_child" in supplied:
++        return not _is_true(row.get("is_child", False))
++    child = value("is_child", None)
++    if child is not None:
++        return not _is_true(child)
++    if "age" not in row and "monthly_age" in row:
++        months = {
++            start.month: _to_age_number(raw)
++            for start, raw in _dated_values(person, "monthly_age", default_period)
++            if start is not None and start.year == year
++        }
++        if len(months) != 12 or None in months.values():
++            return None
++        sides = {age >= _ADULT_AGE for age in months.values()}
++        return sides.pop() if len(sides) == 1 else None
++    age = _to_age_number(value("age", 40, carries=True))
++    if age is None:
++        raise _LeaveToCore
++    return age >= _ADULT_AGE
++
++
++def _has_pay(person, year, default_period):
++    """Whether pay is entered for the year or carries into it."""
++    return any(
++        _to_age_number(value) != 0
++        for variable in _PAY
++        for start, value in _dated_values(person, variable, default_period)
++        if start is None or start.year <= year
++    )
++
++
++def _files_jointly(situation, unit, year, default_period):
++    """Whether a joint return is entered for the tax unit in the year."""
++    if unit is None or unit[0] != "supplied":
++        return False
++    entries = situation["tax_units"][unit[1]]
++    return any(
++        _enum_name(value) == "JOINT"
++        for start, value in _dated_values(entries, "filing_status", default_period)
++        if start is None or start.year == year
++    )
++
++
++def _missing_roles(members, inputs, adults, years, year, may_file):
++    """Yield only positive flags. An explicit false settles just its own role."""
++    assigned = {
++        name
++        for name in members
++        if _enum_name(inputs[name].get(_ROLE, "UNSPECIFIED")) != "UNSPECIFIED"
++    }
++    heads = {name for name in members if _is_true(inputs[name].get(_HEAD))}
++    grown = [name for name in members if adults[name]]
++    if year in years[_HEAD] and len(grown) == 1 and not heads and not assigned:
++        adult = grown[0]
++        if _HEAD not in inputs[adult] and not _is_true(inputs[adult].get(_SPOUSE)):
++            heads.add(adult)
++            yield adult, _HEAD
++            if _is_true(inputs[adult].get(_DEPENDENT)):
++                yield adult, "inferred_tax_unit_head"
++
++    if year not in years[_DEPENDENT]:
++        return
++    # A potential recipient has none of these three traits, so the filer
++    # must be a different member. A dependent can't be the filer.
++    if not any(
++        (adults[name] or name in heads or _DEPENDENT in inputs[name])
++        and not _is_true(inputs[name].get(_DEPENDENT))
++        for name in members
++    ):
++        return
++    for name in members:
++        if (
++            adults[name] is False
++            and name not in assigned
++            and name not in heads
++            and name not in may_file
++            and _DEPENDENT not in inputs[name]
++            and not _is_true(inputs[name].get(_SPOUSE))
++        ):
++            yield name, _DEPENDENT
+diff --git a/policyengine_us/variables/household/demographic/tax_unit/head_of_household_eligible.py b/policyengine_us/variables/household/demographic/tax_unit/head_of_household_eligible.py
+index 361c6bba36cb..97adcfc73ce9 100644
+--- a/policyengine_us/variables/household/demographic/tax_unit/head_of_household_eligible.py
++++ b/policyengine_us/variables/household/demographic/tax_unit/head_of_household_eligible.py
+@@ -49,7 +49,12 @@ class head_of_household_eligible(Variable):
+         if nonresident_grandparent.any():
+             parent = parent_of_filer_or_spouse(person, period)
+             related_relative &= ~nonresident_grandparent | parent
+-        has_qualifying_person = tax_unit.any(is_qualifying_child | related_relative)
++        # Under IRC 2(b)(1)(A), a newly inferred head marked as a
++        # dependent cannot qualify by counting themselves.
++        inferred_head = person("inferred_tax_unit_head", period) & is_head_or_spouse
++        has_qualifying_person = tax_unit.any(
++            (is_qualifying_child | related_relative) & ~inferred_head
++        )
+         # IRC 7703(b) treated-unmarried status supports HoH only through the
+         # child-abode path, not the broader qualifying-relative route.
+         # IRC 7703(b)(1) further requires the taxpayer to file a separate
+diff --git a/policyengine_us/variables/household/demographic/tax_unit/inferred_tax_unit_head.py b/policyengine_us/variables/household/demographic/tax_unit/inferred_tax_unit_head.py
+new file mode 100644
+index 000000000000..267930e9a396
+--- /dev/null
++++ b/policyengine_us/variables/household/demographic/tax_unit/inferred_tax_unit_head.py
+@@ -0,0 +1,18 @@
++from policyengine_us.model_api import *
++
++
++class inferred_tax_unit_head(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = YEAR
++    label = "Head inferred for an adult explicitly marked as a dependent"
++    documentation = (
++        "Set during household construction when a missing head flag is filled "
++        "for an adult entered as a dependent. The adult cannot be their own "
++        "qualifying person for head of household status."
++    )
++    reference = "https://www.law.cornell.edu/uscode/text/26/2#b_1_A"
++
++    def formula(person, period, parameters):
++        # An input-only variable would carry the marker into later years.
++        return person.filled_array(False)
+diff --git a/policyengine_us/variables/household/demographic/tax_unit/is_tax_unit_dependent.py b/policyengine_us/variables/household/demographic/tax_unit/is_tax_unit_dependent.py
+index 3705b0a168b4..d39c0599f36f 100644
+--- a/policyengine_us/variables/household/demographic/tax_unit/is_tax_unit_dependent.py
++++ b/policyengine_us/variables/household/demographic/tax_unit/is_tax_unit_dependent.py
+@@ -17,7 +17,14 @@ class is_tax_unit_dependent(Variable):
+         "alone and is claimed by somebody else isn't one: enter "
+         "claimed_as_dependent_on_another_return for them. If every adult in a "
+         "tax unit is entered as a dependent, the oldest is still taken as the "
+-        "head, but the return leaves out their income and deductions."
++        "head, but the return leaves out their income and deductions. "
++        "When somebody in a situation has a value for this variable, a person "
++        "under 18 without one is still a dependent if their tax unit has "
++        "somebody else who can file and nothing entered suggests that the "
++        "minor files, such as pay or a marital unit with one other person; "
++        "enter false for a minor who files alone. An adult or a minor with "
++        "pay without a value isn't a dependent then, so enter true for each "
++        "of them who is one."
+     )
+ 
+     def formula(person, period, parameters):
