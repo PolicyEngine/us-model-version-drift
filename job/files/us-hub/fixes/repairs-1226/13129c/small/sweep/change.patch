@@ -1,0 +1,753 @@
+diff --git a/policyengine_us/tests/policy/sweep_basic_health.py b/policyengine_us/tests/policy/sweep_basic_health.py
+new file mode 100644
+index 000000000000..6958cbaae2fe
+--- /dev/null
++++ b/policyengine_us/tests/policy/sweep_basic_health.py
+@@ -0,0 +1,501 @@
++"""Scratch: made-up homes for the Basic Health Program's income test, drawn and compared on the runner. Prints counts and at most 200 losers.
++
++Versions: before #13129, main, live (the pull request before this step), new (this commit), window (this commit with the ten-cent window left in).
++The lawful answer is worked out here in whole cents, apart from the model: the family on the tax return (42 CFR 600.5, 26 CFR 1.36B-1(d), (e)(1)),
++above 133% and up to 200% (New York 250% in 2025 and 2026) of the year's guideline. Minnesota: its own family and the line of the year before.
++Other coverage (Medicaid and so on) is taken from the model, or set to none in half of the homes."""
++import collections, json, os, pathlib, random, shutil, subprocess, sys
++
++HERE = pathlib.Path(__file__).resolve()
++TREE = next(p for p in HERE.parents if (p / "policyengine_us").is_dir() and (p / "pyproject.toml").exists())
++SHAS = {"before": "2f217d579bc1e607d6059068f35233ffb791c384", "main": "9f5549229f935a41f765af9a9b60c86d54e94508", "live": "943ecdb0ad2778ac144fc7b7c6391dcc2ac9887c"}
++FPL = {2015: (11770, 4160), 2019: (12490, 4420), 2021: (12880, 4540), 2022: (13590, 4720), 2023: (14580, 5140), 2024: (15060, 5380), 2025: (15650, 5500), 2026: (15960, 5680)}
++Y2016 = [0, 11880, 16020, 20160, 24300, 28440, 32580, 36730, 40890]
++YEARS = {"NY": [2019, 2022, 2024, 2025, 2026, 2026, 2026, 2026], "OR": [2025, 2026, 2026, 2026], "DC": [2026], "MN": [2016, 2022, 2023, 2024, 2025, 2026, 2026, 2026]}
++COUNTY = {"OR": "MULTNOMAH_COUNTY_OR", "NY": "ALBANY_COUNTY_NY", "DC": "DISTRICT_OF_COLUMBIA_DC", "MN": "HENNEPIN_COUNTY_MN"}
++R = random.Random(133250)
++OFF = [-1, 0, 1, -1, 0, 1, -1, 0, 1, -9, -5, 5, 9, -12, 12, -11, 11]
++NONE = dict(is_medicaid_eligible=False, is_chip_eligible=False, is_aca_eshi_eligible=False, is_medicare_eligible=False)
++OTHER = ["is_medicaid_eligible", "is_chip_eligible", "is_aca_eshi_eligible", "is_medicare_eligible", "or_healthier_oregon_eligible"]
++OUT = ["is_basic_health_program_eligible", *OTHER, "basic_health_program", "aca_ptc", "marketplace_csr_eligible", "marketplace_csr_actuarial_value", "medicaid_expects_to_file", "medicaid_household_income", "medicaid_household_size", "medicaid_income_level", "aca_magi", "aca_tax_family_size"]
++
++
++def d(cents):
++    return round(cents / 100, 2)
++
++
++def line(n, y):  # the guideline in dollars
++    if y == 2016:
++        return Y2016[n] if n <= 8 else Y2016[8] + 4160 * (n - 8)
++    a, b = FPL[y]
++    return a + b * (n - 1)
++
++
++def top(s, y):
++    return 250 if s == "NY" and y in (2025, 2026) else 200
++
++
++def at(n, pct, y):  # in cents
++    return line(n, y) * pct
++
++
++def in_range(T, n, s, y, alien=False):
++    z = y - 1 if s == "MN" else y
++    return T <= at(n, top(s, y), z) and (alien or T > at(n, 133, z))
++
++
++def part(t, lo=0.2, hi=0.8):
++    x = int(t * R.uniform(lo, hi))
++    return x, t - x
++
++
++def kid(i):
++    return dict(age=16 - i % 15, is_tax_unit_dependent=True)
++
++
++def earn(T, cap=300000, plain=False):
++    """One adult whose lawful income is T cents."""
++    k = "wage" if plain else R.choice(["wage", "wage", "wage", "interest", "401(k)", "dividends", "gains", "gains", "loss", "pension"])
++    if k == "interest" and T > 400000:
++        i, j = R.randrange(100, 90000), R.randrange(100, 40000)
++        return dict(age=40, employment_income=d(T - i - j), taxable_interest_income=d(i), tax_exempt_interest_income=d(j))
++    if k == "401(k)":
++        c = R.randrange(50000, 900000)
++        return dict(age=40, employment_income=d(T + c), traditional_401k_contributions=d(c))
++    if k == "dividends" and T > 400000:
++        i = R.randrange(100, 90000)
++        return dict(age=40, employment_income=d(T - i), qualified_dividend_income=d(i))
++    if k == "gains":
++        g = R.randrange(100000, 9000000); l = max(0, g + R.randrange(-200000, 500000)); net = max(g - l, -cap)
++        if T - net > 0:
++            a, b = R.sample(["short_term_capital_gains", "long_term_capital_gains"], 2)
++            return {"age": 40, "employment_income": d(T - net), a: d(g), b: d(-l)}
++    if k == "loss":
++        l = R.randrange(100000, 2000000)
++        return dict(age=40, employment_income=d(T + l), self_employment_income=d(-l))
++    if k == "pension" and T > 400000:
++        i = R.randrange(100, 50000)
++        return dict(age=61, taxable_private_pension_income=d(T - i), taxable_interest_income=d(i))
++    return dict(age=40, employment_income=d(T))
++
++
++def head(T, cap=300000, **k):
++    return dict(earn(T, cap), is_tax_unit_head=True, **k)
++
++
++def two(T):
++    """A couple on one return with T cents together."""
++    how = R.choice(["one", "both", "both", "gain and loss", "Social Security"])
++    a, b = dict(age=40), dict(age=38)
++    if how == "one":
++        a = earn(T)
++    elif how == "both":
++        x, z = part(T); a, b = earn(x), earn(z, plain=True); b["age"] = 38
++    elif how == "gain and loss":
++        g = R.randrange(100000, 9000000); l = max(0, g + R.randrange(-200000, 500000)); net = max(g - l, -300000)
++        a.update(employment_income=d(T - net), long_term_capital_gains=d(g)); b["long_term_capital_gains"] = d(-l)
++    else:
++        x, z = part(T, 0.2, 0.45); a, b = dict(age=63, social_security_retirement=d(x)), dict(age=62, employment_income=d(z))
++    return dict(a, is_tax_unit_head=True), dict(b, is_tax_unit_spouse=True)
++
++
++def pick(n, s, y, others=()):
++    """An income in cents: near a limit for n people, near one for another size, or anywhere."""
++    L = R.choice([y, y - 1]) if s == "MN" else y; u = R.random(); o = R.choice(OFF)
++    if u < 0.3:
++        return at(n, R.choice([133, top(s, y)]), L) + o
++    if u < 0.5 and others:
++        return at(R.choice(others), R.choice([133, top(s, y)]), L) + o
++    return int(at(n, 100, y) * R.uniform(0.9, 2.8))
++
++
++def home(group, s, y, units, law, note="", **more):
++    """law: for each person the lawful income in cents and family size, or None for somebody who can't have Basic Health by age."""
++    people = [p for u in units for p in u]
++    assert len(law) == len(people), (group, len(law), len(people))
++    kids = [p for p in people if p["age"] < 19]
++    f = dict(group=group, state=s, year=y, units=units, law=law, note=note, free=R.random() < 0.5, **more)
++    if f["free"]:
++        for p in people:
++            p.update(takes_up_medicaid_if_eligible=True, takes_up_chip_if_eligible=True)
++        if kids and R.random() < 0.7:
++            kids[0].update(takes_up_medicaid_if_eligible=False, takes_up_chip_if_eligible=False)
++    return f
++
++
++def place(s):
++    return s, R.choice(YEARS[s])
++
++
++def apart(s):
++    s, y = place(s); k = R.choice([0, 0, 0, 1, 1, 2, 3]); mn = s == "MN"
++    if R.random() < 0.45:  # together near a limit of the household that Medicaid counts
++        a, b = part(pick(2 + k, s, y, (2,)), 0.3, 0.7)
++    else:
++        a, b = pick(1 + k, s, y), pick(1, s, y)
++    e = R.random() < 0.12
++    P = [[head(a, 150000), *map(kid, range(k))], [dict(head(b, 150000), age=38, **(dict(is_pregnant=True, current_pregnancies=1) if e else {}))]]
++    law = [(a + b, 2 + k) if mn else (a, 1 + k)] + [None] * k + [(a + b, 2) if mn else (b, 1)]
++    return home("a return each, " + ("no child" if not k else "with children") + (", one expected" if e else ""), s, y, P, law, f"{d(a)} and {d(b)}, {k} children", apart=True)
++
++
++def expecting(s):
++    s, y = place(s); k = R.randrange(0, 4); e = R.choice([1, 1, 1, 2]); alone = R.random() < 0.25
++    n = 1 + k if alone else 2 + k; T = pick(n, s, y, (n + e,)); w = dict(is_pregnant=True, current_pregnancies=e)
++    P = [head(T, **w)] if alone else list(two(T))
++    if alone:
++        P[0]["age"] = 33
++    else:
++        P[1].update(w, age=33)
++        if "social_security_retirement" in P[0]:
++            P[0]["age"] = 63
++    return home("expecting, " + ("one adult" if alone else "a couple"), s, y, [P + list(map(kid, range(k)))], [(T, n)] * len(P) + [None] * k, f"{n} people, {d(T)}, {e} expected")
++
++
++def parent(s):
++    s, y = place(s); wed = R.random() < 0.2; k = R.choice([0, 0, 0, 1, 2]); n = 2 + wed + k; low = 3300000 if wed else 2600000
++    ss = pick(1, s, y); pension = R.randrange(160000, 400000) if R.random() < 0.25 else 0
++    if pension:
++        ss = min(ss, 3600000)
++    while True:
++        T = pick(n, s, y); w = T - (ss + pension if pension else 0)
++        if w >= low:
++            break
++        ss = int(ss * 0.8) if pension else ss
++    P = list(two(w)) if wed else [head(w)]
++    if any("social_security_retirement" in p for p in P):
++        P = [dict(age=40, employment_income=d(w), is_tax_unit_head=True), dict(age=38, is_tax_unit_spouse=True)]
++    mum = dict(age=R.choice([57, 60, 62, 64, 67]), is_tax_unit_dependent=True, social_security_retirement=d(ss), **(dict(taxable_private_pension_income=d(pension)) if pension else {}))
++    if pension:
++        mum["age"] = 62
++    return home("a worker who claims a parent" + (" with a pension" if pension else ""), s, y, [P + [mum] + list(map(kid, range(k)))], [(T, n)] * (len(P) + 1) + [None] * k, f"{n} people, {d(T)}, hers {d(ss)} and {d(pension)}")
++
++
++def grown(s, own=False):
++    while True:
++        s, y = place(s); wed = R.random() < 0.6; k = R.choice([0, 0, 1, 2]); n = 2 + wed + k; files = R.random() < 0.6
++        w = R.randrange(1700000, 2600000) if files else R.randrange(50000, 1100000); T = pick(n, s, y, (n - 1,)); rest = T - (w if files else 0)
++        if rest >= (3300000 if wed else 2600000):
++            break
++    P = list(two(rest)) if wed else [head(rest)]
++    if any("social_security_retirement" in p for p in P):
++        P = [dict(age=40, employment_income=d(rest), is_tax_unit_head=True), dict(age=38, is_tax_unit_spouse=True)]
++    g = dict(age=20, is_full_time_college_student=True, employment_income=d(w)); K = list(map(kid, range(k))); law = [(T, n)] * len(P); note = f"{n} people, {d(T)}, the child's {d(w)}"
++    if own:
++        g.update(is_tax_unit_head=True, claimed_as_dependent_on_another_return=True)
++        return home("a claimed student with a tax unit of their own", s, y, [P + K, [g]], law + [None] * k + [(T, n)], note, own=True, away=R.random() < 0.5)
++    return home("parents who claim a grown child", s, y, [P + [dict(g, is_tax_unit_dependent=True)] + K], law + [(T, n)] + [None] * k, note)
++
++
++def student(s):
++    return grown(s, own=True)
++
++
++def unmarried(s):
++    s, y = place(s); k = R.randrange(1, 4); j = R.choice([0, 0, 0, 1]) if k > 1 else 0; e = R.random() < 0.15
++    a, b = pick(1 + k - j, s, y), pick(1 + j, s, y); K = list(map(kid, range(k)))
++    P = [[head(a)] + K[: k - j], [dict(head(b), **(dict(is_pregnant=True, current_pregnancies=1) if e else {}))] + K[k - j :]]
++    return home("unmarried parents", s, y, P, [(a, 1 + k - j)] + [None] * (k - j) + [(b, 1 + j)] + [None] * j, f"{d(a)} with {k - j}, {d(b)} with {j}", linked=R.random() < 0.5, unwed=True)
++
++
++def same(s):
++    s, y = place(s); k = R.randrange(0, 7); alone = R.random() < 0.35; n = 1 + k if alone else 2 + k; T = pick(n, s, y); tps = s in ("NY", "DC") and k == 0 and R.random() < 0.5
++    P = [head(T)] if alone else list(two(T))
++    if tps:
++        for p in P:
++            p["immigration_status"] = "TPS"
++    return home("Medicaid counts the same people" + (", TPS" if tps else ""), s, y, [P + list(map(kid, range(k)))], [(T, n)] * len(P) + [None] * k, f"{n} people, {d(T)}", alien=tps)
++
++
++def profit(s):  # half of the self-employment tax has fractions of a cent; drawn only where both readings agree
++    half = 0.9235 * 0.153 / 2
++    while True:
++        s, y = place(s); k = R.randrange(0, 6); n = 2 + k; T = pick(n, s, y); w = R.randrange(200000, int(T * 0.6)); p = round((T - w) / (1 - half)); raw, whole = w + p - p * half, w + p - int(p * half + 0.5)
++        if in_range(raw, n, s, y) == in_range(whole, n, s, y):
++            break
++    return home("self-employed", s, y, [[dict(age=40, is_tax_unit_head=True, employment_income=d(w)), dict(age=38, is_tax_unit_spouse=True, self_employment_income=d(p))] + list(map(kid, range(k)))], [(whole, n)] * 2 + [None] * k, f"{n} people, {d(whole)}")
++
++
++def no_return(s):  # a wage below the filing level, and a parent with Social Security in the tax unit
++    s, y = place(s); lowest = {2016: 13350, 2019: 18350, 2022: 19400, 2023: 20800, 2024: 21900, 2025: 23625, 2026: 24150}[y] * 100
++    w = R.randrange(500000, lowest - 5000); ss = pick(1, s, y); L = R.choice([y, y - 1]) if s == "MN" else y
++    if R.random() < 0.4 and at(1, 133, L) + 1 < lowest:
++        w = at(1, 133, L) + R.choice([-1, 0, 1])
++    f = home("a low wage and a parent, no return", s, y, [[dict(age=40, is_tax_unit_head=True, employment_income=d(w)), dict(age=62, is_tax_unit_dependent=True, social_security_retirement=d(ss))]], [(w, 1), (ss, 1)], f"wage {d(w)}, hers {d(ss)}")
++    return dict(f, on_return=[(w, 2)] * 2)
++
++
++PLAN = [(apart, 1000), (expecting, 500), (parent, 480), (grown, 300), (student, 300), (unmarried, 320), (same, 420), (profit, 60), (no_return, 90)]
++
++
++def lower_line(s):  # Minnesota at exactly 133% of this year's line, and a cent either side
++    y = R.choice([2016, 2016, 2016, 2022, 2024, 2025, 2026]); n = R.randrange(1, 12); T = at(n, 133, y) + R.choice([-1, 0, 0, 0, 1])
++    if n == 1:
++        P = [dict(age=40, is_tax_unit_head=True, employment_income=d(T))]
++    else:
++        P = [dict(age=40, is_tax_unit_head=True, employment_income=d(T)), dict(age=38, is_tax_unit_spouse=True)]
++    f = home("exactly at 133% of this year's line", s, y, [P + [kid(i) for i in range(n - 2)]], [(T, n)] * len(P) + [None] * max(n - 2, 0), f"{n} people, {d(T)}")
++    return f
++
++
++def claimed_there(s):  # Minnesota: a claimed parent alone at exactly 133% of this year's line
++    y = R.choice([2016, 2022, 2024, 2025, 2026, 2026]); w = R.randrange(2600000, 6000000); ss = at(1, 133, y) + R.choice([-1, 0, 0, 0, 1])
++    return home("a claimed parent at 133% of one person's line", s, y, [[dict(age=40, is_tax_unit_head=True, employment_income=d(w)), dict(age=62, is_tax_unit_dependent=True, social_security_retirement=d(ss))]], [(w, 2)] * 2, f"wage {d(w)}, hers {d(ss)}")
++
++
++def draw():
++    out = [make(s) for s in ("OR", "NY", "DC") for make, n in PLAN for _ in range(n)]
++    out += [make("MN") for make, n in PLAN for _ in range(n // 4)] + [make("MN") for make in (lower_line, claimed_there) for _ in range(150)]
++    # The reader's kind of case: gains and losses that nearly cancel, at the limits, cent by cent. Oregon, 2026.
++    for n in (4, 7, 10):
++        for pct in (133, 200):
++            for o in (-100, -1, 0, 1, 100):
++                for g, l in ((7000002, 7100005), (6512347, 6612353), (3333333, 3500010)):
++                    for i in (0, 5):
++                        T = at(n, pct, 2026) + o; w = T - i + l - g
++                        P = [dict(age=40, is_tax_unit_head=True, employment_income=d(w), taxable_interest_income=d(i), short_term_capital_gains=d(-l), long_term_capital_gains=d(g)), dict(age=38, is_tax_unit_spouse=True)]
++                        f = home("the reader's capital losses", "OR", 2026, [P + [kid(z) for z in range(n - 2)]], [(T, n)] * 2 + [None] * (n - 2), f"{n} people, {pct}% {o:+}, wage {d(w)}, {d(g)} and {d(-l)}, interest {d(i)}")
++                        for p in f["units"][0]:
++                            p.update(takes_up_medicaid_if_eligible=True, takes_up_chip_if_eligible=True)
++                        f["units"][0][2].update(takes_up_medicaid_if_eligible=False, takes_up_chip_if_eligible=False); out.append(dict(f, free=True, reader=True))
++    return out
++
++
++def situation(group, flags=True):
++    S = {k: {} for k in ("people", "tax_units", "marital_units", "spm_units", "families", "households")}; first = True; count = 0
++    for i, f in enumerate(group):
++        ids, couple = [], []
++        for u, P in enumerate(f["units"]):
++            q = [f"p{i}u{u}x{j}" for j in range(len(P))]; ids.append(q)
++            for z, p in zip(q, P):
++                p = dict(p); count += 1
++                if p.get("is_tax_unit_spouse") or (p.get("is_tax_unit_head") and (f.get("apart") or any(x.get("is_tax_unit_spouse") for x in P))):
++                    couple.append(z)
++                if f.get("own") and u == 1:
++                    p["medicaid_claiming_tax_unit_id"] = i + 1
++                if flags and not f.get("free") and first:  # one entry sets everybody else's to false
++                    p.update(NONE); first = False
++                if f.get("linked"):
++                    p["person_id"] = 1000 * (i + 1) + 10 * u + int(z.split("x")[1]) + 1
++                    if p["age"] < 19:
++                        p.update(parent_1_id=1000 * (i + 1) + 1, parent_2_id=1000 * (i + 1) + 11)
++                S["people"][z] = p
++            extra = dict(filing_status="SEPARATE", cohabitating_spouses=True) if f.get("apart") else {}
++            S["tax_units"][f"t{i}u{u}"] = dict(members=q, tax_unit_id=i + 1 + 100000 * u, **extra, **f.get("unit", {}))
++        if couple:
++            assert len(couple) == 2, (f["group"], couple)
++            S["marital_units"][f"m{i}"] = dict(members=couple)
++        flat = [z for q in ids for z in q]
++        for z in flat:
++            if z not in couple:
++                S["marital_units"][f"m{z}"] = dict(members=[z])
++        for w, some in enumerate(ids if f.get("away") else [flat]):
++            S["spm_units"][f"s{i}w{w}"] = dict(members=some); S["families"][f"f{i}w{w}"] = dict(members=some)
++            S["households"][f"h{i}w{w}"] = dict(members=some, state_code=f["state"], **({} if f.get("no_county") else dict(county_str=COUNTY[f["state"]])))
++    return S
++
++
++H = lambda **k: dict(age=40, is_tax_unit_head=True, **k)
++W = lambda **k: dict(age=38, is_tax_unit_spouse=True, **k)
++YES, NOT = dict(takes_up_medicaid_if_eligible=True, takes_up_chip_if_eligible=True), dict(takes_up_medicaid_if_eligible=False, takes_up_chip_if_eligible=False)
++KIDS = lambda *ages: [dict(age=a, is_tax_unit_dependent=True, **(YES if i else NOT)) for i, a in enumerate(ages)]
++CAP = lambda w, i, *ages: [[H(employment_income=w, taxable_interest_income=i, short_term_capital_gains=-71000.05, long_term_capital_gains=70000.02, **YES), W(**YES)] + KIDS(*ages)]
++SEP = lambda a, b, *ages, **x: [[H(employment_income=a, **x)] + [dict(k, **x) for k in KIDS(*ages)], [dict(age=38, is_tax_unit_head=True, employment_income=b, **x)]]
++MOM = lambda w, ss, **x: [[H(employment_income=w, **x), dict(age=62, is_tax_unit_dependent=True, social_security_retirement=ss, **x)]]
++MN16 = lambda w, n: [[H(employment_income=w, **NONE), W(**NONE)] + [dict(age=16 - i, is_tax_unit_dependent=True, **NONE) for i in range(n - 2)]]
++BABY = lambda w: [[H(employment_income=w, **YES), W(is_pregnant=True, **YES)] + KIDS(16)]
++AP, NC = dict(apart=True), dict(no_county=True)
++HAND = [(f"OR four, wage {w}, interest 0.05", 2026, "OR", CAP(w, 0.05, 16, 15), NC) for w in (66999.97, 66999.98, 66999.99)]
++HAND += [(f"OR seven, wage {w}", 2026, "OR", CAP(w, 0, 16, 15, 14, 13, 12), NC) for w in (67553.22, 67553.23, 67553.24)]
++HAND += [(f"OR seven, wage {w}, interest 0.05", 2026, "OR", CAP(w, 0.05, 16, 15, 14, 13, 12), NC) for w in (101079.97, 101079.98, 101079.99)]
++HAND += [(f"MN {n} people, {w}", 2016, "MN", MN16(w, n), NC) for n, w in ((5, 37825.20), (7, 48850.90), (8, 54383.70), (9, 59916.50), (9, 59916.51), (10, 65449.30), (11, 70982.10))]
++HAND += [(f"MN worker {w} who claims a mother with 21,226.80, outside other coverage", 2026, "MN", MOM(w, 21226.80, **NONE, **YES), NC) for w in (30000, 46000)]
++HAND += [(f"MN worker {w} who claims a mother with 21,226.80", 2026, "MN", MOM(w, 21226.80), {}) for w in (30000, 46000)]
++HAND += [("DC couple, a return each, 21,579.86 and 21,700.15, a child of 12", 2026, "DC", SEP(21579.86, 21700.15, 12), x) for x in (AP, dict(AP, **NC))]
++HAND += [("DC the same, the child covered", 2026, "DC", [[H(employment_income=21579.86), dict(age=12, is_tax_unit_dependent=True)], [dict(age=38, is_tax_unit_head=True, employment_income=21700.15)]], AP)]
++HAND += [("OR couple, a return each, 27,320 and 27,320, a child of 16", 2026, "OR", SEP(27320, 27320, 16), x) for x in (AP, dict(AP, **NC))]
++HAND += [(f"OR couple, a child of 16, one expected, {w}", 2026, "OR", BABY(w), NC) for w in (43889.90, 43889.91, 43890.00)]
++HAND += [
++    ("OR couple, a return each, 21,985.68 and 21,294.41, a child", 2026, "OR", SEP(21985.68, 21294.41, 16), AP), ("OR couple, a return each, 26,791.13 and 27,848.87, a child", 2026, "OR", SEP(26791.13, 27848.87, 16), AP),
++    ("OR couple, a return each, 30,000 and 9,000", 2026, "OR", SEP(30000, 9000), AP), ("OR couple, a return each, 30,000 and 28,000", 2026, "OR", SEP(30000, 28000), AP),
++    ("OR worker 45,000 who claims a mother with 30,000", 2026, "OR", MOM(45000, 30000), {}), ("OR worker 40,000 who claims a mother with 15,000", 2026, "OR", MOM(40000, 15000), {}), ("OR worker 27,000 who claims a mother with 30,000", 2026, "OR", MOM(27000, 30000), {}),
++    ("OR worker 35,000 who claims a mother with 31,920.01", 2026, "OR", MOM(35000, 31920.01), {}), ("OR worker 23,000, no return, mother with 31,920", 2026, "OR", MOM(23000, 31920), {}),
++    ("MN one person, 21,226.80, outside other coverage", 2026, "MN", [[H(employment_income=21226.80, **NONE)]], {}), ("MN one person, 31,500", 2026, "MN", [[H(employment_income=31500)]], {}),
++    ("MN worker 35,000 who claims a mother with 33,000", 2026, "MN", MOM(35000, 33000), {}),
++]
++WINDOW = [("_income.py", "        where(settled, lowest > limit, stored)\n", "        where(near & settled, lowest > limit, stored)\n"),
++          ("_income.py", "    tax_unit = person.tax_unit.reference_entity\n    files = person(", "    near = np.zeros(person.count, dtype=bool)\n    for limit in limits(person(\"medicaid_household_size\", period)):\n        near |= np.abs(person(\"medicaid_household_income\", period) - limit) < STORED_ERROR\n    tax_unit = person.tax_unit.reference_entity\n    files = person(")]
++
++
++def worker(core, tree, source, target):
++    sys.path[:0] = [core, tree]; os.chdir(tree)
++    import policyengine_us
++    from policyengine_core.simulations import SimulationBuilder
++    assert str(pathlib.Path(policyengine_us.__file__).resolve()).startswith(str(pathlib.Path(tree).resolve())), policyengine_us.__file__
++    system = policyengine_us.CountryTaxBenefitSystem(); out = []
++    for case in json.loads(pathlib.Path(source).read_text()):
++        builder = SimulationBuilder(); builder.set_default_period(case["year"])
++        sim = builder.build_from_dict(system, case["situation"]); sim.default_calculation_period = builder.default_period
++        out.append({v: [round(float(x), 4) for x in sim.calculate(v, case["year"])] for v in case["variables"] if v in system.variables}); system.simulation = None
++    pathlib.Path(target).write_text(json.dumps(out))
++
++
++def test_formulas(capsys):
++    """policyengine-core check-formulas with core 3.54.0, against main and against the pull request before this step."""
++    C = TREE.parent / "core354"; git = lambda *a: subprocess.run(["git", "-C", str(TREE), *a], capture_output=True, text=True)
++    r = subprocess.run(["uv", "pip", "install", "-q", "--python", sys.executable, "--no-deps", "--target", str(C), "policyengine-core==3.54.0"], capture_output=True, text=True)
++    said = [r.stderr[-300:]]; HERE.rename(TREE.parent / "sweep_basic_health.py")
++    try:
++        git("add", "-A"); said.append(git("-c", "user.name=x", "-c", "user.email=x@example.com", "commit", "-q", "-m", "state").stderr[-200:])
++        entry = next(l for l in next(C.glob("policyengine_core-*.dist-info")).joinpath("entry_points.txt").read_text().splitlines() if l.startswith("policyengine-core")).split("=")[1].strip()
++        module, name = entry.split(":")
++        for what, sha in (("main", SHAS["main"]), ("live", SHAS["live"])):
++            git("fetch", "-q", "--depth", "1", "https://github.com/PolicyEngine/policyengine-us", sha)
++            r = subprocess.run([sys.executable, "-I", "-B", "-c", f"import sys\nsys.path[:0] = [{str(C)!r}, {str(TREE)!r}]\nsys.argv = ['policyengine-core', 'check-formulas', '--base-ref', {sha!r}]\nfrom {module} import {name}\nsys.exit({name}())"], cwd=TREE, capture_output=True, text=True)
++            said.append(f"##### check-formulas, core 3.54.0, against {what} {sha}: rc {r.returncode}\n{(r.stdout + r.stderr)[-3500:]}")
++    finally:
++        (TREE.parent / "sweep_basic_health.py").rename(HERE)
++        with capsys.disabled():
++            print("\n" + "\n".join(said))
++
++
++def test_sweep(capsys):
++    core = next(p for p in sys.path if "/runtime/core-" in p); D = TREE.parent / "sweep"; D.mkdir(exist_ok=True); trees = {"new": TREE}
++    for name, sha in SHAS.items():
++        t = trees[name] = D / name
++        for a in (["init", "-q", t], ["-C", t, "fetch", "-q", "--depth", "1", "https://github.com/PolicyEngine/policyengine-us", sha], ["-C", t, "checkout", "-q", "FETCH_HEAD"]):
++            subprocess.run(["git", *map(str, a)], check=True)
++    t = trees["window"] = D / "window"; shutil.copytree(TREE, t, ignore=shutil.ignore_patterns(".git", "tests"), symlinks=True)
++    for name, old, new in WINDOW:
++        q = t / "policyengine_us/variables/gov/hhs/basic_health_program" / name; s = q.read_text(); assert s.count(old) == 1, old; q.write_text(s.replace(old, new))
++    fams = draw(); cases, where = [], []; key = lambda f: (f["year"], bool(f.get("free")), bool(f.get("apart")), bool(f.get("linked")), bool(f.get("own")))
++    for k in sorted({key(f) for f in fams}):
++        chunk, count = [], 0
++        for f in [f for f in fams if key(f) == k] + [None]:
++            size = sum(map(len, f["units"])) if f else 0
++            if chunk and (f is None or count + size > 2500):
++                cases.append(dict(year=k[0], situation=situation(chunk), variables=OUT)); where.append(chunk); chunk, count = [], 0
++            if f:
++                chunk.append(f); count += size
++    sweeps = len(cases); run = {}; order = ["before", "main", "live", "window", "new"]
++    for name, y, s, units, more in HAND:
++        cases.append(dict(year=y, situation=situation([dict(units=units, state=s, group=name, **more)], flags=False), variables=OUT + ["basic_health_program_adjusted_reference_premium", "aca_required_contribution_percentage"]))
++    (D / "cases.json").write_text(json.dumps(cases))
++
++    def go(jobs):
++        jobs = [(n, open(D / f"{n}.txt", "w"), t, c) for n, t, c in jobs]
++        jobs = [(n, h, subprocess.Popen([sys.executable, "-I", "-B", str(HERE), "worker", core, str(t), str(D / f"{c}.json"), str(D / f"{n}.json")], stdout=h, stderr=subprocess.STDOUT)) for n, h, t, c in jobs]
++        for n, h, p in jobs:
++            code = p.wait(); h.close()
++            if code:
++                with capsys.disabled():
++                    print(n, "rc", code, (D / f"{n}.txt").read_text()[-3000:])
++            assert code == 0
++            run[n] = json.loads((D / f"{n}.json").read_text())
++
++    go([(n, trees[n], "cases") for n in ("main", "live")])
++    # The lawful answer for each person, and the model's amounts with it entered.
++    lawful = []
++    for c, chunk in enumerate(where):
++        g = run["main"][c]; i = t = 0; L = []
++        for f in chunk:
++            people = [p for u in f["units"] for p in u]; files = g["medicaid_expects_to_file"][t] > 0.5; law = f["law"]
++            if f.get("on_return") and files:
++                law = f["on_return"]; f["group"] = "a low wage and a parent, on a return"
++            f["answer"] = []
++            for j, (p, x) in enumerate(zip(people, law)):
++                other = any(g[v][i + j] > 0.5 for v in OTHER)
++                f["answer"].append(bool(x and 19 <= p["age"] < 65 and not other and in_range(x[0], x[1], f["state"], f["year"], f.get("alien"))))
++            L += f["answer"]; i += len(people); t += len(f["units"])
++        S = json.loads(json.dumps(cases[c]["situation"])); assert len(L) == len(S["people"])
++        for p, x in zip(S["people"].values(), L):
++            p["is_basic_health_program_eligible"] = x
++        lawful.append(dict(year=cases[c]["year"], situation=S, variables=["basic_health_program", "aca_ptc", "marketplace_csr_eligible", "marketplace_csr_actuarial_value"]))
++    (D / "lawful.json").write_text(json.dumps(lawful))
++    go([("new", TREE, "cases"), ("law", TREE, "lawful")])
++    go([(n, trees[n], "cases") for n in ("before", "window")])
++    rows, changed = [], 0
++    for c, chunk in enumerate(where):
++        i = t = 0
++        for f in chunk:
++            n, u = sum(map(len, f["units"])), len(f["units"]); r = {}
++            changed += any(run["new"][c][v][i : i + n] != run["main"][c][v][i : i + n] for v in OTHER)
++            for v in [*order, "law"]:
++                g = run[v][c]; S = lambda x: sum(g[x][t : t + u])
++                r[v] = dict(who=f["answer"] if v == "law" else [x > 0.5 for x in g["is_basic_health_program_eligible"][i : i + n]], bhp=S("basic_health_program"), ptc=S("aca_ptc"), csr=[round(x, 2) for x in g["marketplace_csr_actuarial_value"][t : t + u]])
++                r[v]["sum"] = r[v]["bhp"] + r[v]["ptc"]
++            g = run["new"][c]; r["more"] = {v: g[v][i : i + n] for v in ("medicaid_household_income", "medicaid_household_size", "medicaid_income_level")} | {v: g[v][t : t + u] for v in ("aca_magi", "aca_tax_family_size", "medicaid_expects_to_file")}
++            i += n; t += u; rows.append((f, r))
++        assert i == len(run["new"][c]["is_basic_health_program_eligible"]) and t == len(run["new"][c]["basic_health_program"])
++
++    yn = lambda x: "".join("ny"[z] for z in x)
++
++    def show(f, r, *vs):
++        return f"{f['group']} | {f['state']} {f['year']} {'free' if f.get('free') else 'set'} | {f['note']} | " + " ".join(f"{v} {yn(r[v]['who'])} {r[v]['bhp']:.2f}+{r[v]['ptc']:.2f};" for v in vs)
++
++    def judge(f, r, now, old):
++        L, a, b = r["law"], r[old], r[now]; person = sum(x == l != z for x, z, l in zip(a["who"], b["who"], L["who"])); gap = lambda v: abs(v["sum"] - L["sum"])
++        csr = lambda v: sum(x != z for x, z in zip(v["csr"], L["csr"]))
++        return person, gap(b) > gap(a) + 0.02, csr(b) > csr(a), gap(a), gap(b)
++
++    def table(sel, title, now="new", old="main"):
++        c = collections.Counter(); up = down = most = left = was = 0
++        for f, r in rows:
++            if not sel(f):
++                continue
++            a, b, L = r[old]["who"], r[now]["who"], r["law"]["who"]; p, money, csr, x, z = judge(f, r, now, old)
++            c[a == L, b == L] += 1; c["moved"] += a != b; c["person"] += p > 0; c["money"] += money; c["csr"] += csr; c["was right"] += x < 0.02; c["is right"] += z < 0.02; c["amount moved"] += abs(r[now]["sum"] - r[old]["sum"]) > 0.02 or abs(r[now]["bhp"] - r[old]["bhp"]) > 0.02
++            up, down = max(up, r[now]["bhp"] - r[old]["bhp"]), min(down, r[now]["bhp"] - r[old]["bhp"]); most = max(most, abs(r[now]["sum"] - r[old]["sum"])); left = max(left, z); was = max(was, x)
++        n = c[True, True] + c[False, True] + c[True, False] + c[False, False]
++        if n:
++            print(f"{title:62} n={n:5} both={c[True, True]:5} only now={c[False, True]:5} only {old}={c[True, False]:3} neither={c[False, False]:4} | moved={c['moved']} amounts={c['amount moved']} | further: person={c['person']} money={c['money']} csr={c['csr']} | BHP {down:,.2f} to +{up:,.2f}, sum moves up to {most:,.2f}, sum right {c['was right']} -> {c['is right']}, gap was {was:,.2f} is {left:,.2f}")
++
++    three = lambda f: f["state"] != "MN" and not f.get("reader"); mn = lambda f: f["state"] == "MN"; groups = sorted({f["group"] for f, _ in rows if three(f)})
++    with capsys.disabled():
++        print(f"\n##### {len(rows)} homes, " + ", ".join(f"{s} {sum(three(f) and f['state'] == s for f, _ in rows)}" for s in ("OR", "NY", "DC")) + f", MN {sum(mn(f) for f, _ in rows)}, the reader's {sum(bool(f.get('reader')) for f, _ in rows)}; {sweeps} cases; homes whose other coverage differs between main and new: {changed}")
++        wrong = [(f, r, x) for f, r in rows for x in [(f["on_return"] if "on a return" in f["group"] else f["law"])] if not f.get("apart") or f["state"] != "MN"]
++        off = [(f, r) for f, r, law in wrong if "no return" not in f["group"] and abs(next(z for z in law if z)[0] / 100 - r["more"]["aca_magi"][0]) > 0.02]
++        print("income of the first tax unit: homes where the model's differs from the one worked out here (claimed student's wages are outside it):", dict(collections.Counter(f["group"] for f, _ in off)))
++        for f, r in [x for x in off if not x[0].get("own")][:8]:
++            print("   ", show(f, r, "main", "new", "law"), json.dumps(f["units"]), json.dumps(r["more"]))
++        for now, old in (("new", "main"), ("new", "live"), ("window", "main"), ("live", "main"), ("new", "before"), ("main", "before")):
++            print(f"### {now} against {old}: New York, Oregon, DC"); table(three, "all", now, old)
++            for s in ("OR", "NY", "DC") if (now, old) != ("main", "before") else ():
++                table(lambda f: three(f) and f["state"] == s, s, now, old)
++            if now == "new" and old == "main" or now == "window":
++                for g in groups:
++                    table(lambda f: three(f) and f["group"] == g, g, now, old)
++                table(lambda f: three(f) and f["free"], "coverage as the model has it", now, old); table(lambda f: three(f) and f["year"] == 2026, "2026", now, old)
++        print("### the reader's capital losses: before, main, live, new right or wrong", dict(collections.Counter(" ".join("yes" if r[v]["who"] == r["law"]["who"] else "NO" for v in ("before", "main", "live", "new")) for f, r in rows if f.get("reader"))))
++        for f, r in rows:
++            if f.get("reader") and r["new"]["who"] != r["law"]["who"]:
++                print("   ", show(f, r, "before", "main", "live", "new", "law"))
++        print("### homes in New York, Oregon and DC further from the law than on main or before (at most 200)"); shown = 0
++        for f, r in rows:
++            for old in ("main", "before"):
++                p, money, csr, x, z = judge(f, r, "new", old)
++                if three(f) and (p or money or csr) and shown < 200:
++                    shown += 1; print(f"   than {old}: persons {p} money {money} csr {csr} |", show(f, r, "before", "main", "new", "law"), json.dumps(f["units"]), json.dumps(r["more"]))
++        print("### still wrong with the new commit (the first 5 of each group)")
++        for g in groups:
++            bad = [(f, r) for f, r in rows if three(f) and f["group"] == g and r["new"]["who"] != r["law"]["who"]]; print(g, len(bad))
++            for f, r in bad[:5]:
++                print("   ", show(f, r, "before", "main", "new", "law"), json.dumps(f["units"]), json.dumps(r["more"]))
++        print("### Minnesota")
++        for now, old in (("new", "main"), ("new", "before"), ("new", "live"), ("main", "before")):
++            print(f"# {now} against {old}"); table(mn, "all", now, old)
++            for g in sorted({f["group"] for f, _ in rows if mn(f)}):
++                m = [(f, r) for f, r in rows if mn(f) and f["group"] == g and r[now]["who"] != r[old]["who"]]
++                if m:
++                    table(lambda f: mn(f) and f["group"] == g, g, now, old)
++                    for f, r in m[:3]:
++                        print("     ", show(f, r, "before", "main", "live", "new", "law"))
++        print("### by hand: eligible | Basic Health | credit | cost sharing")
++        for (name, y, s, units, more), *g in zip(HAND, *(run[v][sweeps:] for v in order)):
++            print(name, y, more)
++            for v, x in zip(order, g):
++                print(f"   {v:7}", yn([e > 0.5 for e in x["is_basic_health_program_eligible"]]), "| BHP", x["basic_health_program"], "| PTC", x["aca_ptc"], "| CSR", x["marketplace_csr_eligible"], "| Medicaid", yn([e > 0.5 for e in x["is_medicaid_eligible"]]), "size", x["medicaid_household_size"], "ratio", x["medicaid_income_level"][:2], "premium", x["basic_health_program_adjusted_reference_premium"], "rate", x["aca_required_contribution_percentage"], "magi", x["aca_magi"])
++
++
++if __name__ == "__main__":
++    worker(*sys.argv[2:])
+diff --git a/policyengine_us/variables/gov/hhs/basic_health_program/_income.py b/policyengine_us/variables/gov/hhs/basic_health_program/_income.py
+index 7c62edf27076..f3d50ab76da6 100644
+--- a/policyengine_us/variables/gov/hhs/basic_health_program/_income.py
++++ b/policyengine_us/variables/gov/hhs/basic_health_program/_income.py
+@@ -2,7 +2,7 @@
+ 
+ import numpy as np
+ 
+-from policyengine_us.model_api import add, max_, tax_unit_non_dep_add, where
++from policyengine_us.model_api import add, max_, min_, tax_unit_non_dep_add, where
+ from policyengine_us.tools.general import has_input_for_period
+ from policyengine_us.variables.gov.hhs.medicaid.income._claiming_tax_unit import (
+     medicaid_claiming_tax_unit_value,
+@@ -50,6 +50,37 @@ def yearly(person, period, name, side):
+     return where(np.abs(total - stored) < STORED_ERROR, total, cents(stored, side))
+ 
+ 
++def capital_loss_deduction(tax_unit, period, parameters, gains, side):
++    """The capital losses that 26 USC 1211(b) allows, added again in cents.
++
++    Losses count up to the filers' gains and then up to a yearly limit, as in
++    capital_losses_allowed_against_gains and limited_capital_loss. Those two are
++    differences of stored sums, so they can miss a cent. Entered amounts stay.
++    """
++    person = tax_unit.members
++    irs = parameters(period).gov.irs
++    if "capital_gains" not in irs.gross_income.sources:
++        return 0
++
++    def entered_or(name, amount):
++        entered = has_input_for_period(tax_unit.simulation, name, period)
++        return cents(tax_unit(name, period), side) if entered else amount
++
++    if has_input_for_period(tax_unit.simulation, "capital_losses", period):
++        losses = cents(person("capital_losses", period), side)
++    else:
++        losses = max_(-yearly(person, period, "capital_gains", -side), 0)
++    losses = tax_unit.sum(~person("is_tax_unit_dependent", period) * losses)
++    against_gains = entered_or(
++        "capital_losses_allowed_against_gains", min_(losses, gains)
++    )
++    limit = irs.ald.loss.capital.max[tax_unit("filing_status", period)]
++    beyond_gains = entered_or(
++        "limited_capital_loss", min_(losses - against_gains, limit)
++    )
++    return against_gains + beyond_gains
++
++
+ def tax_family_income(tax_unit, period, parameters, side):
+     """aca_magi, the income of 26 CFR 1.36B-1(e)(1), added again in cents."""
+     person = tax_unit.members
+@@ -61,19 +92,24 @@ def tax_family_income(tax_unit, period, parameters, side):
+         + yearly(person, period, "tax_exempt_interest_income", side)
+         - cents(person("excluded_medicaid_waiver_payments", period), -side)
+     )
++    gains = 0
+     for source in irs.gross_income.sources:
+         if source not in ["taxable_social_security", "other_net_gain_gross_income"]:
+             amount = yearly(person, period, source, side)
+             # Business losses count here, and capital losses as a deduction.
+-            own = own + (max_(amount, 0) if source == "capital_gains" else amount)
++            if source in ["capital_gains", "non_sch_d_capital_gains"]:
++                amount = max_(amount, 0)
++                gains = gains + amount
++            own = own + amount
+     total = (
+         tax_unit.sum(filer * own)
+         + cents(tax_unit("other_net_gain", period), side)
+         + cents(tax_unit("section_911_excluded_income", period), side)
+     )
+-    deductions = [name for name in irs.ald.deductions if name != "loss_ald"]
+-    capital_losses = ["capital_losses_allowed_against_gains", "limited_capital_loss"]
+-    for name in deductions + capital_losses:
++    total = total - capital_loss_deduction(
++        tax_unit, period, parameters, tax_unit.sum(filer * gains), -side
++    )
++    for name in [name for name in irs.ald.deductions if name != "loss_ald"]:
+         amount = tax_unit_non_dep_add(
+             tax_unit,
+             period,
+@@ -93,12 +129,69 @@ def tax_family_income(tax_unit, period, parameters, side):
+     return where(matches, total, side * UNSETTLED)
+ 
+ 
++def with_claims(person, period, own, brought):
++    """A tax unit's amount and what people claimed from other tax units bring.
++
++    Somebody claimed from another tax unit gets the amount of the unit that
++    claims them.
++    """
++    total = own + medicaid_external_claimed_sum(
++        person, period, person.tax_unit("tax_unit_id", period), brought
++    )
++    total = np.round(total, 6)  # without the noise of adding
++    return where(
++        person("medicaid_has_known_claiming_tax_unit", period),
++        medicaid_claiming_tax_unit_value(person, period, total),
++        total,
++    )
++
++
++def tax_family_size(person, period):
++    """The people of 26 CFR 1.36B-1(d), without expected children."""
++    own = person.tax_unit("aca_tax_family_size", period)
++    return with_claims(person, period, own, np.ones(person.count))
++
++
++def medicaid_household_members(person, period):
++    """The people in the Medicaid household, without expected children."""
++    size = person("medicaid_household_size", period)
++    return size - person("medicaid_household_pregnancies", period)
++
++
++def exceeds_own_floor(person, period, parameters, floor):
++    """Whether the stored ratio is above a state's own floor.
++
++    Minnesota uses the poverty line of the year before (Minn. Stat. 256L.04,
++    subd. 7b). So a ratio at the floor is above the state's own floor if that
++    line was lower than this year's. For somebody whom a bigger family claims on
++    its return, the ratio of their own Medicaid household doesn't tell.
++    """
++    level = person("medicaid_income_level", period)
++    above = level > floor
++    at_floor = (level >= floor) & ~above
++    if not at_floor.any():
++        return above
++    size = person("medicaid_household_size", period)
++    state_group = person.household("state_group_str", period)
++    this_year, last_year = [
++        fpg(size, state_group, period, parameters, year_lag=lag) for lag in [0, 1]
++    ]
++    claimed = person("medicaid_has_known_claiming_tax_unit", period) | (
++        person("is_tax_unit_dependent", period)
++        & person.tax_unit("medicaid_expects_to_file", period)
++    )
++    members = medicaid_household_members(person, period)
++    in_bigger_family = claimed & (members < tax_family_size(person, period))
++    return above | (at_floor & (last_year < this_year) & ~in_bigger_family)
++
++
+ def income_exceeds(person, period, parameters, *shares):
+     """Whether income is above each of these shares of the poverty line.
+ 
+-    The stored ratio decides, except where income is so close to a limit that
+-    32 bits can't tell a cent. There, compare dollars for the family and the
+-    income that 42 CFR 600.5 names: those of 26 CFR 1.36B-1(d) and (e)(1).
++    Compares dollars, to the cent, for the family and the income that 42 CFR
++    600.5 names: those of 26 CFR 1.36B-1(d) and (e)(1). The stored ratio of the
++    Medicaid household decides if the entries don't settle that family or the
++    side of a limit on which its income falls.
+     """
+     level = person("medicaid_income_level", period)
+     exceeds = [level > share for share in shares]
+@@ -115,36 +208,11 @@ def income_exceeds(person, period, parameters, *shares):
+         guideline = fpg(size, state_group, period, parameters)
+         return [np.round(share * guideline, 6) for share in shares]
+ 
+-    income = person("medicaid_household_income", period)
+-    size = person("medicaid_household_size", period)
+-    members = size - person("medicaid_household_pregnancies", period)
+-    near = np.zeros(person.count, dtype=bool)
+-    for limit in limits(size):
+-        near |= np.abs(income - limit) < STORED_ERROR
+-    if not near.any():
+-        return exceeds
+-
+-    claimed_elsewhere = person("medicaid_has_known_claiming_tax_unit", period)
+-
+-    def with_claims(own, brought):
+-        """Add what people claimed from another tax unit bring to this one."""
+-        total = own + medicaid_external_claimed_sum(
+-            person, period, person.tax_unit("tax_unit_id", period), brought
+-        )
+-        total = np.round(total, 6)  # without the noise of adding
+-        return where(
+-            claimed_elsewhere,
+-            medicaid_claiming_tax_unit_value(person, period, total),
+-            total,
+-        )
+-
+     tax_unit = person.tax_unit.reference_entity
+     files = person("medicaid_person_is_required_to_file", period)
+-    size = with_claims(
+-        person.tax_unit("aca_tax_family_size", period), np.ones(person.count)
+-    )
++    size = tax_family_size(person, period)
+     lowest, highest = [
+-        with_claims(income, files * income)
++        with_claims(person, period, income, files * income)
+         for income in [
+             tax_unit.project(tax_family_income(tax_unit, period, parameters, side))
+             for side in [-1, 1]
+@@ -152,10 +220,15 @@ def income_exceeds(person, period, parameters, *shares):
+     ]
+     # 26 CFR 1.36B-1(d) counts only relatives who are on a return. Without a return,
+     # the ratio's answer stays if Medicaid counts other people than the tax unit.
+-    claims = with_claims(np.zeros(person.count), np.ones(person.count)) > 0
++    nobody, everybody = np.zeros(person.count), np.ones(person.count)
++    claims = with_claims(person, period, nobody, everybody) > 0
++    claimed_elsewhere = person("medicaid_has_known_claiming_tax_unit", period)
+     expects = person.tax_unit("medicaid_expects_to_file", period)
+     on_return = claimed_elsewhere | claims | expects
+-    same_people = (size == members) & (np.abs(lowest - income) < STORED_ERROR)
++    income = person("medicaid_household_income", period)
++    same_people = (size == medicaid_household_members(person, period)) & (
++        np.abs(lowest - income) < STORED_ERROR
++    )
+     # It also stays without a known tax family, or if the range of incomes
+     # includes a limit.
+     settled = claimed_elsewhere | person("is_aca_tax_family_member", period)
+@@ -163,6 +236,6 @@ def income_exceeds(person, period, parameters, *shares):
+     for limit in limits(size):
+         settled = settled & ((lowest > limit) == (highest > limit))
+     return [
+-        where(near & settled, lowest > limit, stored)
++        where(settled, lowest > limit, stored)
+         for limit, stored in zip(limits(size), exceeds)
+     ]
+diff --git a/policyengine_us/variables/gov/hhs/basic_health_program/is_basic_health_program_eligible.py b/policyengine_us/variables/gov/hhs/basic_health_program/is_basic_health_program_eligible.py
+index c3c5bad5c95e..95db1fe09640 100644
+--- a/policyengine_us/variables/gov/hhs/basic_health_program/is_basic_health_program_eligible.py
++++ b/policyengine_us/variables/gov/hhs/basic_health_program/is_basic_health_program_eligible.py
+@@ -1,5 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.hhs.basic_health_program._income import (
++    exceeds_own_floor,
+     income_exceeds,
+ )
+ 
+@@ -66,12 +67,13 @@ class is_basic_health_program_eligible(Variable):
+             person, period, parameters, p.income_floor, income_limit
+         )
+         # Minnesota has its own rules for the family and for the year of the
+-        # poverty line, and the model has neither. There the stored ratio decides,
+-        # and a ratio at the floor counts as above it.
++        # poverty line, and the model has neither. There the stored ratio decides.
+         income_level = person("medicaid_income_level", period)
+         own_income_rules = np.isin(state, p.own_income_rule_states)
+         above_floor = where(
+-            own_income_rules, income_level >= p.income_floor, above_floor
++            own_income_rules,
++            exceeds_own_floor(person, period, parameters, p.income_floor),
++            above_floor,
+         )
+         above_limit = where(own_income_rules, income_level > income_limit, above_limit)
+         standard_income_range = above_floor & ~above_limit
