@@ -1,0 +1,552 @@
+diff --git a/changelog.d/10803-followup.fixed.md b/changelog.d/10803-followup.fixed.md
+new file mode 100644
+index 000000000000..96c8aa9c2da3
+--- /dev/null
++++ b/changelog.d/10803-followup.fixed.md
+@@ -0,0 +1 @@
++Fixed historical student loan payment calculations for parents with dependents who have no loans and for households without eligible debt under RAP and SAVE.
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..376f41186748
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,73 @@
++"""Main's two formula and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize("words", [("check-formulas",), ("rules", "guard")])
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/erdc_formulas/test_households.py b/policyengine_us/tests/erdc_formulas/test_households.py
+new file mode 100644
+index 000000000000..a2efadc60587
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_households.py
+@@ -0,0 +1,188 @@
++"""Households with the change and on main, printed beside the amounts worked out by hand. For the run only."""
++
++import json
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++STOP = "stops"
++IBR, PAYE, ICR, SAVE, RAP, APP = (
++    "income_based_repayment_payment",
++    "pay_as_you_earn_payment",
++    "income_contingent_repayment_payment",
++    "save_plan_payment",
++    "repayment_assistance_plan_payment",
++    "repayment_assistance_plan_applicable_monthly_payment",
++)
++FPL = {2013: (11490, 4020), 2014: (11670, 4060), "AK2014": (14580, 5080)}
++
++
++def plan(rate, income, size, loan, key, interest=0.06, share=1):
++    first, more = FPL[key]
++    cap = loan * interest / 12 / (1 - (1 + interest / 12) ** -120)
++    pay = min(rate * max(income - 1.5 * (first + more * (size - 1)), 0) / 12, cap)
++    pay = round(pay * share, 2)
++    return 0 if pay < 5 else max(pay, 10)
++
++
++def owes(age=40, loan=18000, interest=0.06, **more):
++    return {
++        "age": age,
++        "federal_student_loan_balance": loan,
++        "federal_student_loan_interest_rate": interest,
++        **more,
++    }
++
++
++KID = {"age": 10}
++
++
++def home(*units, state="OH"):
++    """units: (people, filing status, adjusted gross income or None)"""
++    return [units, state]
++
++
++def one(year, people, status="HEAD_OF_HOUSEHOLD", agi=45000, state="OH"):
++    return year, [home((people, status, agi), state=state)]
++
++
++PARENT = [owes(), KID]
++CASES = []
++
++
++def case(name, what, plan_name, months):
++    """months: {month: (now, main)}, a list of amounts for each person or STOP; None isn't worked out"""
++    CASES.append([name, what[0], what[1], plan_name, months])
++
++
++p13, p14 = plan(0.1, 45000, 2, 18000, 2013), plan(0.1, 45000, 2, 18000, 2014)
++i14 = plan(0.15, 45000, 2, 18000, 2014)
++case("Ohio parent, child 10", one(2013, PARENT), PAYE, {f"2013-{m:02d}": ([p13, 0], STOP) for m in (1, 10, 12)})
++case("Ohio parent, child 10", one(2014, PARENT), PAYE, {f"2014-{m:02d}": ([p14, 0], STOP) for m in (1, 6, 10, 12)})
++case("Ohio parent, child 10", one(2014, PARENT), IBR, {f"2014-{m:02d}": ([i14, 0], STOP) for m in (7, 10, 12)})
++case("Ohio parent, child 10", one(2014, PARENT), IBR, {"2014-06": (STOP, STOP)})
++case("Ohio parent, child 10", one(2014, PARENT), ICR, {"2014-10": (STOP, STOP)})
++case("Ohio parent, child 10", one(2014, PARENT), SAVE, {"2014-10": ([0, 0], STOP)})
++case("Ohio parent, child 10", one(2014, PARENT), APP, {"2014-10": ([0], STOP)})
++case("Ohio parent, child 10", one(2014, PARENT), RAP, {"2014-10": ([0, 0], [0, 0])})
++case("Ohio parent, child 10", one(2012, PARENT), PAYE, {"2012-10": (None, None), "2012-12": (None, None)})
++case("Ohio parent, child 10", one(2008, PARENT), IBR, {"2008-10": (None, None)})
++case("Ohio parent, child 10, new borrower entered", one(2014, [owes(is_income_based_repayment_new_borrower=True), KID]), IBR, {"2014-10": ([p14, 0], STOP)})
++case("Alaska parent, child 10", one(2014, PARENT, state="AK"), IBR, {"2014-10": ([plan(0.15, 45000, 2, 18000, "AK2014"), 0], STOP)})
++case("Alaska parent, child 10", one(2014, PARENT, state="AK"), PAYE, {"2014-10": ([plan(0.1, 45000, 2, 18000, "AK2014"), 0], STOP)})
++big = [owes(loan=100000), KID]
++case("Ohio parent, child 10, income 90,000, loan 100,000", one(2014, big, agi=90000), PAYE, {"2014-10": ([plan(0.1, 90000, 2, 100000, 2014), 0], STOP)})
++case("Ohio parent, child 10, income 90,000, loan 100,000", one(2014, big, agi=90000), IBR, {"2014-10": ([plan(0.15, 90000, 2, 100000, 2014), 0], STOP)})
++low = plan(0.1, 20000, 2, 18000, 2014)
++case("Ohio parent, child 10, income 20,000", one(2014, PARENT, agi=20000), PAYE, {"2014-10": ([low, 0], STOP)})
++joint1 = [owes(loan=40000), {"age": 39}, KID]
++joint2 = [owes(loan=40000), owes(39, 40000), KID]
++c1, c2 = plan(0.1, 60000, 3, 40000, 2014), plan(0.15, 60000, 3, 40000, 2014)
++case("Couple, child 10, income 60,000, one owes 40,000", one(2014, joint1, "JOINT", 60000), PAYE, {"2014-10": ([c1, 0, 0], STOP)})
++case("Couple, child 10, income 60,000, one owes 40,000", one(2014, joint1, "JOINT", 60000), IBR, {"2014-10": ([c2, 0, 0], STOP)})
++h1, h2 = plan(0.1, 60000, 3, 40000, 2014, share=0.5), plan(0.15, 60000, 3, 40000, 2014, share=0.5)
++case("Couple, child 10, income 60,000, each owes 40,000", one(2014, joint2, "JOINT", 60000), PAYE, {"2014-10": ([h1, h1, 0], STOP)})
++case("Couple, child 10, income 60,000, each owes 40,000", one(2014, joint2, "JOINT", 60000), IBR, {"2014-10": ([h2, h2, 0], STOP)})
++s1 = plan(0.1, 40000, 1, 30000, 2014)
++mixed = (2014, [home(([owes(30, 30000)], "SINGLE", 40000)), home(([{"age": 40}, KID], "HEAD_OF_HOUSEHOLD", 50000))])
++case("Childless borrower alone", (2014, mixed[1][:1]), PAYE, {"2014-10": ([s1], [s1])})
++case("Childless borrower beside a family without a debt", mixed, PAYE, {"2014-10": ([s1, 0, 0], STOP)})
++single = one(2014, [owes(30, 50000)], "SINGLE", 50000)
++case("Single, income 50,000, loan 50,000", single, SAVE, {"2014-12": ([0], STOP)})
++case("Single, income 50,000, loan 50,000", (2015, single[1]), SAVE, {"2015-01": ([269.54], [269.54])})
++case("Single, income 50,000, loan 50,000", (2016, single[1]), SAVE, {"2016-06": ([268.17], [268.17]), "2016-07": ([268.17], [268.17])})
++free = one(2014, [{"age": 35, "employment_income": 35000}], "SINGLE", 35000)
++case("Single, income 35,000, no debt", free, SAVE, {"2014-10": ([0], STOP)})
++case("Single, income 35,000, no debt", free, APP, {"2014-10": ([0], STOP)})
++case("Single, income 35,000, no debt", (2026, free[1]), SAVE, {"2026-10": ([0], [0])})
++case("Single, income 35,000, no debt", (2026, free[1]), APP, {"2026-06": ([0], [0]), "2026-07": ([0], [0])})
++for name, june, july in ((PAYE, 206.10, 206.10), (ICR, 423.67, 423.67), (IBR, 309.15, 309.15), (RAP, 166.67, 166.67)):
++    case("Single, income 50,000, loan 50,000", (2028, single[1]), name, {"2028-06": ([june], [june]), "2028-07": ([july], [july]), "2028-12": ([july], [july])})
++wages = one(2014, [owes(employment_income=45000), KID], agi=None)
++case("Ohio parent, child 10, wages entered and no adjusted gross income", wages, PAYE, {"2014-10": (STOP, STOP)})
++student = {"is_full_time_student": True}
++case("Student owes 15,000, only wages of 30,000 entered", one(2014, [{"age": 52}, owes(21, 15000, employment_income=30000, **student)], agi=90000), PAYE, {"2014-10": (STOP, STOP)})
++own = {"income_driven_repayment_dependent_adjusted_gross_income": 30000}
++case("Student owes 15,000, own income of 30,000 entered", one(2014, [{"age": 52}, owes(21, 15000, **own, **student)], agi=90000), PAYE, {"2014-10": ([0, 104.12], [0, 104.12])})
++case("Ohio parent, child 10", one(2015, PARENT), PAYE, {"2015-01": (None, None), "2015-10": (None, None)})
++case("Ohio parent, child 10", one(2015, PARENT), IBR, {"2015-01": (None, None)})
++case("Ohio parent, child 10", one(2015, PARENT), ICR, {"2015-01": (None, None)})
++
++
++def situation(year, homes):
++    people, taxes, households = {}, {}, {}
++    y = str(year)
++    for h, (units, state) in enumerate(homes):
++        there = []
++        for u, (members, status, agi) in enumerate(units):
++            names = []
++            for m, person in enumerate(members):
++                name = f"h{h}u{u}p{m}"
++                people[name] = {k: {y: v} for k, v in person.items()}
++                names.append(name)
++            taxes[f"h{h}u{u}"] = {"members": names, "filing_status": {y: status}}
++            if agi is not None:
++                taxes[f"h{h}u{u}"]["adjusted_gross_income"] = {y: agi}
++            there += names
++        households[f"h{h}"] = {"members": there, "state_code": {y: state}}
++    return {"people": people, "tax_units": taxes, "households": households}
++
++
++CODE = """
++import json, os, sys
++sys.path[:0] = [{core!r}, {tree!r}]
++os.chdir({tree!r})
++from policyengine_us import Simulation
++for line in json.load(open({file!r})):
++    got = {{}}
++    for month in line["months"]:
++        try:
++            got[month] = [round(float(x), 4) for x in Simulation(situation=line["situation"]).calculate(line["plan"], month)]
++        except Exception as error:
++            got[month] = "stops: " + type(error).__name__ + ": " + " ".join(str(error).split())[:110]
++    print("GOT " + json.dumps(got), flush=True)
++"""
++
++
++def git(*command):
++    line = ["git", "-C", str(ROOT), "-c", "user.name=run", "-c", "user.email=run@example.com"]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.mark.parametrize("which", ["now", "main"])
++def test_households(which, capsys):
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    assert git("log", "-1", "--format=%s") == "the change"
++    commit = git("rev-parse", "HEAD" if which == "now" else "HEAD^1")
++    tree = ROOT.parent / f"homes-{which}"
++    git("worktree", "add", "--detach", str(tree), commit)
++    file = ROOT.parent / f"homes-{which}.json"
++    file.write_text(json.dumps([{"situation": situation(y, h), "plan": v, "months": list(m)} for _, y, h, v, m in CASES]))
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", CODE.format(core=CORE, tree=str(tree), file=str(file))],
++        capture_output=True, text=True, timeout=1800,
++    )
++    lines = [json.loads(x[4:]) for x in done.stdout.splitlines() if x.startswith("GOT ")]
++    with capsys.disabled():
++        print(f"\n##### HOUSEHOLDS {which}, {'the change' if which == 'now' else 'main ' + commit}")
++        for (name, _, _, v, months), got in zip(CASES, lines):
++            for month, expected in months.items():
++                want, have = expected[0 if which == "now" else 1], got[month]
++                stopped = isinstance(have, str)
++                if want is None:
++                    word = "shown"
++                elif want == STOP or stopped:
++                    word = "as expected" if want == STOP and stopped else "DIFFERENT"
++                else:
++                    near = len(want) == len(have) and all(abs(a - b) < 0.011 for a, b in zip(want, have))
++                    word = "as expected" if near else "DIFFERENT"
++                print(f"HOME {which} | {name} | {month} | {v} | {have} | by hand {want} | {word}")
++        print(done.stderr[-1500:] if len(lines) != len(CASES) else "all printed", flush=True)
++    assert len(lines) == len(CASES)
+diff --git a/policyengine_us/tests/policy/baseline/gov/ed/student_loans/integration.yaml b/policyengine_us/tests/policy/baseline/gov/ed/student_loans/integration.yaml
+index aba1139d4d56..5b1e09796ebe 100644
+--- a/policyengine_us/tests/policy/baseline/gov/ed/student_loans/integration.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/ed/student_loans/integration.yaml
+@@ -333,3 +333,80 @@
+     # Family of two: 20% x (52,000 - 21,640) / 12 = 506 < 517.65.
+     income_contingent_repayment_payment:
+       2026-10: [0, 517.65, 506]
++
++- name: A student without debt does not require a separate income calculation in 2014.
++  period: 2014
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent:
++        age: 52
++        employment_income: 45_000
++        federal_student_loan_balance: 18_000
++        federal_student_loan_interest_rate: 0.06
++      child:
++        age: 21
++        is_full_time_student: true
++        employment_income: 25_000
++        federal_student_loan_interest_rate: 0.06
++    tax_units:
++      unit:
++        members: [parent, child]
++        filing_status: HEAD_OF_HOUSEHOLD
++        adjusted_gross_income: 45_000
++    households:
++      home:
++        members: [parent, child]
++        state_code: OH
++  output:
++    # 45,000 - 1.5 x (11,670 + 4,060) = 21,405.
++    # IBR caps 15% x 21,405 / 12 at 18,000 x .005 / (1 - 1.005^-120).
++    income_based_repayment_payment:
++      2014-10: [199.84, 0]
++    # PAYE charges 10% x 21,405 / 12, below the cap.
++    pay_as_you_earn_payment:
++      2014-10: [178.38, 0]
++
++- name: Only the student with debt pays on their own income across two tax units.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent1:
++        age: 52
++        federal_student_loan_balance: 30_000
++        federal_student_loan_interest_rate: 0.06
++      student1:
++        age: 21
++        is_full_time_student: true
++      parent2:
++        age: 52
++      student2:
++        age: 21
++        is_full_time_student: true
++        federal_student_loan_balance: 15_000
++        federal_student_loan_interest_rate: 0.06
++        income_driven_repayment_dependent_adjusted_gross_income: 30_000
++    tax_units:
++      first:
++        members: [parent1, student1]
++        filing_status: HEAD_OF_HOUSEHOLD
++        adjusted_gross_income: 45_000
++      second:
++        members: [parent2, student2]
++        filing_status: HEAD_OF_HOUSEHOLD
++        adjusted_gross_income: 90_000
++    households:
++      home1:
++        members: [parent1, student1]
++        state_code: OH
++      home2:
++        members: [parent2, student2]
++        state_code: OH
++  output:
++    # Parent: 45,000 - 1.5 x 21,640 = 12,540. Student: 30,000 - 1.5 x
++    # 15,960 = 6,060. Apply 15% for IBR and 10% for PAYE, then divide by 12.
++    income_based_repayment_payment:
++      2026-10: [156.75, 0, 0, 75.75]
++    pay_as_you_earn_payment:
++      2026-10: [104.50, 0, 0, 50.50]
+diff --git a/policyengine_us/tests/policy/baseline/gov/ed/student_loans/repayment_assistance_plan/repayment_assistance_plan_applicable_monthly_payment.yaml b/policyengine_us/tests/policy/baseline/gov/ed/student_loans/repayment_assistance_plan/repayment_assistance_plan_applicable_monthly_payment.yaml
+index 3d5c1b0d6080..12656d620667 100644
+--- a/policyengine_us/tests/policy/baseline/gov/ed/student_loans/repayment_assistance_plan/repayment_assistance_plan_applicable_monthly_payment.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/ed/student_loans/repayment_assistance_plan/repayment_assistance_plan_applicable_monthly_payment.yaml
+@@ -95,3 +95,44 @@
+     repayment_assistance_plan_applicable_monthly_payment:
+       2026-06: 0
+       2026-07: 229.17
++
++- name: A wage earner without debt owes nothing before the plan started.
++  period: 2014
++  input:
++    age: 35
++    state_code: OH
++    employment_income: 35_000
++    adjusted_gross_income: 35_000
++  output:
++    repayment_assistance_plan_applicable_monthly_payment:
++      1995-10: 0
++      1996-10: 0
++      1997-10: 0
++      1998-10: 0
++      1999-10: 0
++      2000-10: 0
++      2001-10: 0
++      2002-10: 0
++      2003-10: 0
++      2004-10: 0
++      2005-10: 0
++      2006-10: 0
++      2007-10: 0
++      2008-10: 0
++      2009-10: 0
++      2010-10: 0
++      2011-10: 0
++      2012-10: 0
++      2013-10: 0
++      2014-10: 0
++
++- name: A positive balance does not create a payment before the plan existed.
++  period: 2014
++  input:
++    age: 35
++    state_code: OH
++    adjusted_gross_income: 35_000
++    federal_student_loan_balance: 18_000
++  output:
++    repayment_assistance_plan_applicable_monthly_payment:
++      2014-10: 0
+diff --git a/policyengine_us/tests/policy/baseline/gov/ed/student_loans/save_plan/save_plan_payment.yaml b/policyengine_us/tests/policy/baseline/gov/ed/student_loans/save_plan/save_plan_payment.yaml
+index a9bbfc25aa96..b59e73b751ec 100644
+--- a/policyengine_us/tests/policy/baseline/gov/ed/student_loans/save_plan/save_plan_payment.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/ed/student_loans/save_plan/save_plan_payment.yaml
+@@ -330,3 +330,44 @@
+   output:
+     # 30,000 < 2.25 x 15,960 = 35,910.
+     save_plan_payment: [0, 0]
++
++- name: A wage earner without debt owes nothing before the plan started.
++  period: 2014
++  input:
++    age: 35
++    state_code: OH
++    employment_income: 35_000
++    adjusted_gross_income: 35_000
++  output:
++    save_plan_payment:
++      1995-10: 0
++      1996-10: 0
++      1997-10: 0
++      1998-10: 0
++      1999-10: 0
++      2000-10: 0
++      2001-10: 0
++      2002-10: 0
++      2003-10: 0
++      2004-10: 0
++      2005-10: 0
++      2006-10: 0
++      2007-10: 0
++      2008-10: 0
++      2009-10: 0
++      2010-10: 0
++      2011-10: 0
++      2012-10: 0
++      2013-10: 0
++      2014-10: 0
++
++- name: A positive balance does not create a payment before the plan existed.
++  period: 2014
++  input:
++    age: 35
++    state_code: OH
++    adjusted_gross_income: 35_000
++    federal_student_loan_balance: 18_000
++  output:
++    save_plan_payment:
++      2014-10: 0
+diff --git a/policyengine_us/variables/gov/ed/student_loans/repayment_assistance_plan/repayment_assistance_plan_applicable_monthly_payment.py b/policyengine_us/variables/gov/ed/student_loans/repayment_assistance_plan/repayment_assistance_plan_applicable_monthly_payment.py
+index 3007869cf4f0..cefb5b9ecb49 100644
+--- a/policyengine_us/variables/gov/ed/student_loans/repayment_assistance_plan/repayment_assistance_plan_applicable_monthly_payment.py
++++ b/policyengine_us/variables/gov/ed/student_loans/repayment_assistance_plan/repayment_assistance_plan_applicable_monthly_payment.py
+@@ -26,12 +26,8 @@ class repayment_assistance_plan_applicable_monthly_payment(Variable):
+ 
+     def formula(tax_unit, period, parameters):
+         p = parameters(period).gov.ed.student_loans.repayment_assistance_plan
+-        # NOTE: Reading the annual base payment for a month divides it by 12.
+-        monthly_base_payment = tax_unit(
+-            "repayment_assistance_plan_base_payment", period
+-        )
+-        dependents = tax_unit("tax_unit_dependents", period.this_year)
+-        reduced_payment = monthly_base_payment - p.dependent_reduction * dependents
++        if not p.in_effect:
++            return tax_unit.filled_array(0)
+         # The head and spouse's amount. A dependent's eligibility alone does
+         # not give the unit an applicable payment.
+         person = tax_unit.members
+@@ -39,4 +35,12 @@ class repayment_assistance_plan_applicable_monthly_payment(Variable):
+             "is_tax_unit_head_or_spouse", period.this_year
+         )
+         has_borrower = tax_unit.any(is_borrower)
++        if not np.any(has_borrower):
++            return tax_unit.filled_array(0)
++        # NOTE: Reading the annual base payment for a month divides it by 12.
++        monthly_base_payment = tax_unit(
++            "repayment_assistance_plan_base_payment", period
++        )
++        dependents = tax_unit("tax_unit_dependents", period.this_year)
++        reduced_payment = monthly_base_payment - p.dependent_reduction * dependents
+         return has_borrower * max_(reduced_payment, p.minimum_payment)
+diff --git a/policyengine_us/variables/gov/ed/student_loans/save_plan/save_plan_payment.py b/policyengine_us/variables/gov/ed/student_loans/save_plan/save_plan_payment.py
+index f66538cf1986..2f64688a3c5e 100644
+--- a/policyengine_us/variables/gov/ed/student_loans/save_plan/save_plan_payment.py
++++ b/policyengine_us/variables/gov/ed/student_loans/save_plan/save_plan_payment.py
+@@ -28,7 +28,7 @@ class save_plan_payment(Variable):
+         "assumes the borrower is "
+         "enrolled in the plan and in active repayment, not in deferment, "
+         "forbearance or default. Courts have blocked the SAVE plan, so this is a "
+-        "counterfactual: it is computed for any period and does not mean the "
++        "counterfactual: it is computed for periods with plan parameters and does not mean the "
+         "plan is available. It is also computed for a borrower with a Direct "
+         "Loan made on or after July 1, 2026, whom 685.209(c)(2) bars from the "
+         "plan, so it does not use income_driven_repayment_eligible. The "
+@@ -47,6 +47,13 @@ class save_plan_payment(Variable):
+ 
+     def formula(person, period, parameters):
+         p = parameters(period).gov.ed.student_loans
++        balance = person("federal_student_loan_balance", period.this_year)
++        if not np.any(balance > 0):
++            return person.filled_array(0)
++        # The counterfactual includes REPAYE wherever the model supplies
++        # its poverty exemption, independent of the legacy loan cutoff.
++        if "fpg_exempt_rate" not in p.save_plan:
++            return person.filled_array(0)
+         graduate_share = person("federal_student_loan_graduate_share", period.this_year)
+         rates = p.save_plan.rate
+         rate = (
+@@ -69,5 +76,4 @@ class save_plan_payment(Variable):
+         adjusted_payment = small_payment_adjustment(
+             prorated_payment, p.income_driven_repayment.small_payment
+         )
+-        balance = person("federal_student_loan_balance", period.this_year)
+         return min_(adjusted_payment, balance)
+diff --git a/policyengine_us/variables/gov/ed/student_loans/student_loan_borrower_income_helpers.py b/policyengine_us/variables/gov/ed/student_loans/student_loan_borrower_income_helpers.py
+index 97f63199a344..fb05d934fd1d 100644
+--- a/policyengine_us/variables/gov/ed/student_loans/student_loan_borrower_income_helpers.py
++++ b/policyengine_us/variables/gov/ed/student_loans/student_loan_borrower_income_helpers.py
+@@ -79,12 +79,17 @@ def borrower_discretionary_income(
+     tax unit's `tax_unit_variable` for a head or spouse, and their own for a
+     borrower claimed as a tax dependent."""
+     is_dependent = person("is_tax_unit_dependent", period.this_year)
++    balance = person("federal_student_loan_balance", period.this_year)
++    dependent_borrower = is_dependent & (balance > 0)
++    unit_income = person.tax_unit(tax_unit_variable, period)
++    if not np.any(dependent_borrower):
++        return unit_income
+     return where(
+-        is_dependent,
++        dependent_borrower,
+         dependent_borrower_discretionary_income(
+             person, period, parameters, fpg_exempt_rate
+         ),
+-        person.tax_unit(tax_unit_variable, period),
++        unit_income,
+     )
+ 
+ 
