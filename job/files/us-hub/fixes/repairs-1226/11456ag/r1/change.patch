@@ -1,0 +1,211 @@
+diff --git a/policyengine_us/tests/core/test_count_survey_family.py b/policyengine_us/tests/core/test_count_survey_family.py
+new file mode 100644
+index 000000000000..e3cad4081291
+--- /dev/null
++++ b/policyengine_us/tests/core/test_count_survey_family.py
+@@ -0,0 +1,205 @@
++"""Working pupils and the adults of their household and tax return, and children whose only parent at home is on SSI, in the Census Bureau's Annual Social and Economic Supplements of 2023 to 2026. Prints counts only."""
++
++import io
++import time
++import urllib.request
++import zipfile
++
++import numpy as np
++import pandas as pd
++
++URL = "https://www2.census.gov/programs-surveys/cps/datasets/{}/march/asecpub{}csv.zip"
++COLS = (
++    "PH_SEQ PF_SEQ A_LINENO A_AGE A_MARITL A_SPOUSE A_FAMTYP PERRP PEPAR1 PEPAR2 "
++    "PEPAR1TYP PEPAR2TYP TAX_ID DEP_STAT WSAL_VAL SEMP_VAL PTOTVAL SSI_VAL SS_VAL "
++    "A_HSCOL A_ENRLW MARSUPWT"
++).split()
++
++
++def load(year):
++    url = URL.format(year, str(year)[2:])
++    for _ in range(4):
++        try:
++            q = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
++            z = zipfile.ZipFile(
++                io.BytesIO(urllib.request.urlopen(q, timeout=300).read())
++            )
++            break
++        except Exception as e:
++            err = e
++            time.sleep(15)
++    else:
++        raise err
++    name = [n for n in z.namelist() if n.lower().split("/")[-1].startswith("pppub")][0]
++    d = pd.read_csv(z.open(name), usecols=COLS)
++    d["year"] = year
++    return d
++
++
++def test_count(capsys):
++    def say(*a):
++        with capsys.disabled():
++            print(*a, flush=True)
++
++    d = pd.concat([load(y) for y in (2023, 2024, 2025, 2026)], ignore_index=True)
++    d["w"] = d.MARSUPWT / 100 / 4
++    d["hh"] = d.year * 10**6 + d.PH_SEQ
++    say("ASEC persons", len(d), "weighted", int(d.w.sum()))
++    say("PEPAR1TYP", d[d.A_AGE < 18].PEPAR1TYP.value_counts().to_dict())
++    say("PEPAR2TYP", d[d.A_AGE < 18].PEPAR2TYP.value_counts().to_dict())
++    adult = d.A_AGE >= 18
++    key = lambda h, line: h * 100 + line
++    by_line = pd.Series(d.index, index=key(d.hh, d.A_LINENO))
++    assert by_line.index.is_unique
++
++    def person(line):
++        """Row of the person with this line number in the same household, or -1."""
++        k = key(d.hh, line.clip(lower=0))
++        return by_line.reindex(k).fillna(-1).astype(int).to_numpy()
++
++    p1, p2, claimer = person(d.PEPAR1), person(d.PEPAR2), person(d.DEP_STAT)
++    fam = d.A_FAMTYP.to_numpy()
++    related_type = np.isin(fam, [1, 3])
++    pf = (d.hh * 100 + d.PF_SEQ).to_numpy()
++    in_primary = (
++        pd.Series(np.where(adult & related_type, 1, 0))
++        .groupby(d.hh)
++        .transform("sum")
++        .to_numpy()
++    )
++    same_family_adults = (
++        pd.Series(np.where(adult, 1, 0)).groupby(pf).transform("sum").to_numpy()
++    )
++    adults = pd.Series(np.where(adult, 1, 0)).groupby(d.hh).transform("sum").to_numpy()
++    own = np.where(adult, 1, 0)
++    relatives = (
++        np.where(
++            related_type, np.maximum(in_primary, same_family_adults), same_family_adults
++        )
++        - own
++    )
++    others = adults - own
++    parent_home = (p1 >= 0) | (p2 >= 0)
++    claimed = claimer >= 0
++    c = np.maximum(claimer, 0)
++    line, spouse = d.A_LINENO.to_numpy(), d.A_SPOUSE.to_numpy()
++    n1, n2 = d.PEPAR1.to_numpy(), d.PEPAR2.to_numpy()
++    by_parent = claimed & (
++        np.isin(1, [1])
++        & (
++            (n1 > 0) & ((n1 == line[c]) | (n1 == spouse[c]))
++            | (n2 > 0) & ((n2 == line[c]) | (n2 == spouse[c]))
++        )
++    )
++    rel_claimer = claimed & ((related_type & related_type[c]) | (pf == pf[c]))
++    by_relative = rel_claimer & ~by_parent
++    by_stranger = claimed & ~rel_claimer & ~by_parent
++    single = claimed & (spouse[c] <= 0)
++    wage = (d.WSAL_VAL > 0) | (d.SEMP_VAL != 0)
++    income = (
++        pd.Series(d.PTOTVAL.to_numpy())
++        .groupby((d.year * 10**9 + d.TAX_ID).to_numpy())
++        .transform("sum")
++        .to_numpy()
++    )
++    age = d.A_AGE
++
++    def row(name, m):
++        m = np.asarray(m)
++        return f"{name} {int(m.sum())} ({int(d.w.to_numpy()[m].sum())})"
++
++    for ages, lo, hi in (("12-17", 12, 17), ("16-17", 16, 17), ("12-18", 12, 18)):
++        for what, extra in (
++            ("all", np.ones(len(d), bool)),
++            ("with pay", wage),
++            ("with pay, in high school", wage & (d.A_HSCOL == 1)),
++            ("with pay, tax unit's income under 40,000", wage & (income < 40_000)),
++            ("with pay, claimer without a spouse", wage & single),
++            (
++                "with pay, claimer without a spouse, income under 40,000",
++                wage & single & (income < 40_000),
++            ),
++        ):
++            m = np.asarray(age.between(lo, hi) & extra)
++            say(
++                f"PUPILS {ages} {what}:",
++                "; ".join(
++                    [
++                        row("a parent at home", m & parent_home),
++                        row(
++                            "no parent but another adult relative",
++                            m & ~parent_home & (relatives > 0),
++                        ),
++                        row(
++                            "only adults who are no relatives",
++                            m & ~parent_home & (relatives <= 0) & (others > 0),
++                        ),
++                        row("claimed by a parent", m & by_parent),
++                        row("claimed by another relative", m & by_relative),
++                        row("claimed by a person who is no relative", m & by_stranger),
++                    ]
++                ),
++            )
++    m = (
++        np.asarray(age.between(12, 17) & wage)
++        & ~parent_home
++        & (relatives <= 0)
++        & (others > 0)
++    )
++    say(
++        "PERRP of pupils 12-17 with pay and no relative at home",
++        d[m].PERRP.value_counts().to_dict(),
++    )
++
++    # Children of one parent at home, by the kind of parent.
++    t1, t2 = d.PEPAR1TYP.to_numpy(), d.PEPAR2TYP.to_numpy()
++    one = (age < 18).to_numpy() & ((p1 >= 0) != (p2 >= 0))
++    who = np.where(p1 >= 0, p1, np.maximum(p2, 0))
++    kind = np.where(p1 >= 0, t1, t2)
++    ssi = d.SSI_VAL.to_numpy()[who] > 0
++    other_income = (d.SS_VAL.to_numpy()[who] > 0) | (
++        d.PTOTVAL.to_numpy()[who] > d.SSI_VAL.to_numpy()[who]
++    )
++    for what, m in (
++        ("all", one),
++        ("on SSI", one & ssi),
++        ("on SSI with other income", one & ssi & other_income),
++    ):
++        say(
++            f"ONE PARENT AT HOME, {what}:",
++            "; ".join(row(f"type {k}", m & (kind == k)) for k in (1, 2, 3)),
++        )
++
++    # Two adults less than 12 years apart on one return with a child: spouses or not.
++    unit = (d.year * 10**9 + d.TAX_ID).to_numpy()
++    e = pd.DataFrame(
++        {
++            "unit": unit,
++            "age": age,
++            "line": line,
++            "spouse": spouse,
++            "w": d.w,
++            "adult": adult,
++            "hh": d.hh,
++        }
++    )
++    child = e[e.age < 18].groupby("unit").size()
++    a = e[e.adult & e.unit.isin(child.index)].sort_values(
++        ["unit", "age"], ascending=[True, False]
++    )
++    a["rank"] = a.groupby("unit").cumcount()
++    x = (
++        a[a["rank"] == 0]
++        .set_index("unit")
++        .join(a[a["rank"] == 1].set_index("unit"), rsuffix="_2", how="inner")
++    )
++    x = x[x.age - x.age_2 < 12]
++    couple = x.spouse == x.line_2
++    say(
++        "TWO OLDEST ADULTS OF A RETURN WITH A CHILD, UNDER 12 YEARS APART: spouses",
++        int(couple.sum()),
++        int(x.w[couple].sum()),
++        "others",
++        int((~couple).sum()),
++        int(x.w[~couple].sum()),
++    )
