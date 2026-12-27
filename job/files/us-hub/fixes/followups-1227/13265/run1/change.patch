@@ -1,0 +1,1042 @@
+diff --git a/changelog.d/13265-repair.fixed.md b/changelog.d/13265-repair.fixed.md
+new file mode 100644
+index 000000000000..ddd39c352c63
+--- /dev/null
++++ b/changelog.d/13265-repair.fixed.md
+@@ -0,0 +1 @@
++Deduct less from a dependent's income in Montana's credit for older homeowners and renters if the dependent has taxable dependent care benefits and pays into both a traditional and a Roth IRA. Base a dependent's IRA deduction on the contribution that their wages and care benefits allow, also while it is open how much of the benefits is taxable, and leave excluded Medicaid waiver pay out of the income that decides how much of a dependent's Social Security is taxable.
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..376f41186748
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,73 @@
++"""Main's two formula and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize("words", [("check-formulas",), ("rules", "guard")])
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/erdc_formulas/test_count_homes.py b/policyengine_us/tests/erdc_formulas/test_count_homes.py
+new file mode 100644
+index 000000000000..371d917aca24
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_count_homes.py
+@@ -0,0 +1,217 @@
++"""Made-up homes: main and the change on it, one version at a time. For one test run only."""
++
++import json
++import pathlib
++import random
++import subprocess
++import sys
++import tempfile
++from collections import Counter
++
++import numpy as np
++
++ROOT = pathlib.Path(__file__).parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++B = "policyengine_us/tests/policy/baseline/"
++NEW_CASES = [
++    B + "gov/states/mt/tax/income/credits/elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_dependent_both_iras.yaml",
++    B + "gov/irs/ira/dependent_traditional_ira_deduction_open_care_benefits.yaml",
++    B + "gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi_waiver_pay.yaml",
++]
++CREDIT = "mt_elderly_homeowner_or_renter_credit"
++NAMES = {
++    "deduction": "dependent_traditional_ira_deduction",
++    "agi": "dependent_adjusted_gross_income",
++    "ss": "dependent_taxable_social_security",
++    "exempt ss": "dependent_tax_exempt_social_security",
++    "gross": CREDIT + "_gross_household_income",
++    "credit": CREDIT,
++}
++TRAD, ROTH = "traditional_ira_contributions", "roth_ira_contributions"
++CARE, LINE_26 = "dependent_care_employer_benefits", "taxable_dependent_care_benefits_reported"
++
++
++def say(*a):
++    print(*a, sep=" | ", flush=True)
++
++
++def git(where, *a):
++    line = ["git", "-C", str(where), "-c", "user.name=run", "-c", "user.email=run@example.com", *map(str, a)]
++    done = subprocess.run(line, capture_output=True, text=True)
++    assert not done.returncode, (a[:3], done.stderr[-800:])
++    return done.stdout.strip()
++
++
++def python(tree, code, *args):
++    head = f"import os, sys\nsys.path[:0] = [{str(CORE)!r}, {str(tree)!r}]\nos.chdir({str(tree)!r})\n"
++    return subprocess.run([sys.executable, "-I", "-B", "-c", head + code, *map(str, args)], capture_output=True, text=True)
++
++
++IRA = {2025: (7_000_00, 1_000_00), 2026: (7_500_00, 1_100_00)}
++
++
++def law(year, h, taxable, benefits):
++    """In cents: 26 U.S.C. 219(b), 408A(c)(2), 86, 131 and MCA 15-30-2337(9)(a). Wanted contributions share the limit, as the model assumes."""
++    pay = h["box_1"] - h["waiver"] + taxable
++    limit = min(IRA[year][0] + (IRA[year][1] if h["age"] >= 50 else 0), pay)
++    trad, roth = h["trad"], h["roth"]
++    if h["entered"][0]:
++        paid = trad
++    else:
++        left = max(limit - (roth if h["entered"][1] else 0), 0)
++        wanted = trad + (0 if h["entered"][1] else roth)
++        paid = trad * min(1, left / wanted) if trad else 0
++    deduction = min(paid, limit)
++    income = pay + h["interest"] - deduction
++    over = income + h["ss"] / 2 - 25_000_00
++    first = min(h["ss"] / 2, max(over, 0) / 2)
++    more = over - 9_000_00
++    ss = first if more < 0 else min(0.85 * more + min(first, 4_500_00), 0.85 * h["ss"])
++    gross = income + h["ss"] + h["waiver"] + (benefits - taxable)
++    return {"deduction": deduction / 100, "agi": (income + ss) / 100, "ss": ss / 100, "gross": gross / 100}
++
++
++def lawful_credit(total, tax):
++    share = next(s for floor, s in ((45_000, 0), (42_501, 0.1), (40_001, 0.2), (37_501, 0.3), (35_000, 0.4), (0, 1)) if round(total, 2) >= floor)
++    return min(1_150, max(0, tax - 0.05 * (total - 12_600))) * share
++
++
++def home(r, year, entered):
++    kind = r.choice(["both", "both", "both", "one", "waiver", "waiver"])
++    age = r.choice([19, 20, 22, 35, 49, 50, 68])
++    h = {"entered": entered, "age": age, "waiver": 0, "trad": 0, "roth": 0, "ss": 0, "interest": r.choice([0, 0, r.randint(1, 4_000_00)]), "kind": kind}
++    h["box_1"] = r.choice([r.randint(500_00, 9_000_00), r.randint(1_000, 80_00) * 100])
++    benefits = r.choice([0, r.randint(100_00, 5_000_00), r.choice([1_000_00, 1_400_00, 2_500_00])])
++    if kind == "waiver":
++        h["box_1"] = r.choice([r.randint(5_000_00, 30_000_00), 13_000_00, 14_000_00])
++        h["waiver"] = r.choice([r.randint(1, h["box_1"]), 1_000_00, h["box_1"]])
++        h["ss"] = r.choice([24_000_00, r.randint(3_000_00, 30_000_00)])
++    else:
++        pick = lambda: min(r.choice([h["box_1"], 3_000_00, r.randint(200_00, 7_000_00)]), 7_000_00)
++        h["trad"] = pick()
++        h["roth"] = pick() if kind == "both" else 0
++        if r.random() < 0.15:
++            h["ss"], h["interest"] = r.randint(3_000_00, 24_000_00), r.randint(5_000_00, 24_000_00)
++    e = {"age": age, "is_tax_unit_dependent": True, "is_full_time_student": age < 24, "employment_income": (h["box_1"] + benefits) / 100}
++    e["taxable_interest_income"] = h["interest"] / 100
++    e["social_security_survivors"] = h["ss"] / 100
++    e["qualified_medicaid_waiver_payments"] = h["waiver"] / 100
++    e[TRAD if entered[0] else TRAD + "_desired"] = h["trad"] / 100
++    e[ROTH if entered[1] else ROTH + "_desired"] = h["roth"] / 100
++    people, readings, h["open"] = {"s": e}, [benefits], False
++    if benefits:
++        e[CARE] = benefits / 100
++        case = r.choice(["nobody", "nobody", "child", "child", "reported"])
++        if case == "child":
++            people["c"] = {"age": r.randint(1, 12), "is_tax_unit_dependent": True}
++            readings, h["open"] = [benefits, 0], True
++        elif case == "reported":
++            people["c"] = {"age": r.randint(1, 12), "is_tax_unit_dependent": True}
++            readings = [r.choice([benefits, 0, r.randint(0, benefits)])]
++            e[LINE_26] = readings[0] / 100
++    h["benefits"] = benefits
++    h["laws"] = [law(year, h, t, benefits) for t in readings]
++    step = r.choice([35_000, 35_000, 37_501, 40_001, 42_501, 45_000])
++    pension = round(max(step - h["laws"][0]["gross"] + r.choice([-0.01, 0, 0.01, r.uniform(-3_000, 3_000)]), 0), 2)
++    tax = round(r.uniform(2_000, 6_000), 2)
++    for one in h["laws"]:
++        one["credit"] = lawful_credit(pension + one["gross"], tax)
++    h["people"] = {"a": {"age": r.randint(62, 85), "is_tax_unit_dependent": False, "taxable_pension_income": pension, "real_estate_taxes": tax, "ssi": 0}, **people}
++    h["pension"] = pension
++    return h
++
++
++def situation(items, year):
++    s = {k: {} for k in ("people", "tax_units", "marital_units", "spm_units", "families", "households")}
++    for i, h in enumerate(items):
++        ids = [f"{p}_{i}" for p in h["people"]]
++        for p, e in h["people"].items():
++            s["people"][f"{p}_{i}"] = {k: {str(year): v} for k, v in e.items()}
++            s["marital_units"][f"m_{p}_{i}"] = {"members": [f"{p}_{i}"]}
++        s["tax_units"][f"t_{i}"] = {"members": ids, "income_tax_refundable_credits": {str(year): 0}}
++        s["spm_units"][f"u_{i}"] = {"members": ids}
++        s["families"][f"f_{i}"] = {"members": ids}
++        s["households"][f"h_{i}"] = {"members": ids, "state_code": {str(year): "MT"}}
++    return s
++
++
++WORKER = r"""
++import json, sys
++import numpy as np
++from policyengine_us import Simulation
++work, label = sys.argv[1:3]
++kept = {}
++for name, year, variables in json.load(open(work + "/jobs.json")):
++    s = Simulation(situation=json.load(open(f"{work}/{name}.json")))
++    for short, v in variables.items():
++        kept[f"{name}--{short}"] = np.asarray(s.calculate(v, year)).astype(float)
++np.savez(f"{work}/{label}.npz", **kept)
++print(label, len(kept), "arrays", flush=True)
++"""
++CASES = r"""
++from policyengine_core.tools.test_runner import run_tests
++from policyengine_us import CountryTaxBenefitSystem
++sys.exit(run_tests(CountryTaxBenefitSystem(), sys.argv[1:], {"verbose": False}))
++"""
++
++
++def test_homes(capsys):
++    with capsys.disabled():
++        work = pathlib.Path(tempfile.mkdtemp())
++        if git(ROOT, "diff", "--cached", "--name-only"):
++            base = git(ROOT, "rev-parse", "HEAD")
++            now = git(ROOT, "commit-tree", git(ROOT, "write-tree"), "-p", "HEAD", "-m", "now")
++        else:
++            base, now = git(ROOT, "rev-parse", "HEAD^1"), git(ROOT, "rev-parse", "HEAD")
++        trees = {}
++        for k, c in {"main": base, "new": now}.items():
++            trees[k] = work / k
++            git(ROOT, "worktree", "add", "-q", "--detach", trees[k], c)
++        say("\nMAIN", base)
++        for path in NEW_CASES:
++            copy = work / pathlib.Path(path).name
++            copy.write_text((trees["new"] / path).read_text())
++            done = python(trees["main"], CASES, copy)
++            say("NEW CASES ON MAIN", copy.name, [x for x in done.stdout.splitlines() if x.startswith("====") or x.startswith("FAILED") or "@" in x][-60:])
++        r, groups, jobs = random.Random(20261227), {}, []
++        for year in (2025, 2026):
++            for entered in ((False, False), (True, True), (True, False), (False, True)):
++                name = f"g{year}{int(entered[0])}{int(entered[1])}"
++                groups[name] = [home(r, year, entered) for _ in range(400)]
++                (work / f"{name}.json").write_text(json.dumps(situation(groups[name], year)))
++                jobs.append((name, year, NAMES))
++        (work / "jobs.json").write_text(json.dumps(jobs))
++        made = {}
++        for k in ("main", "new"):
++            done = python(trees[k], WORKER, work, k)
++            say(done.stdout[-500:], done.stderr[-2500:] if done.returncode else "")
++            assert not done.returncode
++            with np.load(work / f"{k}.npz") as z:
++                made[k] = {key: z[key] for key in z.files}
++        c, rows = Counter(), []
++        for name, hs in groups.items():
++            first = np.cumsum([0, *[len(h["people"]) for h in hs]])
++            for i, h in enumerate(hs):
++                a, z = first[i], first[i + 1]
++                group = ("open" if h["open"] else "settled", h["kind"])
++                c["HOMES", *group] += 1
++                for v in ("deduction", "agi", "ss", "gross", "credit"):
++                    get = lambda k: made[k][f"{name}--{v}"]
++                    x = {k: float(get(k)[a:z].sum() if v == "credit" else get(k)[a + 1]) for k in made}
++                    moved = abs(x["new"] - x["main"]) > 0.02
++                    for reading, one in zip(("if taxable", "if excluded") if h["open"] else ("",), h["laws"]):
++                        gap = {k: abs(x[k] - one[v]) for k in made}
++                        c["RIGHT", *group, reading, v, "main " + str(gap["main"] < 0.06), "new " + str(gap["new"] < 0.06)] += 1
++                        if moved:
++                            way = "nearer" if gap["new"] < gap["main"] - 0.005 else "further" if gap["new"] > gap["main"] + 0.005 else "as far"
++                            c["MOVES", *group, reading, v, way] += 1
++                            size = ("LARGEST", *group, reading, v, way)
++                            c[size] = max(c[size], round(gap["main"] - gap["new"] if way == "nearer" else gap["new"] - gap["main"], 2))
++                            if way == "further":
++                                rows.append((v, reading, {k: round(q, 2) for k, q in x.items()}, round(one[v], 2), {k: q for k, q in h.items() if k not in ("laws", "people")}))
++        for k in sorted(c, key=str):
++            say("COUNT", *k, c[k])
++        say("FURTHER", len(rows))
++        for kind in ("credit", "gross", "agi", "ss", "deduction"):
++            for x in [x for x in rows if x[0] == kind][:14]:
++                say(json.dumps(x, default=float)[:460])
+diff --git a/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi_waiver_pay.yaml b/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi_waiver_pay.yaml
+new file mode 100644
+index 000000000000..b7d7958bc1db
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi_waiver_pay.yaml
+@@ -0,0 +1,82 @@
++# 26 U.S.C. 86(b)(2)(A) sets aside sections 85(c), 135, 137, 221, 911, 931 and 933, not
++# section 131. So Medicaid waiver pay that section 131 excludes from gross income (IRS
++# Notice 2014-7) stays out of the modified AGI that decides how much of a dependent's
++# Social Security is taxable. Half of 24,000 is 12,000, and an unmarried person's base
++# amount is 25,000.
++- name: 2025 Medicaid waiver pay beside taxable care benefits makes no Social Security taxable
++  # Box 1 wages of 13,000, of which 1,000 is waiver pay, and 1,000 of benefits.
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      filer: {age: 45, is_tax_unit_dependent: false, employment_income: 40_000}
++      relative: {age: 66, is_tax_unit_dependent: true, social_security: 24_000, employment_income: 14_000, dependent_care_employer_benefits: 1_000, qualified_medicaid_waiver_payments: 1_000}
++    tax_units:
++      tax_unit: {members: [filer, relative]}
++    households:
++      household: {members: [filer, relative], state_code: TX}
++  output:
++    # 13,000 - 1,000 + 1,000.
++    dependent_taxable_ss_magi: [0, 13_000]
++    # 13,000 + 12,000 = 25,000, which isn't above the base amount.
++    dependent_taxable_social_security: [0, 0]
++    dependent_tax_exempt_social_security: [0, 24_000]
++    # 13,000 + 1,000. By law 13,000: the model still counts the waiver pay here.
++    dependent_adjusted_gross_income: [0, 14_000]
++
++- name: 2025 above the base amount, Medicaid waiver pay is left out once
++  # Box 1 wages of 15,000, of which 1,000 is waiver pay, and no benefits.
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      filer: {age: 45, is_tax_unit_dependent: false, employment_income: 40_000}
++      relative: {age: 66, is_tax_unit_dependent: true, social_security: 24_000, employment_income: 15_000, qualified_medicaid_waiver_payments: 1_000}
++    tax_units:
++      tax_unit: {members: [filer, relative]}
++    households:
++      household: {members: [filer, relative], state_code: TX}
++  output:
++    # 15,000 - 1,000.
++    dependent_taxable_ss_magi: [0, 14_000]
++    # (14,000 + 12,000 - 25,000) / 2.
++    dependent_taxable_social_security: [0, 500]
++    # 24,000 - 500.
++    dependent_tax_exempt_social_security: [0, 23_500]
++
++- name: 2025 waiver pay above the wages takes out the wages alone
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      filer: {age: 45, is_tax_unit_dependent: false, employment_income: 40_000}
++      relative: {age: 66, is_tax_unit_dependent: true, social_security: 24_000, employment_income: 14_000, taxable_interest_income: 13_100, qualified_medicaid_waiver_payments: 15_000}
++    tax_units:
++      tax_unit: {members: [filer, relative]}
++    households:
++      household: {members: [filer, relative], state_code: TX}
++  output:
++    # 14,000 + 13,100 - 14,000.
++    dependent_taxable_ss_magi: [0, 13_100]
++    # (13,100 + 12,000 - 25,000) / 2.
++    dependent_taxable_social_security: [0, 50]
++
++- name: 2025 without waiver pay, taxable care benefits count for Social Security
++  # Box 1 wages of 13,000 and 1,000 of benefits.
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      filer: {age: 45, is_tax_unit_dependent: false, employment_income: 40_000}
++      relative: {age: 66, is_tax_unit_dependent: true, social_security: 24_000, employment_income: 14_000, dependent_care_employer_benefits: 1_000}
++    tax_units:
++      tax_unit: {members: [filer, relative]}
++    households:
++      household: {members: [filer, relative], state_code: TX}
++  output:
++    dependent_taxable_ss_magi: [0, 14_000]
++    # (14,000 + 12,000 - 25,000) / 2.
++    dependent_taxable_social_security: [0, 500]
++    dependent_tax_exempt_social_security: [0, 23_500]
++    # 13,000 + 1,000 + 500.
++    dependent_adjusted_gross_income: [0, 14_500]
+diff --git a/policyengine_us/tests/policy/baseline/gov/irs/ira/dependent_traditional_ira_deduction_open_care_benefits.yaml b/policyengine_us/tests/policy/baseline/gov/irs/ira/dependent_traditional_ira_deduction_open_care_benefits.yaml
+new file mode 100644
+index 000000000000..3db93da667ff
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/irs/ira/dependent_traditional_ira_deduction_open_care_benefits.yaml
+@@ -0,0 +1,142 @@
++# A student has 3,200 of box 1 wages and 1,400 of dependent care benefits. A child of
++# four at home could be the student's own. If it isn't, the benefits are taxable. By law
++# each contribution is then 4,600 x 3,000 / 6,000 = 2,300, and AGI is 4,600 - 2,300 =
++# 2,300. If it is, and all the benefits are excluded, each is 3,200 x 3,000 / 6,000 =
++# 1,600, and AGI is 3,200 - 1,600 = 1,600. AGI holds the benefits until line 26 of Form
++# 2441 or the taxable amount is entered, so the deduction counts them as well: 2,300.
++- name: 2025 benefits that may be excluded and both kinds of IRA
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000}
++      child: {age: 4, is_tax_unit_dependent: true}
++    tax_units:
++      tax_unit: {members: [claimant, student, child]}
++    households:
++      household: {members: [claimant, student, child], state_code: MT}
++  output:
++    dependent_traditional_ira_deduction: [0, 2_300, 0]
++    dependent_adjusted_gross_income: [0, 2_300, 0]
++    traditional_ira_contributions: [0, 2_300, 0]
++
++- name: 2025 benefits that may be excluded, both kinds of IRA and a traditional contribution entered for 2024 alone, this year's asked for first
++  # The results are asked for in the order in which they stand here.
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000, traditional_ira_contributions: {2024: 500}}
++      child: {age: 4, is_tax_unit_dependent: true}
++    tax_units:
++      tax_unit: {members: [claimant, student, child], filing_status: HEAD_OF_HOUSEHOLD}
++    households:
++      household: {members: [claimant, student, child], state_code: MT}
++  output:
++    traditional_ira_contributions: [0, 2_300, 0]
++    dependent_traditional_ira_deduction: [0, 2_300, 0]
++    dependent_adjusted_gross_income: [0, 2_300, 0]
++
++- name: 2026 benefits that may be excluded and both kinds of IRA
++  period: 2026
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000}
++      child: {age: 4, is_tax_unit_dependent: true}
++    tax_units:
++      tax_unit: {members: [claimant, student, child]}
++    households:
++      household: {members: [claimant, student, child], state_code: MT}
++  output:
++    dependent_traditional_ira_deduction: [0, 2_300, 0]
++    dependent_adjusted_gross_income: [0, 2_300, 0]
++    traditional_ira_contributions: [0, 2_300, 0]
++
++- name: 2026 benefits that may be excluded, both kinds of IRA and a traditional contribution entered for 2024 alone, this year's asked for first
++  # The results are asked for in the order in which they stand here.
++  period: 2026
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000, traditional_ira_contributions: {2024: 500}}
++      child: {age: 4, is_tax_unit_dependent: true}
++    tax_units:
++      tax_unit: {members: [claimant, student, child], filing_status: HEAD_OF_HOUSEHOLD}
++    households:
++      household: {members: [claimant, student, child], state_code: MT}
++  output:
++    traditional_ira_contributions: [0, 2_300, 0]
++    dependent_traditional_ira_deduction: [0, 2_300, 0]
++    dependent_adjusted_gross_income: [0, 2_300, 0]
++
++- name: 2025 benefits that may be excluded, both kinds of IRA and a Roth contribution entered for 2024 alone, the deduction asked for first
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000, roth_ira_contributions: {2024: 500}}
++      child: {age: 4, is_tax_unit_dependent: true}
++    tax_units:
++      tax_unit: {members: [claimant, student, child], filing_status: HEAD_OF_HOUSEHOLD}
++    households:
++      household: {members: [claimant, student, child], state_code: MT}
++  output:
++    dependent_traditional_ira_deduction: [0, 2_300, 0]
++    dependent_adjusted_gross_income: [0, 2_300, 0]
++    roth_ira_contributions: [0, 2_300, 0]
++
++- name: 2025 excluded benefits entered as $0 taxable and both kinds of IRA
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, taxable_dependent_care_benefits_reported: 0, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000}
++      child: {age: 4, is_tax_unit_dependent: true}
++    tax_units:
++      tax_unit: {members: [claimant, student, child]}
++    households:
++      household: {members: [claimant, student, child], state_code: MT}
++  output:
++    dependent_traditional_ira_deduction: [0, 1_600, 0]
++    dependent_adjusted_gross_income: [0, 1_600, 0]
++
++- name: 2025 taxable benefits entered as $1,400 and both kinds of IRA
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, taxable_dependent_care_benefits_reported: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000}
++      child: {age: 4, is_tax_unit_dependent: true}
++    tax_units:
++      tax_unit: {members: [claimant, student, child]}
++    households:
++      household: {members: [claimant, student, child], state_code: MT}
++  output:
++    dependent_traditional_ira_deduction: [0, 2_300, 0]
++    dependent_adjusted_gross_income: [0, 2_300, 0]
++
++- name: 2025 benefits that may be excluded and a traditional IRA alone, limited to the box 1 wages
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, traditional_ira_contributions_desired: 4_600}
++      child: {age: 4, is_tax_unit_dependent: true}
++    tax_units:
++      tax_unit: {members: [claimant, student, child]}
++    households:
++      household: {members: [claimant, student, child], state_code: MT}
++  output:
++    # The benefits don't raise the limit of the deduction while they are open.
++    dependent_traditional_ira_deduction: [0, 3_200, 0]
++    # 4,600 - 3,200. By law 4,600 - 4,600 or 3,200 - 3,200, 0 either way.
++    dependent_adjusted_gross_income: [0, 1_400, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/credits/elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_dependent_both_iras.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/credits/elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_dependent_both_iras.yaml
+new file mode 100644
+index 000000000000..7530ae6eb955
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/credits/elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_dependent_both_iras.yaml
+@@ -0,0 +1,267 @@
++# 26 U.S.C. 219(b)(1) and 408A(c)(2): a student's two IRA contributions share the
++# limit of their compensation. In most homes here that is 3,200 of box 1 wages and
++# 1,400 of taxable dependent care benefits, 4,600 in all. Montana's household income
++# starts from each member's federal adjusted gross income (MCA 15-30-2337(9)(a)): by law
++# 4,600 less the traditional contribution. The model still leaves the benefits out
++# (3,200), so the traditional contribution takes out only what the Roth one leaves of
++# the wages.
++- name: 2025 a student wants both kinds of IRA
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, taxable_dependent_care_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000}
++    tax_units:
++      tax_unit: {members: [claimant, student]}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    # Each contribution is 4,600 x 3,000 / 6,000 = 2,300.
++    dependent_traditional_ira_deduction: [0, 2_300]
++    # The Roth contribution leaves 3,200 - 2,300 = 900 of the wages, and
++    # 3,200 - 900 = 2,300. By law 4,600 - 2,300, the same.
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [33_000, 2_300]
++    # 3,300 - 5% x (35,300 - 12,600) = 2,165, capped at 1,150. From 35,000 to
++    # 37,500 the credit is 40%.
++    mt_elderly_homeowner_or_renter_credit: [460, 0]
++
++- name: 2025 both kinds of IRA and a Roth contribution entered for 2024 alone, this year's asked for first
++  # The results are asked for in the order in which they stand here.
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, taxable_dependent_care_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000, roth_ira_contributions: {2024: 500}}
++    tax_units:
++      tax_unit: {members: [claimant, student], filing_status: HEAD_OF_HOUSEHOLD}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    # Each contribution is 4,600 x 3,000 / 6,000 = 2,300.
++    roth_ira_contributions: [0, 2_300]
++    dependent_traditional_ira_deduction: [0, 2_300]
++    # The Roth contribution leaves 3,200 - 2,300 = 900 of the wages, and
++    # 3,200 - 900 = 2,300. By law 4,600 - 2,300, the same.
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [33_000, 2_300]
++    # 3,300 - 5% x (35,300 - 12,600) = 2,165, capped at 1,150. From 35,000 to
++    # 37,500 the credit is 40%.
++    mt_elderly_homeowner_or_renter_credit: [460, 0]
++
++- name: 2026 a student wants both kinds of IRA
++  period: 2026
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, taxable_dependent_care_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000}
++    tax_units:
++      tax_unit: {members: [claimant, student]}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    # Each contribution is 4,600 x 3,000 / 6,000 = 2,300.
++    dependent_traditional_ira_deduction: [0, 2_300]
++    # The Roth contribution leaves 3,200 - 2,300 = 900 of the wages, and
++    # 3,200 - 900 = 2,300. By law 4,600 - 2,300, the same.
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [33_000, 2_300]
++    # 3,300 - 5% x (35,300 - 12,600) = 2,165, capped at 1,150. From 35,000 to
++    # 37,500 the credit is 40%.
++    mt_elderly_homeowner_or_renter_credit: [460, 0]
++
++- name: 2026 both kinds of IRA and a Roth contribution entered for 2024 alone, this year's asked for first
++  # The results are asked for in the order in which they stand here.
++  period: 2026
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, taxable_dependent_care_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000, roth_ira_contributions: {2024: 500}}
++    tax_units:
++      tax_unit: {members: [claimant, student], filing_status: HEAD_OF_HOUSEHOLD}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    # Each contribution is 4,600 x 3,000 / 6,000 = 2,300.
++    roth_ira_contributions: [0, 2_300]
++    dependent_traditional_ira_deduction: [0, 2_300]
++    # The Roth contribution leaves 3,200 - 2,300 = 900 of the wages, and
++    # 3,200 - 900 = 2,300. By law 4,600 - 2,300, the same.
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [33_000, 2_300]
++    # 3,300 - 5% x (35,300 - 12,600) = 2,165, capped at 1,150. From 35,000 to
++    # 37,500 the credit is 40%.
++    mt_elderly_homeowner_or_renter_credit: [460, 0]
++
++- name: 2025 both kinds of IRA and a Roth contribution entered for 2024 alone, the credit asked for first
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, taxable_dependent_care_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000, roth_ira_contributions: {2024: 500}}
++    tax_units:
++      tax_unit: {members: [claimant, student], filing_status: HEAD_OF_HOUSEHOLD}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    # 3,300 - 5% x (35,300 - 12,600) = 2,165, capped at 1,150. From 35,000 to
++    # 37,500 the credit is 40%.
++    mt_elderly_homeowner_or_renter_credit: [460, 0]
++    # The Roth contribution leaves 3,200 - 2,300 = 900 of the wages, and
++    # 3,200 - 900 = 2,300. By law 4,600 - 2,300, the same.
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [33_000, 2_300]
++    dependent_traditional_ira_deduction: [0, 2_300]
++    roth_ira_contributions: [0, 2_300]
++
++- name: 2025 both kinds of IRA and a traditional contribution entered for 2024 alone, this year's asked for first
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, taxable_dependent_care_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000, traditional_ira_contributions: {2024: 500}}
++    tax_units:
++      tax_unit: {members: [claimant, student], filing_status: HEAD_OF_HOUSEHOLD}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    # Each contribution is 4,600 x 3,000 / 6,000 = 2,300.
++    traditional_ira_contributions: [0, 2_300]
++    dependent_traditional_ira_deduction: [0, 2_300]
++    # The Roth contribution leaves 3,200 - 2,300 = 900 of the wages, and
++    # 3,200 - 900 = 2,300. By law 4,600 - 2,300, the same.
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [33_000, 2_300]
++    # 3,300 - 5% x (35,300 - 12,600) = 2,165, capped at 1,150. From 35,000 to
++    # 37,500 the credit is 40%.
++    mt_elderly_homeowner_or_renter_credit: [460, 0]
++
++- name: 2025 a student's entered contributions to both kinds of IRA
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, traditional_ira_contributions: 2_300, roth_ira_contributions: 2_300}
++    tax_units:
++      tax_unit: {members: [claimant, student]}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    dependent_traditional_ira_deduction: [0, 2_300]
++    # The Roth contribution leaves 3,200 - 2,300 = 900 of the wages, and
++    # 3,200 - 900 = 2,300. By law 4,600 - 2,300, the same.
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [33_000, 2_300]
++    # 3,300 - 5% x (35,300 - 12,600) = 2,165, capped at 1,150. From 35,000 to
++    # 37,500 the credit is 40%.
++    mt_elderly_homeowner_or_renter_credit: [460, 0]
++
++- name: 2025 a Roth contribution above what the traditional one leaves of the limit takes nothing from it
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, traditional_ira_contributions: 3_000, roth_ira_contributions: 3_000}
++    tax_units:
++      tax_unit: {members: [claimant, student]}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    # The limit leaves 4,600 - 3,000 = 1,600 for the Roth contribution.
++    dependent_traditional_ira_deduction: [0, 3_000]
++    # 3,200 - (3,200 - 1,600) = 1,600. By law 4,600 - 3,000, the same.
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [33_000, 1_600]
++    # 33,000 + 1,600 is below 35,000, so the whole credit is due, up to 1,150.
++    mt_elderly_homeowner_or_renter_credit: [1_150, 0]
++
++- name: 2025 a student wants both kinds of IRA, and the household is one cent below $35,000
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 32_699.99, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, taxable_dependent_care_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000}
++    tax_units:
++      tax_unit: {members: [claimant, student]}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [32_699.99, 2_300]
++    # Below 35,000 the whole credit is due, up to 1,150.
++    mt_elderly_homeowner_or_renter_credit: [1_150, 0]
++
++- name: 2025 a student wants both kinds of IRA, and the household is at $35,000
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 32_700, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, taxable_dependent_care_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000}
++    tax_units:
++      tax_unit: {members: [claimant, student]}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [32_700, 2_300]
++    # 1,150 x 40%.
++    mt_elderly_homeowner_or_renter_credit: [460, 0]
++
++- name: 2025 with a traditional IRA alone, a student's income still leaves the benefits out
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, taxable_dependent_care_benefits: 1_400, traditional_ira_contributions_desired: 3_000}
++    tax_units:
++      tax_unit: {members: [claimant, student]}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    dependent_traditional_ira_deduction: [0, 3_000]
++    # 3,200 - 3,000. By law 4,600 - 3,000 = 1,600.
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [33_000, 200]
++    # Below 35,000 either way.
++    mt_elderly_homeowner_or_renter_credit: [1_150, 0]
++
++- name: 2025 without care benefits, a student who wants both kinds of IRA has the federal income
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000}
++    tax_units:
++      tax_unit: {members: [claimant, student]}
++    households:
++      household: {members: [claimant, student], state_code: MT}
++  output:
++    # Each contribution is 4,600 x 3,000 / 6,000 = 2,300.
++    dependent_traditional_ira_deduction: [0, 2_300]
++    # 4,600 - 2,300.
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [33_000, 2_300]
++    # 3,300 - 5% x (35,300 - 12,600) = 2,165, capped at 1,150. From 35,000 to
++    # 37,500 the credit is 40%.
++    mt_elderly_homeowner_or_renter_credit: [460, 0]
++
++- name: 2025 with benefits that may be excluded, a student who wants both kinds of IRA
++  # The child of four could be the student's own, and nothing entered shows how much
++  # of the benefits is taxable.
++  period: 2025
++  absolute_error_margin: 0.004
++  input:
++    people:
++      claimant: {age: 70, is_tax_unit_dependent: false, taxable_pension_income: 33_000, real_estate_taxes: 3_300}
++      student: {age: 20, is_full_time_student: true, is_tax_unit_dependent: true, employment_income: 4_600, dependent_care_employer_benefits: 1_400, traditional_ira_contributions_desired: 3_000, roth_ira_contributions_desired: 3_000}
++      child: {age: 4, is_tax_unit_dependent: true}
++    tax_units:
++      tax_unit: {members: [claimant, student, child]}
++    households:
++      household: {members: [claimant, student, child], state_code: MT}
++  output:
++    # 2,300 by law if the benefits are taxable. If they are excluded, they are
++    # nontaxable income, which counts too: 3,200 - 1,600 + 1,400 = 3,000.
++    mt_elderly_homeowner_or_renter_credit_gross_household_income: [33_000, 2_300, 0]
++    # 460 by law either way.
++    mt_elderly_homeowner_or_renter_credit: [460, 0, 0]
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py
+index 50dbd31bd856..1398d655577f 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py
+@@ -13,6 +13,7 @@ from policyengine_us.variables.household.expense.retirement.ira_compensation imp
+     dependent_ira_compensation,
+ )
+ from policyengine_us.variables.household.expense.retirement._ira_supplied_contributions import (
++    roth_ira_contributions_without_spousal_rule,
+     traditional_ira_contributions_without_spousal_rule,
+ )
+ 
+@@ -22,7 +23,8 @@ def dependent_traditional_ira_deduction_amount(
+ ):
+     """A tax unit dependent's IRC 219 deduction on their own return.
+ 
+-    Without line 1e, their taxable dependent care benefits count neither as
++    Without line 1e, this is the part that comes out of their other
++    compensation. Their taxable dependent care benefits then count neither as
+     compensation nor in modified AGI, and the income is added in 32 bits.
+     """
+     p = parameters(period).gov.irs.ald.ira.phase_out
+@@ -32,10 +34,27 @@ def dependent_traditional_ira_deduction_amount(
+     compensation = dependent_ira_compensation(person, period, parameters, with_line_1e)
+     # The spousal rule never reaches a dependent, so their contributions
+     # are figured on their own limit. This avoids the filer's filing
+-    # status, which itself depends on who is a dependent.
++    # status, which itself depends on who is a dependent. All their care
++    # benefits count for that limit, open or not, as they do in their AGI and
++    # in the model's traditional_ira_contributions.
++    own_limit = min_(
++        dollar_limit,
++        dependent_ira_compensation(person, period, parameters, count_open=True),
++    )
+     contributions = traditional_ira_contributions_without_spousal_rule(
+-        person, period, min_(dollar_limit, compensation)
++        person, period, own_limit
+     )
++    if not with_line_1e:
++        # The Roth contribution uses up the other compensation first. What it
++        # leaves is all that the traditional one can take out of it; the rest
++        # of that one comes out of the benefits.
++        roth_contributions = roth_ira_contributions_without_spousal_rule(
++            person, period, own_limit, contributions
++        )
++        contributions = min_(
++            contributions,
++            max_(min_(dollar_limit, compensation) - roth_contributions, 0),
++        )
+     active = person("ira_active_participant", period)
+     lives_with_spouse = person("dependent_lives_with_spouse", period)
+     start = where(lives_with_spouse, p.start.SEPARATE, p.start.SINGLE)
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_tax_exempt_social_security.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_tax_exempt_social_security.py
+index e05952241ec1..5bef2d71e0f9 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_tax_exempt_social_security.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_tax_exempt_social_security.py
+@@ -16,8 +16,8 @@ def dependent_magi_taxable_social_security(person, period, parameters):
+ 
+     # For Form 8962 we include line 1e and exclude Schedule 1 line 8s before
+     # applying Pub. 915 Worksheet 1 to the dependent's own income.
+-    # dependent_taxable_ss_magi holds line 1e already, except for a dependent
+-    # whose care_benefits_are_open.
++    # dependent_taxable_ss_magi leaves out line 8s and holds line 1e already,
++    # except for a dependent whose care_benefits_are_open.
+     adjustment = person.filled_array(0.0)
+     if "taxable_dependent_care_benefits" in sources:
+         benefits = person("taxable_dependent_care_benefits", period)
+@@ -26,8 +26,6 @@ def dependent_magi_taxable_social_security(person, period, parameters):
+             benefits,
+             np.round(benefits - dependent_line_1e(person, period, parameters), 2),
+         )
+-    if "irs_employment_income" in sources:
+-        adjustment -= person("excluded_medicaid_waiver_payments", period)
+     taxable = person("dependent_taxable_social_security", period)
+     if adjustment.any():
+         modified_agi = person("dependent_taxable_ss_magi", period) + adjustment
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py
+index 7e5299b6273a..44b20249b3d4 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py
+@@ -223,7 +223,8 @@ class dependent_taxable_ss_magi(Variable):
+     it. Above-the-line deductions the model records only for the tax unit
+     (health savings account contributions) are not attributed to
+     dependents. The IRC 461(l) excess business loss limit applies to the
+-    dependent's own business income and losses.
++    dependent's own business income and losses. Medicaid waiver payments that
++    IRC 131 excludes from gross income stay out.
+     """
+     definition_period = YEAR
+     defined_for = "is_tax_unit_dependent"
+@@ -233,10 +234,16 @@ class dependent_taxable_ss_magi(Variable):
+         "https://www.law.cornell.edu/uscode/text/26/1211#b",
+         # IRS Pub. 915 (2022), Worksheet 1, lines 3 through 8.
+         "https://www.irs.gov/pub/irs-prior/p915--2022.pdf#page=16",
++        "https://uscode.house.gov/us/usc/t26/s131/",
++        "https://www.irs.gov/pub/irs-drop/n-14-07.pdf",
+     )
+ 
+     def formula(person, period, parameters):
+         income, deductions = dependent_income_and_deductions(person, period, parameters)
++        if "irs_employment_income" in parameters(period).gov.irs.gross_income.sources:
++            # IRC 131 is not among the exclusions that IRC 86(b)(2)(A) sets
++            # aside. The wages in the income still hold the excluded payments.
++            income = income - person("excluded_medicaid_waiver_payments", period)
+ 
+         def modified_agi(income):
+             adjusted_gross_income = income - add(person, period, deductions)
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/taxable_dependent_care_benefits.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/taxable_dependent_care_benefits.py
+index 674ff3ee1590..d1629303a399 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/taxable_dependent_care_benefits.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/taxable_dependent_care_benefits.py
+@@ -52,7 +52,9 @@ def care_benefits_are_open(person, period, parameters):
+     Social Security and 2020 unemployment compensation exclusion leave line 1e
+     out, and add the income in 32 bits. Added in whole cents without the
+     benefits, it could fall just below a limit that the income with the
+-    benefits is above.
++    benefits is above. Only the contribution behind the IRA deduction is
++    worked out with the benefits, as the dependent's adjusted gross income
++    holds them.
+     """
+     waits = (
+         person("is_tax_unit_dependent", period)
+@@ -68,7 +70,7 @@ def care_benefits_are_open(person, period, parameters):
+     return waits & may_have_own_qualifying_person(person, period, parameters)
+ 
+ 
+-def dependent_line_1e(person, period, parameters):
++def dependent_line_1e(person, period, parameters, count_open=False):
+     """A tax unit dependent's own Form 1040 line 1e, in whole cents.
+ 
+     This is the dependent's taxable_dependent_care_benefits: the amount the
+@@ -81,18 +83,17 @@ def dependent_line_1e(person, period, parameters):
+     care_benefits_are_open, even if their IRA deduction could take out all
+     their compensation. Their adjusted gross income would then be the same
+     either way, but the deduction itself wouldn't, and Oklahoma's sales tax
+-    credit reads it.
++    credit reads it. With count_open, their benefits count here too.
+     """
+     name = "taxable_dependent_care_benefits"
+     if name not in parameters(period).gov.irs.gross_income.sources:
+         return person.filled_array(0.0)
+     amount = supplied_amount(person, name, period)
+     if amount is None:
+-        computed = where(
+-            care_benefits_are_open(person, period, parameters),
+-            0,
+-            form_2441_line_15(person, period),
+-        )
++        computed = form_2441_line_15(person, period)
++        if not count_open:
++            is_open = care_benefits_are_open(person, period, parameters)
++            computed = where(is_open, 0, computed)
+         reported = person("taxable_dependent_care_benefits_reported", period)
+         amount = where(reported >= 0, reported, computed)
+     return np.round(np.float64(max_(amount, 0)), 2)
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/credits/mt_elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_gross_household_income.py b/policyengine_us/variables/gov/states/mt/tax/income/credits/mt_elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_gross_household_income.py
+index e4324ace40c7..45c4848318ec 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/credits/mt_elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_gross_household_income.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/credits/mt_elderly_homeowner_or_renter/mt_elderly_homeowner_or_renter_credit_gross_household_income.py
+@@ -65,7 +65,9 @@ class mt_elderly_homeowner_or_renter_credit_gross_household_income(Variable):
+         # A dependent's federal AGI also holds their own taxable dependent care
+         # benefits (Form 1040 line 1e). They aren't counted here yet. So the
+         # amounts are the ones without them: no part of the IRA deduction
+-        # comes out of the benefits.
++        # comes out of the benefits. A dependent with a Roth IRA contribution
++        # as well has less of the other income left for the deduction. An
++        # entered ira_compensation is used as given, benefits included.
+         own = dependent_amounts_without_line_1e(person, period, parameters)
+         own_deductions = add_with_amounts(person, period, deduction_variables, own)
+         is_dependent = person("is_tax_unit_dependent", period)
+diff --git a/policyengine_us/variables/household/expense/retirement/_ira_supplied_contributions.py b/policyengine_us/variables/household/expense/retirement/_ira_supplied_contributions.py
+index ccc4d872f0da..c122667434a1 100644
+--- a/policyengine_us/variables/household/expense/retirement/_ira_supplied_contributions.py
++++ b/policyengine_us/variables/household/expense/retirement/_ira_supplied_contributions.py
+@@ -85,3 +85,18 @@ def traditional_ira_contributions_without_spousal_rule(person, period, own_limit
+         available = max_(own_limit - max_(supplied_roth, 0), 0)
+     denominator = where(generated_desired > 0, generated_desired, 1)
+     return desired_traditional * min_(available / denominator, 1)
++
++
++def roth_ira_contributions_without_spousal_rule(person, period, own_limit, traditional):
++    """Roth IRA contributions beside ``traditional`` under the same limit.
++
++    ``traditional`` is what ``traditional_ira_contributions_without_spousal_rule``
++    returns for ``own_limit``. The Roth contribution, supplied or desired, is
++    at most what that leaves of the limit (IRC 408A(c)(2)). Desired amounts
++    that share the limit in proportion use it up, so this is their Roth part.
++    The Roth income limit isn't applied.
++    """
++    roth = supplied_ira_contributions(person, period)["roth_ira_contributions"]
++    if roth is None:
++        roth = person("roth_ira_contributions_desired", period)
++    return clip(roth, 0, max_(own_limit - traditional, 0))
+diff --git a/policyengine_us/variables/household/expense/retirement/ira_compensation.py b/policyengine_us/variables/household/expense/retirement/ira_compensation.py
+index 30ec54bc0403..4ba30e1592e0 100644
+--- a/policyengine_us/variables/household/expense/retirement/ira_compensation.py
++++ b/policyengine_us/variables/household/expense/retirement/ira_compensation.py
+@@ -95,18 +95,23 @@ def ira_compensation_without_line_1e(person, period):
+     return max_(wages, 0) + max_(alimony, 0) + max_(self_employment_earnings, 0)
+ 
+ 
+-def dependent_ira_compensation(person, period, parameters, with_line_1e=True):
++def dependent_ira_compensation(
++    person, period, parameters, with_line_1e=True, count_open=False
++):
+     """IRA compensation for a tax unit dependent's own return.
+ 
+     A supplied ira_compensation is used as given. Otherwise this is the
+     ira_compensation formula with the dependent's line 1e read without the
+     filer's filing status. The same benefits are in the dependent's gross
+     income, and Treas. Reg. 1.219-1(c)(1) counts includible pay for services.
+-    With with_line_1e=False it leaves line 1e out.
++    With with_line_1e=False it leaves line 1e out, but not out of a supplied
++    ira_compensation. If that was supplied for another year alone, this
++    year's calculated amount is used, and line 1e is part of it. count_open is
++    that of dependent_line_1e.
+     """
+     if _is_supplied(person.simulation, "ira_compensation", period):
+         return person("ira_compensation", period)
+     compensation = ira_compensation_without_line_1e(person, period)
+     if not with_line_1e:
+         return compensation
+-    return compensation + dependent_line_1e(person, period, parameters)
++    return compensation + dependent_line_1e(person, period, parameters, count_open)
