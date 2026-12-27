@@ -1,0 +1,126 @@
+diff --git a/policyengine_us/tests/policy/draw/test_count_couples_and_friends.py b/policyengine_us/tests/policy/draw/test_count_couples_and_friends.py
+new file mode 100644
+index 000000000000..66bb7871dcd8
+--- /dev/null
++++ b/policyengine_us/tests/policy/draw/test_count_couples_and_friends.py
+@@ -0,0 +1,120 @@
++"""Homes with children under 18: married parents less than 15 years apart, beside a parent without a spouse who lives with another adult less than 15 years apart. From the Census Bureau's Annual Social and Economic Supplements of 2023 to 2026. Prints counts only."""
++
++import io
++import time
++import urllib.request
++import zipfile
++
++import pandas as pd
++
++URL = "https://www2.census.gov/programs-surveys/cps/datasets/{}/march/asecpub{}csv.zip"
++UNTAXED = "SS_VAL SSI_VAL PAW_VAL VET_VAL WC_VAL CSP_VAL FIN_VAL ED_VAL".split()
++PERSON = (
++    "PH_SEQ A_LINENO A_AGE A_SPOUSE PECOHAB PEPAR1 PEPAR2 PERLIS A_HSCOL A_FTPT "
++    "PTOTVAL MARSUPWT"
++).split() + UNTAXED
++# A dependent who isn't a qualifying child may have less than this much gross
++# income in the year before the survey (Rev. Proc. 2021-45, 2022-38, 2023-34,
++# 2024-40).
++LIMIT = {2023: 4_400, 2024: 4_700, 2025: 5_050, 2026: 5_200}
++
++
++def load(year):
++    for _ in range(4):
++        try:
++            q = urllib.request.Request(
++                URL.format(year, str(year)[2:]), headers={"User-Agent": "Mozilla/5.0"}
++            )
++            z = zipfile.ZipFile(
++                io.BytesIO(urllib.request.urlopen(q, timeout=300).read())
++            )
++            break
++        except Exception as e:
++            err = e
++            time.sleep(15)
++    else:
++        raise err
++
++    def part(start, cols):
++        name = [n for n in z.namelist() if n.lower().split("/")[-1].startswith(start)][
++            0
++        ]
++        return pd.read_csv(z.open(name), usecols=lambda c: c in cols)
++
++    p = part("pppub", PERSON)
++    h = part("hhpub", ["H_SEQ", "GESTFIPS"]).rename(columns={"H_SEQ": "PH_SEQ"})
++    d = p.merge(h, on="PH_SEQ")
++    d["year"] = year
++    return d
++
++
++def test_count(capsys):
++    def say(*a):
++        with capsys.disabled():
++            print(*a, flush=True)
++
++    years = (2023, 2024, 2025, 2026)
++    d = pd.concat([load(y) for y in years], ignore_index=True)
++    d["w"] = d.MARSUPWT / 100 / len(years)
++    d["hh"] = d.year * 10**6 + d.PH_SEQ
++    missing = [c for c in PERSON if c not in d.columns]
++    say("MISSING", missing, "PERSONS", len(d), "WEIGHTED", int(d.w.sum()))
++    d["untaxed"] = d[[c for c in UNTAXED if c in d.columns]].clip(lower=0).sum(axis=1)
++    d["gross"] = d.PTOTVAL - d.untaxed
++    d["limit"] = d.year.map(LIMIT)
++    C = {}
++    for hh, g in d[d.hh.isin(d[d.A_AGE < 18].hh.unique())].groupby("hh"):
++        people = {r.A_LINENO: r for r in g.itertuples()}
++        kids = [r for r in people.values() if r.A_AGE < 18]
++        parents = {
++            x for r in kids for x in (r.PEPAR1, r.PEPAR2) if x > 0 and x in people
++        }
++        found = set()
++        for r in kids:
++            own = [people[x] for x in {r.PEPAR1, r.PEPAR2} if x > 0 and x in people]
++            for p in own:
++                if p.A_SPOUSE > 0 and p.A_SPOUSE in people:
++                    near = abs(p.A_AGE - people[p.A_SPOUSE].A_AGE) < 15
++                    found.add("married, " + ("under 15" if near else "15 or more"))
++                    continue
++                if len(own) == 2:
++                    found.add("two unmarried parents of the child")
++                    continue
++                for x in people.values():
++                    student = x.A_HSCOL in (1, 2) and x.A_FTPT == 1
++                    if (
++                        x.A_LINENO in (p.A_LINENO, r.A_LINENO)
++                        or x.A_AGE < (24 if student else 19)
++                        or abs(x.A_AGE - p.A_AGE) >= 15
++                        or (x.A_SPOUSE > 0 and x.A_SPOUSE in people)
++                    ):
++                        continue
++                    kind = "parent and another adult, under 15"
++                    if x.gross < x.limit:
++                        found.add(kind + ", could be a dependent")
++                        partner = p.PECOHAB == x.A_LINENO or x.PECOHAB == p.A_LINENO
++                        found.add(
++                            kind
++                            + ", could be a dependent, "
++                            + ("partner" if partner else "no partner")
++                        )
++                        if x.A_LINENO not in parents:
++                            found.add(kind + ", could be a dependent, no child here")
++                    if x.PTOTVAL < x.limit:
++                        found.add(kind + ", all income under the limit")
++                    found.add(kind + ", any income")
++        w = float(max(r.w for r in kids))
++        low = min(int(r.PERLIS) for r in kids) in (1, 2, 3)
++        aid = float(g.PAW_VAL.clip(lower=0).sum()) > 0
++        places = ("USA", "California") if g.GESTFIPS.iloc[0] == 6 else ("USA",)
++        for place in places:
++            for group in (
++                ["all"] + ["under 150% of poverty"] * low + ["with cash aid"] * aid
++            ):
++                for kind in found:
++                    k = C.setdefault((place, group, kind), [0, 0.0])
++                    k[0] += 1
++                    k[1] += w
++    for k in sorted(C):
++        say("COUNT", " | ".join(k), "|", C[k][0], "|", int(C[k][1]))
++    assert C
