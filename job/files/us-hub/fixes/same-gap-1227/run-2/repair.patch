@@ -1,0 +1,295 @@
+diff -ruN a/policyengine_us/variables/gov/states/_ui_dependent_allowance.py b/policyengine_us/variables/gov/states/_ui_dependent_allowance.py
+--- a/policyengine_us/variables/gov/states/_ui_dependent_allowance.py	2026-12-27 19:55:25
++++ b/policyengine_us/variables/gov/states/_ui_dependent_allowance.py	2026-12-27 19:55:27
+@@ -8,6 +8,8 @@
+ )
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     group_member_indices,
++    has_parent_ids,
++    linked_child_count,
+     tax_unit_parent_indices,
+ )
+ 
+@@ -51,6 +53,32 @@
+     # Benefits are paid by the week, so a week shared in part is shared.
+     overlap = where(dated, np.ceil(np.round(overlap, 4)), overlap)
+     return max_(paid_weeks - overlap, 0)
++
++
++def married_filer(person, period):
++    """Whether each person is in a couple, by a marital unit of two people.
++
++    When marital units are left out, two adults of one return are paired by age.
++    That pair doesn't count if a child count or parent ids tell them apart.
++    """
++    couple = person.marital_unit
++    paired_by_age = couple("is_couple_inferred_from_ages", period)
++    tax_unit = person.tax_unit
++    child = person("is_tax_unit_dependent", period)
++    told = tax_unit.any(person("own_children_in_household", period) > 0) | (
++        tax_unit.any(child & has_parent_ids(person, period))
++    )
++    return (couple.nb_persons() == 2) & ~(paired_by_age & told)
++
++
++def can_claim_children(person, period):
++    """Whether a filer is married or the entries show a child of their own."""
++    child = person("is_tax_unit_dependent", period)
++    return (
++        married_filer(person, period)
++        | (person("own_children_in_household", period) > 0)
++        | (linked_child_count(person, period, child) > 0)
++    )
+ 
+ 
+ def names_spouse_of_filer(person, period):
+diff -ruN a/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_assisted_child.py b/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_assisted_child.py
+--- a/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_assisted_child.py	2026-12-27 19:55:26
++++ b/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_assisted_child.py	2026-12-27 19:55:27
+@@ -31,9 +31,11 @@
+         foster = person("is_in_foster_care", period)
+         candidates = eligible_child & ~foster
+         designated = candidates & person("az_ccap_designated_child", period)
+-        complete_designation = spm_unit.sum(designated) == limit
++        # R6-5-4914(D)(1) and (10): each parent applies for a family of their own.
++        family = person.tax_unit
++        complete_designation = family.sum(designated) == limit
+         age = person("age", period.this_year)
+         # R6-5-4918(D)(2)-(3): use a full family designation or the youngest children.
+-        youngest = person.get_rank(spm_unit, age, condition=candidates) < limit
++        youngest = person.get_rank(family, age, condition=candidates) < limit
+         selected = where(complete_designation, designated, youngest)
+         return eligible_child & (foster | exempt | selected)
+diff -ruN a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py
+--- a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py	2026-12-27 19:55:25
++++ b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py	2026-12-27 19:55:27
+@@ -1,6 +1,8 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states._ui_dependent_allowance import (
++    can_claim_children,
+     filers,
++    married_filer,
+     weeks_without_other_filer,
+ )
+ from policyengine_us.variables.gov.states.ct.dol.unemployment_insurance.ct_ui_dependent_allowance import (
+@@ -312,7 +314,11 @@
+         paid = filer & (paid_weeks > 0)
+         other_paid = tax_unit.sum(paid) - paid > 0
+         spouse = person("is_tax_unit_spouse", period)
+-        shared = where(spouse, person("ct_ui_shared_children", period), 0)
++        shared = where(
++            spouse & can_claim_children(person, period),
++            person("ct_ui_shared_children", period),
++            0,
++        )
+         # Regs., Conn. State Agencies § 31-222-15 counts a disabled or
+         # pregnant spouse who has worked.
+         disabled_or_pregnant = filer & (
+@@ -322,7 +328,7 @@
+             tax_unit.sum(disabled_or_pregnant) - disabled_or_pregnant > 0
+         )
+         nonworking_spouse = (
+-            filer & tax_unit("tax_unit_married", period) & other_disabled_or_pregnant
++            filer & married_filer(person, period) & other_disabled_or_pregnant
+         )
+         single_allowance = capped_allowance(
+             person,
+diff -ruN a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py
+--- a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py	2026-12-27 19:55:26
++++ b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py	2026-12-27 19:55:38
+@@ -1,5 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states._ui_dependent_allowance import (
++    can_claim_children,
+     weeks_without_other_filer,
+ )
+ from policyengine_us.variables.gov.states.me.dol.unemployment_insurance.me_ui_dependent_allowance import (
+@@ -270,6 +271,7 @@
+         _, keeps_january = claim_rate(person, period, parameters)
+         later_weeks = where(
+             spouse
++            & can_claim_children(person, period)
+             & allowance_passes_to_spouse(person, period, parameters)
+             & ~keeps_january,
+             weeks_without_other_filer(person, period, paid_weeks, p.waiting_weeks),
+diff -ruN a/policyengine_us/variables/gov/states/nc/ncdhhs/tanf/income/nc_tanf_countable_railroad_benefits.py b/policyengine_us/variables/gov/states/nc/ncdhhs/tanf/income/nc_tanf_countable_railroad_benefits.py
+--- a/policyengine_us/variables/gov/states/nc/ncdhhs/tanf/income/nc_tanf_countable_railroad_benefits.py	2026-12-27 19:55:26
++++ b/policyengine_us/variables/gov/states/nc/ncdhhs/tanf/income/nc_tanf_countable_railroad_benefits.py	2026-12-27 19:55:27
+@@ -1,9 +1,16 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++    has_parent_ids,
++    household_member_indices,
+     is_parent_of_child_in_spm_unit,
++    linked_child_count,
+ )
+ 
++# Somebody this much younger can be a person's child. An imputation, not a rule.
++MIN_YEARS_OLDER = 12
+ 
++
+ class nc_tanf_countable_railroad_benefits(Variable):
+     value_type = float
+     entity = Person
+@@ -32,7 +39,37 @@
+         age_limit = parameters(period).gov.states.nc.ncdhhs.tanf.eligibility.age_limit
+         child = person("age", period) < age_limit
+         parent = is_parent_of_child_in_spm_unit(person, period, child)
+-        parent_or_spouse = person.marital_unit.any(parent)
++        # A grandmother's own_children_in_household can mean her grown child.
++        # It shows a parent of a child here only if it is larger than the number
++        # of grown people in the home who can be her children.
++        age = person("age", period)
++        without_ids = ~has_parent_ids(person, period)
++        grown = person.filled_array(0)
++        for other in household_member_indices(person):
++            grown = grown + (
++                (other >= 0)
++                & ~child[other]
++                & without_ids[other]
++                & (age - age[other] >= MIN_YEARS_OLDER)
++            )
++        own = person("own_children_in_household", period)
++        linked = linked_child_count(person, period)
++        named = linked_child_count(person, period, child) > 0
++        parent = parent & (named | (own == 0) | (own - linked > grown))
++        # Two people whom the model paired by age alone are no couple if one is
++        # old enough to be the other's parent, unless a child's ids name both.
++        couple = person.marital_unit
++        first, second = co_resident_parent_indices(person, period)
++        unit = couple.reference_entity.members_entity_id
++        both = (first >= 0) & (second >= 0) & (unit[first] == unit[second])
++        shared = np.isin(np.arange(person.count), first[both])
++        far_apart = couple.max(age) - couple.min(age) >= MIN_YEARS_OLDER
++        guessed = (
++            couple("is_couple_inferred_from_ages", period)
++            & far_apart
++            & ~couple.any(shared)
++        )
++        parent_or_spouse = parent | (couple.any(parent) & ~guessed)
+         # A parent needs parent ids, is_parent or own_children_in_household. With
+         # none of them, the inputs can't tell a parent from a caretaker, and the
+         # adult's benefits stay out. A unit without a child is ineligible.
+diff -ruN a/policyengine_us/variables/gov/states/ny/otda/heap/eligibility/ny_heap_is_excluded_person.py b/policyengine_us/variables/gov/states/ny/otda/heap/eligibility/ny_heap_is_excluded_person.py
+--- a/policyengine_us/variables/gov/states/ny/otda/heap/eligibility/ny_heap_is_excluded_person.py	2026-12-27 19:55:27
++++ b/policyengine_us/variables/gov/states/ny/otda/heap/eligibility/ny_heap_is_excluded_person.py	2026-12-27 19:55:27
+@@ -20,5 +20,8 @@
+     )
+ 
+     def formula(person, period, parameters):
+-        # January approximates foster status in the application month.
+-        return person("is_in_foster_care", period.first_month)
++        # No input shows the application month, so foster care in any month counts.
++        foster = person.filled_array(False)
++        for month in period.get_subperiods(MONTH):
++            foster = foster | person("is_in_foster_care", month)
++        return foster
+diff -ruN a/policyengine_us/variables/gov/usda/snap/eligibility/student/meets_snap_parent_exception.py b/policyengine_us/variables/gov/usda/snap/eligibility/student/meets_snap_parent_exception.py
+--- a/policyengine_us/variables/gov/usda/snap/eligibility/student/meets_snap_parent_exception.py	2026-12-27 19:55:27
++++ b/policyengine_us/variables/gov/usda/snap/eligibility/student/meets_snap_parent_exception.py	2026-12-27 19:55:27
+@@ -22,6 +22,7 @@
+         year = period.this_year
+         is_parent = person("is_tax_unit_head_or_spouse", year)
+         spm_unit = person.spm_unit
++        tax_unit = person.tax_unit
+         parent_count = spm_unit.sum(is_parent)
+ 
+         p = parameters(period).gov.usda.snap.student
+@@ -41,12 +42,85 @@
+         needs_claim = is_higher_ed_student & ~person(
+             "meets_snap_non_parent_student_exception", period
+         )
+-        # Allocate to students needing this exception, then member order.
+-        # This is a modeling assumption, not a determination of actual care.
+         immigration_eligible = person("is_snap_immigration_status_eligible", period)
+         eligible_caregiver = is_parent & immigration_eligible
++        claimant = eligible_caregiver & needs_claim
++        # A child counts with the parents whom its ids name in the home, or else
++        # with the tax unit that lists it.
++        parent_1 = person("co_resident_parent_1_index", year)
++        parent_2 = person("co_resident_parent_2_index", year)
++        has_two_parents = (parent_1 >= 0) & (parent_2 >= 0)
++        rows = np.arange(person.count)
++        parent = where(parent_1 >= 0, parent_1, where(parent_2 >= 0, parent_2, rows))
++        unit = tax_unit.reference_entity.members_entity_id
++
++        def own_children(children):
++            counts = np.bincount(unit[parent[children]], minlength=tax_unit.count)
++            return counts[unit]
++
++        # A full-time student who is a child's only parent in the home is exempt
++        # until the child is 12 (7 U.S.C. 2015(e)(8); 7 CFR 273.5(b)(10)). Most
++        # state limits don't cover this exemption. Kansas's does, but only "when
++        # the responsibility is shared" (KEESM 2531), so an only parent keeps
++        # it. A spouse in the home rules it out, however the couple files.
++        spouse = person("ssi_co_resident_spouse_index", year)
++        is_single_parent = (
++            claimant
++            & is_full_time_student
++            & (tax_unit.sum(is_parent) == 1)
++            & (spouse < 0)
++            & (
++                own_children(
++                    (spm_unit_ages < p.child_age_limit.single_parent) & ~has_two_parents
++                )
++                > 0
++            )
++        )
++        # Who cares for a child is not an input, so this order is a modeling
++        # assumption, not a determination of actual care. First come students
++        # who need the claim for their own child under six, with single parents
++        # last because they are exempt without it. Then come other students who
++        # need it, and then everyone else. Within a group the fewest weekly work
++        # hours come first, then member order.
++        weekly_hours = person("weekly_hours_worked_before_lsr", year)
++        order = weekly_hours + is_single_parent * p.working_hours_threshold
++        # Spouses, and the two parents whom a child's ids name, share their
++        # young children, also when they file apart.
++        is_young_child = spm_unit_ages < young_child_limit
++        shared = is_young_child & has_two_parents
++        partner = np.full(person.count, -1)
++        partner[parent_1[shared]] = parent_2[shared]
++        partner[parent_2[shared]] = parent_1[shared]
++        partner = where(spouse >= 0, spouse, partner)
++        files_apart = (partner >= 0) & (unit[partner] != unit)
++        partner_is_first = (
++            files_apart
++            & claimant[partner]
++            & (
++                (order[partner] < order)
++                | ((order[partner] == order) & (partner < rows))
++            )
++        )
++        own_young_children = own_children(is_young_child)
++        claims_own_child = claimant & (
++            person.get_rank(tax_unit, order, claimant) + partner_is_first
++            < own_young_children + where(files_apart, own_young_children[partner], 0)
++        )
++        claim_group = select(
++            [
++                claims_own_child & ~is_single_parent,
++                claims_own_child,
++                needs_claim & ~is_single_parent,
++            ],
++            [0, 1, 2],
++            default=3,
++        )
++        # Students at the work exception's hours don't need the claim, so the
++        # hours of those who do never reach the next group.
+         claim_rank = person.get_rank(
+-            spm_unit, where(needs_claim, 0, 1), eligible_caregiver
++            spm_unit,
++            claim_group * p.working_hours_threshold + weekly_hours,
++            eligible_caregiver,
+         )
+         # A per-household state allows one claim. A per-child state allows one
+         # claim for each child under six. No state has both caps on a date.
+@@ -60,6 +134,7 @@
+         gets_claim = (
+             ~(caps_per_household | caps_per_child)
+             | ~immigration_eligible
++            | is_single_parent
+             | (eligible_caregiver & (claim_rank < claim_limit))
+         )
+         # Exception numbers follow 7 U.S.C. 2015(e); 7 CFR 273.5(b) orders
