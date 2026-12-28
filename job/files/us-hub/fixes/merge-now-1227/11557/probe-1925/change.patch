@@ -1,0 +1,2463 @@
+diff --git a/changelog.d/id-tafi-student-wages-whole-dollar-and-minimum-grant.fixed.md b/changelog.d/id-tafi-student-wages-whole-dollar-and-minimum-grant.fixed.md
+new file mode 100644
+index 000000000000..03b15b79d63e
+--- /dev/null
++++ b/changelog.d/id-tafi-student-wages-whole-dollar-and-minimum-grant.fixed.md
+@@ -0,0 +1 @@
++Idaho TAFI leaves out the wages of a dependent child under 18 who goes to school, pays whole dollars to families with wages, and pays nothing below $10 a month. For a teenager who left school enter `is_in_k12_school` as false, and for one who was married enter `id_tafi_child_has_married` as true. Without that entry the aid can be up to $3,708 a year too high.
+diff --git a/policyengine_us/parameters/gov/states/id/tafi/minimum_payment.yaml b/policyengine_us/parameters/gov/states/id/tafi/minimum_payment.yaml
+new file mode 100644
+index 000000000000..ca55cd31cd36
+--- /dev/null
++++ b/policyengine_us/parameters/gov/states/id/tafi/minimum_payment.yaml
+@@ -0,0 +1,14 @@
++description: Idaho pays no Temporary Assistance for Families in Idaho grant when the grant amount is below this amount.
++
++values:
++  1998-07-01: 10
++
++metadata:
++  unit: currency-USD
++  period: month
++  label: Idaho TAFI minimum payment
++  reference:
++    - title: IDAPA 16.03.08.254 (7-1-98) - Grant Less Than Ten Dollars Not Paid
++      href: https://adminrules.idaho.gov/rules/2019%20Archive%20C1/16/160308.pdf#page=22
++    - title: IDAPA 16.03.08.254 (3-17-22) - Grant Less Than Ten Dollars Not Paid
++      href: https://adminrules.idaho.gov/rules/2025%20Archive/16/160308.pdf#page=21
+diff --git a/policyengine_us/tests/core/test_id_tafi_income_reforms.py b/policyengine_us/tests/core/test_id_tafi_income_reforms.py
+new file mode 100644
+index 000000000000..f5d2c5d334a1
+--- /dev/null
++++ b/policyengine_us/tests/core/test_id_tafi_income_reforms.py
+@@ -0,0 +1,521 @@
++import gc
++
++import pytest
++from policyengine_core.reforms import Reform
++from policyengine_core.simulations import Simulation
++from policyengine_core.variables import Variable
++
++from policyengine_us.entities import Person
++from policyengine_us.model_api import MONTH, USD
++from policyengine_us.system import CountryTaxBenefitSystem
++
++_BASE_TBS = None
++
++
++def _get_base_tbs():
++    global _BASE_TBS
++    if _BASE_TBS is None:
++        _BASE_TBS = CountryTaxBenefitSystem()
++    return _BASE_TBS
++
++
++def _base_sit(wages=2_412, ss_parent=1_200, ss_child=0):
++    return {
++        "people": {
++            "parent": {
++                "age": {2026: 30},
++                "employment_income_before_lsr": {2026: wages},
++                "social_security": {2026: ss_parent},
++            },
++            "child": {
++                "age": {2026: 10},
++                "social_security": {2026: ss_child},
++            },
++        },
++        "spm_units": {"unit": {"members": ["parent", "child"]}},
++        "households": {
++            "household": {
++                "members": ["parent", "child"],
++                "state_code": {2026: "ID"},
++            }
++        },
++    }
++
++
++def test_id_tafi_warmed_branch_partial_year_and_explicit_subminimum():
++    tbs = _get_base_tbs()
++    sim = Simulation(
++        tax_benefit_system=tbs,
++        situation=_base_sit(wages=0, ss_parent=0, ss_child=0),
++    )
++    assert sim.calculate("id_tafi", "2026-01")[0] == pytest.approx(309.0)
++
++    # 1. Nonzero January override changes warmed Jan $309 -> $0, leaving $10/mo -> $110/yr.
++    branch = sim.get_branch("partial_year")
++    branch.set_input("tanf_gross_unearned_income", "2026-01", [299.99, 0.0])
++    branch.set_input("tanf_gross_unearned_income", 2026, [2_799.99, 789.0])
++    assert branch.calculate("id_tafi", "2026-01")[0] == pytest.approx(0.0)
++    assert branch.calculate("id_tafi", 2026)[0] == pytest.approx(110.0)
++    assert sim.calculate("id_tafi", "2026-01")[0] == pytest.approx(309.0)
++
++    # 2. 6-month ($2,100.90 Jan-Jun + $14,399.40 annual -> $299/mo -> $60/yr)
++    # and 11-month ($1,500.99 Jan-Nov + $16,809.89 annual -> $299 Dec -> $10) on warmed branches.
++    b6 = sim.get_branch("six_month_alloc")
++    for m in range(1, 7):
++        b6.set_input("tanf_gross_unearned_income", f"2026-{m:02d}", [2_100.90, 0.0])
++    _ = b6.calculate("id_tafi", "2026-07")
++    b6.set_input("tanf_gross_unearned_income", 2026, [14_399.40, 0.0])
++    assert b6.calculate("id_tafi", 2026)[0] == pytest.approx(60.0)
++
++    b11 = sim.get_branch("eleven_month_alloc")
++    for m in range(1, 12):
++        b11.set_input("tanf_gross_unearned_income", f"2026-{m:02d}", [1_500.99, 0.0])
++    b11.set_input("tanf_gross_unearned_income", 2026, [16_809.89, 0.0])
++    assert b11.calculate("id_tafi", "2026-12")[0] == pytest.approx(10.0)
++
++    # 3. Twelve explicit monthly id_tafi_grant_standard inputs with Dec=$9.9999
++    # must NOT promote explicit subminimum $9.9999 to $10.
++    b_sub = sim.get_branch("explicit_submin")
++    for m in range(1, 12):
++        b_sub.set_input("id_tafi_grant_standard", f"2026-{m:02d}", [309.0])
++    b_sub.set_input("id_tafi_grant_standard", "2026-12", [9.9999])
++    assert b_sub.calculate("id_tafi", "2026-12")[0] == pytest.approx(0.0)
++
++    # 4. Direct grant-standard partial-year cent allocation (Jan $255.96, warm Feb,
++    # annual $365.96 -> exact $10/mo across Feb-Dec -> $365.96/yr).
++    b_gs = sim.get_branch("grant_standard_partial")
++    b_gs.set_input("id_tafi_grant_standard", "2026-01", [255.96])
++    _ = b_gs.calculate("id_tafi", "2026-02")
++    b_gs.set_input("id_tafi_grant_standard", 2026, [365.96])
++    assert b_gs.calculate("id_tafi", 2026)[0] == pytest.approx(365.96)
++
++
++def _run_reform_case(case_name):
++    """Run one reform case in isolation and release its cloned system immediately."""
++    base_tbs = _get_base_tbs()
++    try:
++        if case_name == "custom_div12":
++
++            class tanf_gross_unearned_income(Variable):
++                value_type = float
++                entity = Person
++                label = "TANF gross unearned income"
++                unit = USD
++                definition_period = MONTH
++
++                def formula(person, period, parameters):
++                    return person("social_security", period.this_year) / 12
++
++            replace = type(
++                "CustomUnearnedDiv12",
++                (Reform,),
++                {
++                    "apply": lambda self: self.replace_variable(
++                        tanf_gross_unearned_income
++                    )
++                },
++            )
++            sim = Simulation(
++                tax_benefit_system=replace(base_tbs.clone()),
++                situation=_base_sit(wages=0, ss_parent=3_081.60, ss_child=506.40),
++            )
++            assert sim.calculate("id_tafi", "2026-01")[0] == pytest.approx(10.0)
++        elif case_name == "mixed_group":
++            reform = Reform.from_dict(
++                {
++                    "gov.hhs.tanf.cash.income.sources.unearned": {
++                        "2026-01-01.2100-12-31": ["social_security", "snap"]
++                    }
++                },
++                country_id="us",
++            )
++            sit = _base_sit(wages=0, ss_parent=2_002, ss_child=386)
++            sit["spm_units"]["unit"]["snap"] = {"2026-01": 50.0}
++            sim = Simulation(tax_benefit_system=reform(base_tbs.clone()), situation=sit)
++            assert sim.calculate("id_tafi", "2026-01")[0] == pytest.approx(10.0)
++        elif case_name == "stock":
++            reform = Reform.from_dict(
++                {
++                    "gov.hhs.tanf.cash.income.sources.unearned": {
++                        "2026-01-01.2100-12-31": ["bank_account_assets"]
++                    }
++                },
++                country_id="us",
++            )
++            sit = _base_sit(wages=0, ss_parent=0, ss_child=0)
++            sit["people"]["parent"]["bank_account_assets"] = {2026: 120.0}
++            sim = Simulation(tax_benefit_system=reform(base_tbs.clone()), situation=sit)
++            assert sim.calculate("id_tafi", "2026-01")[0] == pytest.approx(189.0)
++        elif case_name == "indexed_param":
++            reform = Reform.from_dict(
++                {
++                    "gov.hhs.tanf.cash.income.sources.unearned": {
++                        "2026-01-01.2100-12-31": [
++                            "gov.states.id.dhw.iccp.copay.amount.size_2.full_time[0].amount",
++                        ]
++                    }
++                },
++                country_id="us",
++            )
++            sim = Simulation(
++                tax_benefit_system=reform(base_tbs.clone()),
++                situation=_base_sit(wages=0, ss_parent=0, ss_child=0),
++            )
++            assert sim.calculate("id_tafi", "2026-01")[0] == pytest.approx(269.0)
++        elif case_name == "eternal_source":
++            reform = Reform.from_dict(
++                {
++                    "gov.hhs.tanf.cash.income.sources.unearned": {
++                        "2026-01-01.2100-12-31": ["ss_calculator_monthly_amount"]
++                    }
++                },
++                country_id="us",
++            )
++            sit = _base_sit(wages=0, ss_parent=0, ss_child=0)
++            sit["people"]["parent"]["ss_calculator_monthly_amount"] = {2026: 173.71}
++            sit["people"]["child"]["ss_calculator_monthly_amount"] = {2026: 125.29}
++            sim = Simulation(tax_benefit_system=reform(base_tbs.clone()), situation=sit)
++            assert sim.calculate("id_tafi", "2026-01")[0] == pytest.approx(10.0)
++        elif case_name == "projected_annual":
++            reform = Reform.from_dict(
++                {
++                    "gov.hhs.tanf.cash.income.sources.unearned": {
++                        "2026-01-01.2100-12-31": ["tax_unit_social_security"]
++                    }
++                },
++                country_id="us",
++            )
++            sit = _base_sit(wages=4_822, ss_parent=173.71, ss_child=173.69)
++            sit["tax_units"] = {"tu": {"members": ["parent", "child"]}}
++            sim = Simulation(tax_benefit_system=reform(base_tbs.clone()), situation=sit)
++            assert sim.calculate("id_tafi", "2026-01")[0] == pytest.approx(10.0)
++        elif case_name == "projected_monthly":
++            reform = Reform.from_dict(
++                {
++                    "gov.hhs.tanf.cash.income.sources.unearned": {
++                        "2026-01-01.2100-12-31": ["social_security", "slcsp"]
++                    }
++                },
++                country_id="us",
++            )
++            sit = _base_sit(wages=0, ss_parent=2_002, ss_child=386)
++            sit["tax_units"] = {"tu": {"members": ["parent", "child"]}}
++            sim = Simulation(tax_benefit_system=reform(base_tbs.clone()), situation=sit)
++            sim.set_input("slcsp", "2026-01", [512.04])
++            sim.set_input("slcsp", 2026, [1_062.04])
++            assert sim.calculate("id_tafi", 2026)[0] == pytest.approx(110.0)
++        elif case_name == "work_incentive_cents":
++            reform = Reform.from_dict(
++                {
++                    "gov.states.id.tafi.work_incentive_table.amount.2": {
++                        "2026-01-01.2100-12-31": 309.30
++                    }
++                },
++                country_id="us",
++            )
++            sim = Simulation(
++                tax_benefit_system=reform(base_tbs.clone()),
++                situation=_base_sit(wages=5_986, ss_parent=0, ss_child=0),
++            )
++            assert sim.calculate("id_tafi", "2026-01")[0] == pytest.approx(10.0)
++        elif case_name == "subtracts":
++            reform = Reform.from_dict(
++                {
++                    "gov.hhs.tanf.cash.income.sources.unearned": {
++                        "2026-01-01.2100-12-31": [
++                            "tax_exempt_unemployment_compensation"
++                        ]
++                    }
++                },
++                country_id="us",
++            )
++            sit = _base_sit(wages=0, ss_parent=0, ss_child=0)
++            sit["people"]["parent"]["unemployment_compensation"] = {2026: 1_200}
++            sim = Simulation(tax_benefit_system=reform(base_tbs.clone()), situation=sit)
++            assert sim.calculate("id_tafi", "2026-01")[0] == pytest.approx(309.0)
++    finally:
++        gc.collect()
++
++
++@pytest.mark.parametrize(
++    "case_name",
++    [
++        "custom_div12",
++        "mixed_group",
++        "stock",
++        "indexed_param",
++        "eternal_source",
++        "projected_annual",
++        "projected_monthly",
++        "work_incentive_cents",
++        "subtracts",
++    ],
++)
++def test_id_tafi_reforms_isolated(case_name):
++    _run_reform_case(case_name)
++
++
++def test_id_tafi_uprating_divorce_and_id_state_code_str():
++    tbs = _get_base_tbs()
++
++    # 1. Uprated fractional cents never round up via float32.
++    sit1 = {
++        "people": {
++            "parent": {
++                "age": {2026: 30},
++                "employment_income_before_lsr": {2025: 328.66},
++            },
++            "child": {"age": {2026: 10}},
++        },
++        "spm_units": {"unit": {"members": ["parent", "child"]}},
++        "households": {
++            "hh": {"members": ["parent", "child"], "state_code": {2026: "ID"}}
++        },
++    }
++    assert Simulation(tax_benefit_system=tbs, situation=sit1).calculate(
++        "id_tafi", "2026-01"
++    )[0] == pytest.approx(291.0)
++
++    sit2 = {
++        "people": {
++            "parent": {
++                "age": {2026: 30},
++                "employment_income_before_lsr": {2025: 26.76},
++                "social_security": {2026: 3_571.39},
++            },
++            "child": {"age": {2026: 10}},
++        },
++        "spm_units": {"unit": {"members": ["parent", "child"]}},
++        "households": {
++            "hh": {"members": ["parent", "child"], "state_code": {2026: "ID"}}
++        },
++    }
++    assert Simulation(tax_benefit_system=tbs, situation=sit2).calculate(
++        "id_tafi", "2026-01"
++    )[0] == pytest.approx(0.0)
++
++    # 2. Divorced 17yo loses exemption while 16yo student sibling earning $2,400
++    # with default divorce_year=2010 remains exempt ($269).
++    sit3 = {
++        "people": {
++            "adult": {"age": {2026: 40}},
++            "teen": {
++                "age": {2026: 17},
++                "is_in_k12_school": {2026: True},
++                "divorce_year": {2026: 2025},
++                "employment_income_before_lsr": {2026: 2_400},
++            },
++            "sibling": {
++                "age": {2026: 16},
++                "is_in_k12_school": {2026: True},
++                "employment_income_before_lsr": {2026: 2_400},
++            },
++        },
++        "spm_units": {"unit": {"members": ["adult", "teen", "sibling"]}},
++        "households": {
++            "hh": {
++                "members": ["adult", "teen", "sibling"],
++                "state_code": {2026: "ID"},
++            }
++        },
++    }
++    assert Simulation(tax_benefit_system=tbs, situation=sit3).calculate(
++        "id_tafi", "2026-01"
++    )[0] == pytest.approx(269.0)
++
++    # 3. Warmed branch setting state_code_str="ID" matches Core's ID mask ($309),
++    # while WA with id_tafi_eligible override still receives $0.
++    sit_str = {
++        "people": {"p": {"age": {2026: 30}}, "c": {"age": {2026: 10}}},
++        "spm_units": {"u": {"members": ["p", "c"]}},
++        "households": {"hh": {"members": ["p", "c"]}},
++    }
++    sim_str = Simulation(tax_benefit_system=tbs, situation=sit_str)
++    _ = sim_str.calculate("id_tafi", "2026-01")
++    b_id = sim_str.get_branch("id_str")
++    b_id.set_input("state_code_str", 2026, ["ID"])
++    assert b_id.calculate("id_tafi", "2026-01")[0] == pytest.approx(309.0)
++
++    sit_wa = {
++        "people": {
++            "p_id": {"age": {2026: 30}},
++            "c_id": {"age": {2026: 10}},
++            "p_wa": {"age": {2026: 30}},
++            "c_wa": {"age": {2026: 10}},
++        },
++        "spm_units": {
++            "u_id": {
++                "members": ["p_id", "c_id"],
++                "id_tafi_eligible": {"2026-01": True},
++            },
++            "u_wa": {
++                "members": ["p_wa", "c_wa"],
++                "id_tafi_eligible": {"2026-01": True},
++            },
++        },
++        "households": {
++            "hh_id": {"members": ["p_id", "c_id"], "state_code": {2026: "ID"}},
++            "hh_wa": {"members": ["p_wa", "c_wa"], "state_code": {2026: "WA"}},
++        },
++    }
++    assert Simulation(tax_benefit_system=tbs, situation=sit_wa).calculate(
++        "id_tafi", "2026-01"
++    ) == pytest.approx([309.0, 0.0])
++
++
++def test_id_tafi_r11_precision_and_status_regressions():
++    """Verify delete_arrays + date selector, stored branch values,
++    situation precision, multi-year/fractional-cent allocations, zero-net
++    cancellation, high-income annual exactness, unmarried minor parent student,
++    and disabled-veteran surviving spouse status."""
++    tbs = _get_base_tbs()
++
++    # 1. Deleting February after $365.96 allocation and setting date selector
++    #    to $9.9999 on February 1 pays $0 because $9.9999 is below $10.
++    sim1 = Simulation(
++        tax_benefit_system=tbs,
++        situation=_base_sit(wages=0, ss_parent=0, ss_child=0),
++    )
++    sim1.set_input("id_tafi_grant_standard", "2026-01", [255.96])
++    sim1.set_input("id_tafi_grant_standard", 2026, [365.96])
++    sim1.delete_arrays("id_tafi_grant_standard", "2026-02")
++    sim1.set_input("id_tafi_grant_standard", "2026-02-01", [9.9999])
++    assert sim1.calculate("id_tafi", "2026-02")[0] == pytest.approx(0.0)
++
++    # 2. Both branch entries store as $10 in float32. Section 254 pays $10.
++    # The next possible grant below it is $10 - $1/6,000, about $9.99983.
++    sim2 = Simulation(
++        tax_benefit_system=tbs,
++        situation=_base_sit(wages=0, ss_parent=0, ss_child=0),
++    )
++    b2 = sim2.get_branch("prec_collision")
++    b2.set_input("id_tafi_grant_standard", "2026-01", [9.9999996])
++    assert b2.calculate("id_tafi", "2026-01")[0] == pytest.approx(10.0)
++    b2.set_input("id_tafi_grant_standard", "2026-01", [10.0])
++    assert b2.calculate("id_tafi", "2026-01")[0] == pytest.approx(10.0)
++
++    # 3. The situation also stores $9.9999996 as $10, payable under section 254.
++    # With annual cents the next lower grant is $10 - $1/6,000, about $9.99983.
++    sit3 = _base_sit(wages=0, ss_parent=0, ss_child=0)
++    sit3["spm_units"]["unit"]["id_tafi_grant_standard"] = {"2026-01": 9.9999996}
++    assert Simulation(tax_benefit_system=tbs, situation=sit3).calculate(
++        "id_tafi", "2026-01"
++    )[0] == pytest.approx(10.0)
++
++    # 4. Multi-year allocation (year:2026:2) leaving $10/mo pays $410.14 in 2026.
++    sim4 = Simulation(
++        tax_benefit_system=tbs,
++        situation=_base_sit(wages=0, ss_parent=0, ss_child=0),
++    )
++    sim4.set_input("id_tafi_grant_standard", "2026-01", [300.14])
++    sim4.set_input("id_tafi_grant_standard", "year:2026:2", [530.14])
++    assert sim4.calculate("id_tafi", 2026)[0] == pytest.approx(410.14)
++
++    # 5. Fractional-cent allocation ($150.001 Jan + $260.001 annual -> $10/mo -> $260.001/yr).
++    sim5 = Simulation(
++        tax_benefit_system=tbs,
++        situation=_base_sit(wages=0, ss_parent=0, ss_child=0),
++    )
++    sim5.set_input("id_tafi_grant_standard", "2026-01", [150.001])
++    sim5.set_input("id_tafi_grant_standard", 2026, [260.001])
++    assert sim5.calculate("id_tafi", 2026)[0] == pytest.approx(260.001)
++
++    # 6. Zero net earnings ($100k + $90,000.02 wages vs -$95,000.01 x 2 SE loss)
++    #    with $2,400 SS does not activate work incentive ($109, not $189).
++    sit6 = {
++        "people": {
++            "a1": {
++                "age": {2026: 35},
++                "employment_income_before_lsr": {2026: 100_000.0},
++                "self_employment_income_before_lsr": {2026: -95_000.01},
++                "social_security": {2026: 2_400.0},
++            },
++            "a2": {
++                "age": {2026: 35},
++                "employment_income_before_lsr": {2026: 90_000.02},
++                "self_employment_income_before_lsr": {2026: -95_000.01},
++            },
++            "c": {"age": {2026: 5}},
++        },
++        "spm_units": {"u": {"members": ["a1", "a2", "c"]}},
++        "households": {
++            "hh": {"members": ["a1", "a2", "c"], "state_code": {2026: "ID"}}
++        },
++    }
++    assert Simulation(tax_benefit_system=tbs, situation=sit6).calculate(
++        "id_tafi", "2026-01"
++    )[0] == pytest.approx(109.0)
++
++    # 7. Annual income above unique-cent threshold ($135,000.01 wages - $129,020.01 SE
++    #    loss = $5,980 exact net earnings -> $10 minimum grant).
++    sit7 = _base_sit(wages=135_000.01, ss_parent=0, ss_child=0)
++    sit7["people"]["parent"]["self_employment_income_before_lsr"] = {2026: -129_020.01}
++    assert Simulation(tax_benefit_system=tbs, situation=sit7).calculate(
++        "id_tafi", "2026-01"
++    )[0] == pytest.approx(10.0)
++
++    # 8. Unmarried 17yo student parent living with 40yo household-head parent keeps
++    #    student earnings exemption per IDAPA §§127-128 & §215.03 ($309).
++    sit8 = {
++        "people": {
++            "grandparent": {
++                "age": {2026: 40},
++                "person_id": {2026: 1},
++                "is_household_head": {2026: True},
++            },
++            "minor_student": {
++                "age": {2026: 17},
++                "person_id": {2026: 2},
++                "parent_1_id": {2026: 1},
++                "is_in_k12_school": {2026: True},
++                "employment_income_before_lsr": {2026: 2_400},
++            },
++            "infant": {
++                "age": {2026: 1},
++                "person_id": {2026: 3},
++                "parent_1_id": {2026: 2},
++            },
++        },
++        "spm_units": {"u": {"members": ["grandparent", "minor_student", "infant"]}},
++        "households": {
++            "hh": {
++                "members": ["grandparent", "minor_student", "infant"],
++                "state_code": {2026: "ID"},
++            }
++        },
++    }
++    assert Simulation(tax_benefit_system=tbs, situation=sit8).calculate(
++        "id_tafi", "2026-01"
++    )[0] == pytest.approx(309.0)
++
++    # 9. Disabled-veteran surviving spouse status disqualifies widowed minor ($189).
++    sit9 = {
++        "people": {
++            "adult": {"age": {2026: 40}},
++            "widowed_minor": {
++                "age": {2026: 17},
++                "is_in_k12_school": {2026: True},
++                "is_surviving_spouse_of_disabled_veteran": {2026: True},
++                "employment_income_before_lsr": {2026: 2_400},
++            },
++        },
++        "spm_units": {"u": {"members": ["adult", "widowed_minor"]}},
++        "households": {
++            "hh": {"members": ["adult", "widowed_minor"], "state_code": {2026: "ID"}}
++        },
++    }
++    assert Simulation(tax_benefit_system=tbs, situation=sit9).calculate(
++        "id_tafi", "2026-01"
++    )[0] == pytest.approx(189.0)
++
++
++def test_id_tafi_branch_crosses_minimum_payment():
++    sim = Simulation(
++        tax_benefit_system=_get_base_tbs(),
++        situation=_base_sit(wages=0, ss_parent=0, ss_child=0),
++    )
++    branch = sim.get_branch("minimum_payment")
++    branch.set_input("id_tafi_grant_standard", "2026-01", [9.9999])
++    assert branch.calculate("id_tafi", "2026-01")[0] == pytest.approx(0.0)
++    branch.set_input("id_tafi_grant_standard", "2026-01", [10.0])
++    assert branch.calculate("id_tafi", "2026-01")[0] == pytest.approx(10.0)
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/id/tafi/id_tafi.yaml b/policyengine_us/tests/policy/baseline/gov/states/id/tafi/id_tafi.yaml
+index 1616057d37a4..26e1df6b6f3f 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/id/tafi/id_tafi.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/id/tafi/id_tafi.yaml
+@@ -101,3 +101,211 @@
+   output:
+     id_tafi: 309
+     # Work Incentive: 1,027 - 300 = 727, capped at 309
++
++- name: Grant from earned income is rounded down to a whole dollar
++  period: 2026-01
++  input:
++    people:
++      parent:
++        age: 30
++        employment_income_before_lsr: 2_412
++      child:
++        age: 10
++    spm_units:
++      unit:
++        members: [parent, child]
++    households:
++      household:
++        members: [parent, child]
++        state_code: ID
++  output:
++    # $2,412 / 12 x 60% = $120.60. Round $309 - $120.60 = $188.40 down to $188.
++    id_tafi_countable_earned_income: 120.60
++    id_tafi_grant_standard: 188.40
++    id_tafi: 188
++
++- name: Grants below ten dollars are withheld and ten dollars is payable
++  period: 2026-01
++  input:
++    people:
++      parent_below:
++        age: 30
++        social_security: 3_600
++      child_below:
++        age: 10
++      parent_at_minimum:
++        age: 30
++        social_security: 3_588
++      child_at_minimum:
++        age: 10
++    spm_units:
++      below_minimum:
++        members: [parent_below, child_below]
++      at_minimum:
++        members: [parent_at_minimum, child_at_minimum]
++    households:
++      household_below:
++        members: [parent_below, child_below]
++        state_code: ID
++      household_at_minimum:
++        members: [parent_at_minimum, child_at_minimum]
++        state_code: ID
++  output:
++    # $309 - $3,600 / 12 = $9. $309 - $3,588 / 12 = $10.
++    id_tafi_grant_standard: [9, 10]
++    id_tafi_eligible: [true, true]
++    id_tafi: [0, 10]
++
++- name: Exact whole-dollar earned-income grant pays at the minimum
++  period: 2026-01
++  input:
++    people:
++      parent_at_minimum:
++        age: 30
++        employment_income_before_lsr: 5_964
++        social_security: 9.60
++      child_at_minimum:
++        age: 10
++      parent_below:
++        age: 30
++        employment_income_before_lsr: 5_964.24
++        social_security: 9.48
++      child_below:
++        age: 10
++    spm_units:
++      at_minimum:
++        members: [parent_at_minimum, child_at_minimum]
++      below_minimum:
++        members: [parent_below, child_below]
++    households:
++      household_at_minimum:
++        members: [parent_at_minimum, child_at_minimum]
++        state_code: ID
++      household_below:
++        members: [parent_below, child_below]
++        state_code: ID
++  output:
++    # $309 - $497 x 60% - $0.80 = $10.
++    # $309 - $497.02 x 60% - $0.79 = $9.998, which rounds down to $9.
++    id_tafi: [10, 0]
++
++- name: Exact ten-dollar grants survive float32 precision in both earned and unearned branches
++  period: 2026-01
++  input:
++    people:
++      parent_earned:
++        age: 30
++        employment_income_before_lsr: 399
++        alimony_income: 163.32
++        social_security: 3_138.60
++      child_earned:
++        age: 10
++        social_security: 46.68
++      parent_unearned:
++        age: 30
++        social_security: 3_081.60
++      child_unearned:
++        age: 10
++        social_security: 506.40
++    spm_units:
++      unit_earned:
++        members: [parent_earned, child_earned]
++      unit_unearned:
++        members: [parent_unearned, child_unearned]
++    households:
++      hh_earned:
++        members: [parent_earned, child_earned]
++        state_code: ID
++      hh_unearned:
++        members: [parent_unearned, child_unearned]
++        state_code: ID
++  output:
++    # Unit 1: $309 - $19.95 - $279.05 = $10.00 -> pays $10.
++    # Unit 2: $309 - $299.00 = $10.00 -> pays $10.
++    id_tafi_grant_standard: [10, 10]
++    id_tafi: [10, 10]
++
++- name: Grant rounding and ten-dollar minimum apply before March 2022
++  period: 2022-03
++  input:
++    people:
++      parent_min:
++        age: {2022: 30}
++        social_security: {2022: 3_600}
++      child_min:
++        age: {2022: 10}
++      parent_round:
++        age: {2022: 30}
++        employment_income_before_lsr: {2022: 2_412}
++      child_round:
++        age: {2022: 10}
++    spm_units:
++      unit_min:
++        members: [parent_min, child_min]
++      unit_round:
++        members: [parent_round, child_round]
++    households:
++      hh_min:
++        members: [parent_min, child_min]
++        state_code: {2022: ID}
++      hh_round:
++        members: [parent_round, child_round]
++        state_code: {2022: ID}
++  output:
++    # Effective July 1998 per IDAPA 16.03.08 §§ 252, 254 (no March 2022 cliff).
++    id_tafi: [0, 188]
++
++- name: Zero net earned income from offsetting sources does not trigger earned-income work incentive
++  period: 2026-01
++  input:
++    people:
++      parent:
++        age: {2026: 35}
++        employment_income_before_lsr: {2026: 6_000}
++        self_employment_income_before_lsr: {2026: -8_000}
++        sstb_self_employment_income_before_lsr: {2026: 2_000}
++        social_security: {2026: 2_400}
++      child1: {age: {2026: 10}}
++      child2: {age: {2026: 8}}
++    spm_units:
++      unit: {members: [parent, child1, child2]}
++    households:
++      household: {members: [parent, child1, child2], state_code: {2026: ID}}
++  output:
++    id_tafi_countable_earned_income: 0
++    id_tafi: 109
++
++- name: Uprated annual wages preserve fractional cents at the ten-dollar minimum boundary
++  period: 2026-01
++  input:
++    people:
++      parent:
++        age: {2025: 30, 2026: 31}
++        employment_income_before_lsr: {2025: 5_780.55}
++      child: {age: {2025: 10, 2026: 11}}
++    spm_units:
++      unit: {members: [parent, child]}
++    households:
++      household: {members: [parent, child], state_code: {2025: ID, 2026: ID}}
++  output:
++    id_tafi: 0
++
++- name: Split taxable and tax-exempt interest preserves exact $10 minimum grant
++  period: 2026-01
++  input:
++    people:
++      parent:
++        age: 30
++        employment_income_before_lsr: 5_401
++        tax_exempt_interest_income: 173.71
++        taxable_interest_income: 173.69
++      child:
++        age: 10
++    spm_units:
++      unit: {members: [parent, child]}
++    households:
++      hh: {members: [parent, child], state_code: ID}
++  output:
++    # Earned countable = 5401/12 * 0.6 = 270.05; interest = (173.71+173.69)/12 = 28.95.
++    # Grant standard = 309 - 270.05 - 28.95 = $10.00 -> pays $10.
++    id_tafi: 10
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/id/tafi/id_tafi_countable_earned_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/id/tafi/id_tafi_countable_earned_income.yaml
+index 446c66f0561d..01b8846855bd 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/id/tafi/id_tafi_countable_earned_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/id/tafi/id_tafi_countable_earned_income.yaml
+@@ -114,3 +114,444 @@
+     id_tafi_countable_earned_income: 60
+     # Monthly earned: 1,200 / 12 = 100
+     # 60% counted: 100 * 0.60 = 60
++
++- name: Secondary-school dependent's wages are excluded
++  period: 2026-01
++  input:
++    people:
++      parent:
++        age: 38
++      child:
++        age: 17
++        is_in_k12_school: false
++        is_in_secondary_school: true
++        employment_income_before_lsr: 2_400
++    spm_units:
++      unit:
++        members: [parent, child]
++    households:
++      household:
++        members: [parent, child]
++        state_code: ID
++  output:
++    # Exclude all $2,400 / 12 = $200 in monthly wages. The grant is $309.
++    id_tafi_countable_earned_income: 0
++    id_tafi: 309
++
++- name: K-12 dependent's wages are excluded and a minor head's wages count
++  period: 2026-01
++  input:
++    people:
++      adult:
++        age: 38
++      student:
++        age: 17
++        is_in_k12_school: true
++        employment_income_before_lsr: 2_400
++      minor_parent:
++        age: 17
++        is_in_k12_school: true
++        employment_income_before_lsr: 2_412
++      infant:
++        age: 1
++    spm_units:
++      adult_unit:
++        members: [adult, student]
++      minor_parent_unit:
++        members: [minor_parent, infant]
++    households:
++      adult_household:
++        members: [adult, student]
++        state_code: ID
++      minor_parent_household:
++        members: [minor_parent, infant]
++        state_code: ID
++  output:
++    # Exclude the dependent's $200/month. Count $2,412 / 12 x 60% = $120.60 for the minor head.
++    id_tafi_countable_earned_income: [0, 120.60]
++
++- name: Married minor student does not receive dependent earnings exclusion
++  period: 2026-01
++  input:
++    people:
++      spouse_adult:
++        age: 18
++      minor_student:
++        age: 17
++        is_in_k12_school: true
++        employment_income_before_lsr: 2_400
++      infant:
++        age: 1
++    marital_units:
++      couple:
++        members: [spouse_adult, minor_student]
++      baby_mu:
++        members: [infant]
++    spm_units:
++      unit:
++        members: [spouse_adult, minor_student, infant]
++    households:
++      household:
++        members: [spouse_adult, minor_student, infant]
++        state_code: ID
++  output:
++    # IDAPA 16.03.08.127: married minor is no longer a dependent child.
++    # $200 x 60% = $120 countable; work incentive $389 - $120 = $269.
++    id_tafi_countable_earned_income: 120
++    id_tafi: 269
++
++- name: Separate-filing dependent student retains earnings exclusion
++  period: 2026-01
++  input:
++    people:
++      parent:
++        age: 38
++      student:
++        age: 17
++        is_in_k12_school: true
++        employment_income_before_lsr: 2_400
++        tax_unit_role_input: HEAD
++        claimed_as_dependent_on_another_return: true
++    tax_units:
++      parent_tax:
++        members: [parent]
++      student_tax:
++        members: [student]
++    spm_units:
++      unit:
++        members: [parent, student]
++    households:
++      household:
++        members: [parent, student]
++        state_code: ID
++  output:
++    # IDAPA 16.03.08.215.03 has no separate-filing exception.
++    id_tafi_countable_earned_income: 0
++    id_tafi: 309
++
++- name: Historical dependent-child rule excludes full-time 18-year-old secondary student before April 2019
++  period: 2019-03
++  input:
++    people:
++      parent:
++        age: {2019: 40}
++      student_18:
++        age: {2019: 18}
++        is_in_secondary_school: {2019: true}
++        is_full_time_student: {2019: true}
++        employment_income_before_lsr: {2019: 2_400}
++      younger_child:
++        age: {2019: 10}
++    spm_units:
++      unit:
++        members: [parent, student_18, younger_child]
++    households:
++      household:
++        members: [parent, student_18, younger_child]
++        state_code: {2019: ID}
++  output:
++    # IDAPA 16.03.08.010.07 (3-30-01): 18yo full-time secondary student was a dependent child before 2019-04-11.
++    id_tafi_countable_earned_income: 0
++    id_tafi: 309
++
++- name: Student exclusion applies in March 2022 before the 2022 re-codification
++  period: 2022-03
++  input:
++    people:
++      parent:
++        age: {2022: 38}
++      student:
++        age: {2022: 17}
++        is_in_k12_school: {2022: true}
++        employment_income_before_lsr: {2022: 2_400}
++    spm_units:
++      unit:
++        members: [parent, student]
++    households:
++      household:
++        members: [parent, student]
++        state_code: {2022: ID}
++  output:
++    # Effective July 1998 per IDAPA 16.03.08.215.03.
++    id_tafi_countable_earned_income: 0
++    id_tafi: 309
++
++- name: Legally separated minor student does not regain dependent earnings exclusion
++  period: 2026-01
++  input:
++    people:
++      parent_18:
++        age: 18
++        is_separated_under_decree: true
++      minor_student:
++        age: 17
++        is_separated_under_decree: true
++        is_in_k12_school: true
++        employment_income_before_lsr: 2_400
++      infant:
++        age: 1
++    marital_units:
++      mu_adult:
++        members: [parent_18]
++      mu_minor:
++        members: [minor_student]
++      mu_infant:
++        members: [infant]
++    spm_units:
++      unit:
++        members: [parent_18, minor_student, infant]
++    households:
++      household:
++        members: [parent_18, minor_student, infant]
++        state_code: ID
++  output:
++    # IDAPA 16.03.08.127: separation/divorce does not restore dependent-child status.
++    id_tafi_countable_earned_income: 120
++    id_tafi: 269
++
++- name: Historical dependent-child rule covers fractional age 18.5 full-time secondary student before April 2019
++  period: 2019-03
++  input:
++    people:
++      parent:
++        age: {2019: 40}
++      student_18_5:
++        age: {2019: 18.5}
++        is_in_secondary_school: {2019: true}
++        is_full_time_student: {2019: true}
++        employment_income_before_lsr: {2019: 2_400}
++      younger_child:
++        age: {2019: 10}
++    spm_units:
++      unit:
++        members: [parent, student_18_5, younger_child]
++    households:
++      household:
++        members: [parent, student_18_5, younger_child]
++        state_code: {2019: ID}
++  output:
++    # IDAPA 16.03.08.010.07 (3-30-01): under age 19 covers fractional ages 18.x.
++    id_tafi_countable_earned_income: 0
++    id_tafi: 309
++
++- name: Ordinary separated and widowed minors are not dependent children, while nonpublic K-12 fractional-age minor is exempt
++  period: 2026-01
++  input:
++    people:
++      p_sep: {age: {2026: 35}}
++      m_sep: {age: {2026: 17}, is_in_k12_school: {2026: true}, is_separated: {2026: true}, employment_income_before_lsr: {2026: 2_400}}
++      p_wid: {age: {2026: 35}}
++      m_wid: {age: {2026: 17}, is_in_k12_school: {2026: true}, is_surviving_spouse: {2026: true}, employment_income_before_lsr: {2026: 2_400}}
++      p_nonpub: {age: {2026: 35}}
++      m_nonpub: {age: {2026: 17.5}, is_in_k12_nonpublic_school: {2026: true}, employment_income_before_lsr: {2026: 2_400}}
++    spm_units:
++      u_sep: {members: [p_sep, m_sep]}
++      u_wid: {members: [p_wid, m_wid]}
++      u_nonpub: {members: [p_nonpub, m_nonpub]}
++    households:
++      h_sep: {members: [p_sep, m_sep], state_code: {2026: ID}}
++      h_wid: {members: [p_wid, m_wid], state_code: {2026: ID}}
++      h_nonpub: {members: [p_nonpub, m_nonpub], state_code: {2026: ID}}
++  output:
++    id_tafi_countable_earned_income: [120, 120, 0]
++    id_tafi: [189, 189, 309]
++
++- name: Married minor filing separate return without explicit marital unit is not exempt
++  period: 2026-01
++  input:
++    people:
++      parent: {age: {2026: 35}}
++      married_minor:
++        age: {2026: 17}
++        is_in_k12_school: {2026: true}
++        tax_unit_role_input: {2026: HEAD}
++        employment_income_before_lsr: {2026: 2_400}
++      baby: {age: {2026: 1}, tax_unit_role_input: {2026: DEPENDENT}}
++    tax_units:
++      parent_tu:
++        members: [parent]
++        filing_status: {2026: SEPARATE}
++      minor_tu:
++        members: [married_minor, baby]
++        filing_status: {2026: SEPARATE}
++    spm_units:
++      unit:
++        members: [parent, married_minor, baby]
++    households:
++      household:
++        members: [parent, married_minor, baby]
++        state_code: {2026: ID}
++  output:
++    id_tafi_countable_earned_income: 120
++    id_tafi: 269
++
++- name: Married minor filing surviving spouse or joint status is not exempt
++  period: 2026-01
++  input:
++    people:
++      parent_a: {age: {2026: 40}}
++      minor_ss:
++        age: {2026: 17}
++        is_in_k12_school: {2026: true}
++        tax_unit_role_input: {2026: HEAD}
++        employment_income_before_lsr: {2026: 2_400}
++      baby_a: {age: {2026: 1}, tax_unit_role_input: {2026: DEPENDENT}}
++      parent_b: {age: {2026: 40}}
++      minor_jt:
++        age: {2026: 17}
++        is_in_k12_school: {2026: true}
++        tax_unit_role_input: {2026: HEAD}
++        employment_income_before_lsr: {2026: 2_400}
++      baby_b: {age: {2026: 1}, tax_unit_role_input: {2026: DEPENDENT}}
++    tax_units:
++      tu_parent_a:
++        members: [parent_a]
++        filing_status: {2026: SINGLE}
++      tu_minor_ss:
++        members: [minor_ss, baby_a]
++        filing_status: {2026: SURVIVING_SPOUSE}
++      tu_parent_b:
++        members: [parent_b]
++        filing_status: {2026: SINGLE}
++      tu_minor_jt:
++        members: [minor_jt, baby_b]
++        filing_status: {2026: JOINT}
++    spm_units:
++      unit_ss: {members: [parent_a, minor_ss, baby_a]}
++      unit_jt: {members: [parent_b, minor_jt, baby_b]}
++    households:
++      hh_ss: {members: [parent_a, minor_ss, baby_a], state_code: {2026: ID}}
++      hh_jt: {members: [parent_b, minor_jt, baby_b], state_code: {2026: ID}}
++  output:
++    id_tafi_countable_earned_income: [120, 120]
++    id_tafi: [269, 269]
++
++- name: Affirmative full-time student or college attendance exempts 17.5-year-old minor
++  period: 2026-01
++  input:
++    people:
++      parent_ft: {age: 40}
++      minor_ft:
++        age: 17.5
++        is_full_time_student: true
++        employment_income_before_lsr: 2_400
++      parent_col: {age: 40}
++      minor_col:
++        age: 17.5
++        is_full_time_college_student: true
++        employment_income_before_lsr: 2_400
++    spm_units:
++      unit_ft: {members: [parent_ft, minor_ft]}
++      unit_col: {members: [parent_col, minor_col]}
++    households:
++      hh_ft: {members: [parent_ft, minor_ft], state_code: ID}
++      hh_col: {members: [parent_col, minor_col], state_code: ID}
++  output:
++    id_tafi_countable_earned_income: [0, 0]
++    id_tafi: [309, 309]
++
++- name: Pre-April-2019 age 18.5 nonpublic K-12 secondary student is exempt
++  period: 2019-03
++  input:
++    people:
++      parent: {age: {2019: 40}}
++      student_18_5:
++        age: {2019: 18.5}
++        is_in_secondary_school: {2019: true}
++        is_in_k12_nonpublic_school: {2019: true}
++        employment_income_before_lsr: {2019: 2_400}
++      younger_child: {age: {2019: 10}}
++    spm_units:
++      unit: {members: [parent, student_18_5, younger_child]}
++    households:
++      hh: {members: [parent, student_18_5, younger_child], state_code: {2019: ID}}
++  output:
++    id_tafi_countable_earned_income: 0
++    id_tafi: 309
++
++- name: Explicit monthly_age under 18 exempts 18-year-old student wages in that month
++  period: 2026-01
++  input:
++    people:
++      parent: {age: {2026: 40}}
++      teen:
++        age: {2026: 18}
++        monthly_age: {2026-01: 17.5}
++        is_in_k12_school: {2026: true}
++        employment_income_before_lsr: {2026: 2_400}
++      younger_child: {age: {2026: 10}}
++    spm_units:
++      unit: {members: [parent, teen, younger_child]}
++    households:
++      hh: {members: [parent, teen, younger_child], state_code: {2026: ID}}
++  output:
++    id_tafi_countable_earned_income: 0
++    id_tafi: 309
++
++- name: Explicit monthly_age of 18 removes student exemption for 17-year-old annual age
++  period: 2026-01
++  input:
++    people:
++      parent: {age: {2026: 40}}
++      teen:
++        age: {2026: 17}
++        monthly_age: {2026-01: 18}
++        is_in_k12_school: {2026: true}
++        employment_income_before_lsr: {2026: 2_400}
++    spm_units:
++      unit: {members: [parent, teen]}
++    households:
++      hh: {members: [parent, teen], state_code: {2026: ID}}
++  output:
++    id_tafi_countable_earned_income: 120
++    # Sections 010.06 and 125.01 require a child under 18. The only child
++    # is 18, so the family gets $0 even though 60% of $200 is $120.
++    id_tafi: 0
++
++- name: Child-only caretaker grant exempts oldest minor sibling's student wages
++  period: 2026-01
++  input:
++    people:
++      caretaker:
++        age: 55
++        is_household_head: true
++      older_sib:
++        age: 17
++        parent_1_id: 999
++        is_in_k12_school: true
++        employment_income_before_lsr: 2_400
++      younger_sib:
++        age: 16
++        parent_1_id: 999
++        is_in_k12_school: true
++    spm_units:
++      caretaker_unit: {members: [caretaker]}
++      child_unit: {members: [older_sib, younger_sib]}
++    households:
++      hh: {members: [caretaker, older_sib, younger_sib], state_code: ID}
++  output:
++    id_tafi_countable_earned_income: [0, 0]
++    id_tafi: [0, 309]
++
++- name: Dependent student living with spouse loses student earnings exemption
++  period: 2026-01
++  input:
++    people:
++      adult: {age: 45, is_tax_unit_head: true}
++      teen:
++        age: 17
++        is_tax_unit_dependent: true
++        dependent_lives_with_spouse: true
++        is_in_k12_school: true
++        employment_income_before_lsr: 3_600
++      teen_spouse: {age: 18}
++      infant: {age: 1}
++    tax_units:
++      tu: {members: [adult, teen, teen_spouse, infant]}
++    spm_units:
++      unit: {members: [adult, teen, teen_spouse, infant]}
++    households:
++      hh: {members: [adult, teen, teen_spouse, infant], state_code: ID}
++  output:
++    id_tafi_countable_earned_income: 180
++    id_tafi: 289
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/id/tafi/id_tafi_student_wages_and_whole_dollars.yaml b/policyengine_us/tests/policy/baseline/gov/states/id/tafi/id_tafi_student_wages_and_whole_dollars.yaml
+new file mode 100644
+index 000000000000..9225335d208e
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/id/tafi/id_tafi_student_wages_and_whole_dollars.yaml
+@@ -0,0 +1,973 @@
++- name: student wages only
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 17}
++        employment_income_before_lsr: {2025: 4800}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 309, 2025: 3708}
++
++- name: student wages only beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 17}
++        employment_income_before_lsr: {2025: 4800}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [309, 209]
++      2025: [3708, 2508]
++
++- name: two parents and two children
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++        employment_income_before_lsr: {2025: 8400}
++      p0_1:
++        age: {2025: 37}
++      p0_2:
++        age: {2025: 17}
++        employment_income_before_lsr: {2025: 3600}
++      p0_3:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2, p0_3]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2, p0_3]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2, p0_3]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 49, 2025: 588}
++
++- name: two parents and two children beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++        employment_income_before_lsr: {2025: 8400}
++      p0_1:
++        age: {2025: 37}
++      p0_2:
++        age: {2025: 17}
++        employment_income_before_lsr: {2025: 3600}
++      p0_3:
++        age: {2025: 9}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2, p0_3]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2, p0_3]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2, p0_3]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [49, 209]
++      2025: [588, 2508]
++
++- name: student wages with Social Security
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++        social_security: {2025: 2400}
++      p0_1:
++        age: {2025: 17}
++        employment_income_before_lsr: {2025: 1200}
++      p0_2:
++        age: {2025: 10}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 109, 2025: 1308}
++
++- name: student wages with Social Security beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++        social_security: {2025: 2400}
++      p0_1:
++        age: {2025: 17}
++        employment_income_before_lsr: {2025: 1200}
++      p0_2:
++        age: {2025: 10}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [109, 209]
++      2025: [1308, 2508]
++
++- name: fractional wage deduction
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++        employment_income_before_lsr: {2025: 4026}
++      p0_1:
++        age: {2025: 9}
++      p0_2:
++        age: {2025: 4}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 187, 2025: 2244}
++
++- name: fractional wage deduction beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++        employment_income_before_lsr: {2025: 4026}
++      p0_1:
++        age: {2025: 9}
++      p0_2:
++        age: {2025: 4}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [187, 209]
++      2025: [2244, 2508]
++
++- name: pension leaves eight dollars
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++        pension_income: {2025: 3612}
++      p0_1:
++        age: {2025: 4}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 0, 2025: 0}
++
++- name: pension leaves eight dollars beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++        pension_income: {2025: 3612}
++      p0_1:
++        age: {2025: 4}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [0, 209]
++      2025: [0, 2508]
++
++- name: eighteen dollars after rounding
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++        employment_income_before_lsr: {2025: 7404}
++      p0_1:
++        age: {2025: 9}
++      p0_2:
++        age: {2025: 4}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 18, 2025: 216}
++
++- name: eighteen dollars after rounding beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++        employment_income_before_lsr: {2025: 7404}
++      p0_1:
++        age: {2025: 9}
++      p0_2:
++        age: {2025: 4}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [18, 209]
++      2025: [216, 2508]
++
++- name: minor parent with absent parent link
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 17}
++        parent_1_id: {2025: 999}
++        employment_income_before_lsr: {2025: 5600}
++      p0_1:
++        age: {2025: 1}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 29, 2025: 348}
++
++- name: minor parent with absent parent link beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 17}
++        parent_1_id: {2025: 999}
++        employment_income_before_lsr: {2025: 5600}
++      p0_1:
++        age: {2025: 1}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [29, 209]
++      2025: [348, 2508]
++
++- name: minor parent below minimum
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 17}
++        parent_1_id: {2025: 999}
++        employment_income_before_lsr: {2025: 6000}
++      p0_1:
++        age: {2025: 1}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 0, 2025: 0}
++
++- name: minor parent below minimum beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 17}
++        parent_1_id: {2025: 999}
++        employment_income_before_lsr: {2025: 6000}
++      p0_1:
++        age: {2025: 1}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [0, 209]
++      2025: [0, 2508]
++
++- name: student previously married
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 17}
++        id_tafi_child_has_married: {2025-01: true, 2025-02: true, 2025-03: true, 2025-04: true, 2025-05: true,
++          2025-06: true, 2025-07: true, 2025-08: true, 2025-09: true, 2025-10: true, 2025-11: true,
++          2025-12: true}
++        employment_income_before_lsr: {2025: 4800}
++      p0_2:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 149, 2025: 1788}
++
++- name: student previously married beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 17}
++        id_tafi_child_has_married: {2025-01: true, 2025-02: true, 2025-03: true, 2025-04: true, 2025-05: true,
++          2025-06: true, 2025-07: true, 2025-08: true, 2025-09: true, 2025-10: true, 2025-11: true,
++          2025-12: true}
++        employment_income_before_lsr: {2025: 4800}
++      p0_2:
++        age: {2025: 9}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [149, 209]
++      2025: [1788, 2508]
++
++- name: TAFI age overrides annual age
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 17}
++        id_tafi_age: {2025: 18}
++        employment_income_before_lsr: {2025: 4800}
++      p0_2:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 149, 2025: 1788}
++
++- name: TAFI age overrides annual age beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 17}
++        id_tafi_age: {2025: 18}
++        employment_income_before_lsr: {2025: 4800}
++      p0_2:
++        age: {2025: 9}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [149, 209]
++      2025: [1788, 2508]
++
++- name: turns eighteen in July
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 17}
++        monthly_age: {2025-01: 17, 2025-02: 17, 2025-03: 17, 2025-04: 17, 2025-05: 17, 2025-06: 17,
++          2025-07: 18, 2025-08: 18, 2025-09: 18, 2025-10: 18, 2025-11: 18, 2025-12: 18}
++        employment_income_before_lsr: {2025: 3090}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 309, 2025: 1854}
++
++- name: turns eighteen in July beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 17}
++        monthly_age: {2025-01: 17, 2025-02: 17, 2025-03: 17, 2025-04: 17, 2025-05: 17, 2025-06: 17,
++          2025-07: 18, 2025-08: 18, 2025-09: 18, 2025-10: 18, 2025-11: 18, 2025-12: 18}
++        employment_income_before_lsr: {2025: 3090}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [309, 209]
++      2025: [1854, 2508]
++
++- name: teen out of school
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 16}
++        is_in_k12_school: {2025: false}
++        employment_income_before_lsr: {2025: 4800}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 69, 2025: 828}
++
++- name: teen out of school beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 16}
++        is_in_k12_school: {2025: false}
++        employment_income_before_lsr: {2025: 4800}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [69, 209]
++      2025: [828, 2508]
++
++- name: widowed only child with marriage recorded
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 17}
++        id_tafi_child_has_married: {2025-01: true, 2025-02: true, 2025-03: true, 2025-04: true, 2025-05: true,
++          2025-06: true, 2025-07: true, 2025-08: true, 2025-09: true, 2025-10: true, 2025-11: true,
++          2025-12: true}
++        employment_income_before_lsr: {2025: 4800}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 0, 2025: 0}
++
++- name: widowed only child with marriage recorded beside an unrelated family
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 17}
++        id_tafi_child_has_married: {2025-01: true, 2025-02: true, 2025-03: true, 2025-04: true, 2025-05: true,
++          2025-06: true, 2025-07: true, 2025-08: true, 2025-09: true, 2025-10: true, 2025-11: true,
++          2025-12: true}
++        employment_income_before_lsr: {2025: 4800}
++      p1_0:
++        age: {2025: 38}
++        social_security: {2025: 1200}
++      p1_1:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++      home1:
++        members: [p1_0, p1_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [0, 209]
++      2025: [0, 2508]
++
++- name: Student wages across the July 2026 eligibility change
++  period: 2026-06
++  input:
++    people:
++      p0_0:
++        age: {2026: 38}
++      p0_1:
++        age: {2026: 17}
++        employment_income_before_lsr: {2026: 4800}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2026: ID}
++  output:
++    id_tafi: {2026-06: 309, 2026-07: 309}
++
++- name: Explicit defaults preserve the student exemption
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++        id_tafi_age: {2025: 999}
++        id_tafi_caretaker_status: {2025: UNKNOWN}
++        divorce_year: {2025: 2010}
++        id_tafi_child_has_married: {2025-01: false, 2025-02: false, 2025-03: false, 2025-04: false,
++          2025-05: false, 2025-06: false, 2025-07: false, 2025-08: false, 2025-09: false, 2025-10: false,
++          2025-11: false, 2025-12: false}
++        is_in_k12_nonpublic_school: {2025: false}
++        is_in_secondary_school: {2025: false}
++        is_full_time_college_student: {2025: false}
++        is_part_time_college_student: {2025: false}
++        four_year_college_student: {2025: false}
++        technical_institution_student: {2025: false}
++        is_separated: {2025: false}
++        is_separated_under_decree: {2025: false}
++        is_surviving_spouse: {2025: false}
++        is_surviving_spouse_of_disabled_veteran: {2025: false}
++        is_household_head: {2025: false}
++      p0_1:
++        age: {2025: 17}
++        employment_income_before_lsr: {2025: 4800}
++        id_tafi_age: {2025: 999}
++        id_tafi_caretaker_status: {2025: UNKNOWN}
++        divorce_year: {2025: 2010}
++        id_tafi_child_has_married: {2025-01: false, 2025-02: false, 2025-03: false, 2025-04: false,
++          2025-05: false, 2025-06: false, 2025-07: false, 2025-08: false, 2025-09: false, 2025-10: false,
++          2025-11: false, 2025-12: false}
++        is_in_k12_nonpublic_school: {2025: false}
++        is_in_secondary_school: {2025: false}
++        is_full_time_college_student: {2025: false}
++        is_part_time_college_student: {2025: false}
++        four_year_college_student: {2025: false}
++        technical_institution_student: {2025: false}
++        is_separated: {2025: false}
++        is_separated_under_decree: {2025: false}
++        is_surviving_spouse: {2025: false}
++        is_surviving_spouse_of_disabled_veteran: {2025: false}
++        is_household_head: {2025: false}
++    families:
++      home0:
++        members: [p0_0, p0_1]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1]
++    households:
++      home0:
++        members: [p0_0, p0_1]
++        state_code: {2025: ID}
++  output:
++    id_tafi: {2025-01: 309, 2025: 3708}
++
++- name: Marriage history affects only the student who married
++  period: 2025-01
++  input:
++    people:
++      p0_0:
++        age: {2025: 38}
++      p0_1:
++        age: {2025: 17}
++        id_tafi_child_has_married: {2025-01: true, 2025-02: true, 2025-03: true, 2025-04: true, 2025-05: true,
++          2025-06: true, 2025-07: true, 2025-08: true, 2025-09: true, 2025-10: true, 2025-11: true,
++          2025-12: true}
++        employment_income_before_lsr: {2025: 4800}
++      p0_2:
++        age: {2025: 9}
++      p1_0:
++        age: {2025: 38}
++      p1_1:
++        age: {2025: 17}
++        employment_income_before_lsr: {2025: 4800}
++      p1_2:
++        age: {2025: 9}
++    families:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1, p1_2]
++    spm_units:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++      home1:
++        members: [p1_0, p1_1, p1_2]
++    households:
++      home0:
++        members: [p0_0, p0_1, p0_2]
++        state_code: {2025: ID}
++      home1:
++        members: [p1_0, p1_1, p1_2]
++        state_code: {2025: ID}
++  output:
++    id_tafi:
++      2025-01: [149, 309]
++      2025: [1788, 3708]
++
++- name: Entered wages stored half a cent high still leave the ten-dollar minimum
++  period: 2025-01
++  input:
++    people:
++      parent:
++        age: {2025: 38}
++        employment_income_before_lsr: {2025: 131072.12}
++        self_employment_income_before_lsr: {2025: -125092.12}
++      child: {age: {2025: 9}}
++    spm_units:
++      unit: {members: [parent, child]}
++    households:
++      home: {members: [parent, child], state_code: {2025: ID}}
++  output:
++    # $131,072.12 stores as $131,072.125. The entered net is $5,980.
++    # $309 - $5,980 x 60% / 12 = $10, payable under section 254.
++    id_tafi_countable_earned_income: 299
++    id_tafi: 10
++
++- name: An adult in another household cannot be the student parent's caretaker
++  period: 2025-01
++  input:
++    people:
++      teen_parent:
++        age: {2025: 17}
++        employment_income_before_lsr: {2025: 5600}
++      baby: {age: {2025: 1}}
++      adult: {age: {2025: 38}}
++      student:
++        age: {2025: 17}
++        employment_income_before_lsr: {2025: 5600}
++    # Omit families to exercise the shared default family across households.
++    spm_units:
++      first: {members: [teen_parent, baby]}
++      second: {members: [adult, student]}
++    households:
++      first: {members: [teen_parent, baby], state_code: {2025: ID}}
++      second: {members: [adult, student], state_code: {2025: ID}}
++  output:
++    # Only the second student lives with a caretaker. $309 - $280 = $29.
++    id_tafi_countable_earned_income: [280, 0]
++    id_tafi: [29, 309]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/id/tafi/integration.yaml b/policyengine_us/tests/policy/baseline/gov/states/id/tafi/integration.yaml
+index 6ddaa4e8eeaf..da93a3b93d42 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/id/tafi/integration.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/id/tafi/integration.yaml
+@@ -146,7 +146,7 @@
+ 
+     id_tafi: 129
+ 
+-- name: Case 5, small benefit from high unearned income.
++- name: Case 5, calculated grant is below the payment minimum.
+   period: 2025-01
+   input:
+     people:
+@@ -175,7 +175,8 @@
+     # Grant = 309 - 0 - 302 = 7
+     id_tafi_grant_standard: 7
+ 
+-    id_tafi: 7
++    # The $7 grant is below the $10 payment minimum.
++    id_tafi: 0
+ 
+ - name: Case 6, large family with low income receives maximum benefit.
+   period: 2025-01
+diff --git a/policyengine_us/tests/test_income_concept_parity.py b/policyengine_us/tests/test_income_concept_parity.py
+index d50d89a76ce4..bae59843dbf9 100644
+--- a/policyengine_us/tests/test_income_concept_parity.py
++++ b/policyengine_us/tests/test_income_concept_parity.py
+@@ -437,6 +437,10 @@ FORMULA_READS = {
+     "free_school_meals": SCHOOL_MEAL_SHARE,
+     "hi_oss": f"{OFFSET} and {RECEIPT}",
+     "ia_ssa_federal": INCOME_TEST,
++    "id_tafi": (
++        "checks only whether the household entered id_tafi_grant_standard "
++        "itself and adds no income"
++    ),
+     "in_ssp_rcap": OFFSET,
+     "in_ssp_sapn": OFFSET,
+     "ks_tanf": INCOME_TEST,
+@@ -619,6 +623,7 @@ READS_BY_COMPUTED_NAME = {
+     "hi_oss",
+     "ia_ssa",
+     "ma_state_supplement",
++    "id_tafi",
+     # It asks whether rent and housing_assistance are inputs, by a name that
+     # has_input_for_period takes as an argument.
+     "me_tanf",
+diff --git a/policyengine_us/variables/gov/states/id/tafi/id_tafi.py b/policyengine_us/variables/gov/states/id/tafi/id_tafi.py
+index b4881c245392..bc2dcaa8346e 100644
+--- a/policyengine_us/variables/gov/states/id/tafi/id_tafi.py
++++ b/policyengine_us/variables/gov/states/id/tafi/id_tafi.py
+@@ -7,11 +7,23 @@ class id_tafi(Variable):
+     label = "Idaho Temporary Assistance for Families in Idaho (TAFI)"
+     unit = USD
+     definition_period = MONTH
+-    reference = "https://www.law.cornell.edu/regulations/idaho/IDAPA-16.03.08.248"
++    # IDAPA 16.03.08 §§ 248, 252 (7-1-98), 254 (7-1-98).
++    reference = (
++        "https://adminrules.idaho.gov/rules/2025%20Archive/16/160308.pdf#page=20",
++        "https://adminrules.idaho.gov/rules/2019%20Archive%20C1/16/160308.pdf#page=22",
++    )
+     defined_for = "id_tafi_eligible"
+ 
+     def formula(spm_unit, period, parameters):
+         p = parameters(period).gov.states.id.tafi
+-        grant_standard = spm_unit("id_tafi_grant_standard", period)
+-        # Cap at maximum grant
+-        return min_(grant_standard, p.maximum_grant)
++        grant = spm_unit("id_tafi_grant_standard", period).astype(np.float64)
++        # Direct grant entries keep their four-decimal payment precision.
++        # For calculated grants remove only floating-point subtraction noise
++        # so an uprated amount just below a dollar stays below it.
++        entered = has_input_for_period(
++            spm_unit.simulation, "id_tafi_grant_standard", period
++        )
++        grant = np.round(grant, 4 if entered else 11)
++        has_earned = spm_unit("id_tafi_countable_earned_income", period) > 0
++        grant = min_(where(has_earned, np.floor(grant), grant), p.maximum_grant)
++        return where(grant >= p.minimum_payment, grant, 0)
+diff --git a/policyengine_us/variables/gov/states/id/tafi/income/id_tafi_countable_earned_income.py b/policyengine_us/variables/gov/states/id/tafi/income/id_tafi_countable_earned_income.py
+index 809d5c732f57..4e546f65b409 100644
+--- a/policyengine_us/variables/gov/states/id/tafi/income/id_tafi_countable_earned_income.py
++++ b/policyengine_us/variables/gov/states/id/tafi/income/id_tafi_countable_earned_income.py
+@@ -1,4 +1,42 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.id.tafi.eligibility.id_tafi_age import (
++    age_in_tafi_month,
++)
++from policyengine_us.variables.gov.states.id.tafi.eligibility.id_tafi_caretaker_status import (
++    CaretakerStatus,
++    MINOR_PARENT_AGE_GAP,
++    has_tafi_caretaker,
++)
++from policyengine_us.variables.gov.states.wa.dcyf.wccc.eligibility.wa_wccc_income_limit_comparison import (
++    annual_cents,
++)
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++)
++from policyengine_us.variables.household.demographic.person.divorce_year import (
++    divorce_year,
++)
++from policyengine_us.variables.household.demographic.tax_unit.filing_status import (
++    FilingStatus,
++)
++
++
++def _age_eligible_dependent_child(person, period, age):
++    year = period.this_year
++    if str(period.start) >= "2019-04-11":
++        # IDAPA 16.03.08.010.07 (4-11-19; renumbered .06 on 3-17-22): under 18.
++        return age < 18
++    # Historical IDAPA 16.03.08.010.07 (3-30-01 through 4-10-19): under 18,
++    # or under 19 (including fractional ages 18.x) attending secondary school
++    # full time. is_in_k12_nonpublic_school explicitly denotes full-time K-12.
++    return (age < 18) | (
++        (age < 19)
++        & person("is_in_secondary_school", year)
++        & (
++            person("is_full_time_student", year)
++            | person("is_in_k12_nonpublic_school", year)
++        )
++    )
+ 
+ 
+ class id_tafi_countable_earned_income(Variable):
+@@ -7,12 +45,98 @@ class id_tafi_countable_earned_income(Variable):
+     label = "Idaho TAFI countable earned income"
+     unit = USD
+     definition_period = MONTH
+-    reference = "https://www.law.cornell.edu/regulations/idaho/IDAPA-16.03.08.252"
++    # IDAPA 16.03.08 §§ 010.06/.07, 125, 126.02, 127, 128, 215.03 (7-1-98), 252 (7-1-98).
++    reference = (
++        "https://adminrules.idaho.gov/rules/2025%20Archive/16/160308.pdf#page=16",
++        "https://adminrules.idaho.gov/rules/2019%20Archive%20C1/16/160308.pdf#page=17",
++        "https://adminrules.idaho.gov/rules/2018%20Archive/16/160308.pdf#page=6",
++    )
+     defined_for = StateCode.ID
+ 
++    def __init__(self, baseline_variable=None):
++        super().__init__(baseline_variable)
++        # Keep fractional cents from uprating until the payment is floored.
++        self.dtype = np.dtype(np.float64)
++
+     def formula(spm_unit, period, parameters):
+-        p = parameters(period).gov.states.id.tafi.income.earned
+-        gross_earned = add(spm_unit, period, ["tanf_gross_earned_income"])
+-        # Per IDAPA 16.03.08.252: 60% of gross earned income is subtracted
+-        # from the work incentive table amount
+-        return gross_earned * p.countable_rate
++        p = parameters(period).gov.states.id.tafi
++        person = spm_unit.members
++        year = period.this_year
++        ages = age_in_tafi_month(person, period)
++        age_eligible_child = _age_eligible_dependent_child(person, period, ages)
++        attends_school = (
++            person("is_in_k12_school", year)
++            | person("is_in_k12_nonpublic_school", year)
++            | person("is_in_secondary_school", year)
++            | person("is_full_time_student", year)
++            | person("is_full_time_college_student", year)
++            | person("is_part_time_college_student", year)
++            | person("four_year_college_student", year)
++            | person("technical_institution_student", year)
++        )
++        # IDAPA 16.03.08.127: marriage removes dependent-child status permanently,
++        # and subsequent separation, divorce, or widowhood does not restore it.
++        filing_status = person.tax_unit("filing_status", year)
++        files_married_or_surviving = (
++            person("is_tax_unit_head_or_spouse", year)
++            | (person.tax_unit.nb_persons() == 1)
++        ) & (
++            (filing_status == FilingStatus.SEPARATE)
++            | (filing_status == FilingStatus.JOINT)
++            | (filing_status == FilingStatus.SURVIVING_SPOUSE)
++        )
++        entered_divorce_year = person("divorce_year", year)
++        is_divorced = (entered_divorce_year != divorce_year.default_value) & (
++            entered_divorce_year <= period.start.year
++        )
++        is_ever_married = (
++            (person.marital_unit.nb_persons() >= 2)
++            | person("id_tafi_child_has_married", period)
++            | person("is_tax_unit_spouse", year)
++            | person("dependent_lives_with_spouse", year)
++            | files_married_or_surviving
++            | person("is_separated", year)
++            | person("is_separated_under_decree", year)
++            | person("is_surviving_spouse", year)
++            | person("is_surviving_spouse_of_disabled_veteran", year)
++            | is_divorced
++        )
++        is_potential_dependent = age_eligible_child & ~is_ever_married
++        # Without explicit families, one family can span multiple homes.
++        # A caretaker inferred from family ages must live with the student.
++        first, second = co_resident_parent_indices(person, year)
++        oldest_at_home = person.household.max(ages)
++        resident = (
++            (oldest_at_home >= 18)
++            | (oldest_at_home - ages >= MINOR_PARENT_AGE_GAP)
++            | (first >= 0)
++            | (second >= 0)
++            | (person("id_tafi_caretaker_status", period) == CaretakerStatus.PRESENT)
++        )
++        # The dependent child age parameter only starts in July 2021.
++        exempt = (
++            is_potential_dependent
++            & attends_school
++            & has_tafi_caretaker(person, period, ages, 18)
++            & resident
++            & ~person("is_household_head", year)
++        )
++
++        monthly = person("tanf_gross_earned_income", period).astype(np.float64)
++        cents = np.zeros(person.count)
++        for source in parameters(period).gov.hhs.tanf.cash.income.sources.earned:
++            amount = person(source, year)
++            # Only entered annual amounts are denominated in whole cents.
++            if has_input_for_period(person.simulation, source, year):
++                cents = cents + annual_cents(amount)[0]
++            else:
++                cents = cents + amount.astype(np.float64) * 100
++        # 100 cents times 12 months. Keep the annual cents unless a monthly
++        # override or reform changes the total by at least half a cent.
++        same = np.abs(cents / 1_200 - monthly) < 0.005
++        cents = where(same, cents, np.rint(monthly * 1_200))
++        return (
++            spm_unit.sum(where(exempt, 0, cents))
++            * p.income.earned.countable_rate
++            / 1_200
++        )
+diff --git a/policyengine_us/variables/gov/states/id/tafi/income/id_tafi_grant_standard.py b/policyengine_us/variables/gov/states/id/tafi/income/id_tafi_grant_standard.py
+index 4a51d1d80ad2..a8e2e76a5230 100644
+--- a/policyengine_us/variables/gov/states/id/tafi/income/id_tafi_grant_standard.py
++++ b/policyengine_us/variables/gov/states/id/tafi/income/id_tafi_grant_standard.py
+@@ -14,16 +14,19 @@ class id_tafi_grant_standard(Variable):
+     )
+     defined_for = StateCode.ID
+ 
++    def __init__(self, baseline_variable=None):
++        super().__init__(baseline_variable)
++        # Keep fractional cents from uprating until the payment is floored.
++        self.dtype = np.dtype(np.float64)
++
+     def formula(spm_unit, period, parameters):
+         p = parameters(period).gov.states.id.tafi
+-        countable_earned = spm_unit("id_tafi_countable_earned_income", period)
+-        countable_unearned = spm_unit("id_tafi_countable_unearned_income", period)
+-        work_incentive = spm_unit("id_tafi_work_incentive_amount", period)
+-
+-        # With earned: work_incentive - earned; Without: maximum_grant
+-        base = where(
+-            countable_earned > 0,
+-            work_incentive - countable_earned,
+-            p.maximum_grant,
+-        )
+-        return max_(base - countable_unearned, 0)
++        earned = spm_unit("id_tafi_countable_earned_income", period)
++        unearned = spm_unit("id_tafi_countable_unearned_income", period)
++        table = spm_unit("id_tafi_work_incentive_amount", period)
++        # An annual cent of unearned income is $1/1,200 per month.
++        # Earnings already retain the precision of the annual sources.
++        earned = earned.astype(np.float64)
++        unearned = np.rint(unearned.astype(np.float64) * 1_200) / 1_200
++        table = np.round(table.astype(np.float64), 2)
++        return max_(where(earned > 0, table - earned, p.maximum_grant) - unearned, 0)
