@@ -1,0 +1,434 @@
+diff --git a/changelog.d/blank-inputs.fixed.md b/changelog.d/blank-inputs.fixed.md
+index 02bed3e..c7eaa5d 100644
+--- a/changelog.d/blank-inputs.fixed.md
++++ b/changelog.d/blank-inputs.fixed.md
+@@ -1 +1 @@
+-Full household calculations and reports now leave blank inputs out of the calculation. The answer still shows those inputs, including amounts the model carries forward from earlier years.
++Full household calculations and reports now leave blank inputs out of the calculation. The answer still shows those inputs, including amounts the model carries forward from earlier years. US marginal tax rates now also count a household's pay, self-employment income and long-term capital gains when a request lists only some variables.
+diff --git a/projects/policyengine-simulation-executor/src/policyengine_simulation_executor/household_calculation.py b/projects/policyengine-simulation-executor/src/policyengine_simulation_executor/household_calculation.py
+index 78b5876..8a41821 100644
+--- a/projects/policyengine-simulation-executor/src/policyengine_simulation_executor/household_calculation.py
++++ b/projects/policyengine-simulation-executor/src/policyengine_simulation_executor/household_calculation.py
+@@ -86,6 +86,7 @@ from policyengine_simulation_executor.household_inputs import (
+     find_unrecognized_household_inputs,
+     find_unrecognized_listed_variables,
+     find_unrecognized_policy_inputs,
++    list_moved_inputs,
+     requested_computations,
+     unrecognized_inputs_message,
+ )
+@@ -429,7 +430,9 @@ def _create_simulation(
+         options["reform"] = _normalized_reform(
+             policy.parameters, model.tax_benefit_system
+         )
+-    return model.simulation_type(**options)
++    simulation = model.simulation_type(**options)
++    list_moved_inputs(simulation)
++    return simulation
+ 
+ 
+ def _model_period(text: str) -> Period:
+@@ -517,9 +520,8 @@ class _HouseholdSimulation:
+         """Show blank inputs only after all requested results have been calculated.
+ 
+         Core records each input that was set, by the household, by axes or by
+-        the country model, which moves US pay to another input. The simulation's
+-        own ``input_variables`` list is made before that move and lacks those
+-        inputs. Values that a calculation stored aren't in the record.
++        the country model, which moves US pay to another input. A reform can
++        give an input a formula, and its calculated value isn't in the record.
+         """
+         if not defaults:
+             return
+@@ -545,7 +547,9 @@ class _HouseholdSimulation:
+                 population = self.simulation.get_population(plural)
+                 value = [value] * (population.count // len(entities))
+ 
+-            if name in stored and variable is not None:
++            if variable is not None and (
++                name in stored or not variable.is_input_variable()
++            ):
+                 monthly = default if variable.definition_period == "month" else None
+                 value = self._input_value(cell, value, monthly)
+             entity[name] = {period: value}
+diff --git a/projects/policyengine-simulation-executor/src/policyengine_simulation_executor/household_inputs.py b/projects/policyengine-simulation-executor/src/policyengine_simulation_executor/household_inputs.py
+index 3f1e4af..1c7c94c 100644
+--- a/projects/policyengine-simulation-executor/src/policyengine_simulation_executor/household_inputs.py
++++ b/projects/policyengine-simulation-executor/src/policyengine_simulation_executor/household_inputs.py
+@@ -21,6 +21,7 @@ from policyengine_simulation_contract.household_execution import HouseholdInputE
+ if TYPE_CHECKING:
+     from collections.abc import Iterable, Mapping
+ 
++    from policyengine_core.simulations import Simulation
+     from policyengine_core.taxbenefitsystems import TaxBenefitSystem
+     from policyengine_core.variables import Variable
+     from policyengine_simulation_contract.household_execution import InputErrorType
+@@ -198,6 +199,26 @@ def add_missing_variables(
+     return defaults
+ 
+ 
++def list_moved_inputs(simulation: Simulation) -> None:
++    """Add the inputs that the simulation holds but doesn't list.
++
++    The US model moves pay to another input after core has listed the inputs.
++    Marginal tax rates keep only listed inputs, so they would lose that pay.
++    """
++    listed: list[str] | None = getattr(simulation, "input_variables", None)
++    if listed is None:
++        return
++    known = set(listed)
++    moved = [
++        name
++        for name in simulation.get_input_variables(include_computed_variables=False)
++        if name not in known
++    ]
++    if moved:
++        # A branch or a baseline can share the old list, so make a new one.
++        simulation.input_variables = [*listed, *moved]
++
++
+ def add_listed_variables(
+     situation: dict[str, Any],
+     metadata: HouseholdModelMetadata,
+diff --git a/projects/policyengine-simulation-executor/tests/test_household_calculation.py b/projects/policyengine-simulation-executor/tests/test_household_calculation.py
+index 38d6871..880fa02 100644
+--- a/projects/policyengine-simulation-executor/tests/test_household_calculation.py
++++ b/projects/policyengine-simulation-executor/tests/test_household_calculation.py
+@@ -96,7 +96,7 @@ class StandInSystem:
+     def __init__(self, value_types: dict[str, type]) -> None:
+         self.value_types = value_types.copy()
+         self.variables = {
+-            name: SimpleNamespace(value_type=value_type)
++            name: SimpleNamespace(value_type=value_type, is_input_variable=lambda: True)
+             for name, value_type in value_types.items()
+         }
+         self.entities = [
+@@ -316,7 +316,9 @@ def test_full_answers_show_blank_inputs_and_pay_carried_forward(points) -> None:
+         )
+         system.value_types[name] = value_type
+         system.variables[name] = SimpleNamespace(
+-            value_type=value_type, definition_period=period
++            value_type=value_type,
++            definition_period=period,
++            is_input_variable=lambda: True,
+         )
+ 
+     outcome = calculate_household(
+diff --git a/projects/policyengine-simulation-executor/tests/test_household_country_model.py b/projects/policyengine-simulation-executor/tests/test_household_country_model.py
+index cccee46..fcd6c05 100644
+--- a/projects/policyengine-simulation-executor/tests/test_household_country_model.py
++++ b/projects/policyengine-simulation-executor/tests/test_household_country_model.py
+@@ -231,10 +231,10 @@ HOUSEHOLDS_AND_REFORMED_PARAMETERS = {
+ }
+ 
+ 
+-def _household_net_income(
++def _calculated_situation(
+     country: str, household: dict, parameters: dict[str, dict[str, object]]
+-) -> float:
+-    """Calculate ``household`` under ``parameters`` and return its net income."""
++) -> dict:
++    """Calculate ``household`` under ``parameters`` and return it."""
+     request = HouseholdExecutionRequest.model_validate(
+         {
+             "calculation_id": UUID("00000000-0000-4000-8000-0000000000d7"),
+@@ -254,7 +254,14 @@ def _household_net_income(
+         dependencies=HouseholdCalculationDependencies(),
+     )
+     assert isinstance(outcome, HouseholdExecutionResult), outcome
+-    situation = outcome.output.household.to_situation()
++    return outcome.output.household.to_situation()
++
++
++def _household_net_income(
++    country: str, household: dict, parameters: dict[str, dict[str, object]]
++) -> float:
++    """Calculate ``household`` under ``parameters`` and return its net income."""
++    situation = _calculated_situation(country, household, parameters)
+     net_income = situation["households"]["your household"]["household_net_income"]
+     assert isinstance(net_income["2026"], float)
+     return net_income["2026"]
+@@ -315,3 +322,22 @@ def test_calculations_leave_the_shared_system_as_a_fresh_build(country: str) ->
+     assert _parameter_values(
+         model.tax_benefit_system, reformed_parameter
+     ) == _parameter_values(fresh_system, reformed_parameter)
++
++
++def test_an_iowa_parents_marginal_tax_rate_counts_the_pay_the_model_moved() -> None:
++    """The model works out this rate from a copy of the home's listed inputs."""
++    you = {**US_FAMILY["people"]["you"], "marginal_tax_rate": {"2026": None}}
++    home = {
++        "members": ["you", "your first dependent"],
++        "state_name": {"2026": "IA"},
++    }
++    household = {
++        **US_FAMILY,
++        "people": {**US_FAMILY["people"], "you": you},
++        "households": {"your household": home},
++    }
++
++    situation = _calculated_situation("us", household, {})
++
++    rate = situation["people"]["you"]["marginal_tax_rate"]["2026"]
++    assert 0 < rate < 1
+diff --git a/projects/policyengine-simulation-executor/tests/test_household_inputs.py b/projects/policyengine-simulation-executor/tests/test_household_inputs.py
+index 1d5bb47..7ef484d 100644
+--- a/projects/policyengine-simulation-executor/tests/test_household_inputs.py
++++ b/projects/policyengine-simulation-executor/tests/test_household_inputs.py
+@@ -2,9 +2,24 @@
+ 
+ from __future__ import annotations
+ 
++from copy import copy
+ from datetime import date
+ from types import SimpleNamespace
+-
++from uuid import UUID
++
++import numpy as np
++from policyengine_core.parameters import ParameterNode
++from policyengine_simulation_contract.household_execution import (
++    HouseholdExecutionRequest,
++    HouseholdExecutionResult,
++    HouseholdWorkerIdentity,
++)
++from policyengine_simulation_executor.household_calculation import (
++    CountryHouseholdModel,
++    HouseholdCalculationDependencies,
++    calculate_household,
++    installed_household_bundle,
++)
+ from policyengine_simulation_executor.household_inputs import (
+     HouseholdEntity,
+     HouseholdModelMetadata,
+@@ -14,6 +29,7 @@ from policyengine_simulation_executor.household_inputs import (
+     drop_deprecated_inputs,
+     find_unrecognized_household_inputs,
+     find_unrecognized_policy_inputs,
++    list_moved_inputs,
+     requested_computations,
+     unrecognized_inputs_message,
+ )
+@@ -384,3 +400,222 @@ def test_metadata_is_read_from_a_tax_benefit_system() -> None:
+         ("net_income", "household", 0.0, False),
+     ]
+     assert metadata.parameters == frozenset({"gov.tax.rate"})
++
++
++# A stand-in country model that moves pay to another input after it has listed
++# its inputs, as the US model does.
++
++
++MOVED_PAY_VARIABLES = ("age", "pay", "pay_before_change", "marginal_tax_rate")
++
++
++class SimulationMovingPay:
++    tax_benefit_system = SimpleNamespace(
++        variables={
++            name: SimpleNamespace(value_type=float) for name in MOVED_PAY_VARIABLES
++        },
++        entities=[SimpleNamespace(key="person", plural="people")],
++        parameters=ParameterNode(
++            data={"rate": {"values": {"2020-01-01": {"value": 0.2}}}}
++        ),
++        get_variable=lambda _name: SimpleNamespace(value_type=float),
++    )
++    built: list[SimulationMovingPay]
++
++    def __init__(self, *, situation: dict, reform: dict | None = None) -> None:
++        person = situation["people"]["you"]
++        axis = situation["axes"][0][0] if "axes" in situation else None
++        pay = (
++            np.linspace(axis["min"], axis["max"], axis["count"])
++            if axis
++            else np.array([person["pay"]["2026"]])
++        )
++        self.rate = reform["rate"]["2026-01-01.2100-12-31"] if reform else 0.2
++        self.inputs = {"age": np.full(len(pay), person["age"]["2026"]), "pay": pay}
++        self.input_variables = list(self.inputs)
++        self.early_branch = copy(self)
++        self.inputs = {"age": self.inputs["age"], "pay_before_change": pay}
++        self.built.append(self)
++
++    def get_input_variables(self, *, include_computed_variables: bool) -> list[str]:
++        return list(self.input_variables if include_computed_variables else self.inputs)
++
++    def get_population(self, _plural: str) -> SimpleNamespace:
++        return SimpleNamespace(
++            get_index=lambda _entity_id: 0, count=len(self.inputs["age"])
++        )
++
++    def calculate(
++        self, name: str, _period: object, *, decode_enums: bool
++    ) -> np.ndarray:
++        if name != "marginal_tax_rate":
++            return self.inputs.get(name, self.inputs["pay_before_change"])
++        # The rate is worked out in a branch that keeps only the listed inputs.
++        branch = copy(self)
++        kept = {
++            name: value
++            for name, value in branch.inputs.items()
++            if name in branch.input_variables
++        }
++        pay = kept.get("pay_before_change", np.zeros(len(self.inputs["age"])))
++        return np.where(pay > 10_000, self.rate, 0.0)
++
++
++def _calculate_with_stand_in(
++    simulation_type: type[SimulationMovingPay | SimulationWithReformedCredit],
++    household: dict,
++    **overrides: object,
++) -> dict:
++    """Return the person's values from a stand-in model's calculation."""
++    system = simulation_type.tax_benefit_system
++    model = CountryHouseholdModel(
++        country="uk",
++        simulation_type=simulation_type,  # pyright: ignore[reportArgumentType]
++        tax_benefit_system=system,  # pyright: ignore[reportArgumentType]
++        metadata=HouseholdModelMetadata(
++            variables={
++                name: HouseholdVariable(
++                    name,
++                    "person",
++                    "year",
++                    is_input=name != "marginal_tax_rate",
++                    default_value=0,
++                )
++                for name in system.variables
++            },
++            entities={"person": HouseholdEntity("person", "people", frozenset())},
++            parameters=frozenset({"rate"}),
++        ),
++    )
++    outcome = calculate_household(
++        HouseholdExecutionRequest.model_validate(
++            {
++                "calculation_id": UUID("00000000-0000-4000-8000-0000000000d1"),
++                "country": "uk",
++                "year": "2026",
++                "household": household,
++                "policy": {"parameters": {}},
++                "bundle": installed_household_bundle("uk").model_dump(mode="json"),
++                **overrides,
++            }
++        ),
++        worker=HouseholdWorkerIdentity(
++            application_name="policyengine-simulation-v2-py6-25-3",
++            function_name="calculate_household_uk",
++        ),
++        dependencies=HouseholdCalculationDependencies(
++            model_loader=lambda _country: model
++        ),
++    )
++    assert isinstance(outcome, HouseholdExecutionResult), outcome
++    return outcome.output.household.to_situation()["people"]["you"]
++
++
++def _calculate_moving_pay(
++    *, pay: int | None = 30_000, axes: list | None = None, policy: dict | None = None
++) -> tuple[SimulationMovingPay, object]:
++    """List one variable to calculate, without asking for the missing ones."""
++    SimulationMovingPay.built = []
++    household = {"people": {"you": {"age": {"2026": 40}, "pay": {"2026": pay}}}}
++    if axes:
++        household["axes"] = axes
++    person = _calculate_with_stand_in(
++        SimulationMovingPay,
++        household,
++        policy={"parameters": policy or {}},
++        variables=["marginal_tax_rate"],
++    )
++    (simulation,) = SimulationMovingPay.built
++    return simulation, person["marginal_tax_rate"]["2026"]
++
++
++def test_marginal_rate_counts_pay_that_the_model_moved() -> None:
++    simulation, rate = _calculate_moving_pay()
++
++    assert rate == 0.2
++    # Every name stays in its place, and the moved input comes last.
++    assert simulation.input_variables == ["age", "pay", "pay_before_change"]
++
++
++def test_marginal_rate_on_a_chart_counts_pay_that_the_model_moved() -> None:
++    axis = {"name": "pay", "period": "2026", "min": 0, "max": 30_000, "count": 3}
++
++    simulation, rates = _calculate_moving_pay(pay=None, axes=[[axis]])
++
++    assert rates == [0.0, 0.2, 0.2]
++    assert simulation.input_variables == ["age", "pay", "pay_before_change"]
++
++
++def test_marginal_rate_under_a_reform_counts_pay_that_the_model_moved() -> None:
++    simulation, rate = _calculate_moving_pay(
++        policy={"rate": {"2026-01-01.2100-12-31": 0.4}}
++    )
++
++    assert rate == 0.4
++    assert copy(simulation).input_variables == ["age", "pay", "pay_before_change"]
++    # A branch made before the move shares the old list, which stays as it was.
++    assert simulation.early_branch.input_variables == ["age", "pay"]
++
++
++def test_a_complete_input_list_is_left_alone() -> None:
++    listed = ["pay", "age"]
++    simulation = SimpleNamespace(
++        input_variables=listed,
++        get_input_variables=lambda *, include_computed_variables: ["age", "pay"],
++    )
++
++    list_moved_inputs(simulation)  # pyright: ignore[reportArgumentType]
++
++    assert simulation.input_variables is listed
++    assert listed == ["pay", "age"]
++
++
++class SimulationWithReformedCredit:
++    """Calculates a credit that is an input until a reform gives it a formula."""
++
++    tax_benefit_system = SimpleNamespace(
++        variables={
++            name: SimpleNamespace(
++                value_type=float,
++                definition_period="year",
++                is_input_variable=lambda is_input=is_input: is_input,
++            )
++            for name, is_input in (
++                ("age", True),
++                ("savings", True),
++                ("state_credit", False),
++            )
++        },
++        entities=[SimpleNamespace(key="person", plural="people")],
++    )
++    tax_benefit_system.get_variable = tax_benefit_system.variables.get
++
++    def __init__(self, *, situation: dict) -> None:
++        self.input_variables = list(situation["people"]["you"])
++
++    def get_input_variables(self, *, include_computed_variables: bool) -> list[str]:
++        assert not include_computed_variables
++        return self.input_variables
++
++    def get_population(self, _plural: str) -> SimpleNamespace:
++        return SimpleNamespace(get_index=lambda _entity_id: 0, count=1)
++
++    def calculate(
++        self, name: str, _period: object, *, decode_enums: bool
++    ) -> np.ndarray:
++        assert name == "state_credit"
++        return np.array([1_328.1])
++
++
++def test_an_input_that_a_reform_gives_a_formula_shows_its_calculated_value() -> None:
++    person = _calculate_with_stand_in(
++        SimulationWithReformedCredit,
++        {"people": {"you": {"age": {"2026": 40}}}},
++        add_missing_variables=True,
++    )
++
++    assert person == {
++        "age": {"2026": 40},
++        "savings": {"2026": 0},
++        "state_credit": {"2026": 1_328.1},
++    }
