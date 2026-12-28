@@ -1,0 +1,1464 @@
+diff --git a/changelog.d/fix-schedule-a-dependent-paid-premiums.fixed.md b/changelog.d/fix-schedule-a-dependent-paid-premiums.fixed.md
+new file mode 100644
+index 000000000000..6e2582f42366
+--- /dev/null
++++ b/changelog.d/fix-schedule-a-dependent-paid-premiums.fixed.md
+@@ -0,0 +1 @@
++Add an input for other medical bills that dependents paid themselves, leave those bills out of the filers' Schedule A, count them once for North Dakota's renter refund, and count only the filers' premiums in Missouri's premium subtraction.
+diff --git a/changelog.d/id-worksheet-dependent-medical.fixed.md b/changelog.d/id-worksheet-dependent-medical.fixed.md
+new file mode 100644
+index 000000000000..face68af12e6
+--- /dev/null
++++ b/changelog.d/id-worksheet-dependent-medical.fixed.md
+@@ -0,0 +1 @@
++Use the Schedule A medical deduction and premium amounts on Idaho's Form 39R health insurance worksheet, so that bills the filers paid for their dependents count in Idaho's itemized deductions.
+diff --git a/policyengine_us/tests/core/test_id_health_insurance_premiums.py b/policyengine_us/tests/core/test_id_health_insurance_premiums.py
+index 6b5bfb68c757..56da95c480dd 100644
+--- a/policyengine_us/tests/core/test_id_health_insurance_premiums.py
++++ b/policyengine_us/tests/core/test_id_health_insurance_premiums.py
+@@ -217,9 +217,7 @@ def test_actual_medical_deduction_is_scoped_to_period_and_branch():
+     assert simulation.calculate(variable, 2026).tolist() == [3_000]
+     assert actual_claim.calculate(variable, 2025).tolist() == [3_000]
+     assert nested_claim.calculate(variable, 2025).tolist() == [3_000]
+-    # Check before federal recalculation, while the deleted input's array is
+-    # absent. Core versions before 3.32.27 retain its input key, so recalculating
+-    # first triggers the provenance defect documented in the PR's limitation.
++    # Deleting the override restores the derived Schedule A deduction.
+     assert deleted_claim.calculate(variable, 2025).tolist() == [750]
+ 
+ 
+@@ -237,10 +235,8 @@ def test_deleted_medical_input_recalculated_federal_first():
+                 "dependent": {
+                     "age": {year: 20},
+                     "is_tax_unit_dependent": {year: True},
+-                    # Other costs, which the federal subtotal counts for every
+-                    # member and Idaho's claimant worksheet leaves out, keep
+-                    # the two amounts apart. A dependent's own premiums would
+-                    # not: neither counts them.
++                    # Bills the head paid for the dependent count on Schedule A
++                    # and so on line 6 of Idaho's worksheet.
+                     "other_medical_expenses": {year: 500},
+                 },
+             },
+@@ -265,9 +261,229 @@ def test_deleted_medical_input_recalculated_federal_first():
+ 
+     # Federal first: 3,000 + 500 - 30,000 * 7.5% = 1,250.
+     assert simulation.calculate("medical_expense_deduction", year).tolist() == [1_250]
+-    # Idaho excludes the dependent's costs: medical overlap is
+-    # 3,000 - 30,000 * 7.5% = 750, leaving 3,000 - 750 = 2,250.
+-    # Core's provenance defect before 3.32.27 uses 1,250 and returns 1,750.
++    # Form 39R line 6 takes the same 1,250, leaving 3,000 - 1,250 = 1,750.
+     assert simulation.calculate(
+         "id_health_insurance_premiums_subtraction", year
+-    ).tolist() == [2_250]
++    ).tolist() == [1_750]
++
++
++def test_deleted_itemized_input_recalculated_federal_first():
++    # Idaho uses a supplied federal itemized total as given. After deletion,
++    # it uses the recalculated total and substitutes the explicit Idaho
++    # medical deduction for the federal medical component.
++    year = 2025
++    simulation = Simulation(
++        tax_benefit_system=SYSTEM,
++        situation={
++            "people": {
++                "head": {
++                    "age": {year: 40},
++                    "is_tax_unit_head": {year: True},
++                    "health_insurance_premiums": {year: 3_000},
++                },
++                "dependent": {
++                    "age": {year: 20},
++                    "is_tax_unit_dependent": {year: True},
++                    "other_medical_expenses": {year: 500},
++                },
++            },
++            "tax_units": {
++                "tax_unit": {
++                    "members": ["head", "dependent"],
++                    "adjusted_gross_income": {year: 30_000},
++                    "interest_deduction": {year: 20_000},
++                    "salt_deduction": {year: 0},
++                    "id_salt_deduction": {year: 0},
++                    "id_health_insurance_premiums_medical_deduction": {year: 250},
++                }
++            },
++            "households": {
++                "household": {
++                    "members": ["head", "dependent"],
++                    "state_code": {year: "ID"},
++                }
++            },
++        },
++    )
++    simulation.set_input("itemized_taxable_income_deductions", year, np.array([30_000]))
++    simulation.delete_arrays("itemized_taxable_income_deductions", year)
++
++    # Federal first: 20,000 interest + (3,000 + 500 - 30,000 * 7.5%) medical
++    # = 21,250.
++    assert simulation.calculate(
++        "itemized_taxable_income_deductions", year
++    ).tolist() == [21_250]
++    # Idaho replaces the 1,250 federal medical deduction with the explicit 250:
++    # 21,250 - 1,000 = 20,250. Core's provenance defect before 3.32.27 takes the
++    # recalculated total as supplied and keeps 21,250.
++    assert simulation.calculate("id_itemized_deductions", year).tolist() == [20_250]
++
++
++# Form 39R line 6 uses the Schedule A deduction. The federal estimate uses
++# filer-paid premiums and assumes the filers paid the other medical expenses
++# recorded for each tax-unit member. Each drawn return runs in one vectorized
++# simulation per year with these variants:
++VARIANTS = (
++    "drawn",
++    # every member's other costs recorded on the head;
++    "bills_on_head",
++    # every member's other costs recorded on one dependent;
++    "bills_on_dependent",
++    # one dependent's other costs raised;
++    "dependent_bills_raised",
++    # every dependent's own premiums set to 0.
++    "no_dependent_premiums",
++)
++# The drawn high incomes reach the 2026 itemized limitation (IRC 68).
++CLAIMANT_YEARS = (2025, 2026)
++IDAHO_OUTPUTS = (
++    "id_health_insurance_premiums_medical_deduction",
++    "id_qualified_health_insurance_premiums",
++    "id_itemized_deductions",
++    "id_itemizes",
++    "id_health_insurance_premiums_subtraction",
++    "id_deductions",
++)
++CENT = 0.01
++
++
++@st.composite
++def claimant_returns(draw):
++    filers = draw(st.sampled_from([1, 2]))
++    dependents = draw(st.integers(1, 2))
++    members = filers + dependents
++    return {
++        "filers": filers,
++        "premiums": [draw(st.integers(0, 20_000)) for _ in range(members)],
++        "other": [draw(st.integers(0, 40_000)) for _ in range(members)],
++        "agi": draw(st.integers(0, 150_000) | st.integers(600_000, 900_000)),
++        "interest": draw(st.integers(0, 40_000)),
++        "standard": draw(st.integers(0, 35_000)),
++        "above_line": draw(st.integers(0, 25_000)),
++        "receiver": filers + draw(st.integers(0, dependents - 1)),
++        "raise": draw(st.integers(1, 10_000)),
++    }
++
++
++def _claimant_inputs(case, variant):
++    premiums = list(case["premiums"])
++    other = list(case["other"])
++    if variant == "bills_on_head":
++        other = [sum(other)] + [0] * (len(other) - 1)
++    elif variant == "bills_on_dependent":
++        moved = [0] * len(other)
++        moved[case["receiver"]] = sum(other)
++        other = moved
++    elif variant == "dependent_bills_raised":
++        other[case["receiver"]] += case["raise"]
++    elif variant == "no_dependent_premiums":
++        premiums[case["filers"] :] = [0] * (len(premiums) - case["filers"])
++    return premiums, other
++
++
++def _claimant_simulation(cases, year):
++    people, tax_units, households, rows = {}, {}, {}, []
++    for index, case in enumerate(cases):
++        for variant in VARIANTS:
++            unit = f"case_{index}_{variant}"
++            premiums, other = _claimant_inputs(case, variant)
++            members = [f"{unit}_{member}" for member in range(len(premiums))]
++            for member, person in enumerate(members):
++                filer = member < case["filers"]
++                people[person] = {
++                    "age": {year: 40 if filer else 10},
++                    "is_tax_unit_head": {year: member == 0},
++                    "is_tax_unit_spouse": {year: member == 1 and filer},
++                    "is_tax_unit_dependent": {year: not filer},
++                    "health_insurance_premiums": {year: premiums[member]},
++                    "other_medical_expenses": {year: other[member]},
++                }
++            tax_units[unit] = {
++                "members": members,
++                "adjusted_gross_income": {year: case["agi"]},
++                "self_employed_health_insurance_ald": {year: case["above_line"]},
++                "interest_deduction": {year: case["interest"]},
++                "salt_deduction": {year: 0},
++                "id_salt_deduction": {year: 0},
++                # Supplied to keep the model graph small: neither depends on
++                # medical expenses.
++                "standard_deduction": {year: case["standard"]},
++                "taxable_income_before_itemized_deductions": {year: case["agi"]},
++            }
++            households[unit] = {"members": members, "state_code": {year: "ID"}}
++            rows.append((index, variant))
++    simulation = Simulation(
++        tax_benefit_system=SYSTEM,
++        situation={
++            "people": people,
++            "tax_units": tax_units,
++            "households": households,
++        },
++    )
++    return simulation, rows
++
++
++@settings(max_examples=8, deadline=None, derandomize=True)
++@given(cases=st.lists(claimant_returns(), min_size=2, max_size=3))
++def test_claimant_worksheet_counts_bills_paid_for_dependents(cases):
++    for year in CLAIMANT_YEARS:
++        simulation, rows = _claimant_simulation(cases, year)
++        floor = SYSTEM.parameters(year).gov.irs.deductions.itemized.medical.floor
++        values = {
++            # id_itemizes compares as 0 or 1.
++            variable: dict(
++                zip(rows, simulation.calculate(variable, year).astype(float))
++            )
++            for variable in IDAHO_OUTPUTS
++            + ("medical_expense_deduction", "itemized_taxable_income_deductions")
++        }
++        for index, case in enumerate(cases):
++
++            def value(variable, variant="drawn"):
++                return values[variable][(index, variant)]
++
++            worksheet = value("id_health_insurance_premiums_medical_deduction")
++            # 1. Differential: an independent oracle, the federal Schedule A
++            # deduction, and Idaho's worksheet agree.
++            filer_premiums = sum(case["premiums"][: case["filers"]])
++            oracle = max(
++                0,
++                max(0, filer_premiums - case["above_line"])
++                + sum(case["other"])
++                - floor * max(0, case["agi"]),
++            )
++            assert worksheet == pytest.approx(oracle, abs=CENT), case
++            assert value("medical_expense_deduction") == pytest.approx(
++                worksheet, abs=CENT
++            ), case
++            # 2. Idaho's medical correction leaves a derived federal itemized
++            # total unchanged: the two medical deductions agree.
++            assert value("id_itemized_deductions") == pytest.approx(
++                value("itemized_taxable_income_deductions"), abs=CENT
++            ), case
++            # 3. Relocation: whose input records a bill changes no Idaho
++            # amount, and neither do a dependent's own premiums.
++            for variant in (
++                "bills_on_head",
++                "bills_on_dependent",
++                "no_dependent_premiums",
++            ):
++                for variable in IDAHO_OUTPUTS:
++                    assert value(variable, variant) == pytest.approx(
++                        value(variable), abs=CENT
++                    ), (variable, variant, case)
++            # 4. Monotonicity: more bills for a dependent never lower the
++            # worksheet.
++            assert (
++                value(
++                    "id_health_insurance_premiums_medical_deduction",
++                    "dependent_bills_raised",
++                )
++                >= worksheet - CENT
++            ), case
++            # 5. Bounds: the subtraction stays within the qualified premiums.
++            assert (
++                -CENT
++                <= value("id_health_insurance_premiums_subtraction")
++                <= value("id_qualified_health_insurance_premiums") + CENT
++            ), case
+diff --git a/policyengine_us/tests/core/test_medical_expense_premium_conservation.py b/policyengine_us/tests/core/test_medical_expense_premium_conservation.py
+index a04cdfba8076..bea20bbe8eba 100644
+--- a/policyengine_us/tests/core/test_medical_expense_premium_conservation.py
++++ b/policyengine_us/tests/core/test_medical_expense_premium_conservation.py
+@@ -418,7 +418,9 @@ state_expenses = st.fixed_dictionaries(
+         "age": st.sampled_from([64, 65, 80]),
+         "filing_status": st.sampled_from(["SINGLE", "JOINT", "SEPARATE"]),
+         "dependent_elsewhere": st.booleans(),
+-        "subtotal_mode": st.sampled_from(["derived", "supplied", "subtotal_only"]),
++        "subtotal_mode": st.sampled_from(
++            ["derived", "supplied", "subtotal_only", "schedule_a"]
++        ),
+         "subtotal": st.one_of(
+             st.integers(0, 100_000), st.sampled_from([27_999, 28_000, 28_001])
+         ),
+@@ -475,7 +477,8 @@ def _state_simulation(cases, reference_system, with_se_deduction):
+     for case_index, case in enumerate(cases):
+         joint = case["filing_status"] == "JOINT"
+         person_indices = [0, 1, 2] if joint else [0, 2]
+-        subtotal_only = case["subtotal_mode"] == "subtotal_only"
++        subtotal_mode = case["subtotal_mode"]
++        subtotal_only = subtotal_mode == "subtotal_only"
+         premiums = [0 if subtotal_only else case["premiums"][i] for i in person_indices]
+         other = [0 if subtotal_only else case["other"][i] for i in person_indices]
+         deduction = case["deduction"] if with_se_deduction else 0
+@@ -485,12 +488,14 @@ def _state_simulation(cases, reference_system, with_se_deduction):
+         excluded = min(filer_premiums, max(0, deduction))
+         # What the filers paid: their premiums and every member's other costs.
+         filer_gross = filer_premiums + sum(other)
+-        supplied = case["subtotal_mode"] != "derived"
+-        # Caller subtotals are independent of their component inputs and SE
+-        # deduction. North Dakota restores dependent premiums only on
+-        # the computed path; the supplied path uses the legacy paid subtotal.
++        supplied = subtotal_mode != "derived"
++        nd_schedule_a = subtotal_mode == "schedule_a"
++        # A supplied legacy paid subtotal includes dependent premiums. Only
++        # derived and marked Schedule A totals need those premiums restored.
+         filer_base = case["subtotal"] if supplied else filer_gross
+-        nd_base = case["subtotal"] if supplied else filer_gross + dependent_premiums
++        nd_base = filer_base
++        if not supplied or nd_schedule_a:
++            nd_base += dependent_premiums
+         senior_eligible = case["age"] >= 65 and filer_base >= 28_000
+         senior_exemption_eligible = case["age"] >= 65 and filer_base > 28_000
+         denominator = 2 if case["filing_status"] == "SEPARATE" else 1
+@@ -544,6 +549,8 @@ def _state_simulation(cases, reference_system, with_se_deduction):
+             }
+             if supplied:
+                 tax_unit["itemized_medical_expenses"] = {PERIOD: case["subtotal"]}
++                if state == "ND" and nd_schedule_a:
++                    tax_unit["itemized_medical_expenses_is_schedule_a"] = {PERIOD: True}
+             tax_units[unit_name] = tax_unit
+             spm_units[unit_name] = {"members": names, "tanf": {PERIOD: 0}}
+             households[unit_name] = {"members": names, "state_code": {PERIOD: state}}
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/id/tax/income/id_itemized_deductions.yaml b/policyengine_us/tests/policy/baseline/gov/states/id/tax/income/id_itemized_deductions.yaml
+index a4e5bbfee22e..35018bec3f02 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/id/tax/income/id_itemized_deductions.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/id/tax/income/id_itemized_deductions.yaml
+@@ -55,9 +55,69 @@
+     id_health_insurance_premiums_subtraction: 2_250
+     id_taxable_income: 7_000
+ 
+-- name: Corrected Idaho medical costs also reduce the 2026 itemized limitation
+-  # P.L. 119-21 sec. 70111: $70,000 * (1 - 2/37) = $66,216.21622.
+-  # Subtracting $500 from the already-limited federal total would be too low.
++- name: A bill the parent paid counts the same on the parent's input or the child's
++  # Other medical expenses sit on the person cared for, so unit a records the
++  # child's 3,000 bill on the parent and unit b on the child. Schedule A
++  # counts both, and Form 39R worksheet lines 3-6 take the Schedule A amounts.
++  # Medical deduction: 1,000 + 3,000 - 7.5% of 30,000 = 1,750.
++  # Itemized: 20,000 + 1,750 = 21,750; it beats standard 15,750 + 1,000.
++  # Subtraction: 1,000 - min(1,000, 1,750) = 0.
++  # Taxable income: 30,000 - 21,750 - 0 = 8,250.
++  # Leaving out the child's bill would take 1,750 off unit b's itemized
++  # deductions and restore its 1,000 subtraction: taxable income 9,000.
++  period: 2025
++  input:
++    people:
++      a_parent:
++        age: 40
++        health_insurance_premiums: 1_000
++        other_medical_expenses: 3_000
++        is_tax_unit_head: true
++      a_child:
++        age: 10
++        is_tax_unit_dependent: true
++      b_parent:
++        age: 40
++        health_insurance_premiums: 1_000
++        is_tax_unit_head: true
++      b_child:
++        age: 10
++        other_medical_expenses: 3_000
++        is_tax_unit_dependent: true
++    tax_units:
++      a:
++        members: [a_parent, a_child]
++        adjusted_gross_income: 30_000
++        interest_deduction: 20_000
++        salt_deduction: 0
++        id_salt_deduction: 0
++        standard_deduction: 15_750
++      b:
++        members: [b_parent, b_child]
++        adjusted_gross_income: 30_000
++        interest_deduction: 20_000
++        salt_deduction: 0
++        id_salt_deduction: 0
++        standard_deduction: 15_750
++    households:
++      a:
++        members: [a_parent, a_child]
++        state_code: ID
++      b:
++        members: [b_parent, b_child]
++        state_code: ID
++  output:
++    medical_expense_deduction: [1_750, 1_750]
++    id_health_insurance_premiums_medical_deduction: [1_750, 1_750]
++    itemized_taxable_income_deductions: [21_750, 21_750]
++    id_itemized_deductions: [21_750, 21_750]
++    id_itemizes: [true, true]
++    id_health_insurance_premiums_subtraction: [0, 0]
++    id_taxable_income: [8_250, 8_250]
++
++- name: The federal medical deduction carries into the 2026 Idaho itemized limitation
++  # $100,000 of filer premiums - 7.5% of $800,000 AGI = $40,000 medical.
++  # P.L. 119-21 sec. 70111: ($30,000 + $40,000) * 35/37 = $66,216.21622.
+   absolute_error_margin: 0.01
+   period: 2026
+   input:
+@@ -92,6 +152,71 @@
+     id_itemizes: true
+     id_health_insurance_premiums_subtraction: 60_000
+ 
++- name: Idaho recomputes the 2026 limitation for an explicit medical adjustment
++  # https://www.govinfo.gov/content/pkg/PLAW-119publ21/pdf/PLAW-119publ21.pdf#page=94
++  # https://www.irs.gov/pub/irs-drop/rp-25-32.pdf#page=11
++  # Federal medical: $100,000 - 7.5% of $800,000 = $40,000. The $800,000
++  # pre-itemized income exceeds the $640,600 threshold by $159,400, enough
++  # to apply 2/37 to the full amount in each calculation.
++  # Federal itemized: ($30,000 + $40,000) * 35/37 = $66,216.21622.
++  # Idaho itemized: ($30,000 + $39,500) * 35/37 = $65,743.24324.
++  # Subtracting $500 after limiting the federal total would yield $65,716.21622.
++  # Premium subtraction: $100,000 - min($100,000, $39,500) = $60,500.
++  absolute_error_margin: 0.01
++  period: 2026
++  input:
++    state_code: ID
++    filing_status: SINGLE
++    adjusted_gross_income: 800_000
++    taxable_income_before_itemized_deductions: 800_000
++    health_insurance_premiums: 100_000
++    interest_deduction: 30_000
++    salt_deduction: 0
++    id_salt_deduction: 0
++    id_health_insurance_premiums_medical_deduction: 39_500
++  output:
++    itemized_taxable_income_deductions: 66_216.22
++    id_itemized_deductions: 65_743.24
++    id_health_insurance_premiums_subtraction: 60_500
++
++- name: A dependent's bills stay in the 2026 limited Idaho itemized total
++  # Medical deduction: 40,000 + the child's 30,000 - 7.5% of 800,000 = 10,000.
++  # P.L. 119-21 sec. 70111: (30,000 + 10,000) * (1 - 2/37) = 37,837.83784.
++  # Leaving out the child's bills would take the 10,000 off before the
++  # limitation and give 28,378.37838.
++  # Subtraction: 40,000 - min(40,000, 10,000) = 30,000.
++  absolute_error_margin: 0.01
++  period: 2026
++  input:
++    people:
++      head:
++        age: 40
++        health_insurance_premiums: 40_000
++        is_tax_unit_head: true
++      child:
++        age: 10
++        other_medical_expenses: 30_000
++        is_tax_unit_dependent: true
++    tax_units:
++      tax_unit:
++        members: [head, child]
++        filing_status: SINGLE
++        adjusted_gross_income: 800_000
++        interest_deduction: 30_000
++        salt_deduction: 0
++        id_salt_deduction: 0
++    households:
++      household:
++        members: [head, child]
++        state_code: ID
++  output:
++    medical_expense_deduction: 10_000
++    id_health_insurance_premiums_medical_deduction: 10_000
++    itemized_taxable_income_deductions: 37_837.83784
++    id_itemized_deductions: 37_837.83784
++    id_itemizes: true
++    id_health_insurance_premiums_subtraction: 30_000
++
+ - name: Idaho does not add back the federal foreign tax credit when it is claimed as a credit
+   period: 2025
+   input:
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_medical_deduction.yaml b/policyengine_us/tests/policy/baseline/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_medical_deduction.yaml
+new file mode 100644
+index 000000000000..62a78b271ed1
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_medical_deduction.yaml
+@@ -0,0 +1,89 @@
++- name: Idaho Schedule A worksheet distinguishes who paid a dependent's bills
++  # 2025 Schedule A instructions, file p. 2, and Idaho Form 39R, file p. 49.
++  # The patient inputs match. The portion the dependent paid is excluded
++  # from the filer's Schedule A. The AGI floor is $30,000 * 7.5% = $2,250.
++  # Parent pays: line 6 is $2,000 + $4,000 - $2,250 = $3,750. Itemized
++  # deductions are $20,000 + $3,750 = $23,750. Line 8 is min($2,000,
++  # $3,750), so the subtraction is $2,000 - $2,000 = $0.
++  # Dependent pays: line 6 is max(0, $2,000 - $2,250) = $0. Itemized
++  # deductions are $20,000 + $0 = $20,000. The subtraction is $2,000 - $0.
++  # Both itemized paths exceed the $15,750 standard deduction plus $2,000.
++  period: 2025
++  input:
++    people:
++      a_parent: &parent
++        age: 40
++        is_tax_unit_head: true
++        health_insurance_premiums: 2_000
++      a_dependent: &dependent
++        age: 20
++        is_tax_unit_dependent: true
++        other_medical_expenses: 4_000
++      b_parent: {<<: *parent}
++      b_dependent: {<<: *dependent}
++    tax_units:
++      parent_paid: &tax_unit
++        members: [a_parent, a_dependent]
++        adjusted_gross_income: 30_000
++        standard_deduction: 15_750
++        interest_deduction: 20_000
++        salt_deduction: 0
++        id_salt_deduction: 0
++      dependent_paid:
++        <<: *tax_unit
++        members: [b_parent, b_dependent]
++        tax_unit_dependent_paid_other_medical_expenses: 4_000
++    households:
++      parent_paid: {members: [a_parent, a_dependent], state_code: ID}
++      dependent_paid: {members: [b_parent, b_dependent], state_code: ID}
++  output:
++    itemized_medical_expenses: [6_000, 2_000]
++    medical_expense_deduction: [3_750, 0]
++    id_health_insurance_premiums_medical_deduction: [3_750, 0]
++    id_itemized_deductions: [23_750, 20_000]
++    id_health_insurance_premiums_subtraction: [0, 2_000]
++
++- name: Idaho dependent bills at the federal floor and full overlap
++  # https://tax.idaho.gov/wp-content/uploads/forms/EIN00046/EIN00046_03-02-2026.pdf#page=49
++  # With $2,000 in filer premiums and a $30,000 x 7.5% = $2,250 floor,
++  # line 6 is max(0, child bills - $250). The filers pay all the bills.
++  # The $20,000 itemized deduction exceeds the $15,750 standard deduction
++  # plus the maximum $2,000 overlap in every unit. Line 8 is the lesser
++  # of line 6 and $2,000, and the subtraction is $2,000 less line 8.
++  period: 2025
++  input:
++    people:
++      h0: &head {age: 40, is_tax_unit_head: true, health_insurance_premiums: 2_000}
++      c0: &child {age: 10, is_tax_unit_dependent: true, other_medical_expenses: 249}
++      h1: {<<: *head}
++      c1: {<<: *child, other_medical_expenses: 250}
++      h2: {<<: *head}
++      c2: {<<: *child, other_medical_expenses: 251}
++      h3: {<<: *head}
++      c3: {<<: *child, other_medical_expenses: 2_249}
++      h4: {<<: *head}
++      c4: {<<: *child, other_medical_expenses: 2_250}
++      h5: {<<: *head}
++      c5: {<<: *child, other_medical_expenses: 2_251}
++    tax_units:
++      u0: &unit
++        members: [h0, c0]
++        adjusted_gross_income: 30_000
++        standard_deduction: 15_750
++        id_itemized_deductions: 20_000
++      u1: {<<: *unit, members: [h1, c1]}
++      u2: {<<: *unit, members: [h2, c2]}
++      u3: {<<: *unit, members: [h3, c3]}
++      u4: {<<: *unit, members: [h4, c4]}
++      u5: {<<: *unit, members: [h5, c5]}
++    households:
++      u0: {members: [h0, c0], state_code: ID}
++      u1: {members: [h1, c1], state_code: ID}
++      u2: {members: [h2, c2], state_code: ID}
++      u3: {members: [h3, c3], state_code: ID}
++      u4: {members: [h4, c4], state_code: ID}
++      u5: {members: [h5, c5], state_code: ID}
++  output:
++    medical_expense_deduction: [0, 0, 1, 1_999, 2_000, 2_001]
++    id_health_insurance_premiums_medical_deduction: [0, 0, 1, 1_999, 2_000, 2_001]
++    id_health_insurance_premiums_subtraction: [2_000, 2_000, 1_999, 1, 0, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_subtraction.yaml b/policyengine_us/tests/policy/baseline/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_subtraction.yaml
+index 3117dd767e5f..c1f6bfbea3ff 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_subtraction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_subtraction.yaml
+@@ -256,6 +256,49 @@
+     itemized_medical_expenses: 3_000
+     id_qualified_health_insurance_premiums: 3_000
+ 
++- name: Idaho keeps a filer's long-term care deduction off the spouse's medical premiums
++  # Form 7206 lines 1-2: https://www.irs.gov/pub/irs-prior/f7206--2025.pdf#page=1
++  # Form 39R worksheet, lines 1-9:
++  # https://tax.idaho.gov/wp-content/uploads/forms/EIN00046/EIN00046_03-02-2026.pdf#page=49
++  # The head deducts $1,800 eligible LTC and no medical premiums on Schedule 1.
++  # Worksheet line 1 = $3,000 spouse premiums, line 2 = $1,800 - $1,800 = $0.
++  # Schedule A subtotal: $3,000 + $0 + $9,000 bills = $12,000.
++  # Line 6: $12,000 - 7.5% of $100,000 = $4,500.
++  # Available premiums: $3,000; line 8: min($3,000, $4,500) = $3,000.
++  # Idaho itemizes because $40,000 > $31,500 + $3,000;
++  # the subtraction is $3,000 - $3,000 = $0.
++  period: 2025
++  input:
++    people:
++      head:
++        age: 55
++        is_tax_unit_head: true
++        is_self_employed: true
++        self_employment_income: 50_000
++        long_term_health_insurance_premiums: 1_800
++        other_medical_expenses: 9_000
++      spouse:
++        age: 55
++        is_tax_unit_spouse: true
++        employment_income: 50_000
++        health_insurance_premiums: 3_000
++    tax_units:
++      unit:
++        members: [head, spouse]
++        adjusted_gross_income: 100_000
++        standard_deduction: 31_500
++        id_itemized_deductions: 40_000
++    households:
++      home: {members: [head, spouse], state_code: ID}
++  output:
++    self_employed_health_insurance_ald_long_term_care_part: [1_800, 0]
++    itemized_medical_expenses: 12_000
++    id_qualified_health_insurance_premiums: 3_000
++    id_health_insurance_premiums_medical_deduction: 4_500
++    id_health_insurance_premiums_itemized_overlap: 3_000
++    id_itemizes: true
++    id_health_insurance_premiums_subtraction: 0
++
+ - name: Dependent-paid premiums cannot reduce the parent's itemized subtraction
+   # Idaho Code 63-3022P; 2025 Form 39R worksheet, PDF page 49,
+   # lines 1-6 and 8: $3,000 claimant costs - $2,250 floor = $750 overlap.
+@@ -320,8 +363,10 @@
+     id_itemizes: true
+     id_health_insurance_premiums_subtraction: 2_000
+ 
+-- name: Claimant medical overlap includes spouse expenses and excludes dependent expenses
+-  # Claimants paid $5,000 premiums + $2,000 other costs; the floor is $6,000.
++- name: Claimant medical overlap includes spouse expenses and bills for a dependent
++  # 2025 Form 39R worksheet, PDF page 49, lines 1-8. The filers paid $5,000
++  # of premiums, $2,000 of their own bills and $4,000 for the dependent; the
++  # floor is $6,000. Line 8: min($5,000, $5,000), so no premiums remain.
+   period: 2025
+   input:
+     people:
+@@ -354,15 +399,233 @@
+     # Federal: the filers' 5,000 of premiums and every member's 6,000 of
+     # other costs, less the 6,000 floor; not the dependent's own 500.
+     medical_expense_deduction: 5_000
+-    id_health_insurance_premiums_medical_deduction: 1_000
++    id_health_insurance_premiums_medical_deduction: 5_000
++    id_itemizes: true
++    id_health_insurance_premiums_subtraction: 0
++
++- name: Claimant medical overlap counts bills for a dependent but not the dependent's own premiums
++  # 2025 Form 39R worksheet, PDF page 49, lines 1-8: lines 1-6 take the
++  # Schedule A amounts, and Schedule A line 1 counts bills the filers paid for
++  # dependents. Other medical expenses sit on the person cared for.
++  # Premiums: the filers' 3,000 + 2,000 = 5,000; the dependent's own 500 is
++  # not theirs. Other costs: 1,000 + 1,000 + the dependent's 2,000 = 4,000.
++  # Medical deduction: 5,000 + 4,000 - 7.5% of 80,000 = 3,000.
++  # Subtraction: 5,000 - min(5,000, 3,000) = 2,000. Leaving out the
++  # dependent's bills would give 4,000.
++  # Itemized route 40,000 + 2,000 = 42,000 beats standard 31,500 + 5,000.
++  period: 2025
++  input:
++    people:
++      head:
++        age: 40
++        health_insurance_premiums: 3_000
++        other_medical_expenses: 1_000
++        is_tax_unit_head: true
++      spouse:
++        age: 40
++        health_insurance_premiums: 2_000
++        other_medical_expenses: 1_000
++        is_tax_unit_spouse: true
++      dependent:
++        age: 20
++        health_insurance_premiums: 500
++        other_medical_expenses: 2_000
++        is_tax_unit_dependent: true
++    tax_units:
++      tax_unit:
++        members: [head, spouse, dependent]
++        adjusted_gross_income: 80_000
++        standard_deduction: 31_500
++        id_itemized_deductions: 40_000
++    households:
++      household:
++        members: [head, spouse, dependent]
++        state_code: ID
++  output:
++    medical_expense_deduction: 3_000
++    id_qualified_health_insurance_premiums: 5_000
++    id_health_insurance_premiums_medical_deduction: 3_000
++    id_itemizes: true
++    id_health_insurance_premiums_subtraction: 2_000
++
++- name: A bill a parent paid for a dependent's care enters the claimant worksheet
++  # Schedule A line 1 counts "medical and dental bills you paid ... for ...
++  # All dependents you claim on your return" (2025 instructions), and Form
++  # 39R worksheet lines 3-6 take those Schedule A amounts.
++  # Medical deduction: 3,000 + 1,500 - 7.5% of 30,000 = 2,250.
++  # Subtraction: 3,000 - min(3,000, 2,250) = 750. Leaving out the child's
++  # bills would give a 750 deduction and a 2,250 subtraction.
++  # Itemized route 20,000 + 750 = 20,750 beats standard 15,750 + 3,000.
++  # Taxable income: 30,000 - 20,000 - 750 = 9,250.
++  period: 2025
++  input:
++    people:
++      head:
++        age: 40
++        health_insurance_premiums: 3_000
++        is_tax_unit_head: true
++      child:
++        age: 10
++        other_medical_expenses: 1_500
++        is_tax_unit_dependent: true
++    tax_units:
++      tax_unit:
++        members: [head, child]
++        adjusted_gross_income: 30_000
++        standard_deduction: 15_750
++        id_itemized_deductions: 20_000
++    households:
++      household:
++        members: [head, child]
++        state_code: ID
++  output:
++    medical_expense_deduction: 2_250
++    id_health_insurance_premiums_medical_deduction: 2_250
+     id_itemizes: true
+-    id_health_insurance_premiums_subtraction: 4_000
++    id_health_insurance_premiums_subtraction: 750
++    id_taxable_income: 9_250
++
++- name: Form 39R line 6 uses Schedule A when Idaho qualifying premiums differ
++  # Line 6: $3,500 of Schedule A premiums + $500 of bills the filer paid
++  # for the child - 7.5% of $30,000 AGI = $1,750.
++  # Idaho itemizes: $20,000 interest + $1,750 exceeds $15,750 + $1,750.
++  # Line 8: min($3,500, $1,750) = $1,750. Subtraction: $3,000 - $1,750 = $1,250.
++  period: 2025
++  input:
++    people:
++      head:
++        age: 40
++        health_insurance_premiums: 3_500
++        is_tax_unit_head: true
++      child:
++        age: 10
++        other_medical_expenses: 500
++        is_tax_unit_dependent: true
++    tax_units:
++      tax_unit:
++        members: [head, child]
++        filing_status: SINGLE
++        adjusted_gross_income: 30_000
++        interest_deduction: 20_000
++        salt_deduction: 0
++        id_salt_deduction: 0
++        id_qualified_health_insurance_premiums: 3_000
++    households:
++      household:
++        members: [head, child]
++        state_code: ID
++  output:
++    medical_expense_deduction: 1_750
++    id_health_insurance_premiums_medical_deduction: 1_750
++    id_itemized_deductions: 21_750
++    id_itemizes: true
++    id_health_insurance_premiums_subtraction: 1_250
++
++- name: Form 39R line 8 uses premiums claimed on Schedule A
++  # https://tax.idaho.gov/wp-content/uploads/forms/EIN00046/EIN00046_03-02-2026.pdf#page=49
++  # Line 6: $1,000 of Schedule A premiums + $5,000 of child bills paid by the
++  # filer - 7.5% of $40,000 AGI = $3,000. Line 8: min($1,000, $3,000) = $1,000.
++  # Units a and b subtract $4,000 - $1,000 = $3,000. Both $20,000 and $17,000
++  # exceed $15,750 + $1,000. Taxable income is $40,000 minus $3,000 and the
++  # itemized deductions: $17,000 and $20,000, respectively.
++  # Unit c has only $500 of available Idaho premiums. It subtracts $0,
++  # itemizes because $16,500 > $15,750 + $500, and has $23,500 taxable income.
++  period: 2025
++  input:
++    people:
++      a_head: &line_8_head
++        age: 40
++        is_tax_unit_head: true
++        health_insurance_premiums: 1_000
++      a_child: &line_8_child
++        age: 10
++        is_tax_unit_dependent: true
++        other_medical_expenses: 5_000
++      b_head: {<<: *line_8_head}
++      b_child: {<<: *line_8_child}
++      c_head: {<<: *line_8_head}
++      c_child: {<<: *line_8_child}
++    tax_units:
++      a: &line_8_unit
++        members: [a_head, a_child]
++        adjusted_gross_income: 40_000
++        standard_deduction: 15_750
++        id_itemized_deductions: 20_000
++        id_qualified_health_insurance_premiums: 4_000
++      b:
++        <<: *line_8_unit
++        members: [b_head, b_child]
++        id_itemized_deductions: 17_000
++      c:
++        <<: *line_8_unit
++        members: [c_head, c_child]
++        id_itemized_deductions: 16_500
++        id_qualified_health_insurance_premiums: 500
++    households:
++      a: {members: [a_head, a_child], state_code: ID}
++      b: {members: [b_head, b_child], state_code: ID}
++      c: {members: [c_head, c_child], state_code: ID}
++  output:
++    id_health_insurance_premiums_medical_deduction: [3_000, 3_000, 3_000]
++    id_itemizes: [true, true, true]
++    id_health_insurance_premiums_subtraction: [3_000, 3_000, 0]
++    id_taxable_income: [17_000, 20_000, 23_500]
++
++- name: Form 39R line 8 uses the exclusion reported with the actual Schedule A subtotal
++  # https://tax.idaho.gov/wp-content/uploads/forms/EIN00046/EIN00046_03-02-2026.pdf#page=49
++  # Actual line 1 premiums: $2,500 paid - $500 excluded = $2,000. The modeled
++  # exclusion is min($10,000 of earnings, $1,500 SE premiums, $2,500 paid)
++  # = $1,500 and would instead leave $1,000 of premiums.
++  # Line 6: $6,000 - 7.5% of $40,000 = $3,000. Line 8: min($2,000, $3,000).
++  # Idaho itemizes because $20,000 > $15,750 + $2,000. The supplied Idaho
++  # amount already reflects line 9, so the subtraction is $4,000 - $2,000.
++  period: 2025
++  input:
++    state_code: ID
++    adjusted_gross_income: 40_000
++    total_self_employment_income: 10_000
++    self_employed_health_insurance_premiums: 1_500
++    health_insurance_premiums: 2_500
++    itemized_medical_expenses: 6_000
++    itemized_medical_expenses_applied_exclusion: 500
++    id_qualified_health_insurance_premiums: 4_000
++    standard_deduction: 15_750
++    id_itemized_deductions: 20_000
++  output:
++    itemized_medical_expenses_excluded_premiums: 1_500
++    id_health_insurance_premiums_medical_deduction: 3_000
++    id_itemizes: true
++    id_health_insurance_premiums_subtraction: 2_000
++
++- name: Idaho honors zero exclusion on a supplied actual Schedule A subtotal
++  # https://tax.idaho.gov/wp-content/uploads/forms/EIN00046/EIN00046_03-02-2026.pdf#page=49
++  # Line 6: $6,000 - 7.5% x $40,000 = $3,000. The actual Schedule A
++  # premium component is $2,500 - $0 = $2,500, so line 8 is
++  # min($2,500, $3,000) = $2,500. Idaho itemizes because $20,000 exceeds
++  # $15,750 + $2,500. The subtraction is $2,500 - $2,500 = $0.
++  period: 2025
++  input:
++    state_code: ID
++    adjusted_gross_income: 40_000
++    total_self_employment_income: 10_000
++    self_employed_health_insurance_premiums: 1_500
++    health_insurance_premiums: 2_500
++    itemized_medical_expenses: 6_000
++    itemized_medical_expenses_is_schedule_a: true
++    id_qualified_health_insurance_premiums: 2_500
++    standard_deduction: 15_750
++    id_itemized_deductions: 20_000
++  output:
++    itemized_medical_expenses_applied_exclusion: 0
++    id_health_insurance_premiums_medical_deduction: 3_000
++    id_health_insurance_premiums_itemized_overlap: 2_500
++    id_health_insurance_premiums_subtraction: 0
+ 
+ - name: Derived claimant medical overlap uses premiums excluding pretax payroll payments
+   # Pretax payroll premiums are separate; remove only the Schedule 1 amount.
+   # Qualified premiums: $6,000 - $1,000 = $5,000; floor: $30,000 * 7.5% = $2,250.
+   # Federal medical: $6,000 - $1,000 + $500 - $2,250 = $3,250.
+-  # Claimant overlap: min($3,250, $5,000 + $500 - $2,250) = $3,250.
++  # Line 8: min($5,000 of Schedule A premiums, $3,250 medical deduction).
+   # Itemized route: $20,000 + ($5,000 - $3,250) = $21,750, exceeding
+   # standard route $15,750 + $5,000 = $20,750; subtraction remains $1,750.
+   period: 2025
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mo/tax/income/subtractions/mo_qualified_health_insurance_premiums.yaml b/policyengine_us/tests/policy/baseline/gov/states/mo/tax/income/subtractions/mo_qualified_health_insurance_premiums.yaml
+index 1ab65a298abe..6d320cac546d 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mo/tax/income/subtractions/mo_qualified_health_insurance_premiums.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mo/tax/income/subtractions/mo_qualified_health_insurance_premiums.yaml
+@@ -543,3 +543,33 @@
+     # 2025 rates: 2% * (2,626 - 1,313) + 2.5% * (3,939 - 2,626)
+     # + 3% * (5,063.75 - 3,939) = 26.26 + 32.825 + 33.7425 = 92.83.
+     mo_income_tax_before_credits: 92.83
++
++- name: Missouri caps and allocates the subtraction using the filers' premiums
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent:
++        age: 40
++        is_tax_unit_head: true
++        health_insurance_premiums: 3_000
++      child:
++        age: 17
++        is_tax_unit_dependent: true
++        health_insurance_premiums: 2_000
++    tax_units:
++      tax_unit:
++        members: [parent, child]
++        adjusted_gross_income: 20_000
++        tax_unit_itemizes: true
++        taxable_income: 2_000
++    households:
++      household:
++        members: [parent, child]
++        state_code: MO
++  output:
++    # Form 5695 line 8 pools the parent's 3,000. Schedule A line 4 is
++    # 3,000 - 0.075 * 20,000 = 1,500, for a line 12 ratio of 50%.
++    # Line 16 is min(3,000 * (1 - 0.5), 2,000) = 1,500, all for the parent.
++    # https://dor.mo.gov/forms/5695.pdf#page=1
++    mo_qualified_health_insurance_premiums: [1_500, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/nd/tax/property/renters_refund/nd_renters_refund_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/nd/tax/property/renters_refund/nd_renters_refund_income.yaml
+index db4cf781f0db..70e507db0c19 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/nd/tax/property/renters_refund/nd_renters_refund_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/nd/tax/property/renters_refund/nd_renters_refund_income.yaml
+@@ -1190,3 +1190,140 @@
+     # Unmarked totals are used as reported: 30,000 - 500 = 29,500,
+     # or 30,000 - 1,700 = 28,300 when the sum already includes Part B.
+     nd_renters_refund_income: [28_300, 28_300, 29_500, 28_300]
++
++- name: North Dakota restores the exclusion and dependent premiums on actual Schedule A
++  # https://ndlegis.gov/cencode/t57c02.pdf#page=16
++  # The applicant paid $10,000 + $6,400 excluded federal premiums. The
++  # dependent paid $1,200. Refund income is $30,000 - $17,600 = $12,400.
++  period: 2025
++  input:
++    people:
++      parent: {age: 45, employment_income: 30_000}
++      student:
++        age: 20
++        is_full_time_student: true
++        is_tax_unit_dependent: true
++        health_insurance_premiums: 1_200
++    tax_units:
++      unit:
++        members: [parent, student]
++        itemized_medical_expenses: 10_000
++        itemized_medical_expenses_applied_exclusion: 6_400
++        itemized_medical_expenses_is_schedule_a: true
++    households:
++      home: {members: [parent, student], state_code: ND}
++  output:
++    nd_renters_refund_income: 12_400
++
++- name: North Dakota restores only the exclusion on a legacy subtotal
++  period: 2025
++  input:
++    people:
++      parent: {age: 45, employment_income: 30_000}
++      student:
++        age: 20
++        is_full_time_student: true
++        is_tax_unit_dependent: true
++        health_insurance_premiums: 1_200
++    tax_units:
++      unit:
++        members: [parent, student]
++        # Includes the student's $1,200. Omits the filer's $6,400.
++        itemized_medical_expenses: 10_000
++        itemized_medical_expenses_applied_exclusion: 6_400
++    households:
++      home: {members: [parent, student], state_code: ND}
++  output:
++    # NDCC 57-02-08.1(5)(c): $30,000 - ($10,000 + $6,400) = $13,600.
++    nd_renters_refund_income: 13_600
++
++- name: North Dakota restores only omitted premiums on a legacy filer-only subtotal
++  period: 2025
++  input:
++    people:
++      parent:
++        age: 45
++        employment_income: 30_000
++        other_medical_expenses: 200
++      student:
++        age: 20
++        is_full_time_student: true
++        is_tax_unit_dependent: true
++        health_insurance_premiums: 1_200
++        other_medical_expenses: 300
++    tax_units:
++      unit:
++        members: [parent, student]
++        tax_unit_dependent_paid_other_medical_expenses: 300
++        # Includes both the parent's $200 and the student's $300 other bills.
++        # Omits the student's $1,200 premiums and $1,000 excluded premiums.
++        itemized_medical_expenses: 500
++        itemized_medical_expenses_applied_exclusion: 1_000
++        itemized_medical_expenses_filer_only: true
++    households:
++      home: {members: [parent, student], state_code: ND}
++  output:
++    # NDCC 57-02-08.1(5)(c): $30,000 - ($500 + $1,000 + $1,200) = $27,300.
++    nd_renters_refund_income: 27_300
++
++- name: North Dakota adds back the other bills a dependent paid to a derived subtotal
++  # NDCC 57-02-08.1(5)(c): https://ndlegis.gov/cencode/t57c02.pdf#page=16
++  # The bills are the same in both units. The parent paid all 500 in unit a;
++  # the student paid 300 of them in unit b, so Schedule A counts 200 there.
++  # Both: 30,000 - (500 of bills + the student's 1,200 of premiums) = 28,300.
++  period: 2025
++  input:
++    people:
++      a_parent: &nd_parent {age: 45, employment_income: 30_000, other_medical_expenses: 200}
++      a_student: &nd_student
++        age: 20
++        is_full_time_student: true
++        is_tax_unit_dependent: true
++        health_insurance_premiums: 1_200
++        other_medical_expenses: 300
++      b_parent: {<<: *nd_parent}
++      b_student: {<<: *nd_student}
++    tax_units:
++      a: {members: [a_parent, a_student]}
++      b:
++        members: [b_parent, b_student]
++        tax_unit_dependent_paid_other_medical_expenses: 300
++    households:
++      a: {members: [a_parent, a_student], state_code: ND}
++      b: {members: [b_parent, b_student], state_code: ND}
++  output:
++    itemized_medical_expenses: [500, 200]
++    nd_renters_refund_income: [28_300, 28_300]
++
++- name: North Dakota adds back the other bills a dependent paid only to a marked Schedule A subtotal
++  # NDCC 57-02-08.1(5)(c): https://ndlegis.gov/cencode/t57c02.pdf#page=16
++  # Unit a supplies Schedule A line 1, the parent's 200, so the student's 300
++  # of bills and 1,200 of premiums come on top. Unit b supplies all paid
++  # costs, 1,700. Both: 30,000 - 1,700 = 28,300.
++  period: 2025
++  input:
++    people:
++      a_parent: &marked_parent {age: 45, employment_income: 30_000, other_medical_expenses: 200}
++      a_student: &marked_student
++        age: 20
++        is_full_time_student: true
++        is_tax_unit_dependent: true
++        health_insurance_premiums: 1_200
++        other_medical_expenses: 300
++      b_parent: {<<: *marked_parent}
++      b_student: {<<: *marked_student}
++    tax_units:
++      a:
++        members: [a_parent, a_student]
++        tax_unit_dependent_paid_other_medical_expenses: 300
++        itemized_medical_expenses: 200
++        itemized_medical_expenses_is_schedule_a: true
++      b:
++        members: [b_parent, b_student]
++        tax_unit_dependent_paid_other_medical_expenses: 300
++        itemized_medical_expenses: 1_700
++    households:
++      a: {members: [a_parent, a_student], state_code: ND}
++      b: {members: [b_parent, b_student], state_code: ND}
++  output:
++    nd_renters_refund_income: [28_300, 28_300]
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/deductions/itemizing/itemized_medical_expenses.py b/policyengine_us/variables/gov/irs/income/taxable_income/deductions/itemizing/itemized_medical_expenses.py
+index e4a17321fb9a..8b51e160488b 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/deductions/itemizing/itemized_medical_expenses.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/deductions/itemizing/itemized_medical_expenses.py
+@@ -11,7 +11,8 @@ class itemized_medical_expenses(Variable):
+         "https://www.govinfo.gov/content/pkg/USCODE-2024-title26/html/USCODE-2024-title26-subtitleA-chap1-subchapB-partVII-sec213.htm",
+         "https://www.govinfo.gov/content/pkg/USCODE-2024-title26/html/USCODE-2024-title26-subtitleA-chap1-subchapB-partVI-sec162.htm",
+         "https://www.ecfr.gov/current/title-26/section-1.213-1#p-1.213-1(a)(1)",
+-        "https://www.irs.gov/instructions/i1040sca",
++        # PDF pages 1-2.
++        "https://www.irs.gov/pub/irs-prior/i1040sca--2025.pdf#page=1",
+         "https://www.irs.gov/pub/irs-prior/i1040sca--2022.pdf#page=2",
+         # CPS ASEC wording of the premium and medical care questions, PDF
+         # pages 2-3.
+@@ -32,9 +33,9 @@ class itemized_medical_expenses(Variable):
+         "filers' deducted premiums up to their premium pool. Long-term care "
+         "premiums are recorded on the insured person and included net of "
+         "deducted premiums. Other medical expenses are recorded on the "
+-        "person cared for. That input does not identify who paid, so the "
+-        "calculation includes every member's reported costs and cannot "
+-        "exclude nonpremium expenses a dependent paid. A supplied value "
++        "person cared for. The estimate treats that amount as filer-paid "
++        "except for the portion reported in "
++        "tax_unit_dependent_paid_other_medical_expenses. A supplied value "
+         "bypasses this formula and is used as given. By default it is taken as "
+         "medical costs paid before any self-employed exclusion "
+         "(itemized_medical_expenses_applied_exclusion is 0). If it is a Schedule "
+@@ -85,7 +86,16 @@ class itemized_medical_expenses(Variable):
+         long_term_care_premiums = tax_unit(
+             "itemized_medical_expenses_long_term_care_premiums", period
+         )
+-        # The beneficiary input cannot distinguish filers' payments
+-        # for dependents from dependents' own out-of-pocket costs.
++        # Patient totals include bills paid by other household members.
++        # Remove payments identified as coming from tax-unit dependents.
+         other_expenses = add(tax_unit, period, ["other_medical_expenses"])
+-        return premiums - excluded_premiums + long_term_care_premiums + other_expenses
++        dependent_paid_expenses = tax_unit(
++            "tax_unit_dependent_paid_other_medical_expenses", period
++        )
++        filer_paid_other_expenses = other_expenses - dependent_paid_expenses
++        return (
++            premiums
++            - excluded_premiums
++            + long_term_care_premiums
++            + filer_paid_other_expenses
++        )
+diff --git a/policyengine_us/variables/gov/states/id/tax/income/deductions/id_itemized_deductions.py b/policyengine_us/variables/gov/states/id/tax/income/deductions/id_itemized_deductions.py
+index 1311e8e97cf0..9f4a470f5029 100644
+--- a/policyengine_us/variables/gov/states/id/tax/income/deductions/id_itemized_deductions.py
++++ b/policyengine_us/variables/gov/states/id/tax/income/deductions/id_itemized_deductions.py
+@@ -9,10 +9,11 @@ class id_itemized_deductions(Variable):
+     definition_period = YEAR
+     reference = (
+         "https://tax.idaho.gov/wp-content/uploads/forms/EIN00046/EIN00046_03-01-2023.pdf#page=8",
+-        "https://tax.idaho.gov/wp-content/uploads/forms/EFO00089/EFO00089_09-23-2021.pdf",
++        "https://tax.idaho.gov/wp-content/uploads/forms/EFO00089/EFO00089_09-23-2021.pdf#page=1",
+         "https://legislature.idaho.gov/statutesrules/idstat/Title63/T63CH30/SECT63-3022/",  # Idaho Code 63-3022 (subtractions/itemized framework)
+         "https://tax.idaho.gov/wp-content/uploads/forms/EFO00088/EFO00088_03-02-2026.pdf#page=13",  # Idaho Form 39R - Additions and Subtractions instructions (foreign-tax addback rule)
+-        "https://www.govinfo.gov/content/pkg/PLAW-119publ21/html/PLAW-119publ21.htm",  # P.L. 119-21, sec. 70111 (IRC 68, from 2026)
++        # PDF pages 94-95 (P.L. 119-21, sec. 70111, IRC 68 from 2026).
++        "https://www.govinfo.gov/content/pkg/PLAW-119publ21/pdf/PLAW-119publ21.pdf#page=94",
+     )
+     defined_for = StateCode.ID
+ 
+@@ -43,8 +44,8 @@ class id_itemized_deductions(Variable):
+         )
+         medical_adjustment = federal_medical - claimant_medical
+ 
+-        # Correct the medical component of derived itemized totals as well as
+-        # premium overlap, so dependent-paid costs do not remain deducted here.
++        # In a derived total, an explicit Idaho medical deduction can replace
++        # the Schedule A amount used by default.
+         limitation_adjustment = 0
+         p = parameters(period).gov.irs.deductions.itemized.limitation
+         if p.applies and p.obbb.applies:
+diff --git a/policyengine_us/variables/gov/states/id/tax/income/deductions/id_itemizes.py b/policyengine_us/variables/gov/states/id/tax/income/deductions/id_itemizes.py
+index 73feb8bd7350..9db33ba67f22 100644
+--- a/policyengine_us/variables/gov/states/id/tax/income/deductions/id_itemizes.py
++++ b/policyengine_us/variables/gov/states/id/tax/income/deductions/id_itemizes.py
+@@ -26,10 +26,7 @@ class id_itemizes(Variable):
+     )
+ 
+     def formula(tax_unit, period, parameters):
+-        premiums = tax_unit("id_qualified_health_insurance_premiums", period)
+-        medical = tax_unit("id_health_insurance_premiums_medical_deduction", period)
+-        # Form 39R allocates itemized medical deductions to health premiums first.
+-        overlap = min_(premiums, medical)
++        overlap = tax_unit("id_health_insurance_premiums_itemized_overlap", period)
+         itemized = tax_unit("id_itemized_deductions", period)
+         standard = tax_unit(
+             "standard_deduction", period
+diff --git a/policyengine_us/variables/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_itemized_overlap.py b/policyengine_us/variables/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_itemized_overlap.py
+new file mode 100644
+index 000000000000..29084c404c39
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_itemized_overlap.py
+@@ -0,0 +1,69 @@
++from policyengine_us.model_api import *
++
++
++class id_health_insurance_premiums_itemized_overlap(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "Idaho qualifying health premiums used in the itemized deduction"
++    unit = USD
++    definition_period = YEAR
++    defined_for = StateCode.ID
++    reference = (
++        "https://legislature.idaho.gov/statutesrules/idstat/Title63/T63CH30/SECT63-3022P/",
++        "https://tax.idaho.gov/wp-content/uploads/forms/EIN00046/EIN00046_03-02-2026.pdf#page=49",
++        "https://www.irs.gov/pub/irs-prior/f7206--2025.pdf#page=1",
++    )
++
++    def formula(tax_unit, period, parameters):
++        filer_premiums = tax_unit_non_dep_sum(
++            "medical_expense_health_insurance_premiums", tax_unit, period
++        )
++        simulation = tax_unit.simulation
++        supplied_subtotal = has_input_for_period(
++            simulation, "itemized_medical_expenses", period
++        )
++        if not supplied_subtotal:
++            # Form 7206 line 2 premiums do not reduce Form 39R line 1.
++            # Attribute the medical and long-term care parts as in
++            # id_qualified_health_insurance_premiums, but calculate the
++            # federal component independently of that overridable state pool.
++            person = tax_unit.members
++            filer = not_(person("is_tax_unit_dependent", period))
++            own_deduction = max_(
++                0, person("self_employed_health_insurance_ald_person", period)
++            )
++            own_long_term_care_part = person(
++                "self_employed_health_insurance_ald_long_term_care_part", period
++            )
++            medical_parts = tax_unit.sum(
++                (own_deduction - own_long_term_care_part) * filer
++            )
++            deduction = max_(0, tax_unit("self_employed_health_insurance_ald", period))
++            long_term_care_taken = min_(
++                tax_unit.sum(own_long_term_care_part * filer),
++                max_(0, deduction - medical_parts),
++            )
++            excluded = deduction - long_term_care_taken
++        elif has_input_for_period(
++            simulation, "itemized_medical_expenses_applied_exclusion", period
++        ):
++            excluded = tax_unit("itemized_medical_expenses_applied_exclusion", period)
++        else:
++            excluded = tax_unit("itemized_medical_expenses_excluded_premiums", period)
++            # A marked actual subtotal uses the applied exclusion, which
++            # defaults to zero when the caller omits it. A supplied aggregate
++            # exclusion does not identify its medical and long-term care parts.
++            excluded = where(
++                tax_unit("itemized_medical_expenses_is_schedule_a", period),
++                tax_unit("itemized_medical_expenses_applied_exclusion", period),
++                excluded,
++            )
++        schedule_a_premiums = max_(0, filer_premiums - max_(0, excluded))
++        medical_deduction = tax_unit(
++            "id_health_insurance_premiums_medical_deduction", period
++        )
++        # Form 39R line 8 is the lesser of lines 1 and 6. Itemizing can only
++        # reduce the subtraction by the premiums still available after line 9.
++        line_8 = min_(schedule_a_premiums, max_(0, medical_deduction))
++        qualifying = tax_unit("id_qualified_health_insurance_premiums", period)
++        return min_(line_8, qualifying)
+diff --git a/policyengine_us/variables/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_medical_deduction.py b/policyengine_us/variables/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_medical_deduction.py
+index 04860677ccf4..7b409cba06cd 100644
+--- a/policyengine_us/variables/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_medical_deduction.py
++++ b/policyengine_us/variables/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_medical_deduction.py
+@@ -12,45 +12,20 @@ class id_health_insurance_premiums_medical_deduction(Variable):
+         "https://legislature.idaho.gov/statutesrules/idstat/Title63/T63CH30/SECT63-3022P/",
+         # PDF pages 48-49 (Form 39R, line 18 and worksheet lines 1-8).
+         "https://tax.idaho.gov/wp-content/uploads/forms/EIN00046/EIN00046_03-02-2026.pdf#page=48",
+-        "https://www.irs.gov/instructions/i1040sca",
++        "https://www.irs.gov/pub/irs-prior/i1040sca--2025.pdf#page=2",
++        # CPS ASEC wording of the premium and medical care questions, PDF
++        # pages 2-3.
++        "https://www.census.gov/content/dam/Census/library/working-papers/2015/demo/Medical-Out-of-pocket-Expenses-CPSASEC-2013-2014.pdf#page=2",
+     )
+     documentation = (
+-        "Medical deduction used to allocate the claimant's health premium "
+-        "overlap. Only costs paid by the head and spouse enter the medical "
+-        "floor calculation, including their payments covering dependents. "
+-        "Premium inputs already exclude pretax payroll premiums; premiums "
+-        "deducted on Schedule 1 are removed first. The "
+-        "actual federal medical deduction limits the derived result. A "
+-        "federal medical deduction or expense subtotal supplied for this "
+-        "period represents the claimant's actual Schedule A amounts and is "
+-        "honored even when its underlying expenses are not represented in "
+-        "person inputs. A supplied Schedule A expense subtotal already "
+-        "excludes pretax premiums and premiums deducted on Schedule 1."
++        "The federal Schedule A medical expense deduction for this tax unit "
++        "and year, used on line 6 of Idaho's Form 39R worksheet. Other medical "
++        "expenses are recorded on the person cared for. The federal estimate "
++        "treats those costs as filer-paid except for the portion in "
++        "tax_unit_dependent_paid_other_medical_expenses. To use actual Schedule A "
++        "figures, supply the line 4 deduction as medical_expense_deduction or "
++        "the line 1 subtotal as itemized_medical_expenses."
+     )
+ 
+     def formula(tax_unit, period, parameters):
+-        # Actual Schedule A deductions and expense subtotals are authoritative.
+-        # Pretax payroll premiums are separate from the premium inputs.
+-        # Supplied subtotals already exclude Schedule 1 premiums, so do not
+-        # remove those amounts again. Check the source before calculation:
+-        # cached results and other periods or branches do not describe this claim.
+-        supplied_medical = any(
+-            has_input_for_period(tax_unit.simulation, variable, period)
+-            for variable in (
+-                "medical_expense_deduction",
+-                "itemized_medical_expenses",
+-            )
+-        )
+-        federal_medical = max_(0, tax_unit("medical_expense_deduction", period))
+-        if supplied_medical:
+-            return federal_medical
+-        premiums = tax_unit("id_qualified_health_insurance_premiums", period)
+-        other_medical = tax_unit_non_dep_add(
+-            tax_unit, period, ["other_medical_expenses"]
+-        )
+-        p = parameters(period).gov.irs.deductions.itemized.medical
+-        medical_floor = p.floor * tax_unit("positive_agi", period)
+-        # Form 39R lines 1-6 use costs claimed on this return, not payments
+-        # independently made by dependents and aggregated by the federal model.
+-        claimant_medical = max_(0, premiums + other_medical - medical_floor)
+-        return min_(federal_medical, claimant_medical)
++        return max_(0, tax_unit("medical_expense_deduction", period))
+diff --git a/policyengine_us/variables/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_subtraction.py b/policyengine_us/variables/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_subtraction.py
+index fbe4fcebf284..39b6038f7806 100644
+--- a/policyengine_us/variables/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_subtraction.py
++++ b/policyengine_us/variables/gov/states/id/tax/income/subtractions/id_health_insurance_premiums_subtraction.py
+@@ -16,7 +16,6 @@ class id_health_insurance_premiums_subtraction(Variable):
+ 
+     def formula(tax_unit, period, parameters):
+         premiums = tax_unit("id_qualified_health_insurance_premiums", period)
+-        medical = tax_unit("id_health_insurance_premiums_medical_deduction", period)
+-        overlap = min_(premiums, medical)
++        overlap = tax_unit("id_health_insurance_premiums_itemized_overlap", period)
+         itemizes = tax_unit("id_itemizes", period)
+         return premiums - where(itemizes, overlap, 0)
+diff --git a/policyengine_us/variables/gov/states/mo/tax/income/subtractions/mo_qualified_health_insurance_premiums.py b/policyengine_us/variables/gov/states/mo/tax/income/subtractions/mo_qualified_health_insurance_premiums.py
+index 3cdd6bbc0589..ecddedeab008 100644
+--- a/policyengine_us/variables/gov/states/mo/tax/income/subtractions/mo_qualified_health_insurance_premiums.py
++++ b/policyengine_us/variables/gov/states/mo/tax/income/subtractions/mo_qualified_health_insurance_premiums.py
+@@ -38,10 +38,10 @@ class mo_qualified_health_insurance_premiums(Variable):
+         "premiums withheld from railroad retirement annuities. "
+         "Premium inputs follow "
+         "payer attribution: record a person's premiums on the person who paid "
+-        "them, including all parent-paid family coverage on the parent. Each "
+-        "person's SE deduction exclusion is capped at that person's premiums. "
+-        "Filers' person deductions are limited to the actual tax-unit federal "
+-        "deduction; dependents retain their own deductions. "
++        "them, including all parent-paid family coverage on the parent. "
++        "Form 5695 pools the premiums of the taxpayer and spouse. Each "
++        "filer's SE deduction exclusion is capped at their own premiums, and "
++        "their deductions are limited to the actual tax-unit federal deduction. "
+         "A supplied tax-unit SE deduction without corresponding person "
+         "deductions is allocated across the filers' remaining premiums. "
+         "Form 5695's federal medical deduction ratio is rounded to a whole "
+@@ -52,17 +52,19 @@ class mo_qualified_health_insurance_premiums(Variable):
+ 
+     def formula(person, period, parameters):
+         tax_unit = person.tax_unit
+-        person_premiums = max_(
+-            person("medical_expense_health_insurance_premiums", period), 0
++        # RSMo 143.121.7(1) counts what the taxpayer paid. Form 5695 lines 4-8
++        # pool the payments of the taxpayer and spouse.
++        filer = not_(person("is_tax_unit_dependent", period))
++        person_premiums = (
++            max_(person("medical_expense_health_insurance_premiums", period), 0) * filer
+         )
+-        person_se_ald = max_(
+-            person("self_employed_health_insurance_ald_person", period), 0
++        person_se_ald = (
++            max_(person("self_employed_health_insurance_ald_person", period), 0) * filer
+         )
+-        filer = not_(person("is_tax_unit_dependent", period))
+         tax_unit_se_ald = max_(
+             tax_unit("self_employed_health_insurance_ald", period), 0
+         )
+-        filers_person_se_ald = tax_unit.sum(person_se_ald * filer)
++        filers_person_se_ald = tax_unit.sum(person_se_ald)
+         # A supplied unit deduction can be smaller than the modeled personal
+         # deductions. Respect the actual amount claimed on the filers' return.
+         filer_scale = np.divide(
+@@ -71,7 +73,7 @@ class mo_qualified_health_insurance_premiums(Variable):
+             out=np.zeros_like(filers_person_se_ald),
+             where=filers_person_se_ald > 0,
+         )
+-        attributed_se_ald = where(filer, person_se_ald * filer_scale, person_se_ald)
++        attributed_se_ald = person_se_ald * filer_scale
+         # MO-1040 instructions, page 15, exclude federally deducted premiums
+         # from Form 5695's pool before applying its Schedule A overlap ratio.
+         person_eligible_premiums = max_(person_premiums - attributed_se_ald, 0)
+@@ -79,12 +81,11 @@ class mo_qualified_health_insurance_premiums(Variable):
+         # person ALDs, so an unmatched payer's deduction cannot consume another
+         # person's premiums merely because its own exclusion was capped.
+         unattributed_ald = max_(tax_unit_se_ald - filers_person_se_ald, 0)
+-        filer_premiums = person_eligible_premiums * filer
+-        tax_unit_filer_premiums = tax_unit.sum(filer_premiums)
++        tax_unit_filer_premiums = tax_unit.sum(person_eligible_premiums)
+         unattributed_share = np.divide(
+-            filer_premiums,
++            person_eligible_premiums,
+             tax_unit_filer_premiums,
+-            out=np.zeros_like(filer_premiums),
++            out=np.zeros_like(person_eligible_premiums),
+             where=tax_unit_filer_premiums > 0,
+         )
+         person_eligible_premiums -= unattributed_share * min_(
+@@ -142,7 +143,7 @@ class mo_qualified_health_insurance_premiums(Variable):
+         remaining_premiums = max_(tax_unit_premiums * (1 - rounded_ratio), 0)
+ 
+         # Lines 16-17 cap the unit's subtraction at federal taxable income,
+-        # then allocate it by each person's share of the qualifying premiums.
++        # then allocate it by each filer's share of the qualifying premiums.
+         person_share = np.divide(
+             qualifying_premiums,
+             tax_unit_premiums,
+diff --git a/policyengine_us/variables/gov/states/nd/tax/property/renters_refund/nd_renters_refund_income.py b/policyengine_us/variables/gov/states/nd/tax/property/renters_refund/nd_renters_refund_income.py
+index 2134da0fd8fd..faf74cc694f6 100644
+--- a/policyengine_us/variables/gov/states/nd/tax/property/renters_refund/nd_renters_refund_income.py
++++ b/policyengine_us/variables/gov/states/nd/tax/property/renters_refund/nd_renters_refund_income.py
+@@ -40,8 +40,10 @@ class nd_renters_refund_income(Variable):
+         "premiums were already deducted. Premium inputs record the payer, "
+         "including family coverage regardless of whom it covers. Under "
+         "NDCC 57-02-08.1(5)(c), the formula restores the applicant's "
+-        "dependents' health premiums to a derived subtotal or a supplied "
+-        "subtotal identified by itemized_medical_expenses_is_schedule_a. "
++        "dependents' health premiums and the other bills they paid "
++        "(tax_unit_dependent_paid_other_medical_expenses) to a derived "
++        "subtotal or a supplied subtotal identified by "
++        "itemized_medical_expenses_is_schedule_a. "
+         "A positive applied exclusion alone does not establish that dependent "
+         "payments are omitted. A supplied subtotal defaults to including those "
+         "payments. The itemized_medical_expenses_filer_only input also restores "
+@@ -143,6 +145,9 @@ class nd_renters_refund_income(Variable):
+                 0,
+             )
+         )
++        dependent_other_expenses = tax_unit(
++            "tax_unit_dependent_paid_other_medical_expenses", period
++        )
+         if has_input_for_period(
+             tax_unit.simulation, "itemized_medical_expenses", period
+         ):
+@@ -152,7 +157,12 @@ class nd_renters_refund_income(Variable):
+             schedule_a = tax_unit("itemized_medical_expenses_is_schedule_a", period)
+             filer_only = tax_unit("itemized_medical_expenses_filer_only", period)
+             dependent_premiums = where(schedule_a | filer_only, dependent_premiums, 0)
+-        medical_expenses = medical_expenses + dependent_premiums
++            # Only the Schedule A marker says that the subtotal also omits the
++            # other bills dependents paid.
++            dependent_other_expenses = where(schedule_a, dependent_other_expenses, 0)
++        medical_expenses = (
++            medical_expenses + dependent_premiums + dependent_other_expenses
++        )
+         return max_(
+             add(tax_unit, period, p.income_sources)
+             + net_losses
+diff --git a/policyengine_us/variables/household/expense/health/other_medical_expenses.py b/policyengine_us/variables/household/expense/health/other_medical_expenses.py
+index 1cb0948c9c5a..eea745684680 100644
+--- a/policyengine_us/variables/household/expense/health/other_medical_expenses.py
++++ b/policyengine_us/variables/household/expense/health/other_medical_expenses.py
+@@ -16,6 +16,7 @@ class other_medical_expenses(Variable):
+         "doctor and dentist visits, diagnostic tests, prescription medicine, "
+         "glasses and contacts, and medical supplies. The CPS ASEC reports "
+         "these expenses for the person cared for, including payments by "
+-        "other household members on that person's behalf. This input "
+-        "does not identify who paid."
++        "other household members on that person's behalf. Report the portion "
++        "paid by tax-unit dependents separately in "
++        "tax_unit_dependent_paid_other_medical_expenses for tax calculations."
+     )
+diff --git a/policyengine_us/variables/household/expense/health/tax_unit_dependent_paid_other_medical_expenses.py b/policyengine_us/variables/household/expense/health/tax_unit_dependent_paid_other_medical_expenses.py
+new file mode 100644
+index 000000000000..8140d107089b
+--- /dev/null
++++ b/policyengine_us/variables/household/expense/health/tax_unit_dependent_paid_other_medical_expenses.py
+@@ -0,0 +1,21 @@
++from policyengine_us.model_api import *
++
++
++class tax_unit_dependent_paid_other_medical_expenses(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "Other medical expenses paid by tax-unit dependents"
++    unit = USD
++    definition_period = YEAR
++    reference = (
++        "https://www.govinfo.gov/content/pkg/USCODE-2023-title26/html/USCODE-2023-title26-subtitleA-chap1-subchapB-partVII-sec213.htm",
++        "https://www.irs.gov/pub/irs-prior/i1040sca--2025.pdf#page=2",
++    )
++    documentation = (
++        "The portion of the tax unit's other medical expenses paid by its "
++        "dependents. Enter the out-of-pocket expenses on the people who "
++        "received care as other_medical_expenses and this portion once on "
++        "the tax unit. The default is zero because CPS ASEC identifies "
++        "the patient but does not identify the payer. This amount is "
++        "excluded when deriving the filers' Schedule A expenses."
++    )
