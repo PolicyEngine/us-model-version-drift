@@ -56,7 +56,11 @@ def scotland():
     return home
 
 
+OHIO = {"gov.contrib.states.oh.child_poverty_impact_dashboard.eitc.in_effect": {"2026-01-01.2100-12-31": True}}
+CREDIT = {"people": RATES, "households": ("household_net_income",), "spm_units": ("snap",), "tax_units": ("state_income_tax", "eitc", "oh_refundable_credits", "oh_eitc")}
+
 HOMES = {
+    "Ohio parent, reform with a refundable state credit": lambda: ("us", us_home(YEAR, "OH", person(YEAR, 33, employment_income=20_000), children=(2,)), OHIO, CREDIT),
     "Indiana family, chart over pay, pay and gains responses": lambda: ("us", chart_with_responses(), RESPONSES, WIDE),
     "Massachusetts parent, gains beside a total, pay for 2025 only": lambda: ("us", gains_and_last_year(), {}, PLAIN),
     "Michigan parent, pay under the moved name, two years": lambda: ("us", moved_name_entered(), {}, PLAIN),
@@ -64,6 +68,7 @@ HOMES = {
     "Iowa parent with pay, one child": lambda: ("us", us_home(YEAR, "IA", person(YEAR, 35, employment_income=30_000), children=(7,)), {}, PLAIN),
 }
 PARTS = {
+    "4": ["Ohio parent, reform with a refundable state credit"],
     "1": ["Indiana family, chart over pay, pay and gains responses"],
     "2": ["Massachusetts parent, gains beside a total, pay for 2025 only", "Michigan parent, pay under the moved name, two years"],
     "3": ["Scotland family with disability awards and a student", "Iowa parent with pay, one child"],
