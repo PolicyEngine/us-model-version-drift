@@ -63,7 +63,7 @@ def in_effect(state):
 
 def credit(state):
     return {"people": RATES, "households": ("household_net_income",), "spm_units": ("snap",),
-            "tax_units": ("state_income_tax", "eitc", "state_refundable_credits", f"{state}_refundable_credits", f"{state}_eitc")}
+            "tax_units": ("state_income_tax", "eitc", "state_refundable_credits", f"{state}_refundable_credits")}
 
 
 def state_home(state, **more):
