@@ -9,7 +9,7 @@ import os
 import random
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, datetime, timezone
 from email.utils import format_datetime
 from importlib.metadata import version
@@ -338,11 +338,29 @@ def both_homes(year):
     yield "uk", "both: chart", {**uk_home(year, "WALES", 35, 21_000, 8_000), "axes": [axis(year, "employment_income", 60_000, count=4)]}, {}
 
 
+def extra_homes(year):
+    """Homes added after the first run: what the marginal tax rates in the first run called for."""
+    def pay(age, amount, **more):
+        return person(year, age, employment_income=amount, **more)
+
+    yield "us", "extra: Social Security and pay NJ", us_home(year, "NJ", pay(67, 25_000, social_security_retirement=18_000), pay(64, 15_000)), {}
+    yield "us", "extra: chart of pay, one child NY", {
+        **us_home(year, "NY", pay(34, 30_000), children=(5,)), "axes": [axis(year, "employment_income", 60_000, count=5)]}, {}
+    # As the website sends it: the varied person's pay is null beside the axis.
+    couple = us_home(year, "PA", {**person(year, 38), "employment_income": {year: None}}, pay(36, 18_000), children=(7,))
+    yield "us", "extra: website chart, couple with a child PA", {**couple, "axes": [axis(year, "employment_income", 60_000, count=5)]}, {}
+    yield "us", "extra: long-term gains and pay, no child VA", us_home(year, "VA", pay(50, 60_000, long_term_capital_gains=10_000)), {}
+
+
+# Homes that also go through the route /calculate, which never fills blanks: marginal tax rate and net income only.
+PROBE = {"SPM national", "MI", "MS", "MN", "extra: Social Security and pay NJ", "extra: chart of pay, one child NY"}
+
+
 def cases(only, metadata=None):
     """The homes of one part, each with a seed of its own.
 
-    us-2026-a/b and us-2027-a/b: every second US home of the first comparison. rest: all its other homes. new-2026-us, new-2027-us,
-    new-uk: the homes added for the final commits. stored and both as named above.
+    us-2026-a1 to a3, us-2026-b1 to b3 and the same for 2027: every sixth US home of the first comparison (a: the even places, b: the odd ones). rest: all its other homes. new-2026-us1 to 3, new-2027-us1 to 3,
+    new-uk: the homes added for the final commits. stored, extra, and both-2026, both-2027, as named above.
     """
     group, _, tail = only.partition("-")
     for year in ("2026", "2027"):
@@ -353,12 +371,14 @@ def cases(only, metadata=None):
             else:
                 found = [row for row in found if row[0] == "us"]
                 wanted_year, _, half = tail.partition("-")
-                found = [row for i, row in enumerate(found) if year == wanted_year and i % 2 == "ab".index(half)]
+                found = [row for i, row in enumerate(found) if year == wanted_year and i % 6 == "ab".index(half[0]) + 2 * (int(half[1]) - 1)]
         else:
-            source = {"new": new_homes, "stored": stored_homes, "both": both_homes}[group]
-            found = [(*row, 1_000 + index) for index, row in enumerate(source(year))]
+            source = {"new": new_homes, "stored": stored_homes, "both": both_homes, "extra": extra_homes}[group]
+            found = [(*row, (2_000 if group == "extra" else 1_000) + index) for index, row in enumerate(source(year))]
             if group == "new":
-                found = [row for row in found if (row[0] == "uk" if tail == "uk" else row[0] == "us" and tail == f"{year}-us")]
+                found = [row for row in found if (row[0] == "uk" if tail == "uk" else row[0] == "us" and tail[:-1] == f"{year}-us" and row[4] % 3 == int(tail[-1]) - 1)]
+            elif group == "both" and tail:
+                found = [row for row in found if tail == year]
         for code, label, home, extra, index in found:
             if label == "Minnesota fees" and metadata is not None:
                 add_fees(home, metadata(code), year)
@@ -375,6 +395,10 @@ def add_fees(home, metadata, year):
     plural = metadata["entities"][entity]["plural"]
     recipient = "child 1" if plural == "people" else next(iter(home[plural]))
     home[plural][recipient][name] = {f"{year}-01": 85}
+
+
+def label_of(case):
+    return case["home"]
 
 
 def json_default(value):
@@ -434,6 +458,15 @@ def run_worker(root, output, only):
                     row["answer"] = asdict(answer)
                     if stored is not None:
                         row["stored"] = stored.check(code, home, policy, extra, row["answer"], calculator, options)
+                    if label_of(case) in PROBE:
+                        asks = json.loads(json.dumps(home))
+                        for one in asks["people"].values():
+                            one["marginal_tax_rate"] = {case["year"]: None}
+                        next(iter(asks["households"].values()))["household_net_income"] = {case["year"]: None}
+                        small = calculator.calculate_household(code, asks, policy, options=replace(options, add_missing=False)).household
+                        row["calculate_route"] = {
+                            "marginal_tax_rate": {name: one["marginal_tax_rate"][case["year"]] for name, one in small["people"].items()},
+                            "household_net_income": next(iter(small["households"].values()))["household_net_income"][case["year"]]}
                 except Exception as exc:
                     row["error"] = f"{type(exc).__name__}: {exc}"
                     if hasattr(exc, "invalid_inputs"):
@@ -579,6 +612,8 @@ def compare(before, after):
     for side, row in (("before", before), ("after", after)):
         if "stored" in row:
             summary[side + "_stored"] = row.pop("stored")
+        if "calculate_route" in row:
+            summary[side + "_calculate_route"] = row.pop("calculate_route")
     count = 0
     for kind, path, left, right in differences(before, after):
         row = {

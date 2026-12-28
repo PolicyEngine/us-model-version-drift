@@ -1,4 +1,4 @@
-"""sim_worker.py CHECKOUT OUT.jsonl: the homes of the part "both" through the simulation service's household function, called in this process."""
+"""sim_worker.py CHECKOUT OUT.jsonl PART: the homes of the part "both" through the simulation service's household function, called in this process."""
 import json, random, sys
 from importlib.metadata import version
 from pathlib import Path
@@ -17,7 +17,7 @@ installed = {name: version(name) for name in compare.PINS}
 assert installed == compare.PINS, installed
 print(installed, "numpy", version("numpy"), "python", sys.version.split()[0], file=sys.stderr)
 with out.open("w") as stream:
-    for number, (case, home, extra, seed) in enumerate(compare.cases("both")):
+    for number, (case, home, extra, seed) in enumerate(compare.cases(sys.argv[3])):
         print(case, file=sys.stderr, flush=True)
         code = case["country"]; row = {"case": case, "seconds": None}
         random.seed(seed); np.random.seed(seed)

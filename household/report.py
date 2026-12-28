@@ -21,6 +21,10 @@ for x in homes:
             s = x[side + "_stored"]
             print("stored", side, x["year"], x["home"], "| cached", s["cached"], "| keys", s["keys_in_cache"], "| cells", s["cells"], f"| read {s['read_seconds']:.3f} s | cached against calculated", len(s["cached_against_calculated"]),
                   "| request route against stored", len(s["request_route_against_stored"]), s["cached_against_calculated"][:3], s["request_route_against_stored"][:3])
+for x in homes:
+    for side in ("before", "after"):
+        if side + "_calculate_route" in x:
+            print("route /calculate, no blanks filled |", side, x["year"], x["home"], x[side + "_calculate_route"])
 nets = []
 with (keep / "before.jsonl").open() as old, (keep / "after.jsonl").open() as new:
     for left, right in zip(old, new):
