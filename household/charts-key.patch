@@ -1,0 +1,75 @@
+diff --git a/libs/policyengine-simulation-persistence/src/policyengine_simulation_persistence/household_run_records.py b/libs/policyengine-simulation-persistence/src/policyengine_simulation_persistence/household_run_records.py
+index 001a3c0..148c073 100644
+--- a/libs/policyengine-simulation-persistence/src/policyengine_simulation_persistence/household_run_records.py
++++ b/libs/policyengine-simulation-persistence/src/policyengine_simulation_persistence/household_run_records.py
+@@ -48,8 +48,11 @@ if TYPE_CHECKING:
+ 
+     from sqlalchemy.orm import Session
+ 
+-# The format of ``household_calculation_key``; a new format gets a new number.
+-HOUSEHOLD_CALCULATION_KEY_VERSION: Final = 1
++# A request finds only calculations stored with this number. Raise it for a new
++# format of ``household_calculation_key``, or for a release that corrects
++# results without a new model version, so stored ones are calculated again.
++# 2 has the format of 1: US marginal tax rates now count the pay the model moves.
++HOUSEHOLD_CALCULATION_KEY_VERSION: Final = 2
+ 
+ 
+ def recorded_variables(variables: Sequence[str]) -> list[str]:
+diff --git a/libs/policyengine-simulation-persistence/tests/test_household_run_records.py b/libs/policyengine-simulation-persistence/tests/test_household_run_records.py
+index dd613f1..664cea3 100644
+--- a/libs/policyengine-simulation-persistence/tests/test_household_run_records.py
++++ b/libs/policyengine-simulation-persistence/tests/test_household_run_records.py
+@@ -385,7 +385,7 @@ def test_a_calculation_key_names_the_sorted_variables_and_the_axes() -> None:
+     assert household_calculation_key(LISTED, None) != household_calculation_key(
+         LISTED, EARNINGS_AXES
+     )
+-    assert HOUSEHOLD_CALCULATION_KEY_VERSION == 1
++    assert HOUSEHOLD_CALCULATION_KEY_VERSION == 2
+ 
+ 
+ def _calculation(
+@@ -543,6 +543,43 @@ def test_a_failed_calculation_never_counts(public_api_database_url) -> None:
+     assert calculation.id != proposed.id
+ 
+ 
++def test_a_calculation_stored_with_an_earlier_key_version_is_missed(
++    public_api_database_url,
++) -> None:
++    """Its result may be wrong, so the same request starts one that others join."""
++    with rolled_back_transaction(public_api_database_url) as connection:
++        report = _stored_report(connection, _catalog(connection))
++        stored = _calculation(report, axes=EARNINGS_AXES)
++        in_session(connection, find_or_insert_household_run_calculations, [stored])
++        connection.execute(
++            text(
++                "UPDATE public.household_run_calculations SET key_version = 1, "
++                "status = 'succeeded', result = '{}', completed_at = now() "
++                "WHERE id = :id"
++            ),
++            {"id": stored.id},
++        )
++        stored_row = _calculation_row(connection, stored.id)
++        act_as_the_service(connection)
++
++        first, second = (
++            in_session(
++                connection,
++                find_or_insert_household_run_calculations,
++                [replace(stored, id=uuid4())],
++            )[report.baseline.simulation_run_id]
++            for _ in range(2)
++        )
++        new_row = _calculation_row(connection, first.id)
++        stored_row_after = _calculation_row(connection, stored.id)
++
++    assert (first.inserted, first.status) == (True, SimulationStatus.PENDING)
++    assert second == replace(first, inserted=False)
++    assert new_row["key_version"] == HOUSEHOLD_CALCULATION_KEY_VERSION
++    assert new_row["calculation_key"] == stored_row["calculation_key"]
++    assert stored_row_after == stored_row
++
++
+ def test_a_calculations_call_is_recorded_while_it_is_pending_with_none(
+     public_api_database_url,
+ ) -> None:

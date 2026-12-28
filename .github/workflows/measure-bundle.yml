@@ -1,4 +1,4 @@
-# Scratch branch only: checks and tests for a small change of the household API.
+# Scratch branch only: tests and checks for a small change of the simulation service.
 name: Measure bundle
 on:
   workflow_dispatch:
@@ -6,7 +6,11 @@ permissions:
   contents: read
   issues: read
 env:
-  AFTER: bd80d5c0b85186d4c2431fc67879c2b1358872a5
+  BASE: 744a07d902cca57ca07b4035668768eccfdbc92e
+  DRAFT: 4f42ca65db2fbc9bf437a384bdaca7e56a385cf5
+  PERSISTENCE: libs/policyengine-simulation-persistence
+  ENTRY: projects/policyengine-simulation-entry
+  EXECUTOR: projects/policyengine-simulation-executor
   GIT_AUTHOR_NAME: runner
   GIT_AUTHOR_EMAIL: runner@localhost
   GIT_COMMITTER_NAME: runner
@@ -19,38 +23,81 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [api-quality, api-tests]
+        part: [persistence, entry, executor, quality]
+    services:
+      postgres:
+        image: postgres:17
+        env: {POSTGRES_USER: postgres, POSTGRES_PASSWORD: simulation_ci, POSTGRES_DB: policyengine_v2_alembic_test}
+        ports: ["5432:5432"]
+        options: --health-cmd="pg_isready -U postgres" --health-interval=5s --health-timeout=5s --health-retries=20
     steps:
       - uses: actions/checkout@v6
+        with: {persist-credentials: false}
       - uses: actions/setup-python@v6
-        with: {python-version: "3.12"}
+        with:
+          python-version: |
+            3.12
+            3.13
       - uses: astral-sh/setup-uv@v8.1.0
         with: {version: "0.13.6"}
-      - name: The repaired checkout
+      - name: The changed checkout
         run: |
-          mkdir -p out; git clone -q --filter=blob:none https://github.com/PolicyEngine/policyengine-api code; cd code; git checkout -q $AFTER
-          echo "$(git rev-parse HEAD), base $(git merge-base HEAD origin/master)" | tee ../out/commit.txt
-          git apply --stat --apply ../household/api.patch; git add -A; git commit -q -m "Repair"; git show --stat HEAD | tail -8 | tee -a ../out/commit.txt
-          grep -rn "schema 5\|household-calculation" docs README.md policyengine_api --include='*.md' --include='*.py' | cut -c1-200 | tee ../out/mentions.txt
-      - name: API quality checks
-        if: matrix.part == 'api-quality'
+          mkdir -p out; git clone -q --filter=blob:none https://github.com/PolicyEngine/policyengine-sim-api code; cd code; git fetch -q origin $DRAFT; git checkout -q $DRAFT
+          echo "$(git rev-parse HEAD), base $(git merge-base HEAD origin/main)" | tee ../out/commit.txt
+          git apply --stat --apply ../household/charts-key.patch; git add -A; git commit -q -m "Change"; git show --stat HEAD | tail -5 | tee -a ../out/commit.txt
+      - name: Persistence, the Public API's tables at the pinned commit
+        if: matrix.part == 'persistence'
+        working-directory: code
+        env: {PUBLIC_API_SCHEMA_DATABASE_URL: "postgresql://postgres:simulation_ci@127.0.0.1:5432/policyengine_v2_alembic_test"}
+        run: |
+          git clone -q --filter=blob:none https://github.com/PolicyEngine/policyengine-api public-api; git -C public-api checkout -q "$(tr -d '[:space:]' < $PERSISTENCE/public-api-commit)"
+          .github/scripts/public-api-schema-reference.sh public-api > ../out/schema.txt 2>&1 || { tail -40 ../out/schema.txt; exit 1; }; tail -3 ../out/schema.txt
+          MODAL_WORKER_TEST_PASSWORD=modal_worker_ci .github/scripts/public-api-schema-worker-login.sh
+      - name: Persistence tests
+        if: matrix.part == 'persistence'
+        shell: bash
+        working-directory: code/libs/policyengine-simulation-persistence
+        run: |
+          uv sync -q --extra test --frozen; O=../../../out; set +e
+          run() { uv run --frozen pytest -q -p no:cacheprovider "$@"; }
+          run tests/ > $O/tests-plain.txt 2>&1; echo "plain: exit $?" | tee -a $O/tests-plain.txt; tail -12 $O/tests-plain.txt
+          export SIMULATION_TEST_DATABASE_URL=postgresql://postgres:simulation_ci@127.0.0.1:5432/postgres SIMULATION_REQUIRE_DATABASE_TESTS=1
+          run tests/ -m postgres > $O/tests-postgres.txt 2>&1; echo "postgres: exit $?" | tee -a $O/tests-postgres.txt; tail -12 $O/tests-postgres.txt
+          export PUBLIC_API_SCHEMA_DATABASE_URL=postgresql://postgres:simulation_ci@127.0.0.1:5432/policyengine_v2_alembic_test SIMULATION_REQUIRE_PUBLIC_API_SCHEMA=1
+          run tests/ -m public_api_schema > $O/tests-schema.txt 2>&1; echo "public_api_schema: exit $?" | tee -a $O/tests-schema.txt; tail -12 $O/tests-schema.txt
+          run tests/test_household_run_records.py -m public_api_schema -v 2>&1 | grep "PASS\|FAIL\|ERROR\|passed\|failed" | tee $O/tests-key.txt
+          echo "--- trial: number 1 again, the new test must fail because the stored row is found" | tee $O/trial.txt
+          sed -i 's/^HOUSEHOLD_CALCULATION_KEY_VERSION: Final = 2$/HOUSEHOLD_CALCULATION_KEY_VERSION: Final = 1/' src/policyengine_simulation_persistence/household_run_records.py; git diff --stat | tail -1
+          run tests/test_household_run_records.py -m public_api_schema 2>&1 | tail -45 | tee -a $O/trial.txt; git checkout -q -- .
+          REPORT_RUN_TEST_DATABASE_URL=postgresql://policyengine_v2_modal_worker:modal_worker_ci@127.0.0.1:5432/policyengine_v2_alembic_test REPORT_RUN_TEST_SEED_DATABASE_URL=postgresql+psycopg://postgres:simulation_ci@127.0.0.1:5432/policyengine_v2_alembic_test REPORT_RUN_REQUIRE_DATABASE_TESTS=1 run tests/worker_stores/ > $O/tests-worker.txt 2>&1; echo "worker stores: exit $?" | tee -a $O/tests-worker.txt; tail -12 $O/tests-worker.txt
+          ! grep -h "exit [1-9]" $O/tests-*.txt
+      - name: Entry service, household tests
+        if: matrix.part == 'entry'
         shell: bash
         run: |
-          uv tool install -q "shellcheck-py==0.11.0.1"; cd code; export GITHUB_BASE_REF=master; set +e
-          make quality > ../out/quality.txt 2>&1; echo "make quality: exit $?" | tee -a ../out/quality.txt; tail -40 ../out/quality.txt; git diff --exit-code HEAD > ../out/changed-by-ruff.txt; echo "changed by ruff: $(wc -l < ../out/changed-by-ruff.txt) lines"; head -40 ../out/changed-by-ruff.txt
-      - name: API cache and household tests
-        if: matrix.part == 'api-tests'
+          cd code/$ENTRY; uv sync -q --frozen --extra test; set +e; O=../../../out
+          uv run --frozen pytest -q -p no:cacheprovider tests/test_*household*.py > $O/tests.txt 2>&1; code=$?; echo "entry: exit $code" | tee -a $O/tests.txt; tail -12 $O/tests.txt; exit $code
+      - name: Executor, household tests and two made-up homes before and after the draft
+        if: matrix.part == 'executor'
         shell: bash
         run: |
-          sudo apt-get update -qq; sudo apt-get install -y -qq redis-server > /dev/null; sudo systemctl start redis-server; cd code; export GITHUB_REPOSITORY=PolicyEngine/policyengine-api; make install > ../out/install.txt 2>&1; tail -3 ../out/install.txt; set +e; shopt -s globstar nullglob
-          run() { timeout 1800 .venv/bin/python -m pytest -q -p no:cacheprovider "$@"; }
-          run tests/unit/runtime_cache tests/unit/test_constants.py tests/unit/**/test_*household*.py tests/unit/routes/test_calculat*.py tests/unit/routes/test_canonical_spm.py tests/unit/test_country*.py > ../out/tests.txt 2>&1; echo "unit: exit $?" | tee -a ../out/tests.txt; tail -30 ../out/tests.txt
-          echo "--- trial: version 5 again, the new test must fail" | tee ../out/trials.txt
-          sed -i 's/^HOUSEHOLD_CALCULATION_SCHEMA_VERSION = 6$/HOUSEHOLD_CALCULATION_SCHEMA_VERSION = 5/' policyengine_api/runtime_cache/household_calculations.py; git diff --stat | tail -1
-          run tests/unit/runtime_cache/test_household_calculations.py 2>&1 | tail -8 | tee -a ../out/trials.txt; git checkout -q -- .
-          echo "--- trial 2: schema 5 again for the calculate routes, the new test must fail" | tee -a ../out/trials.txt
-          sed -i 's/^            "schema": 6,$/            "schema": 5,/' policyengine_api/routes/household_routes.py; git diff --stat | tail -1
-          run tests/unit/routes/test_calculation_http_cache.py 2>&1 | tail -8 | tee -a ../out/trials.txt; git checkout -q -- .
+          cd code/$EXECUTOR; uv sync -q --frozen --extra test; set +e; O=../../../out
+          uv run --frozen pytest -q -p no:cacheprovider tests/test_*household*.py > $O/tests.txt 2>&1; code=$?; echo "executor: exit $code" | tee -a $O/tests.txt; tail -12 $O/tests.txt
+          uv pip freeze -q | grep -i "^policyengine-\(us\|core\)=\|^policyengine=" | tee $O/versions.txt
+          uv run --frozen python -W ignore ../../../household/chart_rates.py $O/after.json 2> $O/after.log | tee $O/after.txt || tail -20 $O/after.log
+          git checkout -q $BASE -- src; git diff --cached --stat | tail -1
+          uv run --frozen python -W ignore ../../../household/chart_rates.py $O/before.json 2> $O/before.log | tee $O/before.txt || tail -20 $O/before.log
+          tail -c 3000 $O/after.log; exit $code
+      - name: Quality checks
+        if: matrix.part == 'quality'
+        shell: bash
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          uv tool install -q "shellcheck-py==0.11.0.1"; uv tool install -q ruff==0.15.22; cd code; export GITHUB_BASE_REF=main UV_PYTHON=3.13; set +e; bad=0
+          ruff format --check projects/*/src libs/*/src $PERSISTENCE/tests > ../out/ruff.txt 2>&1 || bad=1; ruff check . >> ../out/ruff.txt 2>&1 || bad=1; tail -8 ../out/ruff.txt
+          for package in $PERSISTENCE $ENTRY $EXECUTOR; do python3.13 -m scripts.rules pyright --sync $package > ../out/pyright-${package##*-}.txt 2>&1; code=$?; echo "pyright $package: exit $code" | tee -a ../out/quality.txt; [ $code = 0 ] || { bad=1; tail -20 ../out/pyright-${package##*-}.txt; }; done
+          python3.13 -m unittest discover -s scripts/rules/tests -t . > ../out/rules-tests.txt 2>&1; echo "rules tool tests: exit $?" | tee -a ../out/quality.txt; tail -4 ../out/rules-tests.txt
+          python3.13 scripts/run_quality_guards.py > ../out/guards.txt 2>&1; code=$?; echo "guards: exit $code" | tee -a ../out/quality.txt; [ $code = 0 ] || bad=1; tail -40 ../out/guards.txt; exit $bad
       - uses: actions/upload-artifact@v7
         if: always()
         with: {name: "${{ matrix.part }}", path: out}
