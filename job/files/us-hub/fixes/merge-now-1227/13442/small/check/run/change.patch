@@ -1,0 +1,1852 @@
+diff --git a/changelog.d/ma-ccfa-second-parent.fixed.md b/changelog.d/ma-ccfa-second-parent.fixed.md
+new file mode 100644
+index 000000000000..4b649d941cc0
+--- /dev/null
++++ b/changelog.d/ma-ccfa-second-parent.fixed.md
+@@ -0,0 +1 @@
++Read each person's own newest child count, parent ID and person ID in the Massachusetts child care family, whoever else is in the calculation. A child count or parent ID holds for later years until the same person has a newer one. A child count for a later month of the year counts from that month on, and for the months before only if the person has no earlier count; a parent ID for a later month counts for the whole year if the year has no other. A second parent on a separate tax return still needs an entry of their own beside a known parent, such as a child count.
+diff --git a/policyengine_us/tests/ccfa_check/test_ccfa_check.py b/policyengine_us/tests/ccfa_check/test_ccfa_check.py
+new file mode 100644
+index 000000000000..7f5c7f8b6cb7
+--- /dev/null
++++ b/policyengine_us/tests/ccfa_check/test_ccfa_check.py
+@@ -0,0 +1,51 @@
++"""An independent check on main and on the change: runs worker.py on both and prints what differs."""
++import json, pathlib, subprocess, sys
++from concurrent.futures import ThreadPoolExecutor
++HERE = pathlib.Path(__file__).resolve().parent; TREE = HERE.parents[2]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++
++def test_check(tmp_path, capsys):
++    with capsys.disabled():
++        check(tmp_path)
++
++
++def check(tmp_path):
++    main = tmp_path / "main"
++    subprocess.run(["git", "-C", str(TREE), "worktree", "add", "-q", "--detach", str(main), "HEAD"], check=True)
++    assert not (main / "policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_is_parent_in_month.py").exists()
++    code = (HERE / "worker.py").read_text()
++    def go(job):
++        name, tree, part = job
++        f = tmp_path / f"{name}{part}.json"
++        r = subprocess.run([sys.executable, "-I", "-B", "-c", f"import sys\nsys.path[:0] = [{CORE!r}, {str(tree)!r}]\nsys.argv = ['w', '{part}', '3', {str(f)!r}]\nexec(compile({code!r}, 'worker.py', 'exec'))"], cwd=str(tree), capture_output=True, text=True)
++        print(name, part, r.returncode, r.stdout[-300:], r.stderr[-1500:] if r.returncode else "", flush=True)
++        return json.loads(f.read_text()) if f.exists() else {}
++    jobs = [(n, t, p) for p in (3, 0, 1, 2) for n, t in (("main", main), ("now", TREE))]
++    with ThreadPoolExecutor(3) as pool:
++        got = list(pool.map(go, jobs))
++    M, N = {}, {}
++    for (n, _, _), g in zip(jobs, got):
++        s = g.pop("shown", {})
++        (M if n == "main" else N).update(g)
++        if s: shown = s
++    say = lambda *a: print("K|", *a, flush=True)
++    for k in N:
++        if k[0] in "HLWBY" and k[1] == " ":
++            say(k, "| main", M.get(k), "| now", N[k], "" if M.get(k) == N[k] else "<<")
++    alone = [k for k in N if k.startswith("alone")]
++    for lo, hi, word in ((0, 330, "entries for the year itself"), (330, 660, "entries for any year")):
++        rows = [int(k.split()[1]) for k in alone if lo <= int(k.split()[1]) < hi]
++        diff = [i for i in rows if M[f"alone {i}"] != N[f"alone {i}"]]
++        stops = [sum("STOPS" in str(x[f"alone {i}"]) for i in rows) for x in (M, N)]
++        say(word, len(rows), "homes, alone; not main's result:", len(diff), "; stops main, now", stops)
++        for i in diff[:40 if lo == 0 else 60]:
++            say("  D", i, "main", M[f"alone {i}"], "now", N[f"alone {i}"], shown[str(i)][:700 if lo == 0 else 420])
++    for g in ("g1", "g2", "g3", "written"):
++        for n, x in (("main", M), ("now", N)):
++            rows = [int(k.split()[1]) for k in x if k.startswith(g + " ")]
++            diff = [i for i in rows if str(x[f"{g} {i}"][0]) != str((x[f"alone {i}"] if i >= 330 or "STOPS" in str(x[f"alone {i}"]) else x[f"alone {i}"][1:])[0])]
++            say(g, n, len(rows), "homes with others; not the result alone:", len(diff))
++            if n == "now":
++                for i in diff[:12]:
++                    say("  G", i, "alone", N[f"alone {i}"], "with others", N[f"{g} {i}"], shown[str(i)][:500])
++    assert N and M
+diff --git a/policyengine_us/tests/ccfa_check/worker.py b/policyengine_us/tests/ccfa_check/worker.py
+new file mode 100644
+index 000000000000..754be9aac114
+--- /dev/null
++++ b/policyengine_us/tests/ccfa_check/worker.py
+@@ -0,0 +1,293 @@
++"""One version of the package in one process: amounts for many homes. Usage: worker.py <part> <parts> <out.json>"""
++import copy, json, random, sys, time
++import numpy as np
++from policyengine_us import Simulation
++
++C, S, I, P1, P2 = "own_children_in_household", "is_parent", "person_id", "parent_1_id", "parent_2_id"
++part, parts, out = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
++Y = (2025, 2026)
++months = lambda y, v: {f"{y}-{m:02d}": v for m in range(1, 13)}
++
++def person(age, wage=0, hours=40, years=Y, **entries):
++    p = {"age": {y: age for y in years}}
++    if wage:
++        p |= {"employment_income_before_lsr": {y: wage for y in years}, "weekly_hours_worked_before_lsr": {y: hours for y in years}}
++    return p | entries
++
++def child(age=3, pay=55, years=Y, **entries):
++    p = person(age, years=years, **entries)
++    p |= {"childcare_attending_days_per_month": {y: 20 for y in years}, "childcare_hours_per_day": {y: 8 for y in years}}
++    p["ma_ccfa_uncapped_daily_payment"] = {k: v for y in years for k, v in months(y, pay).items()}
++    return p
++
++def home(people, tax, marital=None, spm=None, state="MA", care=13_200, years=Y):
++    return dict(people=people, tax=tax, marital=marital, spm=spm or [list(people)], state=state, care=care, years=years)
++
++def situation(homes):
++    s = dict(people={}, tax_units={}, spm_units={}, families={}, households={})
++    if any(h["marital"] is not None for h in homes):
++        s["marital_units"] = {}
++    for i, h in enumerate(homes):
++        n = {k: f"h{i}{k}" for k in h["people"]}
++        for k, p in h["people"].items():
++            s["people"][n[k]] = copy.deepcopy(p)
++        for j, g in enumerate(h["tax"]):
++            s["tax_units"][f"t{i}_{j}"] = {"members": [n[k] for k in g]}
++        if "marital_units" in s:
++            pairs = h["marital"] or []
++            for j, g in enumerate(pairs + [[k] for k in n if not any(k in g for g in pairs)]):
++                s["marital_units"][f"m{i}_{j}"] = {"members": [n[k] for k in g]}
++        for j, g in enumerate(h["spm"]):
++            s["spm_units"][f"u{i}_{j}"] = {"members": [n[k] for k in g], "spm_unit_pre_subsidy_childcare_expenses": {y: h["care"] for y in h["years"]}}
++        s["families"][f"f{i}"] = {"members": list(n.values())}
++        s["households"][f"o{i}"] = {"members": list(n.values()), "state_code": {y: h["state"] for y in h["years"]}}
++    return s
++
++def read(sim, homes, years=(2026,)):
++    """For each home: for each year the aid of its SPM units, who counts and the family sizes."""
++    people = [str(x) for x in sim.populations["person"].ids]; units = [str(x) for x in sim.populations["spm_unit"].ids]
++    got = [[] for _ in homes]
++    for y in years:
++        aid = np.asarray(sim.calculate("ma_child_care_subsidies", y), float); par = np.asarray(sim.calculate("ma_ccfa_is_parent", y)); size = np.asarray(sim.calculate("ma_ccfa_family_size", y))
++        for i, h in enumerate(homes):
++            u = [k for k, x in enumerate(units) if x.startswith(f"u{i}_")]
++            got[i].append([[round(float(aid[k]), 2) for k in u], "".join(str(int(par[k])) for k, x in enumerate(people) if x.startswith(f"h{i}") and not x[len(f"h{i}")].isdigit()), [int(size[k]) for k in u]])
++    return got
++
++def solve(homes, years=(2026,)):
++    try:
++        return read(Simulation(situation=situation(homes)), homes, years)
++    except Exception as e:
++        return [[f"STOPS {type(e).__name__} {str(e)[:120]}"]] * len(homes)
++
++KINDS = ("lone", "joint", "separate", "teen", "two lone", "grown child", "two units", "each claims one", "grandparent", "joint and lodger", "ordinary couple")
++
++def structure(r, kind):
++    w = lambda: r.choice((0, round(r.uniform(9_000, 60_000), 2), round(r.uniform(20_000, 130_000), 2))); q = lambda: r.choice((15, 20, 40, 40))
++    a, b = person(r.randint(20, 45), w() or 30_000, q()), person(r.randint(20, 60), w(), q())
++    kids = {"c": child(r.randint(1, 5))}
++    if r.random() < 0.3:
++        kids["d"] = child(r.randint(5, 9), 40)
++    k = list(kids); mar = r.choice((None, "own"))
++    if kind in ("lone", "ordinary couple"):
++        return home({"a": a, "b": b, **kids}, [["a", *k], ["b"]], [] if mar else None), ["a"], k
++    if kind in ("joint", "joint and lodger"):
++        people = {"a": a, "b": b, **kids} | ({"l": person(30, w(), q())} if "lodger" in kind or r.random() < 0.5 else {})
++        return home(people, [["a", "b", *k]] + ([["l"]] if "l" in people else []), [["a", "b"]]), ["a", "b"], k
++    if kind == "separate":
++        return home({"a": a, "b": b, **kids}, [["a", *k], ["b"]], [["a", "b"]]), ["a", "b"], k
++    if kind == "teen":
++        g = person(r.randint(38, 55), w() or 40_000, q()); t = person(17)
++        people = {"g": g, "t": t, "c": child(1)} | ({"b": b} if r.random() < 0.5 else {})
++        return home(people, [["g", "t", "c"]] + ([["b"]] if "b" in people else []), [] if mar else None), ["t"], ["c"]
++    if kind in ("two lone", "each claims one"):
++        return home({"a": a, "b": b, "c": child(2), "e": child(4)}, [["a", "c"], ["b", "e"]], [] if mar else None, care=26_400), ["a", "b"], ["c", "e"]
++    if kind == "grown child":
++        a = person(r.randint(41, 50), w() or 30_000, q())
++        return home({"a": a, "k": person(r.choice((18, 19, 20)), w(), q()), "b": b, **kids}, [["a", "k", *k], ["b"]], [] if mar else None), ["a"], k
++    if kind == "two units":
++        return home({"a": a, "b": b, "l": person(31, w(), q()), **kids}, [["a", *k], ["b"], ["l"]], [] if mar else None, [["a", "l", *k], ["b"]]), ["a", "b"], k
++    if kind == "grandparent":
++        g = person(r.randint(50, 70), w(), q())
++        return home({"a": a, "g": g, **kids}, r.choice(([["a", *k], ["g"]], [["g", *k], ["a"]], [["g", "a", *k]])), [] if mar else None), ["a"], k
++    raise ValueError(kind)
++
++def entries(r, h, parents, kids, when):
++    """Entries about parents, true or not. ``when`` gives the periods of one entry."""
++    people = h["people"]; put = lambda n, key, value: people[n].__setitem__(key, {p: value for p in when(key)})
++    mode = r.choice(("count", "count", "id", "both", "zeros", "status", "nothing"))
++    if mode in ("count", "both"):
++        for n in people:
++            if n not in kids and r.random() < 0.7:
++                put(n, C, r.choice((len(kids), len(kids), 0)) if n in parents else r.choice((0, 0, 0, 1)))
++    if mode in ("id", "both"):
++        lacks = r.random() < 0.35
++        code = {n: k + r.choice((1, 1, 1, 0)) for k, n in enumerate(people)} if r.random() < 0.15 else {n: k + 1 for k, n in enumerate(people)}
++        for n in people:
++            if not (lacks and r.random() < 0.4):
++                put(n, I, code[n])
++        for c in kids:
++            put(c, P1, code[r.choice(parents)] if r.random() < 0.9 else 99)
++            if r.random() < 0.5:
++                put(c, P2, code[r.choice(list(people))] if r.random() < 0.7 else r.choice((0, 99)))
++    if mode == "zeros":
++        for n in people:
++            for key in (C, P1, P2):
++                put(n, key, 0)
++        if r.random() < 0.6:
++            put(parents[0], C, len(kids))
++    if mode == "status":
++        for n in people:
++            if n not in kids and r.random() < 0.6:
++                put(n, S, n in parents)
++    h["mode"] = mode
++    return h
++
++def draw(kind_of, n, seed):
++    r, res = random.Random(seed), []
++    while len(res) < n:
++        kind = KINDS[len(res) % len(KINDS)]
++        h, parents, kids = structure(r, kind); h["kind"] = kind
++        if kind_of == "same":
++            one = r.choice(((2026,), (2026,), Y, ("2026-01",)))
++            when = lambda key, one=one: one
++        else:
++            when = lambda key: r.choice(((2026,), (2025,), (2024,), Y, ("2026-01",), ("2025-06",), (f"2026-{r.randint(2, 12):02d}",), (2027,), (2025, f"2026-{r.randint(2, 12):02d}")))
++        h = entries(r, h, parents, kids, when)
++        if kind_of == "mixed" and r.random() < 0.1:
++            h["state"] = r.choice(("NY", "TX", "CA"))
++        h["group"] = kind_of; res.append(h)
++    return res
++
++def shown(h):
++    return f"{h['kind']}/{h['mode']}/{h['state']} " + "; ".join(f"{n} {p['age'][2026]} {p.get('employment_income_before_lsr', {}).get(2026, 0)} {p.get('weekly_hours_worked_before_lsr', {}).get(2026, 0)} " + str({k: v for k, v in p.items() if k in (C, S, I, P1, P2)}) for n, p in h["people"].items())
++
++res = {}
++began = time.time()
++same, mixed = draw("same", 330, 13442), draw("mixed", 330, 28)
++both = same + mixed
++if part < 3:
++    for i in range(part, len(both), 3):
++        res[f"alone {i}"] = solve([both[i]], Y if i < len(same) else (2026,))[0]
++else:
++    r = random.Random(7)
++    for name in ("g1", "g2"):
++        for status in (False, True):  # homes that enter is_parent stand in groups of their own
++            rows = [i for i, h in enumerate(both) if (h["mode"] == "status") == status]; r.shuffle(rows)
++            while rows:
++                k = r.choice((2, 3, 8, 30)); now, rows = rows[:k], rows[k:]
++                hs = [both[i] | ({} if both[i]["marital"] is not None else {"marital": []}) for i in now]
++                for i, x in zip(now, solve(hs, (2026,))):
++                    res[f"{name} {i}"] = x
++    rows = list(range(0, len(both), 2)); r.shuffle(rows)  # and once with homes that enter is_parent among the others
++    while rows:
++        now, rows = rows[:12], rows[12:]
++        for i, x in zip(now, solve([both[i] | ({} if both[i]["marital"] is not None else {"marital": []}) for i in now], (2026,))):
++            res[f"g3 {i}"] = x
++    for i, h in enumerate(both):  # the same home with every marital unit written out, alone
++        if h["marital"] is None and i % 3 == 0:
++            res[f"written {i}"] = solve([h | {"marital": []}])[0]
++res["seconds"] = time.time() - began
++
++def note(key, call):
++    try:
++        res[key] = call()
++    except Exception as e:
++        res[key] = f"STOPS {type(e).__name__} {str(e)[:160]}"
++
++aid = lambda sim, y=2026: [round(float(x), 2) for x in np.asarray(sim.calculate("ma_child_care_subsidies", y))]
++A = lambda **k: person(32, 48_000, **k)
++B = lambda wage=0, age=34, **k: person(age, wage, **k)
++pair = lambda a, b, c=None: home({"a": a, "b": b, "c": c or child()}, [["a", "c"], ["b"]], [])
++
++if part == 0:  # single homes, worked out by hand elsewhere
++    one = lambda *h, y=2026: aid(Simulation(situation=situation(list(h))), y)
++    E = {
++        "lone parent, no entry": pair(A(), B()) | {}, "1 parent and child only": home({"a": A(), "c": child()}, [["a", "c"]], []),
++        "2 roommate blank, count for the parent": pair(A(**{C: {2026: 1}}), B()),
++        "3 second parent blank $36,000": pair(A(**{C: {2026: 1}}), B(36_000)),
++        "4 both counts $36,000": pair(A(**{C: {2026: 1}}), B(36_000, **{C: {2026: 1}})),
++        "5 joint return $48,000 + $36,000, no entry": home({"a": A(), "b": B(36_000), "c": child()}, [["a", "b", "c"]], [["a", "b"]]),
++        "6 joint return, count for one for 2025, lodger 0 for 2026": home({"a": A(**{C: {2025: 1}}), "b": B(36_000), "c": child(), "l": B(0, 33, **{C: {2026: 0}})}, [["a", "b", "c"], ["l"]], [["a", "b"]]),
++        "7 parent 1 for 2025, sister 0 for 2026": pair(A(**{C: {2025: 1}}), B(0, 30, **{C: {2026: 0}})),
++        "8 mother $30,000, two children, partner $50,000 with 0 from June, 0 before": home({"a": person(29, 30_000, **{C: {2026: 2}}), "b": B(50_000, 31, **{C: {2025: 0, "2026-06": 0}}), "c": child(2), "d": child(5, 40)}, [["a", "c", "d"], ["b"]], [], care=22_800),
++        "9 mother $30,000, two children, father $50,000 in from July": home({"a": person(29, 30_000, **{C: {2026: 2}}), "b": B(50_000, 31, **{C: {2025: 0, "2026-07": 2}}), "c": child(2), "d": child(5, 40)}, [["a", "c", "d"], ["b"]], [], care=22_800),
++        "10 parent's own count only from June (newborn), roommate 0 for 2026": pair(A(**{C: {"2026-06": 1}}), B(**{C: {2026: 0}})),
++        "11 parent's own count only from June, roommate blank": pair(A(**{C: {"2026-06": 1}}), B()),
++        "12 is_parent true from December for the other adult": pair(A(**{C: {2026: 1}}), B(**{S: {"2026-12": True}})),
++        "13 is_parent true for the parent from December, roommate blank": pair(A(**{S: {"2026-12": True}}), B()),
++        "14 is_parent true for January, false from December, other adult": pair(A(**{C: {2026: 1}}), B(**{S: {"2026-01": True, "2026-12": False}})),
++        "15 roommate whose own child is at home, 1 for 2026": pair(A(**{C: {2026: 1}}), B(**{C: {2026: 1}})),
++        "16 limit: second parent from December, together $10,219.00 a month": pair(A(**{C: {2026: 1}}), B(74_628, **{C: {2025: 0, "2026-12": 1}})),
++        "17 limit: second parent from December, one cent a month over": pair(A(**{C: {2026: 1}}), B(74_628.12, **{C: {2025: 0, "2026-12": 1}})),
++        "18 hours: second parent from December, 20 hours": pair(A(**{C: {2026: 1}}), person(34, 20_000, 20, **{C: {2025: 0, "2026-12": 1}})),
++        "19 hours: second parent from December, 19 hours": pair(A(**{C: {2026: 1}}), person(34, 20_000, 19, **{C: {2025: 0, "2026-12": 1}})),
++        "20 parent $102,000, second $3,000 from October (limit for 3)": pair(person(32, 102_000, **{C: {2026: 1}}), B(3_000, **{C: {2025: 0, "2026-10": 1}})),
++    }
++    for k, h in E.items():
++        note("H " + k, lambda h=h: one(h))
++    # homes of the household list that the builder didn't run
++    D3 = lambda: {C: {2026: 0}}
++    for w in (0, 36_000, 125_000):
++        note(f"L 4 roommate blank {w}", lambda: one(pair(A(**{C: {2026: 1}}), B(w, 30))))
++        note(f"L 21 second parent in an SPM unit of their own {w}", lambda: one(home({"a": A(**{I: {2025: 1, 2026: 1}}), "b": B(w, **{I: {2025: 2, 2026: 2}}), "c": child(**{I: {2025: 3, 2026: 3}, P1: {2025: 1, 2026: 1}, P2: {2025: 2, 2026: 2}}), "l": B(0, 33, **{I: {2025: 4, 2026: 4}})}, [["a", "c"], ["b"], ["l"]], [], [["a", "c", "l"], ["b"]])))
++    note("L 18 married, one return, lodger", lambda: one(home({"a": A(**{C: {2026: 1}}), "b": B(36_000), "c": child(), "l": B(0, 33)}, [["a", "b", "c"], ["l"]], [["a", "b"]])))
++    for w, v in ((0, 0), (20_000, 20_000), (20_000, 0)):
++        note(f"L 20 parents of 18 and 19 with {w} and {v}, grandmother 40", lambda: one(home({"a": person(18, w, 40, **{C: {2026: 1}}), "b": person(19, v, 40, **{C: {2026: 1}}), "c": child(1), "g": person(40, 50_000)}, [["a", "c"], ["b"], ["g"]], [])))
++    note("L 27 with a count", lambda: one(home({"a": A(**{C: {2026: 1}}), "c": child()}, [["a", "c"]], [])))
++
++if part == 1:  # the website: every plain input that is left out gets its default for the household's year
++    from policyengine_us import CountryTaxBenefitSystem
++    from policyengine_us.system import system
++    plural = {"person": "people", "tax_unit": "tax_units", "spm_unit": "spm_units", "family": "families", "marital_unit": "marital_units", "household": "households"}
++    def fill(s, y=2026):
++        n = 0
++        for name, v in system.variables.items():
++            if v.is_input_variable() and v.entity.key in plural and str(v.definition_period) in ("year", "month", "eternity"):
++                d = v.default_value
++                d = d.name if hasattr(d, "name") else d
++                for key, thing in s[plural[v.entity.key]].items():
++                    if name not in thing and name not in ("employment_income", "ma_ccfa_uncapped_daily_payment"):
++                        thing[name] = {y: d if not hasattr(d, "isoformat") else d.isoformat()}; n += 1
++        return n
++    W = lambda a, b, c=None: home({"a": person(32, 48_000, years=(2026,), **a), "b": person(34, b.pop("wage", 0), years=(2026,), **b), "c": child(years=(2026,), **(c or {}))}, [["a", "c"], ["b"]], [], years=(2026,))
++    for k, mk in {
++        "nothing": lambda: W({}, {}), "count for the parent": lambda: W({C: {2026: 1}}, {}), "counts for both": lambda: W({C: {2026: 1}}, {C: {2026: 1}, "wage": 36_000}),
++        "count for the parent, second adult $36,000": lambda: W({C: {2026: 1}}, {"wage": 36_000}), "count for the parent for 2025": lambda: W({C: {2025: 1}}, {}),
++        "count 1 for the parent and 1 for 2025 for the other": lambda: W({C: {2026: 1}}, {C: {2025: 1}}),
++        "IDs and first parent": lambda: W({I: {2026: 1}}, {I: {2026: 2}}, {I: {2026: 3}, P1: {2026: 1}}), "is_parent for the parent": lambda: W({S: {2026: True}}, {}),
++    }.items():
++        note("W blank: " + k, lambda: aid(Simulation(situation=situation([mk()]))))
++        def filled():
++            s = situation([mk()]); n = fill(s)
++            return aid(Simulation(situation=s)) + [n > 1000]
++        note("W filled: " + k, filled)
++
++if part == 2:  # stops, years, order of reading, branches, axes, a changed input dictionary, a data file
++    for y in range(2011, 2028):
++        P = lambda age, wage=0, **k: person(age, wage, years=(y,), **k)
++        K = lambda **k: child(3, 25, years=(y,), **k)
++        H = {"joint": home({"a": P(30, 20_000, **{C: {y: 1}}), "b": P(31, 9_000), "c": K()}, [["a", "b", "c"]], [["a", "b"]], years=(y,), care=6_000),
++             "separate": home({"a": P(30, 20_000, **{C: {y - 1: 1}}), "b": P(31, 9_000, **{C: {y: 0}}), "c": K()}, [["a", "c"], ["b"]], [["a", "b"]], years=(y,), care=6_000),
++             "blank": home({"a": P(30, 20_000), "b": P(31, 9_000), "c": K()}, [["a", "c"], ["b"]], [], years=(y,), care=6_000),
++             "in from June": home({"a": P(30, 20_000, **{C: {y: 1}}), "b": P(31, 9_000, **{C: {y - 1: 0, f"{y}-06": 1}}), "c": K()}, [["a", "c"], ["b"]], [], years=(y,), care=6_000),
++             "zeros": home({"a": P(30, 20_000, **{C: {y: 0}, P1: {y: 0}}), "b": P(31, 9_000, **{C: {y: 0}}), "c": K(**{C: {y: 0}, P1: {y: 0}})}, [["a", "c"], ["b"]], [], years=(y,), care=6_000)}
++        for k, h in H.items():
++            note(f"Y {y} {k}", lambda h=h: aid(Simulation(situation=situation([h])), y))
++    old, new = pair(A(**{C: {2025: 1}}), B(20_000, **{C: {2026: 0}})), pair(A(**{C: {2026: 1}}), B(20_000, **{C: {2026: 0}}))
++    turn = pair(A(**{C: {2026: 1}}), B(20_000, **{C: {2025: 0, "2026-07": 1}}))
++    for word, h in (("older entry", old), ("entries for the year", new), ("in from July", turn)):
++        sim = Simulation(situation=situation([h]))
++        note(f"B {word}: 2027, 2026, 2025", lambda: [aid(sim, y) for y in (2027, 2026, 2025)])
++        note(f"B {word}: net income, then a branch", lambda: [round(float(sim.calculate("household_net_income", 2026)[0]), 2), aid(sim.get_branch("later"))])
++        def raised():
++            b = sim.get_branch("raise"); b.set_input("employment_income_before_lsr", 2026, np.array([60_000.0, 20_000.0, 0.0])); 
++            return aid(b)
++        note(f"B {word}: a branch with $60,000", raised)
++        note(f"B {word}: marginal tax rate", lambda: [round(float(x), 4) for x in Simulation(situation=situation([h])).calculate("marginal_tax_rate", 2026)])
++        def ax():
++            s = situation([h]); s["axes"] = [[{"name": "employment_income_before_lsr", "period": "2026", "min": 0, "max": 90_000, "count": 4, "index": 0}]]
++            return aid(Simulation(situation=s))
++        note(f"B {word}: axes on the parent's wages", ax)
++        def traced():
++            t = Simulation(situation=situation([h])); t.trace = True
++            return aid(t)
++        note(f"B {word}: traced", traced)
++        def changed():
++            s = situation([h]); t = Simulation(situation=s)
++            for p in s["people"].values():
++                p.pop(C, None)
++            return aid(t)
++        note(f"B {word}: the input dictionary emptied after building", changed)
++        def data():
++            frame = Simulation(situation=situation([h])).to_input_dataframe()
++            t = Simulation(dataset=frame)
++            return aid(t) + [getattr(t, "situation_input", None) is None]
++        note(f"B {word}: as a data frame", data)
++    def plain():
++        s = situation([new]); t = Simulation(situation=s); t.situation_input = None; t._ltss_builder_input = None
++        return aid(t)
++    note("B entries for the year: without a record of the entries", plain)
++res["shown"] = {str(i): shown(h) for i, h in enumerate(both)} if part == 0 else {}
++json.dump(res, open(out, "w"))
++print("part", part, "done", round(time.time() - began), "s", flush=True)
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ma/eec/ccfa/ma_ccfa_is_parent.yaml b/policyengine_us/tests/policy/baseline/gov/states/ma/eec/ccfa/ma_ccfa_is_parent.yaml
+new file mode 100644
+index 000000000000..8b9b2818650c
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ma/eec/ccfa/ma_ccfa_is_parent.yaml
+@@ -0,0 +1,931 @@
++- name: Default entries for everybody give the same result as no entries.
++  # A website can enter 0 for everybody who leaves an input blank. Then nobody is known as
++  # a parent. Homes 1 (defaults) and 2 (blank): both adults count, 3 people.
++  #   ($48,000 + $36,000) / 12 = $7,000 <= $9,874. FPG $26,650 / 12 = $2,221.
++  #   $4,779 / $283 = 16.9, so level 18 at 11.2%: fee $535.248.
++  #   $55 x 20 days = $1,100. $1,100 - $535.248 = $564.752.
++  # Homes 3 (defaults) and 4 (one 0): the child's ID names the parent, so parent + child = 2.
++  #   $48,000 / 12 = $4,000 <= $7,994. FPG $21,150 / 12 = $1,762.50, up to $1,763.
++  #   $2,237 / $231 = 9.7, so level 11 at 8.05%: fee $180.0785, benefit $919.9215.
++  period: 2026
++  absolute_error_margin: 0.005
++  input:
++    people:
++      parent1: {age: 32, own_children_in_household: 0, parent_1_id: 0, parent_2_id: 0, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other1: {age: 34, own_children_in_household: 0, parent_1_id: 0, parent_2_id: 0, employment_income_before_lsr: 36_000, weekly_hours_worked_before_lsr: 40}
++      child1: {age: 3, own_children_in_household: 0, parent_1_id: 0, parent_2_id: 0, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++      parent2: {age: 32, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other2: {age: 34, employment_income_before_lsr: 36_000, weekly_hours_worked_before_lsr: 40}
++      child2: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++      parent3: {age: 32, person_id: 7, own_children_in_household: 0, parent_1_id: 0, parent_2_id: 0, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other3: {age: 34, person_id: 8, own_children_in_household: 0, parent_1_id: 0, parent_2_id: 0, employment_income_before_lsr: 36_000, weekly_hours_worked_before_lsr: 40}
++      child3: {age: 3, person_id: 9, own_children_in_household: 0, parent_1_id: 7, parent_2_id: 0, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++      parent4: {age: 32, person_id: 10, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other4: {age: 34, person_id: 11, own_children_in_household: 0, employment_income_before_lsr: 36_000, weekly_hours_worked_before_lsr: 40}
++      child4: {age: 3, person_id: 12, parent_1_id: 10, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++      family3: {members: [parent3, child3]}
++      alone3: {members: [other3]}
++      family4: {members: [parent4, child4]}
++      alone4: {members: [other4]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit2: {members: [parent2, other2, child2], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit3: {members: [parent3, other3, child3], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit4: {members: [parent4, other4, child4], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++      home3: {members: [parent3, other3, child3], state_code: MA}
++      home4: {members: [parent4, other4, child4], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, true, false, true, true, false, true, false, false, true, false, false]
++    ma_ccfa: {2026-03: [564.752, 564.752, 919.9215, 919.9215]}
++
++- name: Reported parent status answers for the person who has it.
++  # Only the first home's partner has an entry, false. The second home's has none.
++  period: 2026
++  input:
++    people:
++      parent1: {age: 32, is_parent: true}
++      other1: {age: 34, is_parent: false}
++      child1: {age: 3}
++      parent2: {age: 32, is_parent: true}
++      other2: {age: 34}
++      child2: {age: 3}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1]}
++      unit2: {members: [parent2, other2, child2]}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false, true, false, false]
++
++- name: A child count for one year answers for the next.
++  # The first home's partner has a count of 0 for 2026 and the second home's has 1.
++  period: 2026
++  input:
++    people:
++      parent1: {age: {2026: 32, 2027: 33}, own_children_in_household: {2026: 1}}
++      other1: {age: {2026: 34, 2027: 35}, own_children_in_household: {2026: 0}}
++      child1: {age: {2026: 3, 2027: 4}}
++      parent2: {age: {2026: 32, 2027: 33}, own_children_in_household: {2026: 1}}
++      other2: {age: {2026: 34, 2027: 35}, own_children_in_household: {2026: 1}}
++      child2: {age: {2026: 3, 2027: 4}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1]}
++      unit2: {members: [parent2, other2, child2]}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: {2026: MA, 2027: MA}}
++      home2: {members: [parent2, other2, child2], state_code: {2026: MA, 2027: MA}}
++  output:
++    ma_ccfa_is_parent:
++      2026: [true, false, false, true, true, false]
++      2027: [true, false, false, true, true, false]
++
++- name: A parent's count for an earlier year holds without another home.
++  # The parent's 1 and the roommate's 0 are for 2025. Parent + child = 2 people.
++  # $48,000 / 12 = $4,000 <= $7,994. FPG $21,150 / 12 = $1,762.50, up to $1,763.
++  # $2,237 / $231 = 9.7, so level 11 at 8.05%: fee $180.0785, benefit $919.9215.
++  period: 2026
++  absolute_error_margin: 0.005
++  input:
++    people:
++      parent: {age: 32, own_children_in_household: {2025: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      roommate: {age: 34, own_children_in_household: {2025: 0}}
++      child: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++    tax_units:
++      family: {members: [parent, child]}
++      alone: {members: [roommate]}
++    spm_units:
++      unit: {members: [parent, roommate, child], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home: {members: [parent, roommate, child], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false]
++    ma_ccfa_family_size: 2
++    ma_ccfa: {2026-03: 919.9215}
++
++- name: A parent's count for an earlier year holds after a home with newer entries.
++  # Home 2 is the home of the case above.
++  period: 2026
++  absolute_error_margin: 0.005
++  input:
++    people:
++      parent1: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      roommate1: {age: 34, own_children_in_household: {2026: 0}}
++      child1: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++      parent2: {age: 32, own_children_in_household: {2025: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      roommate2: {age: 34, own_children_in_household: {2025: 0}}
++      child2: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [roommate1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [roommate2]}
++    spm_units:
++      unit1: {members: [parent1, roommate1, child1], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit2: {members: [parent2, roommate2, child2], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home1: {members: [parent1, roommate1, child1], state_code: MA}
++      home2: {members: [parent2, roommate2, child2], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false, true, false, false]
++    ma_ccfa: {2026-03: [919.9215, 919.9215]}
++
++- name: A parent's count for an earlier year holds before a home with newer entries.
++  period: 2026
++  absolute_error_margin: 0.005
++  input:
++    people:
++      parent1: {age: 32, own_children_in_household: {2025: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      roommate1: {age: 34, own_children_in_household: {2025: 0}}
++      child1: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++      parent2: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      roommate2: {age: 34, own_children_in_household: {2026: 0}}
++      child2: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [roommate1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [roommate2]}
++    spm_units:
++      unit1: {members: [parent1, roommate1, child1], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit2: {members: [parent2, roommate2, child2], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home1: {members: [parent1, roommate1, child1], state_code: MA}
++      home2: {members: [parent2, roommate2, child2], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false, true, false, false]
++    ma_ccfa: {2026-03: [919.9215, 919.9215]}
++
++- name: Each person's newest child count holds within one home.
++  # Homes 1 and 2: the parent's 1 and the roommate's 0 are for different years.
++  # Homes 3 and 4: the other adult has an entry for both years, and the newer one holds.
++  # Home 3 has two parents, one without a job or other service need: $0.
++  period: 2026
++  absolute_error_margin: 0.005
++  input:
++    people:
++      parent1: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other1: {age: 34, own_children_in_household: {2025: 0}}
++      child1: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++      parent2: {age: 32, own_children_in_household: {2025: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other2: {age: 34, own_children_in_household: {2026: 0}}
++      child2: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++      parent3: {age: 32, own_children_in_household: {2025: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other3: {age: 34, own_children_in_household: {2025: 0, 2026: 1}}
++      child3: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++      parent4: {age: 32, own_children_in_household: {2024: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other4: {age: 34, own_children_in_household: {2024: 1, 2025: 0}}
++      child4: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-03: 55}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++      family3: {members: [parent3, child3]}
++      alone3: {members: [other3]}
++      family4: {members: [parent4, child4]}
++      alone4: {members: [other4]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit2: {members: [parent2, other2, child2], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit3: {members: [parent3, other3, child3], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit4: {members: [parent4, other4, child4], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++      home3: {members: [parent3, other3, child3], state_code: MA}
++      home4: {members: [parent4, other4, child4], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false, true, false, false, true, true, false, true, false, false]
++    ma_ccfa_family_size: [2, 2, 3, 2]
++    ma_ccfa: {2026-03: [919.9215, 919.9215, 0, 919.9215]}
++
++- name: A child count for one month answers for its year.
++  # Home 1: the roommate's 0 is for March 2026. Home 2: the parent's 1 is.
++  # Home 3: the partner's 0 is for June 2025.
++  # Home 4: the other adult has 1 for 2025 and 0 for March 2026. The 1 holds until
++  # March, and this yearly answer is the one for January.
++  period: 2026
++  input:
++    people:
++      parent1: {age: 32, own_children_in_household: {2026: 1}}
++      other1: {age: 34, own_children_in_household: {2026-03: 0}}
++      child1: {age: 3}
++      parent2: {age: 32, own_children_in_household: {2026-03: 1}}
++      other2: {age: 34, own_children_in_household: {2026: 0}}
++      child2: {age: 3}
++      parent3: {age: 32, own_children_in_household: {2026: 1}}
++      other3: {age: 34, own_children_in_household: {2025-06: 0}}
++      child3: {age: 3}
++      parent4: {age: 32, own_children_in_household: {2026: 1}}
++      other4: {age: 34, own_children_in_household: {2025: 1, 2026-03: 0}}
++      child4: {age: 3}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++      family3: {members: [parent3, child3]}
++      alone3: {members: [other3]}
++      family4: {members: [parent4, child4]}
++      alone4: {members: [other4]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1]}
++      unit2: {members: [parent2, other2, child2]}
++      unit3: {members: [parent3, other3, child3]}
++      unit4: {members: [parent4, other4, child4]}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++      home3: {members: [parent3, other3, child3], state_code: MA}
++      home4: {members: [parent4, other4, child4], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false, true, false, false, true, false, false, true, true, false]
++
++- name: Default entries for the year stay blank beside newer and older entries.
++  # Home 1 has no entry. The website enters 0 for everybody, in home 2 for 2026 and
++  # in home 3 for 2025. In homes 1 to 3 every filer counts. Homes 4 and 5 have answers.
++  period: 2026
++  input:
++    people:
++      parent1: {age: 32}
++      other1: {age: 34}
++      child1: {age: 3}
++      parent2: {age: 32, own_children_in_household: {2026: 0}, parent_1_id: {2026: 0}, parent_2_id: {2026: 0}}
++      other2: {age: 34, own_children_in_household: {2026: 0}, parent_1_id: {2026: 0}, parent_2_id: {2026: 0}}
++      child2: {age: 3, own_children_in_household: {2026: 0}, parent_1_id: {2026: 0}, parent_2_id: {2026: 0}}
++      parent3: {age: 32, own_children_in_household: {2025: 0}, parent_1_id: {2025: 0}, parent_2_id: {2025: 0}}
++      other3: {age: 34, own_children_in_household: {2025: 0}, parent_1_id: {2025: 0}, parent_2_id: {2025: 0}}
++      child3: {age: 3, own_children_in_household: {2025: 0}, parent_1_id: {2025: 0}, parent_2_id: {2025: 0}}
++      parent4: {age: 32, own_children_in_household: {2026: 1}}
++      other4: {age: 34, own_children_in_household: {2026: 0}}
++      child4: {age: 3}
++      parent5: {age: 32, own_children_in_household: {2025: 1}}
++      other5: {age: 34, own_children_in_household: {2025: 0}}
++      child5: {age: 3}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++      family3: {members: [parent3, child3]}
++      alone3: {members: [other3]}
++      family4: {members: [parent4, child4]}
++      alone4: {members: [other4]}
++      family5: {members: [parent5, child5]}
++      alone5: {members: [other5]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1]}
++      unit2: {members: [parent2, other2, child2]}
++      unit3: {members: [parent3, other3, child3]}
++      unit4: {members: [parent4, other4, child4]}
++      unit5: {members: [parent5, other5, child5]}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++      home3: {members: [parent3, other3, child3], state_code: MA}
++      home4: {members: [parent4, other4, child4], state_code: MA}
++      home5: {members: [parent5, other5, child5], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, true, false, true, true, false, true, true, false, true, false, false, true, false, false]
++
++- name: An entry for a later year doesn't answer for an earlier one.
++  # Home 1: the other adult has 1 for 2027 only. Home 2: nothing for the other adult in
++  # either year. The parent's count is entered for 2026 and holds for 2027.
++  period: 2026
++  input:
++    people:
++      parent1: {age: {2026: 32, 2027: 33}, own_children_in_household: 1}
++      other1: {age: {2026: 34, 2027: 35}, own_children_in_household: {2027: 1}}
++      child1: {age: {2026: 3, 2027: 4}}
++      parent2: {age: {2026: 32, 2027: 33}, own_children_in_household: 1}
++      other2: {age: {2026: 34, 2027: 35}}
++      child2: {age: {2026: 3, 2027: 4}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1]}
++      unit2: {members: [parent2, other2, child2]}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: {2026: MA, 2027: MA}}
++      home2: {members: [parent2, other2, child2], state_code: {2026: MA, 2027: MA}}
++  output:
++    ma_ccfa_is_parent:
++      2026: [true, false, false, true, false, false]
++      2027: [true, true, false, true, false, false]
++
++- name: Parent IDs for an earlier year hold beside newer ones.
++  # Home 1: the child's second ID names a parent who lives elsewhere. Home 2: the first
++  # ID names the parent, and the other adult has a 0. Home 3: both IDs name parents.
++  # Home 4 has the newer IDs. Its other adult has no entry.
++  # Home 5: two adults have the ID that the child names, so it names nobody at home.
++  # Home 6: an ID for the whole year goes before one from June. Home 7: one from June alone
++  # holds for the whole year.
++  period: 2026
++  input:
++    people:
++      parent1: {age: 32, person_id: {2025: 11}, own_children_in_household: {2026: 1}}
++      other1: {age: 34, person_id: {2025: 12}}
++      child1: {age: 3, person_id: {2025: 13}, parent_1_id: {2025: 11}, parent_2_id: {2025: 99}}
++      parent2: {age: 32, person_id: {2025: 21}}
++      other2: {age: 34, person_id: {2025: 22}, own_children_in_household: {2025: 0}}
++      child2: {age: 3, person_id: {2025: 23}, parent_1_id: {2025: 21}}
++      parent3: {age: 32, person_id: {2025: 31}}
++      other3: {age: 49, person_id: {2025: 32}}
++      child3: {age: 3, person_id: {2025: 33}, parent_1_id: {2025: 31}, parent_2_id: {2025: 32}}
++      parent4: {age: 32, person_id: {2026: 41}}
++      other4: {age: 34, person_id: {2026: 42}}
++      child4: {age: 3, person_id: {2026: 43}, parent_1_id: {2026: 41}, parent_2_id: {2026: 0}}
++      parent5: {age: 32, person_id: {2025: 51}, own_children_in_household: {2026: 1}}
++      other5: {age: 34, person_id: {2025: 51}}
++      child5: {age: 3, person_id: {2025: 53}, parent_1_id: {2025: 51}}
++      parent6: {age: 32, person_id: {2025: 61}}
++      other6: {age: 34, person_id: {2025: 62}}
++      child6: {age: 3, person_id: {2025: 63}, parent_1_id: {2026: 61, 2026-06: 62}}
++      parent7: {age: 32, person_id: {2025: 71}}
++      other7: {age: 34, person_id: {2025: 72}}
++      child7: {age: 3, person_id: {2025: 73}, parent_1_id: {2026-06: 71}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++      family3: {members: [parent3, child3]}
++      alone3: {members: [other3]}
++      family4: {members: [parent4, child4]}
++      alone4: {members: [other4]}
++      family5: {members: [parent5, child5]}
++      alone5: {members: [other5]}
++      family6: {members: [parent6, child6]}
++      alone6: {members: [other6]}
++      family7: {members: [parent7, child7]}
++      alone7: {members: [other7]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1]}
++      unit2: {members: [parent2, other2, child2]}
++      unit3: {members: [parent3, other3, child3]}
++      unit4: {members: [parent4, other4, child4]}
++      unit5: {members: [parent5, other5, child5]}
++      unit6: {members: [parent6, other6, child6]}
++      unit7: {members: [parent7, other7, child7]}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++      home3: {members: [parent3, other3, child3], state_code: MA}
++      home4: {members: [parent4, other4, child4], state_code: MA}
++      home5: {members: [parent5, other5, child5], state_code: MA}
++      home6: {members: [parent6, other6, child6], state_code: MA}
++      home7: {members: [parent7, other7, child7], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false, true, false, false, true, true, false, true, false, false, true, false, false, true, false, false, true, false, false]
++
++- name: Person IDs for an earlier year hold in a home alone.
++  # The child names the parent. The roommate is the second person in the home and has
++  # a 0. All entries about parents are for 2025.
++  period: 2026
++  input:
++    people:
++      parent: {age: 32, person_id: {2025: 1}}
++      roommate: {age: 34, person_id: {2025: 2}, own_children_in_household: {2025: 0}}
++      child: {age: 3, person_id: {2025: 3}, parent_1_id: {2025: 1}}
++    tax_units:
++      family: {members: [parent, child]}
++      alone: {members: [roommate]}
++    spm_units:
++      unit: {members: [parent, roommate, child]}
++    households:
++      home: {members: [parent, roommate, child], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false]
++
++- name: Reported parent status holds for its own year only.
++  # Home 1: the other adult's true is for 2025. Home 2: it is for March 2026. Home 3: for 2026.
++  period: 2026
++  input:
++    people:
++      parent1: {age: 32, own_children_in_household: 1}
++      other1: {age: 34, is_parent: {2025: true}}
++      child1: {age: 3}
++      parent2: {age: 32, own_children_in_household: 1}
++      other2: {age: 34, is_parent: {2026-03: true}}
++      child2: {age: 3}
++      parent3: {age: 32, own_children_in_household: 1}
++      other3: {age: 34, is_parent: {2026: true}}
++      child3: {age: 3}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++      family3: {members: [parent3, child3]}
++      alone3: {members: [other3]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1]}
++      unit2: {members: [parent2, other2, child2]}
++      unit3: {members: [parent3, other3, child3]}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++      home3: {members: [parent3, other3, child3], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false, true, true, false, true, true, false]
++
++- name: A child count for a later month decides from that month on.
++  # Homes 1 and 2: a second parent who moved out, with 1 for 2025 and 0 from March or
++  # December 2026. Home 3: a second parent who moved in, with 0 for 2025 and 1 from March
++  # 2026. Home 4: 0 for the year and 1 from August. Home 5: of two entries for 2025, the
++  # later one holds. The other adults have no job or other service need: $0 with them.
++  # Parent + child = 2 people: $48,000 / 12 = $4,000 <= $7,994. FPG $21,150 / 12 = $1,762.50,
++  # up to $1,763. $2,237 / $231 = 9.7, so level 11 at 8.05%: fee $180.0785, benefit $919.9215.
++  # From October, FPG $21,640 / 12 = $1,803.33, down to $1,803. $2,197 / $231 = 9.5, level 11:
++  # fee $176.8585, benefit $923.1415.
++  period: 2026
++  absolute_error_margin: 0.005
++  input:
++    people:
++      parent1: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other1: {age: 34, own_children_in_household: {2025: 1, 2026-03: 0}}
++      child1: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-02: 55, 2026-03: 55, 2026-12: 55}}
++      parent2: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other2: {age: 34, own_children_in_household: {2025: 1, 2026-12: 0}}
++      child2: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-02: 55, 2026-03: 55, 2026-12: 55}}
++      parent3: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other3: {age: 34, own_children_in_household: {2025: 0, 2026-03: 1}}
++      child3: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-02: 55, 2026-03: 55, 2026-12: 55}}
++      parent4: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other4: {age: 34, own_children_in_household: {2026: 0, 2026-08: 1}}
++      child4: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-02: 55, 2026-03: 55, 2026-12: 55}}
++      parent5: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other5: {age: 34, own_children_in_household: {2025: 1, 2025-06: 0}}
++      child5: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-02: 55, 2026-03: 55, 2026-12: 55}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++      family3: {members: [parent3, child3]}
++      alone3: {members: [other3]}
++      family4: {members: [parent4, child4]}
++      alone4: {members: [other4]}
++      family5: {members: [parent5, child5]}
++      alone5: {members: [other5]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit2: {members: [parent2, other2, child2], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit3: {members: [parent3, other3, child3], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit4: {members: [parent4, other4, child4], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit5: {members: [parent5, other5, child5], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++      home3: {members: [parent3, other3, child3], state_code: MA}
++      home4: {members: [parent4, other4, child4], state_code: MA}
++      home5: {members: [parent5, other5, child5], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, true, false, true, true, false, true, false, false, true, false, false, true, false, false]
++    ma_ccfa_is_parent_in_month:
++      2026-02: [true, true, false, true, true, false, true, false, false, true, false, false, true, false, false]
++      2026-03: [true, false, false, true, true, false, true, true, false, true, false, false, true, false, false]
++      2026-12: [true, false, false, true, false, false, true, true, false, true, true, false, true, false, false]
++    ma_ccfa_family_size: [3, 3, 2, 2, 2]
++    ma_ccfa_family_size_in_month:
++      2026-02: [3, 3, 2, 2, 2]
++      2026-03: [2, 3, 3, 2, 2]
++      2026-12: [2, 2, 3, 3, 2]
++    ma_ccfa:
++      2026-02: [0, 0, 919.9215, 919.9215, 919.9215]
++      2026-03: [919.9215, 0, 0, 919.9215, 919.9215]
++      2026-12: [923.1415, 923.1415, 0, 0, 923.1415]
++
++- name: An adult whose ID is for a later year isn't taken for the parent.
++  # The child names the parent, who has 1. The other adult has no ID for 2025. A row number
++  # would be 1 too, and then the child's ID would name nobody and both adults would count.
++  # Parent + child = 2 people: $48,000 / 12 = $4,000 <= $4,468. FPG $20,440 / 12 = $1,703.
++  # $2,297 / $218 = 10.5, so level 12 at 8.5%: fee $195.245, $1,100 - $195.245 = $904.755.
++  period: 2025
++  absolute_error_margin: 0.005
++  input:
++    people:
++      parent: {age: 32, person_id: {2024: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other: {age: 26, person_id: {2027: 2}, employment_income_before_lsr: 125_000, weekly_hours_worked_before_lsr: 40}
++      child: {age: 3, person_id: {2026-03: 3}, parent_1_id: {2025: 1}, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2025-03: 55}}
++    tax_units:
++      family: {members: [parent, child]}
++      alone: {members: [other]}
++    spm_units:
++      unit: {members: [parent, other, child], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home: {members: [parent, other, child], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false]
++    ma_ccfa_family_size: 2
++    ma_ccfa: {2025-03: 904.755}
++
++- name: A home whose people have IDs for different years stays the same after another home.
++  # Home 2 is the home of the case above. Home 1 has the same family and amount.
++  period: 2025
++  absolute_error_margin: 0.005
++  input:
++    people:
++      parent1: {age: 32, own_children_in_household: 1, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      roommate1: {age: 34, own_children_in_household: 0}
++      child1: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2025-03: 55}}
++      parent2: {age: 32, person_id: {2024: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other2: {age: 26, person_id: {2027: 2}, employment_income_before_lsr: 125_000, weekly_hours_worked_before_lsr: 40}
++      child2: {age: 3, person_id: {2026-03: 3}, parent_1_id: {2025: 1}, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2025-03: 55}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [roommate1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++    spm_units:
++      unit1: {members: [parent1, roommate1, child1], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit2: {members: [parent2, other2, child2], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home1: {members: [parent1, roommate1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false, true, false, false]
++    ma_ccfa: {2025-03: [904.755, 904.755]}
++
++- name: A person's ID holds for every year, and a person without one has none.
++  # Homes 1 to 3: one adult has no ID in any year, so a parent ID can't name that adult. In
++  # home 1, the child's ID names the parent. In home 2, it names nobody at home. In home 3,
++  # the parent has no ID but a count of 1. Home 4: the parent's and the child's IDs are for
++  # 2027 only, and the child's ID still names the parent. Home 5: the parent's ID for 2025
++  # goes before the one for 2027. Home 6: everybody has an ID, and the child's names a
++  # parent who lives elsewhere.
++  period: 2026
++  input:
++    people:
++      parent1: {age: 32, person_id: {2025: 1}}
++      other1: {age: 34}
++      child1: {age: 3, person_id: {2025: 3}, parent_1_id: {2025: 1}}
++      parent2: {age: 32, person_id: {2025: 21}, own_children_in_household: {2025: 1}}
++      other2: {age: 34}
++      child2: {age: 3, person_id: {2025: 23}, parent_1_id: {2025: 99}}
++      parent3: {age: 32, own_children_in_household: {2025: 1}}
++      other3: {age: 34, person_id: {2025: 32}}
++      child3: {age: 3, person_id: {2025: 33}, parent_1_id: {2025: 31}}
++      parent4: {age: 32, person_id: {2027: 41}}
++      other4: {age: 34, person_id: {2025-06: 42}}
++      child4: {age: 3, person_id: {2027: 43}, parent_1_id: {2025: 41}}
++      parent5: {age: 32, person_id: {2025: 51, 2027: 59}}
++      other5: {age: 34, person_id: {2025: 52}, own_children_in_household: {2025: 0}}
++      child5: {age: 3, person_id: {2025: 53}, parent_1_id: {2025: 51}}
++      parent6: {age: 32, person_id: {2025: 61}, own_children_in_household: {2025: 1}}
++      other6: {age: 34, person_id: {2025: 62}}
++      child6: {age: 3, person_id: {2025: 63}, parent_1_id: {2025: 99}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++      family3: {members: [parent3, child3]}
++      alone3: {members: [other3]}
++      family4: {members: [parent4, child4]}
++      alone4: {members: [other4]}
++      family5: {members: [parent5, child5]}
++      alone5: {members: [other5]}
++      family6: {members: [parent6, child6]}
++      alone6: {members: [other6]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1]}
++      unit2: {members: [parent2, other2, child2]}
++      unit3: {members: [parent3, other3, child3]}
++      unit4: {members: [parent4, other4, child4]}
++      unit5: {members: [parent5, other5, child5]}
++      unit6: {members: [parent6, other6, child6]}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++      home3: {members: [parent3, other3, child3], state_code: MA}
++      home4: {members: [parent4, other4, child4], state_code: MA}
++      home5: {members: [parent5, other5, child5], state_code: MA}
++      home6: {members: [parent6, other6, child6], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false, true, false, false, true, false, false, true, false, false, true, false, false, true, false, false]
++
++- name: If nobody in the home has an ID, another home doesn't change whom a parent ID names.
++  # Without IDs, the model numbers the people from 0. The child's 1 names the second person
++  # of the home, here the parent. Home 2 is the same home and has the same result.
++  period: 2026
++  input:
++    people:
++      other1: {age: 34, own_children_in_household: 0}
++      parent1: {age: 32}
++      child1: {age: 3, parent_1_id: 1}
++      other2: {age: 34, own_children_in_household: 0}
++      parent2: {age: 32}
++      child2: {age: 3, parent_1_id: 1}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++    spm_units:
++      unit1: {members: [other1, parent1, child1]}
++      unit2: {members: [other2, parent2, child2]}
++    households:
++      home1: {members: [other1, parent1, child1], state_code: MA}
++      home2: {members: [other2, parent2, child2], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [false, true, false, false, true, false]
++
++- name: An entry for two years at once doesn't replace another home's entry for one.
++  # All start in January 2026: home 1's for two years, home 2's for one, home 3's for twelve
++  # months. Each parent has 1 and each roommate has 0.
++  period: 2026
++  input:
++    people:
++      parent1: {age: 32, own_children_in_household: {"year:2026:2": 1}}
++      other1: {age: 34, own_children_in_household: {"year:2026:2": 0}}
++      child1: {age: 3}
++      parent2: {age: 32, own_children_in_household: {2026: 1}}
++      other2: {age: 34, own_children_in_household: {2026: 0}}
++      child2: {age: 3}
++      parent3: {age: 32, own_children_in_household: {"month:2026-01:12": 1}}
++      other3: {age: 34, own_children_in_household: {"month:2026-01:12": 0}}
++      child3: {age: 3}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++      family3: {members: [parent3, child3]}
++      alone3: {members: [other3]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1]}
++      unit2: {members: [parent2, other2, child2]}
++      unit3: {members: [parent3, other3, child3]}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++      home3: {members: [parent3, other3, child3], state_code: MA}
++  output:
++    ma_ccfa_is_parent: [true, false, false, true, false, false, true, false, false]
++
++- name: A second parent who moves in or out during the year counts in their months only.
++  # Care costs $1,100 a month ($660 a year / 12 months x 20 days). A month without the other
++  # adult pays $919.9215 from January to September and $923.1415 from October.
++  # Homes 1 and 2: the other adult has 0 for 2025 and 1 from December or February, no job:
++  # 9 x $919.9215 + 2 x $923.1415 = $10,125.5765, and January alone, $919.9215.
++  # Homes 3 and 4: 1 for 2025 and 0 from December or February: December alone, $923.1415, and
++  # 8 x $919.9215 + 3 x $923.1415 = $10,128.7965.
++  # Home 5: 1 from March and 0 from September. The first of the two holds before March, too:
++  # $919.9215 + 3 x $923.1415 = $3,689.346. Home 6: 0 for both years, all twelve months.
++  # Homes 7 to 9: 1 from December with a job. FPG for 3 is $27,320 / 12 = $2,276.67, up to $2,277.
++  # Home 7: $84,000 / 12 = $7,000. $4,723 / $283 = 16.7, level 18 at 11.2%: $1,100 - $528.976.
++  # Home 8: $102,000 / 12 = $8,500, over the limit for 2 ($8,273), not for 3 ($10,219).
++  # $6,223 / $283 = 21.99, level 23 at 13.45%: $1,100 - $836.9935 = $263.0065.
++  # Home 9: as home 7, with $500 of child support paid: $4,223 / $283 = 14.9, level 16 at 10.3%:
++  # $1,100 - $434.969 = $665.031.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent1: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other1: {age: 34, own_children_in_household: {2025: 0, 2026-12: 1}}
++      child1: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent2: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other2: {age: 34, own_children_in_household: {2025: 0, 2026-02: 1}}
++      child2: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent3: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other3: {age: 34, own_children_in_household: {2025: 1, 2026-12: 0}}
++      child3: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent4: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other4: {age: 34, own_children_in_household: {2025: 1, 2026-02: 0}}
++      child4: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent5: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other5: {age: 34, own_children_in_household: {2026-03: 1, 2026-09: 0}}
++      child5: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent6: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other6: {age: 34, own_children_in_household: {2025: 0, 2026: 0}}
++      child6: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent7: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other7: {age: 34, own_children_in_household: {2025: 0, 2026-12: 1}, employment_income_before_lsr: 36_000, weekly_hours_worked_before_lsr: 40}
++      child7: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent8: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other8: {age: 34, own_children_in_household: {2025: 0, 2026-12: 1}, employment_income_before_lsr: 54_000, weekly_hours_worked_before_lsr: 40}
++      child8: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent9: {age: 32, own_children_in_household: {2026: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other9: {age: 34, own_children_in_household: {2025: 0, 2026-12: 1}, employment_income_before_lsr: 36_000, weekly_hours_worked_before_lsr: 40, child_support_expense: 6_000}
++      child9: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone2: {members: [other2]}
++      family3: {members: [parent3, child3]}
++      alone3: {members: [other3]}
++      family4: {members: [parent4, child4]}
++      alone4: {members: [other4]}
++      family5: {members: [parent5, child5]}
++      alone5: {members: [other5]}
++      family6: {members: [parent6, child6]}
++      alone6: {members: [other6]}
++      family7: {members: [parent7, child7]}
++      alone7: {members: [other7]}
++      family8: {members: [parent8, child8]}
++      alone8: {members: [other8]}
++      family9: {members: [parent9, child9]}
++      alone9: {members: [other9]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit2: {members: [parent2, other2, child2], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit3: {members: [parent3, other3, child3], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit4: {members: [parent4, other4, child4], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit5: {members: [parent5, other5, child5], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit6: {members: [parent6, other6, child6], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit7: {members: [parent7, other7, child7], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit8: {members: [parent8, other8, child8], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit9: {members: [parent9, other9, child9], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++      home3: {members: [parent3, other3, child3], state_code: MA}
++      home4: {members: [parent4, other4, child4], state_code: MA}
++      home5: {members: [parent5, other5, child5], state_code: MA}
++      home6: {members: [parent6, other6, child6], state_code: MA}
++      home7: {members: [parent7, other7, child7], state_code: MA}
++      home8: {members: [parent8, other8, child8], state_code: MA}
++      home9: {members: [parent9, other9, child9], state_code: MA}
++  output:
++    ma_child_care_subsidies: [10_125.5765, 919.9215, 923.1415, 10_128.7965, 3_689.346, 11_048.718, 10_696.6005, 10_388.583, 10_790.6075]
++
++- name: An entry of who the parents are holds for the whole year.
++  # Who the parents are is entered here, so the other adult's count from December changes nothing.
++  # 9 x $919.9215 + 3 x $923.1415 = $11,048.718.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent1: {age: 32, ma_ccfa_is_parent: true, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other1: {age: 34, own_children_in_household: {2025: 0, 2026-12: 1}}
++      child1: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone1: {members: [other1]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++  output:
++    ma_child_care_subsidies: 11_048.718
++
++- name: An adult without an entry doesn't count beside a known parent.
++  # 606 CMR 10.02 and 10.04; EEC 2026 pp. 19, 22, 34. Care costs $1,100 a month.
++  # Nothing says who the other adult is: homes 1 and 2 a partner, a roommate or the second
++  # parent, home 3 the parent's sister by their IDs, home 4 two adults, home 9 an adult whom
++  # the child's only parent ID doesn't name. Home 10: a count of 0. Parent + child = 2 people.
++  #   $48,000 / 12 = $4,000 <= $7,994. FPG $21,150 / 12 = $1,762.50, up to $1,763.
++  #   $2,237 / $231 = 9.7, so level 11 at 8.05%: fee $180.0785, benefit $919.9215.
++  #   From October, FPG $21,640 / 12 = $1,803. $2,197 / $231 = 9.5, level 11: $923.1415.
++  #   9 x $919.9215 + 3 x $923.1415 = $11,048.718 a year.
++  # Homes 5 to 8: the second parent has a count of 1, or the child's ID names them: 3 people.
++  #   Home 5: that parent has no job or other service need, so $0.
++  #   Homes 6 to 8: ($48,000 + $36,000) / 12 = $7,000 <= $9,874. FPG $26,650 / 12 = $2,221.
++  #   $4,779 / $283 = 16.9, so level 18 at 11.2%: fee $535.248, benefit $564.752.
++  #   From October, FPG $27,320 / 12 = $2,277. $4,723 / $283 = 16.7, level 18: $571.024.
++  #   9 x $564.752 + 3 x $571.024 = $6,795.84 a year.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent1: {age: 32, own_children_in_household: 1, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other1: {age: 34}
++      child1: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent2: {age: 32, own_children_in_household: 1, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other2: {age: 34, employment_income_before_lsr: 36_000, weekly_hours_worked_before_lsr: 40}
++      child2: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent3: {age: 32, own_children_in_household: 1, person_id: 1, parent_1_id: 90, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other3: {age: 30, person_id: 2, parent_1_id: 90}
++      child3: {age: 3, person_id: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent4: {age: 32, own_children_in_household: 1, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other4: {age: 34}
++      third4: {age: 33}
++      child4: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent5: {age: 32, own_children_in_household: 1, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other5: {age: 34, own_children_in_household: 1}
++      child5: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent6: {age: 32, own_children_in_household: 1, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other6: {age: 34, own_children_in_household: 1, employment_income_before_lsr: 36_000, weekly_hours_worked_before_lsr: 40}
++      child6: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent7: {age: 32, own_children_in_household: 1, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other7: {age: 34, own_children_in_household: 1, employment_income_before_lsr: 36_000, weekly_hours_worked_before_lsr: 40}
++      third7: {age: 33}
++      child7: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent8: {age: 32, person_id: 4, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other8: {age: 34, person_id: 5, employment_income_before_lsr: 36_000, weekly_hours_worked_before_lsr: 40}
++      child8: {age: 3, person_id: 6, parent_1_id: 4, parent_2_id: 5, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent9: {age: 32, person_id: 7, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other9: {age: 34, person_id: 8, employment_income_before_lsr: 36_000, weekly_hours_worked_before_lsr: 40}
++      child9: {age: 3, person_id: 9, parent_1_id: 7, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++      parent10: {age: 32, own_children_in_household: 1, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      other10: {age: 34, own_children_in_household: 0}
++      child10: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026: 660}}
++    tax_units:
++      family1: {members: [parent1, child1]}
++      alone_other1: {members: [other1]}
++      family2: {members: [parent2, child2]}
++      alone_other2: {members: [other2]}
++      family3: {members: [parent3, child3]}
++      alone_other3: {members: [other3]}
++      family4: {members: [parent4, child4]}
++      alone_other4: {members: [other4]}
++      alone_third4: {members: [third4]}
++      family5: {members: [parent5, child5]}
++      alone_other5: {members: [other5]}
++      family6: {members: [parent6, child6]}
++      alone_other6: {members: [other6]}
++      family7: {members: [parent7, child7]}
++      alone_other7: {members: [other7]}
++      alone_third7: {members: [third7]}
++      family8: {members: [parent8, child8]}
++      alone_other8: {members: [other8]}
++      family9: {members: [parent9, child9]}
++      alone_other9: {members: [other9]}
++      family10: {members: [parent10, child10]}
++      alone_other10: {members: [other10]}
++    spm_units:
++      unit1: {members: [parent1, other1, child1], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit2: {members: [parent2, other2, child2], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit3: {members: [parent3, other3, child3], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit4: {members: [parent4, other4, third4, child4], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit5: {members: [parent5, other5, child5], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit6: {members: [parent6, other6, child6], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit7: {members: [parent7, other7, third7, child7], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit8: {members: [parent8, other8, child8], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit9: {members: [parent9, other9, child9], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++      unit10: {members: [parent10, other10, child10], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home1: {members: [parent1, other1, child1], state_code: MA}
++      home2: {members: [parent2, other2, child2], state_code: MA}
++      home3: {members: [parent3, other3, child3], state_code: MA}
++      home4: {members: [parent4, other4, third4, child4], state_code: MA}
++      home5: {members: [parent5, other5, child5], state_code: MA}
++      home6: {members: [parent6, other6, child6], state_code: MA}
++      home7: {members: [parent7, other7, third7, child7], state_code: MA}
++      home8: {members: [parent8, other8, child8], state_code: MA}
++      home9: {members: [parent9, other9, child9], state_code: MA}
++      home10: {members: [parent10, other10, child10], state_code: MA}
++  output:
++    ma_ccfa_is_parent:
++      [
++        true, false, false,
++        true, false, false,
++        true, false, false,
++        true, false, false, false,
++        true, true, false,
++        true, true, false,
++        true, true, false, false,
++        true, true, false,
++        true, false, false,
++        true, false, false,
++      ]
++    ma_ccfa_family_size: [2, 2, 2, 2, 3, 3, 3, 3, 2, 2]
++    ma_child_care_subsidies: [11_048.718, 11_048.718, 11_048.718, 11_048.718, 0, 6_795.84, 6_795.84, 6_795.84, 11_048.718, 11_048.718]
++
++- name: A count of 0 from a later month holds if nobody has an entry for the year.
++  # Both parents have 1 for 2025, and one of them, without a job, moved out in March 2026.
++  # February: 3 people, no service need, $0. March: parent + child = 2 people, $919.9215 as above.
++  period: 2026
++  absolute_error_margin: 0.005
++  input:
++    people:
++      parent: {age: 32, own_children_in_household: {2025: 1}, employment_income_before_lsr: 48_000, weekly_hours_worked_before_lsr: 40}
++      second: {age: 34, own_children_in_household: {2025: 1, 2026-03: 0}}
++      child: {age: 3, childcare_attending_days_per_month: 20, childcare_hours_per_day: 8, ma_ccfa_uncapped_daily_payment: {2026-02: 55, 2026-03: 55}}
++    tax_units:
++      family: {members: [parent, child]}
++      alone: {members: [second]}
++    spm_units:
++      unit: {members: [parent, second, child], spm_unit_pre_subsidy_childcare_expenses: 13_200}
++    households:
++      home: {members: [parent, second, child], state_code: MA}
++  output:
++    ma_ccfa_is_parent_in_month:
++      2026-02: [true, true, false]
++      2026-03: [true, false, false]
++    ma_ccfa: {2026-02: 0, 2026-03: 919.9215}
+diff --git a/policyengine_us/tests/test_ma_ccfa_parent_count_arrays.py b/policyengine_us/tests/test_ma_ccfa_parent_count_arrays.py
+new file mode 100644
+index 000000000000..99267abef9c0
+--- /dev/null
++++ b/policyengine_us/tests/test_ma_ccfa_parent_count_arrays.py
+@@ -0,0 +1,104 @@
++"""Massachusetts child care aid when a whole array of child counts replaces the entries.
++
++606 CMR 10.02 and 10.04 count a child's parents in the home and leave out a roommate.
++An array that is set for everybody after the calculation was built is an answer for
++everybody, also if it repeats a home's entries. An older entry doesn't go before it,
++and another home never changes that.
++"""
++
++import numpy as np
++import pytest
++from policyengine_core.periods import period as to_period
++from policyengine_core.reforms import Reform
++from policyengine_us import Simulation
++
++COUNT = "own_children_in_household"
++PEOPLE = {"parent": 33, "other": 36, "child": 4}
++PARENT_ONLY, BOTH_ADULTS = [True, False, False], [True, True, False]
++# The entries of the parent and of the other adult.
++BLANK, ENTERED = ({}, {}), ({2026: 1}, {})
++OLDER_1, OLDER_0 = ({2026: 1}, {2025: 1}), ({2026: 1}, {2025: 0})
++ENTRIES = {"blank": BLANK, "entered": ENTERED, "older 1": OLDER_1, "older 0": OLDER_0}
++
++
++def homes(entries, **more):
++    """Homes of a parent, another adult and a child, with the two adults' own entries."""
++    situation = {"people": {}, "tax_units": {}, "spm_units": {}, "households": {}}
++    for home, counts in enumerate(entries):
++        names = {name: f"{name}{home}" for name in PEOPLE}
++        for name, age in PEOPLE.items():
++            situation["people"][names[name]] = {"age": {2026: age}}
++        for name, count in zip(("parent", "other"), counts):
++            if count:
++                situation["people"][names[name]][COUNT] = count
++        for label, members in (("family", ("parent", "child")), ("alone", ("other",))):
++            situation["tax_units"][f"{label}{home}"] = {
++                "members": [names[name] for name in members]
++            }
++        everybody = list(names.values())
++        situation["spm_units"][f"unit{home}"] = {"members": everybody}
++        situation["households"][f"home{home}"] = {
++            "members": everybody,
++            "state_code": {2026: "MA"},
++        }
++    return situation | more
++
++
++def counted(simulation):
++    values = np.asarray(simulation.calculate("ma_ccfa_is_parent", 2026))
++    return values.reshape(-1, len(PEOPLE)).tolist()
++
++
++@pytest.mark.parametrize("beside", [None, *ENTRIES], ids=lambda x: f"beside {x}")
++@pytest.mark.parametrize("entries", ENTRIES)
++@pytest.mark.parametrize("period", ["2026", "year:2026:2"])
++def test_an_array_for_everybody_replaces_the_entries(entries, beside, period):
++    both = [ENTRIES[entries]] + ([ENTRIES[beside]] if beside else [])
++    for array, expected in (
++        ([1, 0, 0], PARENT_ONLY),
++        ([1, 1, 0], BOTH_ADULTS),
++        # With 0 for everybody, nobody is known as a parent and every filer counts.
++        ([0, 0, 0], BOTH_ADULTS),
++    ):
++        simulation = Simulation(situation=homes(both))
++        simulation.set_input(COUNT, period, np.array(array * len(both)))
++        assert counted(simulation) == [expected] * len(both), array
++
++
++def test_an_array_set_on_the_holder_replaces_the_entries():
++    simulation = Simulation(situation=homes([OLDER_1]))
++    simulation.get_holder(COUNT).set_input(to_period(2026), np.array([1, 0, 0]))
++    assert counted(simulation) == [PARENT_ONLY]
++
++
++def test_an_array_set_in_a_branch_replaces_the_entries_there():
++    simulation = Simulation(situation=homes([OLDER_1]))
++    branch = simulation.get_branch("array")
++    branch.set_input(COUNT, "2026", np.array([1, 0, 0]))
++    assert counted(branch) == [PARENT_ONLY]
++    assert counted(simulation) == [BOTH_ADULTS]
++
++
++def test_the_entries_hold_with_a_reform_and_in_a_branch():
++    """Without a later array, the other adult's 1 for 2025 holds beside the newer entry."""
++    reform = Reform.from_dict(
++        {
++            "gov.irs.credits.ctc.refundable.fully_refundable": {
++                "2026-01-01.2026-12-31": True
++            }
++        },
++        country_id="us",
++    )
++    simulation = Simulation(situation=homes([OLDER_1, ENTERED]), reform=reform)
++    for version in (simulation, simulation.baseline, simulation.get_branch("other")):
++        assert counted(version) == [BOTH_ADULTS, PARENT_ONLY]
++
++
++def test_axes_answer_for_their_home():
++    """The other adult's count is 0 in the first copy of a home and 1 in the second.
++
++    A second home has the same result in both copies.
++    """
++    axis = {"name": COUNT, "period": "2026", "min": 0, "max": 1, "count": 2, "index": 1}
++    simulation = Simulation(situation=homes([OLDER_0, OLDER_1], axes=[[axis]]))
++    assert counted(simulation) == [PARENT_ONLY, BOTH_ADULTS, BOTH_ADULTS, BOTH_ADULTS]
+diff --git a/policyengine_us/variables/gov/states/ma/eec/ccfa/copay/ma_ccfa_copay_level.py b/policyengine_us/variables/gov/states/ma/eec/ccfa/copay/ma_ccfa_copay_level.py
+index 70f931a71fdd..030a3c0c8174 100644
+--- a/policyengine_us/variables/gov/states/ma/eec/ccfa/copay/ma_ccfa_copay_level.py
++++ b/policyengine_us/variables/gov/states/ma/eec/ccfa/copay/ma_ccfa_copay_level.py
+@@ -15,7 +15,7 @@ class ma_ccfa_copay_level(Variable):
+     def formula(spm_unit, period, parameters):
+         p = parameters(period).gov.states.ma.eec.ccfa.copay.fee_level
+         income = spm_unit("ma_ccfa_countable_income", period)
+-        family_size = spm_unit("ma_ccfa_family_size", period.this_year)
++        family_size = spm_unit("ma_ccfa_family_size_in_month", period)
+         capped_size = np.clip(family_size, 2, 12)
+         # The chart anchors its brackets at the monthly FPG rounded to
+         # the nearest dollar (printed as the fee level 1 ceiling);
+diff --git a/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_activity_eligible.py b/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_activity_eligible.py
+index 482ade9d677d..8e4f7e1b55c4 100644
+--- a/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_activity_eligible.py
++++ b/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_activity_eligible.py
+@@ -15,7 +15,7 @@ class ma_ccfa_activity_eligible(Variable):
+     def formula(spm_unit, period, parameters):
+         p = parameters(period).gov.states.ma.eec.ccfa.activity_requirements
+         person = spm_unit.members
+-        parent = person("ma_ccfa_is_parent", period.this_year)
++        parent = person("ma_ccfa_is_parent_in_month", period)
+         hours = person("weekly_hours_worked_before_lsr", period.this_year)
+         student = person("is_full_time_student", period.this_year)
+         disabled = person("is_disabled", period.this_year)
+diff --git a/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_family_size.py b/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_family_size.py
+index 8262fded6d36..c6f9ff7b9667 100644
+--- a/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_family_size.py
++++ b/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_family_size.py
+@@ -4,6 +4,20 @@ from policyengine_us.variables.gov.states.md.msde.ccs.md_ccs_countable_income im
+ )
+ 
+ 
++def family_size(spm_unit, year, parent):
++    """The family's size with ``parent`` as its parents, unless a size is entered."""
++    person = spm_unit.members
++    dependent = person("is_tax_unit_dependent", year)
++    child = dependent & person("is_child", year)
++    claims_child = person.tax_unit.any(child)
++    family_unit = claims_child | person.tax_unit.any(parent)
++    relative = dependent & person("is_related_to_head_or_spouse", year)
++    size = spm_unit.sum(parent | child | (family_unit & relative))
++
++    entered, supplied = reported_amount(spm_unit, "spm_unit_size", year)
++    return where(supplied, entered, where(spm_unit.nb_persons() == 1, 1, size))
++
++
+ class ma_ccfa_family_size(Variable):
+     value_type = int
+     entity = SPMUnit
+@@ -22,14 +36,5 @@ class ma_ccfa_family_size(Variable):
+     reference = "https://www.mass.gov/doc/child-care-financial-assistance-regulations-606-cmr-1000/download#page=4"
+ 
+     def formula(spm_unit, period, parameters):
+-        person = spm_unit.members
+-        parent = person("ma_ccfa_is_parent", period)
+-        dependent = person("is_tax_unit_dependent", period)
+-        child = dependent & person("is_child", period)
+-        claims_child = person.tax_unit.any(child)
+-        family_unit = claims_child | person.tax_unit.any(parent)
+-        relative = dependent & person("is_related_to_head_or_spouse", period)
+-        size = spm_unit.sum(parent | child | (family_unit & relative))
+-
+-        entered, supplied = reported_amount(spm_unit, "spm_unit_size", period)
+-        return where(supplied, entered, where(spm_unit.nb_persons() == 1, 1, size))
++        parent = spm_unit.members("ma_ccfa_is_parent", period)
++        return family_size(spm_unit, period, parent)
+diff --git a/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_family_size_in_month.py b/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_family_size_in_month.py
+new file mode 100644
+index 000000000000..43f1fb1f38d1
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_family_size_in_month.py
+@@ -0,0 +1,29 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.ma.eec.ccfa.eligibility.ma_ccfa_family_size import (
++    family_size,
++)
++
++
++class ma_ccfa_family_size_in_month(Variable):
++    value_type = int
++    entity = SPMUnit
++    definition_period = MONTH
++    defined_for = StateCode.MA
++    label = "Family size for Massachusetts Child Care Financial Assistance this month"
++    documentation = (
++        "The yearly ma_ccfa_family_size, unless the family's parents this month "
++        "aren't those of the yearly ma_ccfa_is_parent."
++    )
++    # PDF pages 4-5
++    reference = "https://www.mass.gov/doc/child-care-financial-assistance-regulations-606-cmr-1000/download#page=4"
++
++    def formula(spm_unit, period, parameters):
++        year = period.this_year
++        person = spm_unit.members
++        parent = person("ma_ccfa_is_parent_in_month", period)
++        changed = spm_unit.any(parent != person("ma_ccfa_is_parent", year))
++        return where(
++            changed,
++            family_size(spm_unit, year, parent),
++            spm_unit("ma_ccfa_family_size", year),
++        )
+diff --git a/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_income_eligible.py b/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_income_eligible.py
+index 9d1c31e3c56e..5d244e8d2485 100644
+--- a/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_income_eligible.py
++++ b/policyengine_us/variables/gov/states/ma/eec/ccfa/eligibility/ma_ccfa_income_eligible.py
+@@ -34,7 +34,7 @@ class ma_ccfa_income_eligible(Variable):
+             spm_unit, period, parameters
+         )
+         year = period.this_year
+-        size = spm_unit("ma_ccfa_family_size", year)
++        size = spm_unit("ma_ccfa_family_size_in_month", period)
+         state = spm_unit.household("state_code_str", year)
+         entered_smi, is_entered = reported_amount(spm_unit, "hhs_smi", year)
+         annual_smi = where(
+@@ -48,7 +48,7 @@ class ma_ccfa_income_eligible(Variable):
+             spm_unit, period, parameters
+         )
+         year = period.this_year
+-        size = spm_unit("ma_ccfa_family_size", year)
++        size = spm_unit("ma_ccfa_family_size_in_month", period)
+         state = spm_unit.household("state_code_str", year)
+         # Only the family that enters hhs_smi uses it, including an entered
+         # zero. Every other family uses the table or the HHS estimate.
+diff --git a/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_countable_income.py b/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_countable_income.py
+index 22923b44ce79..56257cb97a50 100644
+--- a/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_countable_income.py
++++ b/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_countable_income.py
+@@ -17,6 +17,6 @@ class ma_ccfa_countable_income(Variable):
+         p = parameters(period).gov.states.ma.eec.ccfa.income.countable_income
+         income = add(spm_unit, period, ["ma_ccfa_countable_income_person"])
+         person = spm_unit.members
+-        parent = person("ma_ccfa_is_parent", period.this_year)
++        parent = person("ma_ccfa_is_parent_in_month", period)
+         deductions = add(person, period, p.deductions)
+         return max_(income - spm_unit.sum(parent * deductions), 0)
+diff --git a/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_countable_income_person.py b/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_countable_income_person.py
+index 7205a7b15459..5b5c3d08ae19 100644
+--- a/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_countable_income_person.py
++++ b/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_countable_income_person.py
+@@ -17,7 +17,7 @@ class ma_ccfa_countable_income_person(Variable):
+     def formula(person, period, parameters):
+         p = parameters(period).gov.states.ma.eec.ccfa.income.countable_income
+         gross = add(person, period, p.sources.earned + p.sources.unearned)
+-        is_parent = person("ma_ccfa_is_parent", period.this_year)
++        is_parent = person("ma_ccfa_is_parent_in_month", period)
+         earned = add(person, period, p.sources.earned)
+         if p.exclusions.minor_earnings_in_effect:
+             minor = person("is_child", period.this_year)
+diff --git a/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_fpg.py b/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_fpg.py
+index 001ada0b0a8a..c0eac1deaae3 100644
+--- a/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_fpg.py
++++ b/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_fpg.py
+@@ -14,7 +14,7 @@ class ma_ccfa_fpg(Variable):
+     )
+ 
+     def formula(spm_unit, period, parameters):
+-        size = spm_unit("ma_ccfa_family_size", period.this_year)
++        size = spm_unit("ma_ccfa_family_size_in_month", period)
+         capped_size = min_(size, 12)
+         state_group = spm_unit.household("state_group_str", period.this_year)
+         # Each fiscal year's Parent Fee Table (October through September)
+diff --git a/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_is_parent.py b/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_is_parent.py
+index 383d15a6b59a..8c6c7864735e 100644
+--- a/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_is_parent.py
++++ b/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_is_parent.py
+@@ -1,9 +1,191 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.household.demographic.person._parent_links import (
++    group_member_indices,
+     linked_child_count,
+     unlinked_parent,
+ )
+ 
++# These carry over to later years. An is_parent entry holds for its own year only,
++# because that variable has a formula.
++CARRIED_OVER = ("own_children_in_household", "person_id", "parent_1_id", "parent_2_id")
++
++
++def own_entry(person, name, year, day):
++    """Each person's own newest entry for a yearly input, and who has one.
++
++    Core fills in the people whom a household's entries leave out, so only the
++    entries tell a blank from an entered 0. A data file has no such entries:
++    there every row counts as entered. A child count is read as it stands on
++    ``day``, the first day of a month in ``year``.
++    """
++    simulation = person.simulation
++    value, entered = person(name, year), person.filled_array(False)
++    situation = getattr(simulation, "situation_input", None) or getattr(
++        simulation, "_ltss_builder_input", None
++    )
++    rows = (situation or {}).get("people") or {}
++    if rows and person.count % len(rows):
++        rows = {}
++    default = getattr(simulation, "_ltss_builder_default_period", None) or year
++    starts = []
++    for row in rows.values():
++        entry = (row or {}).get(name)
++        if not isinstance(entry, dict):
++            entry = {default: entry}
++        given = [to_period(k) for k, v in entry.items() if v is not None]
++        # An entry for two years at once starts with the first of them.
++        starts.append({(p.start, p.size if p.unit == YEAR else 1) for p in given})
++    first = 0 if name in CARRIED_OVER else year.start.year
++    last = year.start.year
++    holder = simulation.get_holder(name)
++    # The model records each array that is set after the calculation was built. Such
++    # an array answers for everybody, also if it repeats the entries.
++    set_later = {when for _, when in getattr(holder, "_ltss_set_inputs", None) or ()}
++    # Somebody's person_id is the same in every year, so one for a later year counts
++    # for a person who has no earlier one.
++    inputs = [
++        entry
++        for entry in holder.get_input_periods(simulation.branch_name)
++        if first <= entry.start.year
++        and (entry.start.year <= last or name == "person_id")
++    ]
++    # The newest year up to this one comes last and replaces the others. Core doesn't
++    # read an entry for a later month of the year itself. Here it counts for a person
++    # who has no other for that year, so it comes before one from January.
++    inputs.sort(
++        key=lambda x: (
++            x.start.year <= last,
++            x.start.year,
++            x.start <= year.start,
++            x.start,
++        )
++    )
++    if name == "own_children_in_household":
++        # A child count for a later month decides from that month on. For the months
++        # before, the newest count that began by then holds. Only a person without
++        # one has the earliest later count for them.
++        began = [entry for entry in inputs if entry.start <= day]
++        later = [entry for entry in inputs if entry.start > day]
++        later.sort(key=lambda x: x.start, reverse=True)
++        inputs = later + sorted(began, key=lambda x: x.start)
++    for entry in inputs:
++        stored, key = person(name, entry), (entry.start, entry.size)
++        own = person.filled_array(True)
++        if starts and entry not in set_later:
++            own = np.resize([key in dates for dates in starts], person.count)
++            # Core stores 0 for people without an entry. So another value comes from
++            # the situation's axes, which answer for everybody in that home.
++            own = own | person.household.any(~own & (stored != 0))
++        value = where(own, stored, value)
++        entered = entered | own
++    return value, entered
++
++
++def parent_rows(person, year):
++    """Rows of the co-residents whom each person's two parent IDs name.
++
++    This gives what the shared lookup gives. That one reads the ids of one year for
++    everybody, so it can't be used if somebody's own newest ids are others.
++    """
++    own_index = np.arange(person.count)
++    person_id = person("person_id", year)
++    rows = []
++    for name in ("parent_1_id", "parent_2_id"):
++        parent_id = person(name, year)
++        row, matches = person.filled_array(-1), person.filled_array(0)
++        for member in group_member_indices(person.household):
++            named = (member >= 0) & (member != own_index)
++            named &= (parent_id != 0) & (parent_id == person_id[member])
++            row = where(named, member, row)
++            matches = matches + named
++        rows.append(where(matches == 1, row, -1))
++    first, second = rows
++    return first, where(second == first, -1, second)
++
++
++class OwnEntries:
++    """A person whose entries about parents are read person by person.
++
++    Core stores one array for each year with an entry, with the default for
++    everybody who has none, and reads the newest year for all. So another person's
++    newer entry, in this home or in another one, would turn an earlier answer into
++    a blank. Here each person's own newest entry holds. Everything else is read
++    from ``person`` itself.
++    """
++
++    def __init__(self, person, year, day):
++        self.person = person
++        self.values, entered = {}, {}
++        for name in (*CARRIED_OVER, "is_parent"):
++            self.values[name], entered[name] = own_entry(person, name, year, day)
++        # Without an entry, the model numbers the rows, and a row number can be
++        # somebody's entered ID. Beside somebody with an ID, a person without one has
++        # none here. If nobody in the home has one, the place in the home is the ID.
++        numbered = entered["person_id"]
++        self.values["person_id"] = select(
++            [numbered, person.household.any(numbered)],
++            [self.values["person_id"], 0],
++            person.household.reference_entity.members_position,
++        )
++        # Without an entry, the model works parent status out from the entries as Core
++        # reads them. Here it follows the person's own child count.
++        self.values["is_parent"] = where(
++            entered["is_parent"],
++            self.values["is_parent"],
++            self.values["own_children_in_household"] > 0,
++        )
++        if any(np.any(self(n, year) != person(n, year)) for n in CARRIED_OVER[1:]):
++            first, second = parent_rows(self, year)
++            self.values["co_resident_parent_1_index"] = first
++            self.values["co_resident_parent_2_index"] = second
++
++    def __call__(self, name, period):
++        return self.values[name] if name in self.values else self.person(name, period)
++
++    def __getattr__(self, name):
++        return getattr(self.person, name)
++
++
++def counted_parents(person, year, day):
++    """Who counts as a parent in ``year``, with the child counts as of ``day``."""
++    person = OwnEntries(person, year, day)
++    dependent = person("is_tax_unit_dependent", year)
++    child = dependent & person("is_child", year)
++    parent = (linked_child_count(person, year, child) > 0) | unlinked_parent(
++        person, year
++    )
++    # An is_parent input in another household can mask this child count.
++    parent |= person("own_children_in_household", year) > linked_child_count(
++        person, year
++    )
++    filer = person("is_tax_unit_head_or_spouse", year) & ~dependent
++    caregiver = parent | (filer & person.tax_unit.any(child))
++
++    # A spouse can file separately but must live in the same SPM unit.
++    marital_unit = person.marital_unit
++    unit_id = person.spm_unit.reference_entity.members_entity_id
++    couple = (marital_unit.nb_persons() == 2) & (
++        marital_unit.min(unit_id) == marital_unit.max(unit_id)
++    )
++    spouse = couple & ~dependent & marital_unit.any(caregiver & ~dependent)
++    identified = caregiver | spouse
++    return where(person.spm_unit.any(parent), identified, filer)
++
++
++def child_count_changes(person, year):
++    """Whether somebody's child count starts in a month after January of ``year``.
++
++    An entered ma_ccfa_is_parent holds for the whole year instead.
++    """
++    simulation = person.simulation
++
++    def starts(name):
++        holder = simulation.get_holder(name)
++        return [x.start for x in holder.get_input_periods(simulation.branch_name)]
++
++    later = [year.start < x <= year.stop for x in starts("own_children_in_household")]
++    return any(later) and year.start not in starts("ma_ccfa_is_parent")
++
+ 
+ class ma_ccfa_is_parent(Variable):
+     value_type = bool
+@@ -15,9 +197,21 @@ class ma_ccfa_is_parent(Variable):
+         "606 CMR 10.02 and 10.04. Count parents of dependent children, "
+         "their spouses and tax filers claiming a child. Without parent IDs, "
+         "child counts or reported parent status, every nondependent head "
+-        "or spouse counts, including another adult filing alone. Enter the "
+-        "parent's child count to exclude a roommate in a separate tax unit. "
+-        "A grandparent known only by a child count still counts as a parent."
++        "or spouse counts, including another adult filing alone. Enter "
++        "own_children_in_household for each parent at home, or the child's "
++        "parent IDs. Beside a known parent, an unmarried adult who files alone "
++        "doesn't count without such an entry, even if they are the child's second "
++        "parent. "
++        "A grandparent known only by a child count still counts as a parent. "
++        "A child count or parent ID holds for later years until the same person "
++        "has a newer one. A child count for a later month of the year counts from "
++        "that month on, and for the months before only if the person has no "
++        "earlier count. This yearly answer is the one for January, and "
++        "ma_ccfa_is_parent_in_month has the one for each month. A parent ID for a "
++        "later month holds for the whole year, but one for the whole year or from "
++        "January goes before it. An is_parent entry "
++        "holds for its own year only, and a person_id for every year. Beside "
++        "others with a person_id, a parent ID can't name a person who has none."
+     )
+     reference = (
+         # PDF pages 4-5, 13
+@@ -28,24 +222,4 @@ class ma_ccfa_is_parent(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        dependent = person("is_tax_unit_dependent", period)
+-        child = dependent & person("is_child", period)
+-        parent = (linked_child_count(person, period, child) > 0) | unlinked_parent(
+-            person, period
+-        )
+-        # An is_parent input in another household can mask this child count.
+-        parent |= person("own_children_in_household", period) > linked_child_count(
+-            person, period
+-        )
+-        filer = person("is_tax_unit_head_or_spouse", period) & ~dependent
+-        caregiver = parent | (filer & person.tax_unit.any(child))
+-
+-        # A spouse can file separately but must live in the same SPM unit.
+-        marital_unit = person.marital_unit
+-        unit_id = person.spm_unit.reference_entity.members_entity_id
+-        couple = (marital_unit.nb_persons() == 2) & (
+-            marital_unit.min(unit_id) == marital_unit.max(unit_id)
+-        )
+-        spouse = couple & ~dependent & marital_unit.any(caregiver & ~dependent)
+-        identified = caregiver | spouse
+-        return where(person.spm_unit.any(parent), identified, filer)
++        return counted_parents(person, period, period.start)
+diff --git a/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_is_parent_in_month.py b/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_is_parent_in_month.py
+new file mode 100644
+index 000000000000..32280b18a8a4
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/ma/eec/ccfa/ma_ccfa_is_parent_in_month.py
+@@ -0,0 +1,26 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.ma.eec.ccfa.ma_ccfa_is_parent import (
++    child_count_changes,
++    counted_parents,
++)
++
++
++class ma_ccfa_is_parent_in_month(Variable):
++    value_type = bool
++    entity = Person
++    label = "Massachusetts CCFA parent of an applying child this month"
++    definition_period = MONTH
++    defined_for = StateCode.MA
++    documentation = (
++        "The yearly ma_ccfa_is_parent, unless somebody's child count starts in a "
++        "later month of the year, as when a second parent moves in or out. Such a "
++        "count decides from its month on, and an earlier one holds until then."
++    )
++    # PDF pages 4-5
++    reference = "https://www.mass.gov/doc/child-care-financial-assistance-regulations-606-cmr-1000/download#page=4"
++
++    def formula(person, period, parameters):
++        year = period.this_year
++        if not child_count_changes(person, year):
++            return person("ma_ccfa_is_parent", year)
++        return counted_parents(person, year, period.start)
