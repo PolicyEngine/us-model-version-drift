@@ -33,6 +33,9 @@ with (keep / "before.jsonl").open() as old, (keep / "after.jsonl").open() as new
             if "answer" in value:
                 household = value["answer"]["household"]
                 row[side] = {name: list(next(iter(household["households"].values())).get(name, {}).values()) for name in ("household_net_income", "household_benefits", "household_tax")}
+                row[side + "_rates"] = {who: list(one["marginal_tax_rate"].values())[0] for who, one in household["people"].items() if "marginal_tax_rate" in one}
+                row[side + "_revenue"] = {name: list(values.values())[0] for one in household.get("tax_units", {}).values() if isinstance(one, dict) for name, values in one.items()
+                                          if name.startswith("tob_revenue_") or name in ("employer_ss_tax_income_tax_revenue", "employer_medicare_tax_income_tax_revenue")}
                 row[side + "_warnings"] = value["answer"]["warnings"][:40]
                 row[side + "_warning_count"] = len(value["answer"]["warnings"])
                 row[side + "_cells"] = sum(len(v) for group in household.values() if isinstance(group, dict) for one in group.values() if isinstance(one, dict) for v in one.values() if isinstance(v, dict))

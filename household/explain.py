@@ -29,22 +29,6 @@ class TimeUp(Exception):
     pass
 
 
-# The trial: list what the model moved as an input too, as policyengine-us does on its main line (_sync_input_variables).
-LISTED = [False]
-KIND = type(country.COUNTRIES["us"]); MAKE = KIND._create_simulation
-
-
-def make_listed(self, *args, **kwargs):
-    simulation, system = MAKE(self, *args, **kwargs)
-    if LISTED[0]:
-        held = simulation.get_input_variables(include_computed_variables=False)
-        simulation.input_variables = list(dict.fromkeys([*simulation.input_variables, *held]))
-    return simulation, system
-
-
-KIND._create_simulation = make_listed
-
-
 def cells(household):
     """Every value of an answer by entity group, entity, variable and period."""
     return {(plural, one, name, period): value for plural, group in household.items() if isinstance(group, dict)
@@ -76,21 +60,19 @@ def three_groups(prepared, old, new):
 
 
 def explain(code, home, extra, before, after, known, row):
-    policy = extra.get("policy", {})
-    options = service.HouseholdCalculationOptions(add_missing=True, spm=extra.get("spm"), spm_requested="spm" in extra)
-    prepared = calculator.prepare_household_calculation(code, home, policy, options=options)
+    policy = extra.get("policy", {}); prepared = prepare(code, home, extra)
     old, new = cells(before["household"]), cells(after["household"])
     moved = [cell for cell in old.keys() | new.keys() if cell not in old or cell not in new or not same(old[cell], new[cell])]
     restored = sorted(cell for cell in moved if cell in prepared.omitted_inputs)
     asked = sorted(cell for cell in moved if cell not in prepared.omitted_inputs and cell in old and cell in new)
     row.update({"moved": len(moved), "restored": [[*cell, old.get(cell, "absent"), new.get(cell, "absent")] for cell in restored][:60], "restored_count": len(restored),
-           "groups": three_groups(prepared, old, new), "one_side_only": [cell for cell in moved if cell not in old or cell not in new][:20], "asked_count": len(asked), "asked": sorted({cell[2] for cell in asked})})
+           "one_side_only": [cell for cell in moved if cell not in old or cell not in new][:20], "asked_count": len(asked), "asked": sorted({cell[2] for cell in asked})})
     if not asked:
         return row
     base = prepared.household_json; count = [0]; memo = {}
 
     def answer(filled, want):
-        key = (frozenset(filled), len(want), LISTED[0])
+        key = (frozenset(filled), len(want))
         if key in memo:
             return memo[key]
         if time.time() > END:
@@ -114,14 +96,6 @@ def explain(code, home, extra, before, after, known, row):
     full = answer(everything, asked)
     row["blank_not_as_after"] = [[*c, new[c], blank[c]] for c in asked if not same(blank[c], new[c])][:20]
     row["filled_not_as_before"] = [[*c, old[c], full[c]] for c in asked if not same(full[c], old[c])][:20]
-    LISTED[0] = True
-    try:
-        listed = answer((), asked)
-    finally:
-        LISTED[0] = False
-    row["trial"] = {"as_before": sum(same(listed[c], old[c]) for c in asked), "as_after": sum(same(listed[c], new[c]) for c in asked),
-                    "marginal": [[*c, old[c], new[c], listed[c]] for c in asked if "marginal" in c[2] or "cliff" in c[2]][:14],
-                    "not_as_before": [[*c, old[c], new[c], listed[c]] for c in asked if not same(listed[c], old[c])][:14]}
     goal = [c for c in asked if not same(full[c], blank[c])]
     row["goal_count"] = len(goal)
     if not goal:
@@ -161,19 +135,30 @@ for side in ("before", "after"):
     with (keep / f"{side}.jsonl").open() as stream:
         for line in stream:
             row = json.loads(line); rows.setdefault(json.dumps(row["case"], sort_keys=True), {})[side] = row
-found, known, grouped = [], set(), []
+
+
+def prepare(code, home, extra):
+    options = service.HouseholdCalculationOptions(add_missing=True, spm=extra.get("spm"), spm_requested="spm" in extra)
+    return calculator.prepare_household_calculation(code, home, extra.get("policy", {}), options=options)
+
+
+# First every home's three groups, which need no calculation; then the search for the causes, for as long as there is time.
+found, known, grouped, differing = [], set(), [], []
 for case, home, extra, _ in compare.cases(only, lambda code: country.COUNTRIES[code].metadata):
-        code = case["country"]
         pair = rows[json.dumps(case, sort_keys=True)]
         if any("answer" not in pair[side] for side in ("before", "after")) or same(pair["before"]["answer"], pair["after"]["answer"]):
             continue
-        row = {}
+        differing.append((case, home, extra, pair))
+        grouped.append({"case": case, "groups": three_groups(prepare(case["country"], home, extra), *(cells(pair[side]["answer"]["household"]) for side in ("before", "after")))})
+        (out.parent / "groups.json").write_text(json.dumps(grouped, default=str))
+print("groups written for", len(grouped), "homes", flush=True)
+for case, home, extra, pair in differing:
+        code = case["country"]; row = {}
         try:
             explain(code, home, extra, pair["before"]["answer"], pair["after"]["answer"], known, row)
         except TimeUp:
             row["time_up"] = True
         except Exception as error:
             row["error"] = f"{type(error).__name__}: {error}"[:600]
-        grouped.append({"case": case, "groups": row.pop("groups", None)}); (out.parent / "groups.json").write_text(json.dumps(grouped, default=str))
         found.append({"case": case, **row}); out.write_text(json.dumps(found, default=str))
-        print(case, {k: row.get(k) for k in ("moved", "restored_count", "asked_count", "goal_count", "causes", "calculations", "seconds_each", "error", "time_up", "trial")}, flush=True)
+        print(case, {k: row.get(k) for k in ("moved", "restored_count", "asked_count", "goal_count", "causes", "calculations", "seconds_each", "error", "time_up")}, flush=True)

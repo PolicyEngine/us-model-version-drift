@@ -227,6 +227,12 @@ def zero_homes(year):
 CTC = {"gov.irs.credits.ctc.amount.base[0].amount": {"2026-01-01.2100-12-31": 3_600}}
 STANDARD = {"gov.irs.deductions.standard.amount.JOINT": {"2026-01-01.2100-12-31": 40_000}}
 YOUNG_CHILD = {"gov.states.ca.tax.income.credits.young_child.amount": {"2026-01-01.2100-12-31": 2_000}}
+RESPONSES = {
+    "gov.simulation.labor_supply_responses.elasticities.substitution.all": {"2026-01-01.2100-12-31": 0.25},
+    "gov.simulation.labor_supply_responses.elasticities.income": {"2026-01-01.2100-12-31": -0.05},
+    "gov.irs.income.bracket.rates.1": {"2026-01-01.2100-12-31": 0.12},
+}
+EMPLOYER = {"gov.contrib.crfb.tax_employer_payroll_tax.in_effect": {"2026-01-01.2100-12-31": True}}
 ALLOWANCE = {"gov.hmrc.income_tax.allowances.personal_allowance.amount": {"2026-01-01.2100-12-31": 15_000}}
 
 
@@ -350,17 +356,22 @@ def extra_homes(year):
     couple = us_home(year, "PA", {**person(year, 38), "employment_income": {year: None}}, pay(36, 18_000), children=(7,))
     yield "us", "extra: website chart, couple with a child PA", {**couple, "axes": [axis(year, "employment_income", 60_000, count=5)]}, {}
     yield "us", "extra: long-term gains and pay, no child VA", us_home(year, "VA", pay(50, 60_000, long_term_capital_gains=10_000)), {}
+    # A reform with labour supply responses: there the marginal tax rate decides the pay, so a wrong rate would move results.
+    yield "us", "extra: reform with labour supply responses, two children TX", us_home(year, "TX", pay(34, 32_000), children=(4, 9)), {"policy": RESPONSES}
+    # The revenue variables that calculate a second time without one income: two of them are zero without this reform.
+    yield "us", "extra: reform that taxes employer payroll taxes, Social Security and pay NJ", us_home(
+        year, "NJ", pay(67, 45_000, social_security_retirement=18_000), pay(64, 25_000)), {"policy": EMPLOYER}
 
 
 # Homes that also go through the route /calculate, which never fills blanks: marginal tax rate and net income only.
-PROBE = {"SPM national", "MI", "MS", "MN", "extra: Social Security and pay NJ", "extra: chart of pay, one child NY"}
+PROBE = {"SPM national", "MI", "MS", "MN", "extra: Social Security and pay NJ", "extra: chart of pay, one child NY", "extra: long-term gains and pay, no child VA"}
 
 
 def cases(only, metadata=None):
     """The homes of one part, each with a seed of its own.
 
     us-2026-a1 to a3, us-2026-b1 to b3 and the same for 2027: every sixth US home of the first comparison (a: the even places, b: the odd ones). rest: all its other homes. new-2026-us1 to 3, new-2027-us1 to 3,
-    new-uk: the homes added for the final commits. stored, extra, and both-2026, both-2027, as named above.
+    new-uk: the homes added for the final commits. stored-2026, extra-2026, both-2026-1, both-2026-2 and the same for 2027, as named above.
     """
     group, _, tail = only.partition("-")
     for year in ("2026", "2027"):
@@ -377,8 +388,9 @@ def cases(only, metadata=None):
             found = [(*row, (2_000 if group == "extra" else 1_000) + index) for index, row in enumerate(source(year))]
             if group == "new":
                 found = [row for row in found if (row[0] == "uk" if tail == "uk" else row[0] == "us" and tail[:-1] == f"{year}-us" and row[4] % 3 == int(tail[-1]) - 1)]
-            elif group == "both" and tail:
-                found = [row for row in found if tail == year]
+            elif group in ("stored", "extra", "both"):
+                wanted_year, _, half = tail.partition("-")
+                found = [row for i, row in enumerate(found) if year == wanted_year and (not half or i % 2 == int(half) - 1)]
         for code, label, home, extra, index in found:
             if label == "Minnesota fees" and metadata is not None:
                 add_fees(home, metadata(code), year)
@@ -431,7 +443,7 @@ def run_worker(root, output, only):
         country_provider=lambda: country.COUNTRIES,
         cache=object(),  # Inline calculations must never read or write the cache.
     )
-    stored = StoredRoute(service, country) if only == "stored" else None
+    stored = StoredRoute(service, country) if only.startswith("stored") else None
     with output.open("w", encoding="utf-8") as stream:
         for case, home, extra, seed in cases(only, lambda code: country.COUNTRIES[code].metadata):
             code = case["country"]
