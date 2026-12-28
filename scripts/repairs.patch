@@ -1,0 +1,894 @@
+--- a/policyengine_us/variables/gov/states/dc/dhs/ccsp/eligibility/qualified_activity_or_need/dc_ccsp_caregiver.py
++++ b/policyengine_us/variables/gov/states/dc/dhs/ccsp/eligibility/qualified_activity_or_need/dc_ccsp_caregiver.py
+@@ -7,6 +7,7 @@
+     co_resident_parent_indices,
+     has_parent_ids,
+     household_member_indices,
++    linked_child_count,
+ )
+ 
+ 
+@@ -83,7 +84,15 @@
+     if not (own_children > 0).any():
+         return np.zeros(person.count, dtype=bool)
+     age = person("age", year)
++    # It also shows one if ids and the younger people without ids don't use it up.
++    without_ids = ~has_parent_ids(person, year)
+     younger = np.zeros(person.count)
++    younger_without_ids = np.zeros(person.count)
+     for member in household_member_indices(person):
+-        younger += (member >= 0) & (age - age[member] >= PARENT_AGE_GAP)
+-    return (own_children > 0) & (own_children >= younger)
++        is_younger = (member >= 0) & (age - age[member] >= PARENT_AGE_GAP)
++        younger += is_younger
++        younger_without_ids += is_younger & without_ids[member]
++    unaccounted = own_children - linked_child_count(person, year)
++    return (own_children > 0) & (
++        (own_children >= younger) | (unaccounted > younger_without_ids)
++    )
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_stepparent.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_stepparent.py
+index 0f826c5e5296..55aed90790df 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_stepparent.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_is_stepparent.py
+@@ -177,7 +177,11 @@ class nd_tanf_is_stepparent(Variable):
+     documentation = (
+         "The spouse of a parent, without an eligible child of their own at home. "
+         "Parent ids show this, or this entry. If an eligible child has no id, only an "
+-        "entry shows a stepparent. A spouse whom an eligible child names isn't one. A "
++        "entry shows a stepparent. A true entry for the month overrides an id "
++        "naming that spouse alongside a parent at home, unless the child is "
++        "entered as left out or another child at home names the same parent "
++        "without naming that spouse. The ids also stand if another child has "
++        "no parent ids and isn't entered as left out. A "
+         "spouse whom only a left-out child of both names is one "
+         "(nd_tanf_is_left_out_child). If a child's ids name only one of "
+         "two parents at home, the other one counts as a stepparent, so enter both. "
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_meets_deprivation_requirement.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_meets_deprivation_requirement.py
+index bba65a32384a..c6c3fcfaaa75 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_meets_deprivation_requirement.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_meets_deprivation_requirement.py
+@@ -1,6 +1,7 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     co_resident_parent_indices,
++    household_member_indices,
+     has_parent_ids,
+     linked_child_count,
+ )
+@@ -27,6 +28,44 @@ def entered_left_out_child(person, period):
+     return person.filled_array(False)
+ 
+ 
++def names_entered_stepparent(person, period, first, second):
++    """Children whose ids name both a parent and an entered stepparent."""
++    step = entered_stepparent(person, period)
++    if not np.any(step):
++        return person.filled_array(False)
++    child = person("is_person_demographic_tanf_eligible", period) & ~person(
++        "nd_tanf_is_caretaker", period
++    )
++    parent = where(step[first], second, first)
++    spouse = where(step[first], first, second)
++    left_out = entered_left_out_child(person, period)
++    # An unlinked sibling can be the stepchild. Keep the two ids in force
++    # unless the entry already identifies that sibling as a child of both.
++    unlinked = child & ~has_parent_ids(person, period.this_year) & ~left_out
++    matches = (
++        child
++        & (parent >= 0)
++        & (spouse >= 0)
++        & ~step[parent]
++        & step[spouse]
++        & ~left_out
++        & ~person.household.any(unlinked)
++    )
++    # A sibling naming just this parent of the pair distinguishes a stepchild
++    # from the couple's child in common.
++    for sibling in household_member_indices(person):
++        a, b = first[sibling], second[sibling]
++        same_parent = (a == parent) | (b == parent)
++        matches &= ~(
++            (sibling >= 0)
++            & child[sibling]
++            & same_parent
++            & (a != spouse)
++            & (b != spouse)
++        )
++    return matches
++
++
+ def entered_outside_household(person, period):
+     """Who is entered as a caretaker outside the household."""
+     if has_input_for_period(person.simulation, "nd_tanf_is_outside_household", period):
+@@ -93,7 +132,11 @@ class nd_tanf_meets_deprivation_requirement(Variable):
+         "entered as a stepparent, a left-out child or outside the household. The "
+         "child then meets it unless ids name two able parents. A child who is entered "
+         "as left out (nd_tanf_is_left_out_child) doesn't meet it. "
+-        "An id that names a stepparent makes them count as a parent. "
++        "Without ids, count each caretaker's own children without stepchildren "
++        "(own_children_in_household). If both counts are positive and add up to "
++        "the children without ids on the return, those children meet the requirement. "
++        "An id naming a stepparent counts them as a parent unless entered as "
++        "nd_tanf_is_stepparent that month, subject to the exceptions there. "
+         "Enter is_disabled for an incapacitated parent without SSI or Social "
+         "Security disability benefits. A pregnant woman without a child at home "
+         "meets it unless she lives with her husband and both are able. An entry "
+@@ -121,6 +164,7 @@ class nd_tanf_meets_deprivation_requirement(Variable):
+         # An id that names nobody at home names a parent who lives elsewhere.
+         first, second = co_resident_parent_indices(person, year)
+         linked_able_parents = (first >= 0) & (second >= 0) & able[first] & able[second]
++        linked_able_parents &= ~names_entered_stepparent(person, period, first, second)
+ 
+         # Without ids, two caretakers in this unit who share the child's return.
+         unit = person.spm_unit.reference_entity.members_entity_id
+@@ -167,7 +211,16 @@ class nd_tanf_meets_deprivation_requirement(Variable):
+             person("is_adult", year)
+             & (over_youngest >= MIN_YEARS_BETWEEN_PARENT_AND_CHILD),
+         )
+-        unclear = person.tax_unit.any(shown | other_parent) | (~adults & several)
++        # Each spouse can have a deprived child from before (400-19-45-05).
++        own = where(is_caretaker, person("own_children_in_household", year), 0)
++        separate_children = (person.tax_unit.sum(own > 0) == 2) & (
++            person.tax_unit.sum(own) == person.tax_unit.sum(without_ids)
++        )
++        unclear = (
++            person.tax_unit.any(shown | other_parent)
++            | (~adults & several)
++            | separate_children
++        )
+         able_couple = able_couple & ~(person.tax_unit.any(without_ids) & unclear)
+         entered_as_parent = any_(person, year, ["is_parent", "is_mother", "is_father"])
+         young_parent = person.tax_unit.any(~is_caretaker & entered_as_parent)
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_stepparent_income.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_stepparent_income.py
+index c492d67f375a..be1079ed67a3 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_stepparent_income.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/income/nd_tanf_stepparent_income.py
+@@ -5,6 +5,7 @@ from policyengine_us.variables.gov.states.nd.dhs.tanf.eligibility.nd_tanf_is_ste
+ )
+ from policyengine_us.variables.gov.states.nd.dhs.tanf.eligibility.nd_tanf_meets_deprivation_requirement import (
+     entered_left_out_child,
++    names_entered_stepparent,
+ )
+ from policyengine_us.variables.gov.states.nd.dhs.tanf.nd_tanf_work_child_care_expenses import (
+     deductible_child_care,
+@@ -27,12 +28,15 @@ def income_left(person, period, parameters, stepparent, child_care=0):
+     earned = max_(wages - max_(wages * expense.rate, expense.minimum), 0)
+ 
+     # None of the stepparent's own dependents is in the TANF household.
+-    dependents = linked_child_count(person, year, person("is_tax_unit_dependent", year))
++    first, second = co_resident_parent_indices(person, year)
++    stepchild = names_entered_stepparent(person, period, first, second)
++    dependents = linked_child_count(
++        person, year, person("is_tax_unit_dependent", year) & ~stepchild
++    )
+     # A stepparent has to support the parent's children too (N.D.C.C. 14-09-09).
+     # The needs of one on SSI aren't in the grant.
+-    first, second = co_resident_parent_indices(person, year)
+-    names_stepparent = ((first >= 0) & stepparent[first]) | (
+-        (second >= 0) & stepparent[second]
++    names_stepparent = ~stepchild & (
++        ((first >= 0) & stepparent[first]) | ((second >= 0) & stepparent[second])
+     )
+     on_ssi = person("nd_tanf_receives_ssi", period) & person(
+         "is_tax_unit_dependent", year
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf.py
+index 7c2670e3ac63..aa81118e8742 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/nd_tanf.py
+@@ -3,6 +3,9 @@ from policyengine_us.variables.gov.states.nd.dhs.tanf.nd_tanf_work_child_care_ex
+     deductible_child_care,
+     stepparent_pays_child_care,
+ )
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    linked_child_count,
++)
+ 
+ 
+ # Amounts are stored in single precision, so an exact dollar can land a few
+@@ -51,8 +54,11 @@ def _support_paid(spm_unit, period, parameters):
+     paid = add(person, period, ["child_support_expense", "alimony_expense"])
+     is_caretaker = person("nd_tanf_is_caretaker", period)
+     qualifies = person("is_person_demographic_tanf_eligible", period)
++    minor_parent = person("nd_tanf_is_minor_parent", period)
+     left_out = (
+         person("nd_tanf_receives_ssi", period)
++        # 400-19-55-30-05 excludes a minor parent's parents.
++        | (linked_child_count(person, period.this_year, minor_parent) > 0)
+         | person("nd_tanf_is_left_out_child", period)
+         # nd_tanf_stepparent_income takes off what a stepparent pays.
+         | person("nd_tanf_is_stepparent", period)
+diff --git a/policyengine_us/variables/gov/states/va/dss/tanf/eligibility/va_tanf_is_dependent_child.py b/policyengine_us/variables/gov/states/va/dss/tanf/eligibility/va_tanf_is_dependent_child.py
+index e542082f9d1f..c406f6020723 100644
+--- a/policyengine_us/variables/gov/states/va/dss/tanf/eligibility/va_tanf_is_dependent_child.py
++++ b/policyengine_us/variables/gov/states/va/dss/tanf/eligibility/va_tanf_is_dependent_child.py
+@@ -13,6 +13,9 @@ class va_tanf_is_dependent_child(Variable):
+     documentation = (
+         "Use linked parents across SPM units in the same household. Otherwise "
+         "related adults in the same SPM unit approximate caretaker relatives. "
++        "In an SPM unit with no tax unit head or spouse, all members count as "
++        "related to each other regardless of what is_related_to_head_or_spouse "
++        "says about their relationship to the person claiming them. "
+         "Supply va_tanf_authorized_placement for other known arrangements. "
+         "From age 18, enter is_full_time_student as well: the model assumes "
+         "full-time attendance only up to age 17. "
+@@ -40,7 +43,9 @@ def formula(person, period, parameters):
+         age_eligible = (age >= 0) & (age < where(student, p.student, p.non_student))
+ 
+         first, second = co_resident_parent_indices(person, year)
+-        related = person("is_related_to_head_or_spouse", year)
++        related = person("is_related_to_head_or_spouse", year) | ~person.spm_unit.any(
++            person("is_tax_unit_head_or_spouse", year)
++        )
+         adult = age >= p.non_student
+         relative = related & adult
+         with_relative = related & (person.spm_unit.sum(relative) > relative)
+diff --git a/policyengine_us/variables/gov/states/_ui_dependent_allowance.py b/policyengine_us/variables/gov/states/_ui_dependent_allowance.py
+index 3dbaa9c81364..09b421d4f002 100644
+--- a/policyengine_us/variables/gov/states/_ui_dependent_allowance.py
++++ b/policyengine_us/variables/gov/states/_ui_dependent_allowance.py
+@@ -16,6 +16,22 @@ def filers(person, period):
+     return person("is_tax_unit_head", period) | person("is_tax_unit_spouse", period)
+ 
+ 
++def can_claim_shared_children(person, period):
++    """A spouse can be a stepparent. Otherwise one possible child suffices."""
++    dependent = person("is_tax_unit_dependent", period)
++    first = person("parent_1_id", period)
++    second = person("parent_2_id", period)
++    unknown_parent = (first == 0) | (second == 0) | (first == second)
++    named = np.zeros(person.count, dtype=bool)
++    for parent in tax_unit_parent_indices(person, period):
++        named[parent[dependent & (parent >= 0)]] = True
++    return (
++        (person.marital_unit.nb_persons() == 2)
++        | person.tax_unit.any(dependent & unknown_parent)
++        | named
++    )
++
++
+ def both_start_days_entered(person, period):
+     """Whether no filer in the tax unit left the benefit year start day blank."""
+     blank = person("unemployment_insurance_benefit_year_start_day", period) == 0
+diff --git a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py
+index cb45a15f842a..7007a2ebcc26 100644
+--- a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py
++++ b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui.py
+@@ -1,6 +1,7 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states._ui_dependent_allowance import (
+     filers,
++    can_claim_shared_children,
+     weeks_without_other_filer,
+ )
+ from policyengine_us.variables.gov.states.ct.dol.unemployment_insurance.ct_ui_dependent_allowance import (
+@@ -18,7 +19,12 @@ class ct_ui(Variable):
+     (§ 31-230(a)) and the maximum benefit amount (§ 31-231b).
+ 
+     The head claims shared children first, and the spouse claims them in paid
+-    weeks in which the head isn't paid. A child named to one filer never passes
++    weeks in which the head isn't paid.
++    The second filer can claim shared children in those weeks only if
++    the filers share a marital unit or at least one dependent's parent IDs
++    leave open that the second filer is a parent. Unmarried filers should
++    enter separate marital units and both parent IDs for each child.
++    A child named to one filer never passes
+     to the other. A disabled or pregnant spouse who also collects counts as a
+     nonworking spouse in the weeks in which only the other spouse is paid. The
+     model works those weeks out from both filers'
+@@ -312,7 +318,11 @@ def formula(person, period, parameters):
+         paid = filer & (paid_weeks > 0)
+         other_paid = tax_unit.sum(paid) - paid > 0
+         spouse = person("is_tax_unit_spouse", period)
+-        shared = where(spouse, person("ct_ui_shared_children", period), 0)
++        shared = where(
++            spouse & can_claim_shared_children(person, period),
++            person("ct_ui_shared_children", period),
++            0,
++        )
+         # Regs., Conn. State Agencies § 31-222-15 counts a disabled or
+         # pregnant spouse who has worked.
+         disabled_or_pregnant = filer & (
+@@ -322,7 +332,7 @@ def formula(person, period, parameters):
+             tax_unit.sum(disabled_or_pregnant) - disabled_or_pregnant > 0
+         )
+         nonworking_spouse = (
+-            filer & tax_unit("tax_unit_married", period) & other_disabled_or_pregnant
++            filer & (person.marital_unit.nb_persons() == 2) & other_disabled_or_pregnant
+         )
+         single_allowance = capped_allowance(
+             person,
+diff --git a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_dependent_allowance.py b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_dependent_allowance.py
+index 84d9e53d05d6..a52c879b6165 100644
+--- a/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_dependent_allowance.py
++++ b/policyengine_us/variables/gov/states/ct/dol/unemployment_insurance/ct_ui_dependent_allowance.py
+@@ -58,7 +58,7 @@ class ct_ui_dependent_allowance(Variable):
+     during the three-month period preceding the beginning of the benefit
+     year, or who has a mental or physical disability that is expected to
+     continue for a long or indefinite time or who is pregnant." The model
+-    uses proxies: the other head or spouse of a married tax unit for the
++    uses proxies: the other filer in a two-person marital unit for the
+     lawful spouse living in the same household, zero annual employment
+     income for the three-month employment test, and is_disabled for the
+     long-term disability. CT DOL's benefits guide also requires the spouse
+@@ -75,7 +75,10 @@ class ct_ui_dependent_allowance(Variable):
+     (ct_ui_weekly_payable). When both spouses receive benefits, this weekly
+     amount counts neither for the other and gives shared children to the head.
+     The annual benefit adds the allowances for weeks in which only one of them
+-    is paid.
++    is paid. The second filer can claim shared children in those weeks only
++    if the filers share a marital unit or at least one dependent's parent IDs
++    leave open that the second filer is a parent. Unmarried filers should
++    enter separate marital units and both parent IDs for each child.
+     A spouse who is monetarily
+     eligible but claims no benefits can still be the claimant's nonworking
+     spouse.
+@@ -164,7 +167,7 @@ def formula(person, period, parameters):
+         nonworking = (employment_income <= 0) | disabled | pregnant
+         spouse_candidate = head_or_spouse & nonworking & ~receives_benefits
+         partner_candidates = tax_unit.sum(spouse_candidate) - spouse_candidate
+-        married = tax_unit("tax_unit_married", period)
++        married = person.marital_unit.nb_persons() == 2
+         has_dependent_spouse = married & head_or_spouse & (partner_candidates > 0)
+ 
+         return capped_allowance(
+diff --git a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py
+index 55c1e4acb9d5..21f8707663e2 100644
+--- a/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py
++++ b/policyengine_us/variables/gov/states/me/dol/unemployment_insurance/me_ui.py
+@@ -1,5 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states._ui_dependent_allowance import (
++    can_claim_shared_children,
+     weeks_without_other_filer,
+ )
+ from policyengine_us.variables.gov.states.me.dol.unemployment_insurance.me_ui_dependent_allowance import (
+@@ -22,7 +23,12 @@ class me_ui(Variable):
+     benefits are paid on top for each week a regular benefit is paid.
+ 
+     The head claims shared children first. The spouse claims them in paid
+-    weeks in which the head isn't paid. The model works those weeks out from
++    weeks in which the head isn't paid.
++    The second filer can claim shared children in those weeks only if
++    the filers share a marital unit or at least one dependent's parent IDs
++    leave open that the second filer is a parent. Unmarried filers should
++    enter separate marital units and both parent IDs for each child.
++    The model works those weeks out from
+     both filers' unemployment_insurance_benefit_year_start_day. If either is
+     blank, it takes both claims to start together. If the filing day of either
+     claim keeps the result of January 1 (me_ui_weekly_benefit_amount), nothing
+@@ -270,6 +276,7 @@ def formula(person, period, parameters):
+         _, keeps_january = claim_rate(person, period, parameters)
+         later_weeks = where(
+             spouse
++            & can_claim_shared_children(person, period)
+             & allowance_passes_to_spouse(person, period, parameters)
+             & ~keeps_january,
+             weeks_without_other_filer(person, period, paid_weeks, p.waiting_weeks),
+diff --git a/policyengine_us/variables/gov/states/wa/dcyf/wccc/eligibility/wa_wccc_high_school_parent.py b/policyengine_us/variables/gov/states/wa/dcyf/wccc/eligibility/wa_wccc_high_school_parent.py
+index e0c93853f3d3..ef099ca0b3ba 100644
+--- a/policyengine_us/variables/gov/states/wa/dcyf/wccc/eligibility/wa_wccc_high_school_parent.py
++++ b/policyengine_us/variables/gov/states/wa/dcyf/wccc/eligibility/wa_wccc_high_school_parent.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.dc.dhs.tanf.dc_tanf_is_assistance_unit_member import (
++    PARENT_AGE_GAP,
++)
+ 
+ 
+ class wa_wccc_high_school_parent(Variable):
+@@ -7,18 +10,45 @@ class wa_wccc_high_school_parent(Variable):
+     label = "Parent attending high school or qualifying equivalency training for Washington WCCC"
+     definition_period = MONTH
+     defined_for = StateCode.WA
+-    reference = "https://app.leg.wa.gov/RCW/default.aspx?cite=43.216.814"
++    documentation = (
++        "Count known parents, then a known parent's co-resident spouse unless "
++        "at least 15 years younger, then the head claiming an eligible child "
++        "whose parents are not both named. When the SPM unit has no known "
++        "parent, count tax heads and spouses too. For an otherwise unidentified "
++        "parent, such as an unmarried father in school, enter the pupil's "
++        "own_children_in_household or the child's second parent ID. Name both "
++        "parents to distinguish an aunt, uncle or grown sibling claiming the child."
++    )
++    reference = (
++        "https://app.leg.wa.gov/RCW/default.aspx?cite=43.216.814",
++        "https://app.leg.wa.gov/wac/default.aspx?cite=110-15-0003",
++        "https://app.leg.wa.gov/wac/default.aspx?cite=110-15-0015",
++        "https://www.law.cornell.edu/cfr/text/45/98.2",
++        "https://www.law.cornell.edu/uscode/text/26/152#c_4_C",
++    )
+ 
+     def formula(person, period, parameters):
+         year = period.this_year
+         p = parameters(period).gov.states.wa.dcyf.wccc.eligibility.income
+         parent = person("is_parent", year)
+-        # When no family links are available, retain the model's caregiver proxy.
+-        known_parent = person.spm_unit.any(parent)
+-        caregiver = parent | (
+-            ~known_parent & person("is_tax_unit_head_or_spouse", year)
+-        )
+         age = person("age", year)
++        # Without tax roles a grown child can look like a parent's spouse.
++        spouse = person("ssi_co_resident_spouse_index", year)
++        spouse_of_parent = (
++            (spouse >= 0) & parent[spouse] & (age[spouse] - age < PARENT_AGE_GAP)
++        )
++        # A claim can identify a second parent even when the first is known.
++        missing_parent = (person("parent_1_id", year) == 0) | (
++            person("parent_2_id", year) == 0
++        )
++        child = person("wa_wccc_eligible_child", period)
++        claiming_head = person("is_tax_unit_head", year) & person.tax_unit.any(
++            child & missing_parent
++        )
++        fallback = ~person.spm_unit.any(parent) & person(
++            "is_tax_unit_head_or_spouse", year
++        )
++        caregiver = parent | spouse_of_parent | claiming_head | fallback
+         # Impute high school from K-12 attendance starting at typical ninth
+         # grade age. This is not a statutory minimum. Callers can supply
+         # wa_wccc_high_school_parent directly when actual status is known.
+diff --git a/policyengine_us/variables/gov/states/ny/otda/heap/eligibility/ny_heap_is_excluded_person.py b/policyengine_us/variables/gov/states/ny/otda/heap/eligibility/ny_heap_is_excluded_person.py
+index 2c2388c840ef..071e6e596825 100644
+--- a/policyengine_us/variables/gov/states/ny/otda/heap/eligibility/ny_heap_is_excluded_person.py
++++ b/policyengine_us/variables/gov/states/ny/otda/heap/eligibility/ny_heap_is_excluded_person.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++)
+ 
+ 
+ class ny_heap_is_excluded_person(Variable):
+@@ -13,12 +16,27 @@ class ny_heap_is_excluded_person(Variable):
+         "https://www.law.cornell.edu/regulations/new-york/18-NYCRR-393.4",
+     )
+     documentation = (
+-        "18 NYCRR 393.4(b) counts relatives, including children receiving SSI "
+-        "in a parent's home, despite the manual's Code C exclusion in Chapter 8 "
+-        "D.4(a)(5). Foster adults and children are excluded. Unrelated roomers "
+-        "and boarders cannot be identified separately."
++        "18 NYCRR 393.4(b) presumes relatives are members unless a household "
++        "member provides evidence otherwise. This includes children on SSI "
++        "living with parents despite the manual's Code C exclusion (8 D.4(a)(5)). "
++        "Exclude adults and children in foster care in January, the application "
++        "month proxy. December foster care also indicates a later placement unless "
++        "a parent ID resolves in the home or an adult reports enough own children "
++        "to cover everyone under 18 or in December foster care. Placements between "
++        "those months may end in adoption. Unrelated roomers and boarders cannot "
++        "be identified separately."
+     )
+ 
+     def formula(person, period, parameters):
+-        # January approximates foster status in the application month.
+-        return person("is_in_foster_care", period.first_month)
++        january = person("is_in_foster_care", period.first_month)
++        december = person("is_in_foster_care", period.first_month.offset(11))
++        first, second = co_resident_parent_indices(person, period)
++        resident_parent = (first >= 0) | (second >= 0)
++        child_age = parameters(
++            period
++        ).gov.states.ny.otda.heap.income.dependent_child_age
++        minor = person("age", period) < child_age
++        possible_children = person.household.sum(minor | december)
++        own = person("own_children_in_household", period)
++        all_own = person.household.any(~minor & (own > 0) & (own >= possible_children))
++        return january | (december & ~resident_parent & ~all_own)
+diff --git a/policyengine_us/variables/gov/states/ny/otda/heap/income/ny_heap_countable_income.py b/policyengine_us/variables/gov/states/ny/otda/heap/income/ny_heap_countable_income.py
+index ed40b5ee76d0..d3b88eeeed07 100644
+--- a/policyengine_us/variables/gov/states/ny/otda/heap/income/ny_heap_countable_income.py
++++ b/policyengine_us/variables/gov/states/ny/otda/heap/income/ny_heap_countable_income.py
+@@ -9,12 +9,18 @@ class ny_heap_countable_income(Variable):
+     unit = USD
+     defined_for = StateCode.NY
+     reference = (
++        "https://www.law.cornell.edu/regulations/new-york/18-NYCRR-393.4",
++        "https://liheapch.acf.gov/docs/2026/state-plans/NY_Plan_2026.pdf#page=6",
+         # PDF pages 36, 37, 38, 39, 40, 41, 42, 43, 44.
+         "https://otda.ny.gov/programs/heap/HEAP-manual.pdf#page=37",
+     )
+     documentation = (
+-        "Annual inputs approximate application-month income; final monthly income is "
+-        "rounded down and annualized. Income of nonqualified members counts in full. "
++        "Under 18 NYCRR 393.4(b), January approximates the application month. "
++        "Count twelve times positive January SSI, otherwise annual SSI. Other "
++        "sources contribute one twelfth of annual income per month. Reporting SSI "
++        "receipt alone can count a member and trigger the supplement without "
++        "adding income, so enter the amount. Monthly income is rounded down and "
++        "annualized. Income of nonqualified members counts in full. "
+         "Social Security and railroad benefits are counted net of the computed "
+         "Medicare Part B premium; Part D has no variable and stays gross. Each "
+         "unearned source is floored at zero, so a rental or estate loss does not "
+@@ -36,7 +42,13 @@ def formula(spm_unit, period, parameters):
+         # like the earned sources: a loss in one source cannot offset another.
+         unearned = 0
+         for source in p.sources.unearned:
+-            unearned = unearned + max_(person(source, period), 0)
++            amount = person(source, period)
++            if source == "ssi":
++                january = person("ssi", period.first_month).astype(np.float64)
++                amount = where(
++                    january > 0, np.round(january * MONTHS_IN_YEAR, 2), amount
++                )
++            unearned = unearned + max_(amount, 0)
+         # D.12(a)(6) and (8) (page 38) count Social Security and railroad
+         # benefits after the Medicare Part B and D premiums. The computed
+         # medicare_part_b_premium is the out-of-pocket Part B premium, zero when
+@@ -47,6 +59,8 @@ def formula(spm_unit, period, parameters):
+             - person("medicare_part_b_premium", period),
+             0,
+         )
++        # Sum annualized SSI and the other annual sources for included people
++        # before flooring monthly household income under D.14(c).
+         income = spm_unit.sum(
+             (person("ny_heap_countable_earned_income", period) + unearned + benefits)
+             * included
+diff --git a/policyengine_us/variables/gov/states/la/ldoe/ccap/eligibility/la_ccap_household_role.py b/policyengine_us/variables/gov/states/la/ldoe/ccap/eligibility/la_ccap_household_role.py
+index 52a7bb3ad33c..e86c8e9c2622 100644
+--- a/policyengine_us/variables/gov/states/la/ldoe/ccap/eligibility/la_ccap_household_role.py
++++ b/policyengine_us/variables/gov/states/la/ldoe/ccap/eligibility/la_ccap_household_role.py
+@@ -42,9 +42,13 @@ class la_ccap_household_role(Variable):
+         "cohabitating_spouses on the tax returns of exactly two adults shows a "
+         "spouse. If ids name two other people as the child's parents and one of them "
+         "lives in the home, an adult does not count, unless an input shows a possible "
+-        "partner: one of these entries, is_unmarried_partner_of_household_head, or "
+-        "ids that name the parent and the adult for one person in the home. Such a "
+-        "partner counts as in a home that the inputs do not settle, because the rule "
++        "partner: one of these entries, is_unmarried_partner_of_household_head, "
++        "parent ids naming both adults, or their child counts. An adult whose "
++        "own_children_in_household exceeds what ids and the parent's count can "
++        "explain separately may be a partner, including a stepparent. A shared "
++        "marital unit or is_household_spouse beside is_household_head can identify "
++        "a stepparent at least 15 years older than the parent. A possible partner "
++        "counts as in a home that the inputs do not settle, because the rule "
+         "names a non-legal spouse without defining the term. "
+         "A child under 18 on the tax return of an "
+         "adult who does not count is left out too, unless ids name the head of "
+@@ -169,17 +173,30 @@ def is_one_family(group):
+             count = spm_unit.sum(group)
+             return (count == 1) | ((count == 2) & ~spm_unit.any(group & ~pair))
+ 
+-        # These inputs can make another adult the head's partner: an entry that
+-        # links the two through the household head, a return that reports a
+-        # cohabiting spouse whom no other input shows, or ids that name the two
+-        # as the parents of one person in the home.
++        # A child whose ids name nobody in this SPM unit can explain either
++        # adult's count, even if both parents are named but live elsewhere.
++        # Allow for a grown child at least 15 years younger on either side.
++        unlinked = (parent_rows[0] < 0) & (parent_rows[1] < 0)
++        age = person("age", year)
++        youngest_grown = spm_unit.min(where(grown & unlinked, age, np.inf))
++        may_have_grown_child = age - youngest_grown >= 15
++        own = person("own_children_in_household", year)
++        remaining = own - linked_child_count(person, year)
++        head_remaining = spm_unit.max(where(head & ~may_have_grown_child, remaining, 0))
++        available = max_(spm_unit.sum(~grown & unlinked) - head_remaining, 0)
++        shares_child = (remaining > available) & ~may_have_grown_child
++
++        # A possible partner can be shown by a household relationship, a
++        # cohabiting spouse on a return, or a shared child shown by ids or
++        # counts, including a stepchild.
+         linked = household_spouse | person(
+             "is_unmarried_partner_of_household_head", year
+         )
+         may_be_household_head = household_head | ~person.household.any(household_head)
+         both_parents_home = (parent_rows[0] >= 0) & (parent_rows[1] >= 0)
+         may_be_partner = (
+-            (linked & spm_unit.any(head & may_be_household_head))
++            shares_child
++            | (linked & spm_unit.any(head & may_be_household_head))
+             | (may_be_household_head & spm_unit.any(head & linked))
+             | (
+                 ~spm_unit.any(reported_couple)
+@@ -221,7 +238,6 @@ def is_one_family(group):
+         # them. Only infer a link when the parent's count leaves no choice.
+         # Children with two named parents and grown children can only use
+         # up places in the count where an id already links them to this adult.
+-        own = person("own_children_in_household", year)
+         fixed = linked_child_count(person, year, grown | both_named)
+         possible = person.household.sum(~grown & ~both_named)
+         accounts_for_all = spm_unit.any(
+diff --git a/policyengine_us/variables/gov/states/az/hhs/ccap/az_ccap.py b/policyengine_us/variables/gov/states/az/hhs/ccap/az_ccap.py
+index 50e2c151ab20..7b2e8bbe11bb 100644
+--- a/policyengine_us/variables/gov/states/az/hhs/ccap/az_ccap.py
++++ b/policyengine_us/variables/gov/states/az/hhs/ccap/az_ccap.py
+@@ -1,7 +1,47 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.az.hhs.ccap.copay.az_ccap_copay import (
++    child_copay,
++)
+ from policyengine_us.variables.gov.states.az.hhs.ccap.eligibility.az_ccap_eligible import (
+     assisted_children,
+ )
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++)
++
++
++def unresolved_family_limit(spm_unit, period, assisted):
++    """Could an excluded child have a place on a second application?"""
++    person = spm_unit.members
++    year = period.this_year
++    eligible = assisted_children(spm_unit, period) & ~person(
++        "is_in_foster_care", period
++    )
++    excluded = spm_unit.any(eligible & ~assisted)
++    if not np.any(excluded):
++        return excluded
++
++    # Missing links and a couple inferred from ages on one return can
++    # hide a second family. Capping only the selected invoices then
++    # compounds the loss of places. Keep the pooled payment in that case.
++    unit = spm_unit.members_entity_id
++    first, second = co_resident_parent_indices(person, year)
++    first = where(unit[first] == unit, first, -1)
++    second = where(unit[second] == unit, second, -1)
++    parent = max_(first, second)
++    possible_parent = ~person("is_child", year)
++    possible_parent[first[first >= 0]] = True
++    possible_parent[second[second >= 0]] = True
++    missing = spm_unit.any(eligible & (parent < 0))
++    common = spm_unit.any(eligible & (first >= 0) & (second >= 0))
++    tax = person.tax_unit.reference_entity.members_entity_id
++    one_return = spm_unit.min(tax) == spm_unit.max(tax)
++    different_parents = spm_unit.max(where(eligible, parent, -1)) != spm_unit.min(
++        where(eligible, parent, person.count)
++    )
++    paired = spm_unit.any(possible_parent & (person.marital_unit.nb_persons() == 2))
++    inferred = one_return & paired & different_parents & ~common
++    return excluded & (spm_unit.sum(possible_parent) > 1) & (missing | inferred)
+ 
+ 
+ class az_ccap(Variable):
+@@ -25,17 +65,21 @@ def formula(spm_unit, period, parameters):
+         year = period.this_year
+         bill = spm_unit("spm_unit_pre_subsidy_childcare_expenses", year)
+         days = person("childcare_attending_days_per_month", year)
+-        unpriced = person("shares_childcare_bill", year) & (days > 0)
++        shares = person("shares_childcare_bill", year)
++        unpriced = shares & (days > 0)
+         invoices = 0
+         remainder = bill
+-        if has_input_for_period(
++        has_invoices = has_input_for_period(
+             person.simulation, "pre_subsidy_childcare_expenses", year
+-        ):
++        )
++        if has_invoices:
+             invoices = person("pre_subsidy_childcare_expenses", year)
+             # Omitted invoices default to -0.0. An explicit zero means free care.
+             omitted = (invoices == 0) & np.signbit(invoices)
+             unpriced = unpriced & omitted
+-            invoices = max_(invoices, 0)
++            # A parent may repeat the household total. Keep an older
++            # attendee's own charge even when only minors share the bill.
++            invoices = where(shares | (days > 0), max_(invoices, 0), 0)
+             remainder = max_(bill - spm_unit.sum(invoices), 0)
+         covered = assisted_child & (reimbursement > 0)
+         authorized = spm_unit.sum(where(covered, invoices, 0))
+@@ -47,6 +91,17 @@ def formula(spm_unit, period, parameters):
+         copay = spm_unit("az_ccap_copay", period)
+         benefit = min_(authorized / MONTHS_IN_YEAR, max_reimbursement) - copay
+ 
++        # Appendix B limits each provider to its charge and the child's
++        # net ceiling. Only apply this additional cap to complete invoices.
++        if has_invoices:
++            net = max_(reimbursement - child_copay(spm_unit, period, parameters), 0)
++            individual = min_(invoices / MONTHS_IN_YEAR, net)
++            total = spm_unit.sum(where(covered, individual, 0))
++            unresolved = unresolved_family_limit(spm_unit, period, assisted_child)
++            benefit = where(
++                spm_unit.any(unpriced) | unresolved, benefit, min_(benefit, total)
++            )
++
+         # For an ambiguous balance, keep the pre-limit payment up to the
+         # assisted children's net ceiling. Both limits apply after copays.
+         ambiguous = (remainder > 0) & has_covered & has_uncovered
+diff --git a/policyengine_us/variables/gov/states/az/hhs/ccap/copay/az_ccap_copay.py b/policyengine_us/variables/gov/states/az/hhs/ccap/copay/az_ccap_copay.py
+index 2f0edd266ba6..762d7ffaf476 100644
+--- a/policyengine_us/variables/gov/states/az/hhs/ccap/copay/az_ccap_copay.py
++++ b/policyengine_us/variables/gov/states/az/hhs/ccap/copay/az_ccap_copay.py
+@@ -15,31 +15,31 @@ class az_ccap_copay(Variable):
+     )
+ 
+     def formula(spm_unit, period, parameters):
+-        p = parameters(period).gov.states.az.hhs.ccap
+-        person = spm_unit.members
+-        fee_level = spm_unit("az_ccap_fee_level", period)
+-        # R6-5-4915(B)-(C) exempts the foster child on a separate referral.
+-        chargeable_child = person("az_ccap_assisted_child", period) & ~person(
+-            "is_in_foster_care", period
+-        )
+-        attending_days = person("childcare_attending_days_per_month", period.this_year)
+-        # DES waives the fee beyond the third child only for Transitional
+-        # Child Care. Use member order among non-foster assisted children.
+-        transitional = spm_unit("az_ccap_transitional_child_care", period)
+-        rank = person.get_rank(
+-            spm_unit, spm_unit.members_position, condition=chargeable_child
+-        )
+-        within_limit = rank < p.eligibility.max_transitional_copay_children
+-        chargeable_child = chargeable_child & (
+-            ~spm_unit.project(transitional) | within_limit
+-        )
+-        per_child_copay = (
+-            spm_unit.project(p.copay.daily[fee_level])
+-            * attending_days
+-            * chargeable_child
+-        )
+-        return where(
+-            spm_unit("az_ccap_copay_exempt", period),
+-            0,
+-            spm_unit.sum(per_child_copay),
+-        )
++        return spm_unit.sum(child_copay(spm_unit, period, parameters))
++
++
++def child_copay(spm_unit, period, parameters):
++    p = parameters(period).gov.states.az.hhs.ccap
++    person = spm_unit.members
++    fee_level = spm_unit("az_ccap_fee_level", period)
++    # R6-5-4915(B)-(C) exempts the foster child on a separate referral.
++    chargeable_child = person("az_ccap_assisted_child", period) & ~person(
++        "is_in_foster_care", period
++    )
++    attending_days = person("childcare_attending_days_per_month", period.this_year)
++    # DES waives the fee beyond the third child only for Transitional
++    # Child Care. Use member order among non-foster assisted children.
++    transitional = spm_unit("az_ccap_transitional_child_care", period)
++    rank = person.get_rank(
++        spm_unit, spm_unit.members_position, condition=chargeable_child
++    )
++    within_limit = rank < p.eligibility.max_transitional_copay_children
++    chargeable_child = chargeable_child & (
++        ~spm_unit.project(transitional) | within_limit
++    )
++    per_child_copay = (
++        spm_unit.project(p.copay.daily[fee_level]) * attending_days * chargeable_child
++    )
++    return where(
++        spm_unit.project(spm_unit("az_ccap_copay_exempt", period)), 0, per_child_copay
++    )
+diff --git a/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_assisted_child.py b/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_assisted_child.py
+index 484c52166a3c..21e20d830545 100644
+--- a/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_assisted_child.py
++++ b/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_assisted_child.py
+@@ -2,6 +2,86 @@
+ from policyengine_us.variables.gov.states.az.hhs.ccap.eligibility.az_ccap_eligible import (
+     assisted_children,
+ )
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++)
++
++
++def family_selection(person, year, candidates, designated, limit, selected):
++    """Apply R6-5-4914(D) only where every competing child has a local parent."""
++    unit = person.spm_unit
++    crowded = unit.sum(candidates) > limit
++    if not np.any(crowded):
++        return selected
++    units = unit.reference_entity.members_entity_id
++    first, second = co_resident_parent_indices(person, year)
++    first = where(units[first] == units, first, -1)
++    second = where(units[second] == units, second, -1)
++    missing = candidates & (first < 0) & (second < 0)
++    children = np.flatnonzero(candidates & crowded & ~unit.any(missing))
++    if not children.size:
++        return selected
++
++    # A named parent can be a minor. Link parents through children in
++    # common and through couples, including stepfamilies on two returns.
++    marital = person.marital_unit
++    marriages = marital.reference_entity.members_entity_id
++    paired = marital.nb_persons() == 2
++    returns = person.tax_unit.reference_entity.members_entity_id
++    spouses = person.tax_unit("cohabitating_spouses", year)
++    p1 = person("parent_1_id", year)
++    p2 = person("parent_2_id", year)
++    age = person("age", year)
++    positions = unit.reference_entity.members_position
++    # Only visit the small set of oversubscribed applications. A parent
++    # appearing in multiple pairs connects all of their children.
++    applications = {}
++    for child in children:
++        applications.setdefault(units[child], []).append(child)
++    for applicants in applications.values():
++        groups = {}
++        for child in applicants:
++            parents = [p for p in (first[child], second[child]) if p >= 0]
++            for parent in parents:
++                groups.setdefault(parent, {parent})
++            if len(parents) == 2:
++                join_parents(groups, *parents)
++        for left in groups:
++            for right in groups:
++                if left >= right:
++                    continue
++                married = paired[left] and marriages[left] == marriages[right]
++                filing_apart = (
++                    returns[left] != returns[right] and spouses[left] and spouses[right]
++                )
++                if not (married or filing_apart):
++                    continue
++                # Inferred marital units can pair relatives on one return.
++                siblings = ({p1[left], p2[left]} & {p1[right], p2[right]}) - {0}
++                if (
++                    siblings
++                    or left in (first[right], second[right])
++                    or right in (first[left], second[left])
++                ):
++                    continue
++                join_parents(groups, left, right)
++        families = {}
++        for child in applicants:
++            parent = max(first[child], second[child])
++            families.setdefault(min(groups[parent]), []).append(child)
++        for family in families.values():
++            if np.count_nonzero(designated[family]) == limit:
++                selected[family] = designated[family]
++            else:
++                family.sort(key=lambda i: (age[i], positions[i]))
++                selected[family] = np.arange(len(family)) < limit
++    return selected
++
++
++def join_parents(groups, left, right):
++    family = groups[left] | groups[right]
++    for parent in family:
++        groups[parent] = family
+ 
+ 
+ class az_ccap_assisted_child(Variable):
+@@ -10,6 +90,15 @@ class az_ccap_assisted_child(Variable):
+     label = "Child selected for Arizona Child Care Assistance"
+     definition_period = MONTH
+     defined_for = StateCode.AZ
++    documentation = (
++        "For more than six children in care, enter az_ccap_transitional_child_care "
++        "for former participants or receives_tanf for a working parent receiving "
++        "Cash Assistance. Otherwise use az_ccap_designated_child for the family's "
++        "six choices. For two families in one SPM unit, give every competing child "
++        "a resident parent_1_id or parent_2_id matching a person_id. Include both "
++        "parents for a shared child and specify marital units to distinguish "
++        "spouses from other adults."
++    )
+     reference = (
+         "https://www.azleg.gov/ars/46/00803.htm",
+         # R6-5-4918(D), PDF pages 36-37.
+@@ -36,4 +125,7 @@ def formula(person, period, parameters):
+         # R6-5-4918(D)(2)-(3): use a full family designation or the youngest children.
+         youngest = person.get_rank(spm_unit, age, condition=candidates) < limit
+         selected = where(complete_designation, designated, youngest)
++        selected = family_selection(
++            person, period.this_year, candidates, designated, limit, selected
++        )
+         return eligible_child & (foster | exempt | selected)
+diff --git a/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_designated_child.py b/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_designated_child.py
+index 847f8e8ba8d9..934241ab7e3a 100644
+--- a/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_designated_child.py
++++ b/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_designated_child.py
+@@ -9,6 +9,7 @@ class az_ccap_designated_child(Variable):
+     defined_for = StateCode.AZ
+     reference = "https://apps.azsos.gov/public_services/Title_06/6-05.pdf#page=37"
+     documentation = (
+-        "Use the family's current six-child designation. For a replacement, "
++        "Mark exactly six children in each family. With any other number marked, "
++        "the six youngest eligible children count (R6-5-4918(D)(3)). For a replacement, "
+         "remove the child the family identified as leaving authorized care."
+     )
+diff --git a/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_transitional_child_care.py b/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_transitional_child_care.py
+index 95975258a854..3047fd419fe1 100644
+--- a/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_transitional_child_care.py
++++ b/policyengine_us/variables/gov/states/az/hhs/ccap/eligibility/az_ccap_transitional_child_care.py
+@@ -7,5 +7,11 @@ class az_ccap_transitional_child_care(Variable):
+     label = "Family receives Arizona Transitional Child Care"
+     definition_period = MONTH
+     defined_for = StateCode.AZ
++    documentation = (
++        "Former Cash Assistance participants who need child care to keep a job "
++        "can receive Transitional Child Care under R6-5-4916(A). The six-child "
++        "limit does not apply. From October 2025 the model charges at most three "
++        "copays. A blank entry means the family does not receive this care."
++    )
+     # R6-5-4916(A) and R6-5-4918(D)(1)(b)(iv), PDF pages 34 and 37.
+     reference = "https://apps.azsos.gov/public_services/Title_06/6-05.pdf#page=34"
