@@ -361,6 +361,12 @@ def extra_homes(year):
     # The revenue variables that calculate a second time without one income: two of them are zero without this reform.
     yield "us", "extra: reform that taxes employer payroll taxes, Social Security and pay NJ", us_home(
         year, "NJ", pay(67, 45_000, social_security_retirement=18_000), pay(64, 25_000)), {"policy": EMPLOYER}
+    # The first family of "Minnesota fees" alone: what one January fee of $85 gives when nobody else's blank stands beside it.
+    alone = us_home(year, "MN", pay(35, 30_000, weekly_hours_worked=35), children=(3,))
+    alone["spm_units"]["family"]["mn_ccap_registration_fee"] = {f"{year}-01": 85}
+    yield "us", "extra: Minnesota fee for January, one family", alone, {}
+    # The same reform in a state whose marginal rate moved: here the pay response and net income follow the rate.
+    yield "us", "extra: reform with labour supply responses, one child IN", us_home(year, "IN", pay(34, 32_000), children=(5,)), {"policy": RESPONSES}
 
 
 # Homes that also go through the route /calculate, which never fills blanks: marginal tax rate and net income only.
