@@ -1,0 +1,189 @@
+"""Made-up Maine homes for cash aid (TANF), with facts, entries and the lawful amount of each. Nothing here reads the model.
+
+Facts and entries are kept apart: somebody can be a part-time pupil and enter only the school entry.
+"""
+
+import datetime
+import random
+
+import mt_law
+
+R = random.Random(11581202612)
+DAY = datetime.timedelta(days=1)
+ISO = datetime.date.isoformat
+
+
+def month_of_pregnancy(first, due):
+    """The month of a pregnancy of 280 days on the first of a calendar month; 0 before it and after the birth."""
+    day = 280 - (due - first).days
+    return 0 if due < first or day < 0 else min(int(day // 30.44) + 1, 10)
+
+
+def firsts(year):
+    return [datetime.date(year, m, 1) for m in range(1, 13)]
+
+
+def home(kind, year, adults, kids, cash=0, equity=0, property_kind="", counted=None, note="", unsure=False):
+    """adults: dicts age, wages, pregnant (due date or None), style, months, receipt, legal, extra. kids: age, pupil, full, says ('nothing', 'school', 'both', 'part'), extra."""
+    people, spm = {}, {}
+    for n, a in enumerate(adults):
+        p = {"age": a["age"]}
+        if a.get("wages"):
+            p["employment_income"] = a["wages"]
+        if n == 0 and cash:
+            p["bank_account_assets"] = cash
+        if not a.get("legal", True):
+            p["immigration_status"] = "UNDOCUMENTED"
+        due, style = a.get("due"), a.get("style", "only")
+        if due or a.get("pregnant"):
+            p["is_pregnant"] = True
+        if style == "year":
+            p["me_tanf_expected_delivery_date"] = {str(year): ISO(due)}
+        elif style == "months":
+            p["me_tanf_expected_delivery_date"] = {f"{year}-{m:02d}": ISO(due) for m in range(1, 13)}
+        elif style == "january":
+            p["me_tanf_expected_delivery_date"] = {f"{year}-01": ISO(due)}
+        elif style == "month each":
+            p["current_pregnancy_month"] = {f"{year}-{f.month:02d}": month_of_pregnancy(f, due) for f in firsts(year)}
+        elif style == "given":
+            p["current_pregnancy_month"] = a["months"]
+        if a.get("receipt"):
+            spm["me_tanf_benefit_receipt_date"] = a["receipt"]
+        people[f"adult{n}"] = {**p, **a.get("extra", {})}
+    for n, k in enumerate(kids):
+        p = {"age": k["age"]}
+        says = k.get("says", "nothing")
+        if says != "nothing":
+            p["is_in_secondary_school"] = True
+        if says == "both":
+            p["is_full_time_student"] = True
+        if says == "part":
+            p["is_full_time_student"] = False
+        people[f"kid{n}"] = {**p, **k.get("extra", {})}
+    if counted is not None:
+        spm["me_tanf_countable_real_estate_equity"] = {str(year): counted}
+    h = dict(kind=kind, note=note, year=year, adults=adults, kids=kids, cash=cash, equity=equity, property_kind=property_kind, people=people, spm=spm, unsure=unsure)
+    h["law"], h["manual"] = mt_law.year(h, 90), mt_law.year(h, 128)
+    return h
+
+
+def pupil(age, full, says):
+    return dict(age=age, pupil=True, full=full, says=says)
+
+
+def child(age):
+    return dict(age=age)
+
+
+def random_home(year):
+    draw = R.random()
+    wages = lambda: 0 if R.random() < 0.5 else 12 * R.randrange(200, 3001, 50)  # noqa: E731
+    pair = R.random() < 0.3
+    adults = [dict(age=R.randrange(24, 56), wages=wages())]
+    if pair:
+        adults.append(dict(age=R.randrange(24, 56), wages=0 if R.random() < 0.6 else wages()))
+    kids, note, unsure = [], "parents and children", False
+    small = lambda n: [child(R.randrange(0, 18)) for _ in range(n)]  # noqa: E731
+    if draw < 0.66:
+        kids = small(R.choice((1, 1, 1, 2, 2, 3)))
+    elif draw < 0.78:
+        full = R.random() < 0.85
+        says = "school" if R.random() < 0.75 else "both" if full else "part"
+        kids, note = [pupil(18, full, says), *small(R.choice((0, 0, 1)))], "pupil of 18"
+        unsure = not full
+    elif draw < 0.79:
+        adults, note = [dict(age=18, wages=0, extra={"is_in_secondary_school": True})], "pupil of 18 who lives alone"
+    elif draw < 0.82:
+        full = R.random() < 0.85
+        kids, note = [pupil(R.randrange(19, 22), full, "both" if full else "part")], "pupil of 19 to 21"
+    elif draw < 0.94:
+        due = datetime.date(year, 1, 1) + DAY * R.randrange(0, 500)
+        style = R.choice(("only", "only", "only", "year", "year", "months", "month each", "month each", "month each"))
+        adults[0].update(age=R.randrange(19, 43), due=due, style=style)
+        note = f"pregnant, no child, enters: {style}"
+    elif draw < 0.97:
+        adults[0].update(due=datetime.date(year, 1, 1) + DAY * R.randrange(0, 400), style="only")
+        kids, note = small(1), "pregnant, with a child"
+    else:
+        note = "no child"
+    cash = 0 if R.random() < 0.7 else R.randrange(100, 13001, 100)
+    equity, kind, counted = 0, "", None
+    if R.random() < 0.1:
+        equity, kind = R.randrange(1000, 60001, 500), R.choice(("idle", "idle", "rented", "for sale"))
+        if R.random() < 0.5:
+            counted = equity if kind == "idle" else 0
+        note += ", real estate"
+        unsure |= kind != "idle" and counted is None
+    return home("random", year, adults, kids, cash, equity, kind, counted, note, unsure)
+
+
+def named():
+    D = datetime.date
+    P = lambda age=45, **k: dict(age=age, wages=0, **k)  # noqa: E731
+    out = []
+
+    def add(kind, adults, kids=(), year=2026, **k):
+        out.append(home(kind, year, adults, list(kids), **k))
+
+    add("parent, child of 8", [P(30)], [child(8)])
+    add("parent, child of 8, $1,000 a month of wages", [dict(age=30, wages=12000)], [child(8)])
+    add("couple, children of 8 and 10, $1,500 a month", [dict(age=35, wages=18000), P(35)], [child(8), child(10)])
+    for full in (True, False):
+        add(f"parent, pupil of 18, school entry alone, {'full' if full else 'part'} time", [P()], [pupil(18, full, "school")], unsure=not full)
+    add("the same in 2025, full time", [P()], [pupil(18, True, "school")], year=2025)
+    add("parent, pupil of 18, both entries", [P()], [pupil(18, True, "both")])
+    add("parent, pupil of 18, false entered for full time", [P()], [pupil(18, False, "part")])
+    add("parent, pupil of 18, and a child of 8", [P()], [pupil(18, True, "school"), child(8)])
+    add("parent, 18 and not at school", [P()], [dict(age=18)])
+    add("parent, pupil of 17, school entry alone", [P()], [pupil(17, True, "school")])
+    for age in (19, 21, 22):
+        add(f"parent, pupil of {age}, both entries", [P()], [pupil(age, True, "both")])
+    add("parent, pupil of 19, school entry alone, full time", [P()], [pupil(19, True, "school")], unsure=True)
+    add("parent, pupil of 21, part time", [P()], [pupil(21, False, "part")])
+    add("pupil of 18 who lives alone", [dict(age=18, wages=0, extra={"is_in_secondary_school": True})])
+    add("pregnant pupil of 18 alone, due April 1 entered", [dict(age=18, wages=0, extra={"is_in_secondary_school": True}, due=D(2026, 4, 1), style="year")])
+    add("parent, pupil who turns 19 on July 1 by monthly ages, school entry alone", [P(extra={"monthly_age": {f"2026-{m:02d}": 45 for m in range(1, 13)}})],
+        [{**pupil(18, True, "school"), "extra": {"monthly_age": {f"2026-{m:02d}": 18 if m < 7 else 19 for m in range(1, 13)}}}])
+    W = 32
+    add("pregnant, alone, only is_pregnant, due April 1", [P(W, due=D(2026, 4, 1))])
+    for style in ("year", "months", "january"):
+        add(f"pregnant, alone, due April 1, date entered: {style}", [P(W, due=D(2026, 4, 1), style=style)])
+    for due in (D(2026, 1, 1), D(2025, 12, 31), D(2026, 4, 2), D(2026, 11, 30), D(2026, 12, 31), D(2027, 3, 1), D(2027, 3, 2)):
+        add(f"pregnant, alone, due {due}, date entered for the year", [P(W, due=due, style="year")])
+    add("pregnant, months 7, 8, 9 in January to March, then 0", [P(W, due=D(2026, 3, 15), style="given", months={"2026-01": 7, "2026-02": 8, "2026-03": 9, **{f"2026-{m:02d}": 0 for m in range(4, 13)}})])
+    add("pregnant, month 7 entered for January alone", [P(W, due=D(2026, 3, 15), style="given", months={"2026-01": 7})])
+    for m in (6, 7, 10, 11, 99):
+        add(f"pregnant, month {m} entered for each month", [P(W, due=D(2026, 3, 15), style="given", months={f"2026-{x:02d}": m for x in range(1, 13)})], unsure=True)
+    add("pregnant, month 8 for each month and a date 91 days after January 1", [P(W, due=D(2026, 4, 2), style="year", extra={"current_pregnancy_month": {f"2026-{x:02d}": 8 for x in range(1, 13)}})])
+    for name, receipt in (("January 2 for January alone", {"2026-01": "2026-01-02"}), ("January 2 for the whole year", {"2026": "2026-01-02"}), ("January 31 for January alone", {"2026-01": "2026-01-31"}), ("February 1 for January alone", {"2026-01": "2026-02-01"})):
+        add(f"pregnant, due April 2 for the year, receipt date {name}", [P(W, due=D(2026, 4, 2), style="year", receipt=receipt)])
+    add("pregnant, due May 1 for the year, receipt date January 31 for January alone", [P(W, due=D(2026, 5, 1), style="year", receipt={"2026-01": "2026-01-31"})])
+    add("pregnant, with a partner, due April 1 entered", [P(W, due=D(2026, 4, 1), style="year"), P(W)])
+    add("pregnant, undocumented, due April 1 entered", [P(W, due=D(2026, 4, 1), style="year", legal=False)])
+    for total, equity, cash in ((10000, 250, 9750), (10000.01, 250.01, 9750), (9999.99, 9999.99, 0), (10000, 10000, 0), (10000.01, 10000.01, 0)):
+        add(f"parent, child, cash {cash} and idle lot {equity}", [P(30)], [child(8)], cash=cash, equity=equity, property_kind="idle")
+    add("parent, child, $11,000 rented house", [P(30)], [child(8)], equity=11000, property_kind="rented", unsure=True)
+    add("parent, child, $11,000 rented house, 0 entered as countable", [P(30)], [child(8)], equity=11000, property_kind="rented", counted=0)
+    add("undocumented parent, citizen child of 8", [P(30, legal=False)], [child(8)])
+    add("undocumented parent, citizen pupil of 20", [P(45, legal=False)], [pupil(20, True, "both")])
+    return out
+
+
+def neighbours(year):
+    D = datetime.date
+    each = lambda v: {f"{year}-{m:02d}": v for m in range(1, 13)}  # noqa: E731
+    return [
+        home("couple with two children", year, [dict(age=35, wages=24000), dict(age=34, wages=0)], [child(4), child(9)]),
+        home("parent and pupil of 20", year, [dict(age=45, wages=0)], [pupil(20, True, "both")]),
+        home("pregnant, dates by month", year, [dict(age=30, wages=0, due=D(year, 9, 5), style="months", receipt={f"{year}-01": f"{year}-01-15"})], []),
+        home("pregnant, months by month", year, [dict(age=30, wages=0, due=D(year, 9, 5), style="given", months=each(3))], []),
+    ]
+
+
+def all_homes():
+    R.seed(11581202612)
+    homes = [random_home(year) for year in (2026, 2025) for _ in range(500)]
+    homes += named()
+    for i, h in enumerate(homes):
+        h["id"] = i
+    return homes
