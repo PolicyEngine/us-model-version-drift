@@ -1,0 +1,56 @@
+"""One version of policyengine-us, kept loaded, for the check of all years. The first part is child.py's own (same households, same sums);
+the answers here name the place where a result stops. One JSON line in, one out."""
+import json, pathlib, re, sys, time, traceback
+
+_up = pathlib.Path(__file__).resolve().parent.parent / "child.py"
+exec(compile(_up.read_text().split("\ndef main():")[0], "child.py", "exec"))
+
+
+def told(error):
+    """First line of an error, and the last place inside the model's own files where it happened."""
+    frames = [f for f in traceback.extract_tb(error.__traceback__) if f.filename.startswith(repo + "/policyengine_us/")]
+    inside = [f for f in frames if "/variables/" in f.filename or "/tools/" in f.filename or "/reforms/" in f.filename] or frames
+    where = f"{inside[-1].filename.replace(repo + '/', '')}:{inside[-1].lineno}" if inside else "?"
+    first = next((l.strip() for l in str(error).splitlines() if l.strip()), "")
+    return f"ERROR {type(error).__name__}: {first[:260]} @@ {where}"
+
+
+def keyed(homes, year, keys, only_status=False):
+    """keys: "tanf", or "snap@07" for one month. Rows for each home, or None/an error for each key."""
+    # a simulation that starts before 2015 is refused by both versions (reform switches begin in 2015), so an earlier year is asked of a default one, as a test or a user does
+    sim = Simulation(situation=situation(homes, year), **(dict(start_instant=f"{min(year, 2024)}-01-01") if year >= 2015 else {}))
+    owner = {k: np.array([int(re.match(r"h(\d+)", str(i))[1]) for i in population.ids]) for k, population in sim.populations.items()}
+    out = {}
+    for key in keys:
+        name, _, month = key.partition("@")
+        try:
+            if name in TOTALS:
+                entity, values = "household", np.asarray(add(sim.populations["household"], periods.period(str(year)), [n for n in TOTALS[name] if n in SYSTEM.variables]))
+            else:
+                v = sim.tax_benefit_system.variables.get(name)
+                if v is None:
+                    out[key] = "ABSENT"; continue
+                entity, values = v.entity.key, np.asarray(sim.calculate(name, f"{year}-{month}" if month else str(year), decode_enums=True))
+            if only_status:
+                out[key] = None; continue
+            rows = [[] for _ in homes]
+            for o, x in zip(owner[entity], values.tolist()):
+                rows[o].append(round(x, 3) if isinstance(x, float) else x)
+            out[key] = rows
+        except Exception as error:
+            out[key] = told(error)
+    return out
+
+
+held = None
+for line in sys.stdin:
+    ask = json.loads(line)
+    try:
+        began = time.time()
+        if ask.get("year") != held:  # drop another year's amounts, so that memory stays small
+            held = ask.get("year"); getattr(SYSTEM, "_parameters_at_instant_cache", {}).clear()
+        got = meta() if ask["do"] == "meta" else keyed(ask["homes"], ask["year"], ask["keys"], ask.get("status", False))
+        reply = {"ok": got, "seconds": round(time.time() - began, 1)}
+    except Exception as error:
+        reply = {"error": told(error)}
+    talk.write(json.dumps(reply) + "\n"); talk.flush()
