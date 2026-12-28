@@ -1,0 +1,207 @@
+"""sg.py STAGE PROGRAM TREE WORK LIMIT : calculate every entered home (before, main, repair) or compare the results."""
+import collections, json, os, pathlib, random, sys, time, traceback
+import numpy as np
+import homes as H
+
+STAGE, PROGRAM, TREE, WORK, LIMIT = sys.argv[1:6]
+WORK, LIMIT, Y = pathlib.Path(WORK), int(LIMIT), "2026"
+BUDGET, SIZE = float(os.environ.get("BUDGET", "1500")), int(os.environ.get("SIZE", "700"))
+ROWS = H.build(PROGRAM)
+# Homes share a simulation only if the same family, role and overriding entries are made in them: a formula can ask whether anybody entered something.
+TIES = {"is_tax_unit_dependent", "is_tax_unit_head", "is_tax_unit_spouse", "own_children_in_household", "parent_1_id", "parent_2_id", "person_id",
+        "is_grandparent_raising_grandchild", "is_in_secondary_school", "is_in_foster_care", "pre_subsidy_childcare_expenses", "ssi_federal_living_arrangement",
+        "unemployment_insurance_benefit_year_start_day", "is_snap_ineligible_student", "nc_tanf_countable_railroad_benefits", "ny_heap_is_excluded_person"}
+OUT = H.PROGRAMS[PROGRAM][1]
+if LIMIT:  # a small first run: LIMIT entered homes for each family and fact, and all homes by law
+    seen, keep = collections.Counter(), set()
+    order = list(range(len(ROWS))); random.Random(7).shuffle(order)
+    for i in order:
+        r = ROWS[i]
+        if r["key"][0] == "LAW" or seen[r["key"]] < LIMIT:
+            seen[r["key"]] += 1; keep.add(i)
+else:
+    keep = set(range(len(ROWS)))
+
+
+def calculate():
+    from policyengine_us import CountryTaxBenefitSystem, Simulation
+    import policyengine_us
+    from policyengine_core.enums import Enum
+    import policyengine_core.simulations.simulation as core_sim
+    print("model", policyengine_us.__file__, "homes", len(keep), "of", len(ROWS), flush=True)
+    system = CountryTaxBenefitSystem()
+    V = system.variables
+    plural = {e.key: e.plural for e in system.entities}
+    STOPPERS = {"social_security_retirement_data_year", "social_security_retirement_data_year_reported", "social_security_retirement_data_year_age"}
+    FILL = collections.defaultdict(dict)  # what the website's API stores for a blank entry
+    for name, v in V.items():
+        if v.is_input_variable() and v.definition_period in ("year", "month", "eternity") and name not in STOPPERS:
+            if v.value_type is Enum:
+                FILL[plural[v.entity.key]][name] = v.default_value.name
+            elif isinstance(v.default_value, (int, float, bool)):
+                FILL[plural[v.entity.key]][name] = v.default_value
+    touched, real = set(), core_sim.Simulation.get_holder
+    def get_holder(self, name, *a, **k):
+        touched.add(name)
+        return real(self, name, *a, **k)
+    core_sim.Simulation.get_holder = get_holder
+
+    def situation(pool, fill=None):
+        s = {p: {} for p in ("people", "tax_units", "spm_units", "families", "households")}
+        put = lambda d: {k: (x if isinstance(x, dict) else {Y: x}) for k, x in d.items()}
+        for i in pool:
+            h, t = ROWS[i]["home"], f"h{i}x"
+            for n, d in h["people"].items():
+                s["people"][t + n] = put(d)
+            for j, u in enumerate(h["tax"]):
+                s["tax_units"][f"{t}t{j}"] = {"members": [t + n for n in u]}
+            for j, u in enumerate(h["spm"]):
+                s["spm_units"][f"{t}s{j}"] = {"members": [t + n for n in u], **put({k: x[j] if isinstance(x, list) else x for k, x in h["spmv"].items()})}
+            everybody = [t + n for n in h["people"]]
+            s["families"][f"{t}f"] = {"members": everybody}
+            s["households"][f"{t}h"] = {"members": everybody, "state_code": {Y: h["state"]}}
+            if h["marital"] is not None:
+                s.setdefault("marital_units", {}).update({f"{t}m{j}": {"members": [t + n for n in u]} for j, u in enumerate(h["marital"])})
+        if fill is not None:
+            for p, group in s.items():
+                wanted = [(n, d) for n, d in FILL[p].items() if n in fill]
+                for entries in group.values():
+                    for n, d in wanted:
+                        entries.setdefault(n, {Y: d})
+        return s
+
+    def amounts(pool, fill=None):
+        sim = Simulation(situation=situation(pool, fill))
+        got = {i: 0.0 for i in pool}
+        owner = [i for i in pool for _ in ROWS[i]["home"]["people"]]
+        for name in sorted({v for i in pool for v in OUT[ROWS[i]["home"]["state"]]}):
+            v = V[name]
+            x = sum(np.asarray(sim.calculate(name, f"{Y}-{m:02}"), dtype=float) for m in range(1, 13)) if v.definition_period == "month" else np.asarray(sim.calculate(name, Y), dtype=float)
+            if v.entity.key == "person":
+                per = [(i, float(a)) for i, a in zip(owner, x)]
+            else:
+                ids = sim.populations[v.entity.key].members_entity_id
+                assert len(ids) == len(owner), (len(ids), len(owner))
+                first = {}
+                for i, u in zip(owner, ids):
+                    first.setdefault(int(u), i)
+                per = [(i, float(x[u])) for u, i in first.items()]
+            for i, a in per:
+                if name in OUT[ROWS[i]["home"]["state"]]:
+                    got[i] += a
+        return got
+
+    pools = collections.defaultdict(list)
+    for i in sorted(keep):
+        h = ROWS[i]["home"]
+        if STAGE == "before" and ROWS[i]["key"][0] == "LAW" and PROGRAM == "NC":
+            continue
+        pools[(h["fill"], h["marital"] is None, frozenset(v for d in h["people"].values() for v in d if v in TIES), frozenset(h["spmv"]))].append(i)
+    t0, result, errors, checked = time.time(), {}, 0, 0
+    todo = [p[k:k + SIZE] for key, p in sorted(pools.items(), key=lambda kv: (kv[0][0], ROWS[kv[1][0]]["key"][0] != "LAW", -len(kv[1]))) for k in range(0, len(p), SIZE)]
+    for n, pool in enumerate(todo):
+        if time.time() - t0 > BUDGET:
+            print("BUDGET used at pool", n, "of", len(todo), flush=True)
+            break
+        fill = set(touched) if ROWS[pool[0]]["home"]["fill"] else None
+        try:
+            result.update(amounts(pool, fill))
+        except Exception as e:
+            errors += 1
+            if errors < 4:
+                print("POOL failed", len(pool), ROWS[pool[0]]["key"], ROWS[pool[0]]["way"], type(e).__name__, str(e)[:600], flush=True)
+                traceback.print_exc(limit=-4)
+    print("pools", len(todo), "failed", errors, "homes calculated", len(result), f"{time.time() - t0:.0f} s", flush=True)
+    if STAGE == "main":  # the pool must not change a home, and filling only what the program touches must equal filling everything
+        rng = random.Random(3)
+        some = rng.sample(sorted(i for i in result if not ROWS[i]["home"]["fill"]), int(os.environ.get("ALONE", "12")))
+        off = [(ROWS[i]["key"], ROWS[i]["way"], result[i], a) for i in some for a in [amounts([i])[i]] if abs(a - result[i]) > 0.5]
+        print("CHECK alone = pool:", len(some) - len(off), "of", len(some), off[:3], flush=True)
+        filled = sorted(i for i in result if ROWS[i]["home"]["fill"])
+        if filled:
+            pool = max((p for p in todo if p[0] in set(filled)), key=len)[:10]
+            try:
+                full = amounts(pool, {n for d in FILL.values() for n in d})
+                off = [(ROWS[i]["key"], ROWS[i]["way"], result[i], full[i]) for i in pool if abs(full[i] - result[i]) > 0.5]
+                print("CHECK every blank filled = touched blanks filled:", len(pool) - len(off), "of", len(pool), off[:3], flush=True)
+            except Exception as e:
+                print("CHECK every blank filled failed:", type(e).__name__, str(e)[:300], flush=True)
+    (WORK / f"{PROGRAM}-{STAGE}.json").write_text(json.dumps(result))
+
+
+def compare():
+    read = lambda s: {int(k): v for k, v in json.loads((WORK / f"{PROGRAM}-{s}.json").read_text()).items()} if (WORK / f"{PROGRAM}-{s}.json").exists() else {}
+    before, main, repair = read("before"), read("main"), read("repair")
+    of_law = {ROWS[i]["key"][1]: i for i in keep if ROWS[i]["key"][0] == "LAW"}
+    def lawful(spec, amounts=main):
+        return [amounts.get(of_law[x]) if isinstance(x, tuple) else float(x) for x in spec] if spec else None
+    moved = {k: (round(before[i], 2), round(main[i], 2)) for k, i in of_law.items() if i in before and i in main and abs(before[i] - main[i]) > 1}
+    print(f"\n######## {PROGRAM} #{H.PRS[PROGRAM]}: homes by law {len(of_law)}, of them another amount on the commit before: {len(moved)}", list(moved.items())[:6])
+    table, sample, by_way, better = collections.defaultdict(collections.Counter), collections.defaultdict(list), collections.defaultdict(lambda: collections.defaultdict(collections.Counter)), collections.defaultdict(collections.Counter)
+    ok = lambda a, laws: min(abs(a - x) for x in laws) <= 1
+    for i in sorted(keep):
+        r = ROWS[i]
+        if r["key"][0] == "LAW" or i not in before or i not in main:
+            continue
+        laws = [x for x in lawful(r["law"]) if x is not None]
+        if not laws:
+            table[r["key"]]["no law"] += 1; continue
+        b, m = before[i], main[i]
+        kind = ("R" if ok(b, laws) else "W") + ("R" if ok(m, laws) else "W")
+        table[r["key"]][kind] += 1
+        if r["strict"]:
+            s = lawful(r["strict"])
+            table[r["key"]]["strict " + ("R" if ok(b, s) else "W") + ("R" if ok(m, s) else "W")] += 1
+        if kind == "WW":
+            d = min(abs(m - x) for x in laws) - min(abs(b - x) for x in laws)
+            better[r["key"]]["further" if d > 1 else "nearer" if d < -1 else "same"] += 1
+            if d > 1:
+                sample[(r["key"], "WW further")].append((abs(d), i))
+        if i in repair:
+            table[r["key"]]["repair " + ("R" if ok(b, laws) else "W") + ("R" if ok(repair[i], laws) else "W")] += 1
+        if kind == "RW":
+            sample[(r["key"], "RW")].append((min(abs(m - x) for x in laws), i))
+        if kind in ("RW", "RR"):
+            for k, x in r["way"].items():
+                by_way[r["key"]][k][(str(x), kind)] += 1
+    total = collections.Counter()
+    for c in table.values():
+        total.update(c)
+    print("TOTAL", dict(total), "| wrong in both:", dict(sum(better.values(), collections.Counter())))
+    print("family | fact | shares | counts (R right, W wrong; first letter before, second now) | wrong in both")
+    for key, c in table.items():
+        print(" | ".join(map(str, key)), "|", dict(sorted(c.items())), "|", dict(better[key]))
+    print("WHERE right before and wrong now, by entry (value: wrong now of right before)")
+    for key in table:
+        if table[key]["RW"]:
+            parts = []
+            for k, c in by_way[key].items():
+                vals = sorted({v for v, _ in c})
+                if len(vals) > 1:
+                    parts.append(k + " " + ", ".join(f"{v}: {c[(v, 'RW')]}/{c[(v, 'RW')] + c[(v, 'RR')]}" for v in vals))
+            print("  ", " | ".join(map(str, key)), "||", "; ".join(parts))
+    print("ROWS (law; before; now; repair; entries)")
+    left = 30
+    for (key, what), rows in sorted(sample.items(), key=lambda kv: (kv[0][1], -max(kv[1])[0])):
+        picks, had = [], set()
+        for size, i in sorted(rows, key=lambda x: (-round(x[0]), x[1])):
+            sig = (round(before[i]), round(main[i]))
+            if sig not in had:
+                had.add(sig); picks.append(i)
+        for i in picks[:2]:
+            if left:
+                left -= 1
+                r = ROWS[i]
+                print(f"  {what} | {' | '.join(map(str, key))} | law {[round(x, 2) for x in lawful(r['law']) if x is not None]}{' strict ' + str([round(x, 2) for x in lawful(r['strict'])]) if r['strict'] else ''} | {before[i]:.2f} | {main[i]:.2f} | {repair.get(i, float('nan')):.2f} | " + " ".join(f"{k}={x}" for k, x in r["way"].items()))
+    if LIMIT:
+        print("LAW AMOUNTS", {" ".join(map(str, k)): round(main[i], 2) for k, i in list(of_law.items())[:40] if i in main})
+    # The spread of one family's amounts over its entry ways, now.
+    print("AMOUNTS now and before for each family and fact (amount: entry ways)")
+    for key in table:
+        idx = [i for i in keep if ROWS[i]["key"] == key and i in main and i in before]
+        show = lambda d: ", ".join(f"{a}: {n}" for a, n in collections.Counter(round(d[i]) for i in idx).most_common(5))
+        laws = sorted({round(x) for i in idx for x in lawful(ROWS[i]["law"]) if x is not None})
+        print("  ", " | ".join(map(str, key)), "| law", laws[:6], "| before", show(before), "| now", show(main))
+
+
+(compare if STAGE == "compare" else calculate)()
