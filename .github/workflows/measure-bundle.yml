@@ -1,57 +1,58 @@
-# Scratch branch only: both repositories' own checks and tests on the repaired household API and simulation service.
+# Scratch branch only: marginal tax rates of made-up households, before and after a repair of the household API and of the simulation service.
 name: Measure bundle
 on:
   workflow_dispatch:
 permissions:
   contents: read
-  issues: read
 env:
+  BEFORE: 13bbd18fd9c639f67a8b405c07aa6b9942dae7ac
   AFTER: 4c414d4f18b27b18a48a74f74f04652af87d1910
+  SIM_BEFORE: 744a07d902cca57ca07b4035668768eccfdbc92e
   SIM_AFTER: 762598fb74f1c6b380c1955cf5896fceaa1114ec
   EXECUTOR: projects/policyengine-simulation-executor
-  GIT_AUTHOR_NAME: runner
-  GIT_AUTHOR_EMAIL: runner@localhost
-  GIT_COMMITTER_NAME: runner
-  GIT_COMMITTER_EMAIL: runner@localhost
 jobs:
-  checks:
-    name: checks, ${{ matrix.part }}
+  rates:
+    name: rates, ${{ matrix.part }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        part: [api-unit]
+        part: ["11", "12"]
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with: {python-version: "${{ startsWith(matrix.part, 'api') && '3.12' || '3.13' }}"}
       - uses: astral-sh/setup-uv@v8.1.0
-        with: {version: "0.13.6"}
-      - name: The repaired checkout
+        with: {version: "0.13.4"}
+      - name: Two checkouts of each service, each with its own lock file
         run: |
-          mkdir -p out
-          if [[ "${{ matrix.part }}" = api-* ]]; then repo=policyengine-api; sha=$AFTER; patch=api; branch=master; else repo=policyengine-sim-api; sha=$SIM_AFTER; patch=sim; branch=main; fi
-          git clone -q --filter=blob:none https://github.com/PolicyEngine/$repo code; cd code; git checkout -q $sha; echo "GITHUB_BASE=$branch" >> $GITHUB_ENV
-          echo "$repo $(git rev-parse HEAD), base $branch $(git merge-base HEAD origin/$branch)" | tee ../out/commit.txt
-          git apply --stat --apply ../household/$patch.patch; git add -A; git commit -q -m "Repair"; git show --stat HEAD | tail -8
-      - name: API unit tests
-        if: matrix.part == 'api-unit'
+          mkdir -p out keep
+          for side in before after; do
+            sha=$BEFORE; other=$SIM_BEFORE; if [ $side = after ]; then sha=$AFTER; other=$SIM_AFTER; fi
+            git init -q $side; git -C $side fetch -q --depth 1 https://github.com/PolicyEngine/policyengine-api $sha; git -C $side checkout -q FETCH_HEAD
+            git init -q sim-$side; git -C sim-$side fetch -q --depth 1 https://github.com/PolicyEngine/policyengine-sim-api $other; git -C sim-$side checkout -q FETCH_HEAD
+            if [ $side = after ]; then git -C after apply --stat --apply ../household/api.patch; git -C sim-after apply --stat --apply ../household/sim.patch; fi
+            echo "$side $(git -C $side rev-parse HEAD), sim $(git -C sim-$side rev-parse HEAD)" | tee -a out/commits.txt
+            (cd $side && UV_PYTHON=3.12 uv sync -q --frozen)
+            (cd sim-$side/$EXECUTOR && UV_PYTHON=3.13 uv sync -q --frozen --no-dev)
+            uv pip freeze -q --python $side/.venv/bin/python | grep -i "^policyengine\|^numpy=\|^spm" | tee out/versions-$side.txt
+            uv pip freeze -q --python sim-$side/$EXECUTOR/.venv/bin/python | grep -i "^policyengine\|^numpy=\|^spm" > out/versions-sim-$side.txt
+          done
+          df -h . | tail -1
+      - name: Calculate, one after the other
         shell: bash
         run: |
-          sudo apt-get update -qq; sudo apt-get install -y -qq redis-server > /dev/null; sudo systemctl start redis-server; cd code; export GITHUB_REPOSITORY=PolicyEngine/policyengine-api; make install > ../out/install.txt 2>&1; tail -3 ../out/install.txt; uv pip install -q --python .venv/bin/python coverage; set +e
-          timeout 3000 .venv/bin/python -m coverage run --source=policyengine_api -m pytest -q -p no:cacheprovider tests/unit --ignore=tests/unit/telemetry_error_issues > ../out/tests.txt 2>&1; echo "exit $?" | tee -a ../out/tests.txt; tail -40 ../out/tests.txt; .venv/bin/python -m coverage json -q -o ../out/coverage.json
-          python - <<'PY'
-          import json; files = json.load(open("../out/coverage.json"))["files"]
-          for name in ("policyengine_api/country.py", "policyengine_api/services/household_calculation_service.py"): print(name, "lines without a test:", files[name]["missing_lines"], file=open("../out/uncovered.txt", "a"))
-          PY
-          rm -f ../out/coverage.json; grep -n -A19 'def _list_moved_inputs' policyengine_api/country.py | cut -c1-100 >> ../out/uncovered.txt; cat ../out/uncovered.txt
-      - name: The seven tests that read the repository's name
-        if: matrix.part == 'sim-names'
-        shell: bash
-        run: |
-          cd code/$EXECUTOR; uv sync -q --frozen --extra test; set +e
-          export GITHUB_REPOSITORY=PolicyEngine/policyengine-sim-api; timeout 1200 uv run --frozen pytest tests/test_policyengine_package_update_scripts.py -q -p no:cacheprovider > ../../../out/tests.txt 2>&1; echo "exit $?" | tee -a ../../../out/tests.txt; tail -40 ../../../out/tests.txt
+          export PYTHONHASHSEED=20261227
+          for side in before after; do
+            start=$SECONDS; (cd $side && .venv/bin/python -W ignore ../household/rate_api.py "$PWD" ../keep/api-$side.jsonl ${{ matrix.part }}) > api-$side.log 2>&1 || tail -c 3000 api-$side.log; echo "api $side $(( SECONDS - start )) s" | tee -a out/seconds.txt
+          done
+          python3 household/rate_report.py ${{ matrix.part }} keep out > out/report-api.txt 2>&1 || true; tail -40 out/report-api.txt
+          for side in before after; do
+            start=$SECONDS; sim-$side/$EXECUTOR/.venv/bin/python -W ignore household/rate_sim.py "$PWD/sim-$side" keep/sim-$side.jsonl ${{ matrix.part }} > sim-$side.log 2>&1 || tail -c 3000 sim-$side.log; echo "sim $side $(( SECONDS - start )) s" | tee -a out/seconds.txt
+          done
+          python3 household/rate_report.py ${{ matrix.part }} keep out 2>&1 | tee out/report.txt
+      - name: Keep the logs' ends
+        if: always()
+        run: for f in api-before api-after sim-before sim-after; do tail -c 20000 $f.log > out/$f-tail.log || true; done; ls -la out keep
       - uses: actions/upload-artifact@v7
         if: always()
-        with: {name: "checks-${{ matrix.part }}", path: "out/*"}
+        with: {name: "rates-${{ matrix.part }}", path: "out/*"}

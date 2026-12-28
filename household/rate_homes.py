@@ -13,6 +13,10 @@ OTHER = {
 EMPLOYER = {
     "gov.contrib.crfb.tax_employer_payroll_tax.in_effect": {"2026-01-01.2100-12-31": True},
 }
+BOTH_RESPONSES = {
+    "gov.simulation.labor_supply_responses.elasticities.substitution.all": {"2026-01-01.2100-12-31": 0.25},
+    "gov.simulation.labor_supply_responses.elasticities.income": {"2026-01-01.2100-12-31": -0.05},
+}
 RESPONSE = {
     **STANDARD,
     "gov.simulation.labor_supply_responses.elasticities.substitution.all": {"2026-01-01.2100-12-31": 0.25},
@@ -53,6 +57,8 @@ HOMES = {
     "Iowa couple, reform with a labor supply response": lambda: ("us", iowa(), RESPONSE, {**PLAIN, "people": (*RATES, "employment_income_behavioral_response")}),
     "Iowa couple, state entered as text": lambda: ("us", iowa_by_code(), {}, PLAIN),
     "Ohio parent with income from a service business, one child": lambda: ("us", us_home(YEAR, "OH", person(YEAR, 36, sstb_self_employment_income=24_000), children=(6,)), {}, PLAIN),
+    "Texas parent, two children, labor supply responses": lambda: ("us", us_home(YEAR, "TX", pay(34, 32_000), children=(4, 9)), BOTH_RESPONSES, {**OTHER, "people": (*OTHER["people"], "employment_income_behavioral_response")}),
+    "Indiana parent, one child, labor supply responses": lambda: ("us", us_home(YEAR, "IN", pay(34, 32_000), children=(5,)), BOTH_RESPONSES, {**OTHER, "people": (*OTHER["people"], "employment_income_behavioral_response")}),
 }
 PARTS = {
     "1": ["Iowa couple, two earners, one child", "California single parent with pay, two children"],
@@ -64,6 +70,8 @@ PARTS = {
     "7": ["New Jersey couple with Social Security and pay", "Iowa couple, employer payroll tax reform"],
     "8": ["Iowa couple, reform with a labor supply response"],
     "9": ["Iowa couple, state entered as text"],
+    "11": ["Texas parent, two children, labor supply responses"],
+    "12": ["Indiana parent, one child, labor supply responses"],
     "10": ["Ohio parent with income from a service business, one child"],
 }
 
