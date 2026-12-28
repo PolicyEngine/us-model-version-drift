@@ -9,13 +9,16 @@ RESPONSES = {"gov.simulation.labor_supply_responses.elasticities.income.all": {"
              "gov.irs.income.bracket.rates.2": {"2026-01-01.2100-12-31": 0.2}}
 CUT = {"gov.irs.income.bracket.rates.2": {"2026-01-01.2100-12-31": 0.2}}
 
-def home(state, pay):
-    one = {"your unit": {"members": ["you"]}}
-    return {"people": {"you": {"age": {"2026": 40}, "employment_income": {"2026": pay}}}, "tax_units": one, "spm_units": one, "families": one, "marital_units": one,
-            "households": {"your household": {"members": ["you"], "state_name": {"2026": state}}}}
+def home(state, pay, children):
+    you = {"age": {"2026": 40}, "employment_income": {"2026": pay}}
+    people = {"you": you, **{f"child {i}": {"age": {"2026": a}, "is_tax_unit_dependent": {"2026": True}} for i, a in enumerate(children, 1)}}
+    one = {"your unit": {"members": list(people)}}
+    return {"people": people, "tax_units": one, "spm_units": one, "families": one,
+            "marital_units": {"your marital unit": {"members": ["you"]}, **{f"unit {n}": {"members": [n]} for n in people if n != "you"}},
+            "households": {"your household": {"members": list(people), "state_name": {"2026": state}}}}
 
-def ask(state, pay, variables, parameters, axes=None):
-    household = home(state, pay)
+def ask(state, pay, children, variables, parameters, axes=None):
+    household = home(state, pay, children)
     if axes:
         household["axes"] = axes
     request = HouseholdExecutionRequest.model_validate({"calculation_id": UUID(int=7), "country": "us", "year": "2026", "household": household, "policy": {"parameters": parameters},
@@ -24,20 +27,22 @@ def ask(state, pay, variables, parameters, axes=None):
     if not hasattr(outcome, "output"):
         return str(outcome)[:600]
     s = outcome.output.household.to_situation(); found = {}
-    for group in ("people", "households", "tax_units"):
-        for entity in s[group].values():
+    for group in ("households", "people"):
+        for key, entity in s[group].items():
+            if group == "people" and key != "you":
+                continue
             found.update({n: v["2026"] for n, v in entity.items() if n in variables and isinstance(v, dict)})
     return found
 
 rows = {}
-for state in ("TX", "IA"):
-    own = ["household_net_income", "income_tax", "employment_income"]; chart = ["household_net_income", "marginal_tax_rate", "employment_income"]
-    axes = [[{"name": "employment_income", "count": 5, "min": 0, "max": 200000, "period": "2026"}]]
-    rows[f"{state} chart across earnings"] = ask(state, 60000, chart, {}, axes)
-    rows[f"{state} chart, own earnings"] = ask(state, 60000, ["employment_income", "marginal_tax_rate"], {})
-    rows[f"{state} report's own list, current law"] = ask(state, 60000, own, {})
-    rows[f"{state} report's own list, lower rate"] = ask(state, 60000, own, CUT)
-    rows[f"{state} report's own list, lower rate with labor responses"] = ask(state, 60000, own, RESPONSES)
+chart = ["household_net_income", "marginal_tax_rate", "employment_income"]
+axes = [[{"name": "employment_income", "count": 9, "min": 0, "max": 80000, "period": "2026"}]]
+full = [[{"name": "employment_income", "count": 9, "min": 0, "max": 80000, "period": "2026"}]]
+for state in ("IA", "NY", "OH", "TX", "CA"):
+    for children in ((7,), (4, 9)):
+        name = f"{state}, {len(children)} children"
+        rows[f"{name}: chart across earnings"] = ask(state, 30000, children, chart, {}, axes)
+        rows[f"{name}: own earnings"] = ask(state, 30000, children, ["employment_income", "marginal_tax_rate"], {})
 json.dump(rows, open(sys.argv[1], "w"), indent=1)
 for name, row in rows.items():
     print(name, row)
