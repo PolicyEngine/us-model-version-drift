@@ -1,0 +1,567 @@
+diff --git a/changelog.d/13365-followup.fixed.md b/changelog.d/13365-followup.fixed.md
+new file mode 100644
+index 000000000000..7c517f5f069c
+--- /dev/null
++++ b/changelog.d/13365-followup.fixed.md
+@@ -0,0 +1,3 @@
++For 2024, monthly SNAP, WIC, SSI and reported Tribal TANF count for new Affordable Connectivity Program enrollment only in January or February. February counts in full because the day of receipt is unknown. School meal approval based only on later SNAP or TANF no longer qualifies. A positive Lifeline amount entered by the household preserves the previous January–May treatment.
++
++For households already enrolled in 2022, 2023 or early 2024 whose records show only later benefits, enter `is_acp_eligible: true`. Without that entry, a household reporting SNAP first in March can lose a $30 January or February discount or see a full year's modeled discount fall from $360 ($900 on Tribal land) to $0. The model still uses annual caps. In a multi-household run, supply eligibility for every household if using this entry, since blanks count as false.
+diff --git a/policyengine_us/parameters/gov/fcc/acp/enrollment_open.yaml b/policyengine_us/parameters/gov/fcc/acp/enrollment_open.yaml
+new file mode 100644
+index 000000000000..f4ff76b15a6f
+--- /dev/null
++++ b/policyengine_us/parameters/gov/fcc/acp/enrollment_open.yaml
+@@ -0,0 +1,11 @@
++description: The FCC accepts new Affordable Connectivity Program enrollments during this period.
++values:
++  2022-01-01: true
++  2024-02-08: false
++metadata:
++  unit: bool
++  period: day
++  label: Affordable Connectivity Program enrollment open
++  reference:
++    - title: FCC Order DA 24-23, January 11, 2024, paragraph 21, page 8
++      href: https://docs.fcc.gov/public/attachments/DA-24-23A1.pdf#page=8
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..376f41186748
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,73 @@
++"""Main's two formula and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize("words", [("check-formulas",), ("rules", "guard")])
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/fcc/acp/acp.yaml b/policyengine_us/tests/policy/baseline/gov/fcc/acp/acp.yaml
+index 365d1768e05c..f339cb5f145c 100644
+--- a/policyengine_us/tests/policy/baseline/gov/fcc/acp/acp.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/fcc/acp/acp.yaml
+@@ -31,7 +31,7 @@
+   output:
+     acp: 75 * 12
+ 
+-- name: Only January and May WIC qualify, not June or October after ACP ended
++- name: January WIC qualifies but May, June and October follow the enrollment freeze
+   period: 2024
+   input:
+     state_code: [OH, OH, OH, OH]
+@@ -48,10 +48,11 @@
+       2024-10: [false, false, false, true]
+       2024-11: [false, false, false, false]
+   output:
+-    # FCC DOC-399712A1 ends ACP June 1. The annual cap still uses $30 x 12.
+-    acp: [360, 360, 0, 0]
++    # FCC DA 24-23 para. 21 froze enrollment February 8. Only January
++    # precedes the freeze here, so only that home gets $30 x 12.
++    acp: [360, 0, 0, 0]
+ 
+-- name: March WIC in one household cannot qualify another with October WIC
++- name: Neither March nor October WIC allows new ACP enrollment
+   period: 2024
+   input:
+     age: [29, 29]
+@@ -64,9 +65,11 @@
+       2024-10: [false, true]
+       2024-11: [false, false]
+   output:
+-    acp: [360, 0]
++    # Both first receipts follow the February 8 freeze (DA 24-23 para. 21),
++    # so neither household gets a discount.
++    acp: [0, 0]
+ 
+-- name: October SNAP qualifies for Lifeline alone while May SNAP qualifies for both
++- name: Both October and May SNAP qualify for Lifeline alone
+   period: 2024
+   input:
+     state_code: [OH, OH]
+@@ -80,7 +83,9 @@
+       2024-11: [false, false]
+   output:
+     lifeline: [111, 111]
+-    acp: [0, 360]
++    # DA 24-23 para. 21 closed ACP enrollment February 8. Both are too
++    # late for ACP ($0), while Lifeline still pays $9.25 x 12 each.
++    acp: [0, 0]
+ 
+ - name: SNAP payments from October through December cannot qualify through Lifeline
+   period: 2024
+diff --git a/policyengine_us/tests/policy/baseline/gov/fcc/acp/acp_enrollment.yaml b/policyengine_us/tests/policy/baseline/gov/fcc/acp/acp_enrollment.yaml
+new file mode 100644
+index 000000000000..ad6e0f5bb939
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/fcc/acp/acp_enrollment.yaml
+@@ -0,0 +1,293 @@
++- name: One month of SNAP in January through June on standard and Tribal lands
++  period: 2024
++  input:
++    state_code: [OH, OH, OH, OH, OH, AZ, AZ]
++    is_on_tribal_land: [false, false, false, false, false, true, true]
++    age: [35, 35, 35, 35, 35, 35, 35]
++    employment_income: [69_000, 69_000, 69_000, 69_000, 69_000, 69_000, 69_000]
++    broadband_cost: [1_200, 1_200, 1_200, 1_200, 1_200, 1_200, 1_200]
++    receives_snap:
++      2024-01: [true, false, false, false, false, false, false]
++      2024-02: [false, true, false, false, false, true, false]
++      2024-03: [false, false, true, false, false, false, false]
++      2024-04: [false, false, false, false, false, false, true]
++      2024-05: [false, false, false, true, false, false, false]
++      2024-06: [false, false, false, false, true, false, false]
++      2024-07: [false, false, false, false, false, false, false]
++  output:
++    acp: [360, 360, 0, 0, 0, 900, 0]
++
++- name: WIC for unrelated two-year-olds in January, March and October
++  period: 2024
++  input:
++    people:
++      january_parent: {age: 33, employment_income: 69_000}
++      january_child:
++        age: 2
++        receives_wic: {2024-01: true, 2024-02: false}
++      march_parent: {age: 33, employment_income: 69_000}
++      march_child:
++        age: 2
++        receives_wic: {2024-03: true, 2024-04: false}
++      october_parent: {age: 33, employment_income: 69_000}
++      october_child:
++        age: 2
++        receives_wic: {2024-10: true, 2024-11: false}
++    spm_units:
++      january:
++        members: [january_parent, january_child]
++        broadband_cost: 1_200
++      march:
++        members: [march_parent, march_child]
++        broadband_cost: 1_200
++      october:
++        members: [october_parent, october_child]
++        broadband_cost: 1_200
++    tax_units:
++      january:
++        members: [january_parent, january_child]
++      march:
++        members: [march_parent, march_child]
++      october:
++        members: [october_parent, october_child]
++    families:
++      january:
++        members: [january_parent, january_child]
++      march:
++        members: [march_parent, march_child]
++      october:
++        members: [october_parent, october_child]
++    households:
++      january:
++        members: [january_parent, january_child]
++        state_code: OH
++      march:
++        members: [march_parent, march_child]
++        state_code: OH
++      october:
++        members: [october_parent, october_child]
++        state_code: OH
++  output:
++    acp: [360, 0, 0]
++
++- name: Late SNAP alone cannot qualify a schoolchild, but a migratory child still qualifies
++  period: 2024
++  input:
++    people:
++      october_parent: {age: 36, employment_income: 69_000}
++      october_child:
++        age: 10
++        is_in_k12_school: true
++      january_parent: {age: 36, employment_income: 69_000}
++      january_child:
++        age: 10
++        is_in_k12_school: true
++      none_parent: {age: 36, employment_income: 69_000}
++      none_child:
++        age: 10
++        is_in_k12_school: true
++      migratory_parent: {age: 36, employment_income: 69_000}
++      migratory_child:
++        age: 10
++        is_in_k12_school: true
++        is_migratory_child: true
++    spm_units:
++      october:
++        members: [october_parent, october_child]
++        broadband_cost: 1_200
++        receives_snap: {2024-10: true}
++      january:
++        members: [january_parent, january_child]
++        broadband_cost: 1_200
++        receives_snap: {2024-01: true}
++      none:
++        members: [none_parent, none_child]
++        broadband_cost: 1_200
++      migratory:
++        members: [migratory_parent, migratory_child]
++        broadband_cost: 1_200
++        receives_snap: {2024-10: true}
++    tax_units:
++      october:
++        members: [october_parent, october_child]
++      january:
++        members: [january_parent, january_child]
++      none:
++        members: [none_parent, none_child]
++      migratory:
++        members: [migratory_parent, migratory_child]
++    families:
++      october:
++        members: [october_parent, october_child]
++      january:
++        members: [january_parent, january_child]
++      none:
++        members: [none_parent, none_child]
++      migratory:
++        members: [migratory_parent, migratory_child]
++    households:
++      october:
++        members: [october_parent, october_child]
++        state_code: OH
++      january:
++        members: [january_parent, january_child]
++        state_code: OH
++      none:
++        members: [none_parent, none_child]
++        state_code: OH
++      migratory:
++        members: [migratory_parent, migratory_child]
++        state_code: OH
++  output:
++    acp: [0, 360, 0, 360]
++
++- name: Only the household with positive entered Lifeline keeps the May route
++  period: 2024
++  input:
++    age: [35, 35, 35, 35, 35]
++    state_code: [OH, OH, OH, OH, OH]
++    employment_income: [54_000, 54_000, 54_000, 54_000, 54_000]
++    lifeline: [111, 0, 111, 9.25, 111]
++    broadband_cost: [141, 141, 141, 39.25, 831]
++    receives_snap:
++      2024-05: [true, true, false, false, false]
++      2024-10: [true, true, true, true, true]
++  output:
++    acp: [30, 0, 0, 0, 0]
++
++- name: Earlier enrollment supplied for both Lifeline amounts despite October SNAP
++  period: 2024
++  input:
++    age: [35, 35]
++    state_code: [OH, OH]
++    employment_income: [54_000, 54_000]
++    lifeline: [111, 9.25]
++    broadband_cost: [141, 39.25]
++    receives_snap:
++      2024-10: [true, true]
++    is_acp_eligible: [true, true]
++  output:
++    acp: [30, 30]
++
++- name: March SNAP alone cannot cover either an early bill or a full year
++  period: 2024
++  input:
++    age: [35, 35]
++    state_code: [OH, OH]
++    employment_income: [69_000, 69_000]
++    broadband_cost_after_lifeline: [30, 720]
++    receives_snap:
++      2024-03: [true, true]
++  output:
++    acp: [0, 0]
++
++- name: Prior enrollment restores the early bill and the annual cap
++  period: 2024
++  input:
++    age: [35, 35]
++    state_code: [OH, OH]
++    employment_income: [69_000, 69_000]
++    broadband_cost_after_lifeline: [30, 720]
++    receives_snap:
++      2024-03: [true, true]
++    is_acp_eligible: [true, true]
++  output:
++    acp: [30, 360]
++
++- name: Income and independent Lifeline still qualify with default monthly reports
++  period: 2024
++  input:
++    age: [39, 39, 39]
++    state_code: [OH, OH, OH]
++    employment_income: [30_119, 48_000, 48_000]
++    broadband_cost: [720, 720, 720]
++    lifeline: [0, 1, 0]
++    receives_snap: &no_receipt
++      2024-01: [false, false, false]
++      2024-02: [false, false, false]
++      2024-03: [false, false, false]
++      2024-04: [false, false, false]
++      2024-05: [false, false, false]
++      2024-06: [false, false, false]
++      2024-07: [false, false, false]
++      2024-08: [false, false, false]
++      2024-09: [false, false, false]
++      2024-10: [false, false, false]
++      2024-11: [false, false, false]
++      2024-12: [false, false, false]
++    receives_ssi: *no_receipt
++    receives_tanf: *no_receipt
++    receives_wic: *no_receipt
++    snap: &no_payments
++      2024-01: [0, 0, 0]
++      2024-02: [0, 0, 0]
++      2024-03: [0, 0, 0]
++      2024-04: [0, 0, 0]
++      2024-05: [0, 0, 0]
++      2024-06: [0, 0, 0]
++      2024-07: [0, 0, 0]
++      2024-08: [0, 0, 0]
++      2024-09: [0, 0, 0]
++      2024-10: [0, 0, 0]
++      2024-11: [0, 0, 0]
++      2024-12: [0, 0, 0]
++    wic: *no_payments
++    ssi: *no_payments
++  output:
++    acp: [360, 360, 0]
++
++- name: October WIC in 2023
++  period: 2023
++  input:
++    age: 29
++    state_code: OH
++    is_pregnant: true
++    employment_income: 56_000
++    broadband_cost: 720
++    receives_wic:
++      2023-10: true
++  output:
++    acp: 360
++
++- name: October WIC in 2025
++  period: 2025
++  input:
++    age: 29
++    state_code: OH
++    is_pregnant: true
++    employment_income: 56_000
++    broadband_cost: 720
++    receives_wic:
++      2025-10: true
++  output:
++    acp: 0
++
++- name: Approved schoolchild no longer qualifies the family if a reform takes school meals off the ACP list
++  period: 2024
++  input:
++    # 47 USC 1752(a)(6)(B) is the school meal route. The other routes stay on the list.
++    gov.fcc.acp.categorical_eligibility: [lifeline, pell_grant, wic, receives_wic]
++    people:
++      parent: {age: 36, employment_income: 69_000}
++      child:
++        age: 10
++        is_in_k12_school: true
++        is_migratory_child: true
++    spm_units:
++      spm_unit:
++        members: [parent, child]
++        broadband_cost: 1_200
++    tax_units:
++      tax_unit:
++        members: [parent, child]
++    families:
++      family:
++        members: [parent, child]
++    households:
++      household:
++        members: [parent, child]
++        state_code: OH
++  output:
++    # The approval stands, and gives $360 under the list in force.
++    is_approved_for_free_or_reduced_price_school_meals: true
++    acp: 0
+diff --git a/policyengine_us/variables/gov/fcc/acp/is_acp_eligible.py b/policyengine_us/variables/gov/fcc/acp/is_acp_eligible.py
+index 4efbbeac529a..aa5279635f32 100644
+--- a/policyengine_us/variables/gov/fcc/acp/is_acp_eligible.py
++++ b/policyengine_us/variables/gov/fcc/acp/is_acp_eligible.py
+@@ -1,11 +1,21 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.usda.school_meals.school_meal_daily_subsidy import (
++    _school_meal_tiers_without_household_category,
++)
+ 
+ 
+ class is_acp_eligible(Variable):
+     value_type = bool
+     entity = SPMUnit
+     label = "Eligible for Affordable Connectivity Program"
+-    documentation = "Eligible for Affordable Connectivity Program"
++    documentation = (
++        "For 2024, enter is_acp_eligible as true for a household already "
++        "enrolled before February 8, for example through Lifeline in January, "
++        "when later benefits obscure that enrollment. Annual Lifeline amounts "
++        "cannot date enrollment. Otherwise omit the entry to calculate "
++        "eligibility. If any household supplies it, supply it for every "
++        "household in the run because blanks count as false."
++    )
+     definition_period = YEAR
+     reference = [
+         # 47 U.S.C. 1752(a)(6): ACP qualification, including any Lifeline route.
+@@ -40,24 +50,58 @@ class is_acp_eligible(Variable):
+ 
+         programs = fcc.acp.categorical_eligibility
+         if 0 < len(payable) < len(months):
+-            # Lifeline runs all year even for a benefit first received after
+-            # ACP ended. Keep independent Lifeline receipt and test the
+-            # underlying programs directly during the payable months.
++            # DA 24-23, para. 21 froze enrollment February 8. Receipt has
++            # no day, so count a payable month if open on its first day.
++            open_months = [
++                month
++                for month in payable
++                if parameters(month).gov.fcc.acp.enrollment_open
++            ]
++            # Computed Lifeline can reflect a benefit first received in December.
++            entered_lifeline = has_input_for_period(
++                spm_unit.simulation, "lifeline", period
++            ) & (spm_unit("lifeline", period) > 0)
++            receipt_months = [
++                (month, (month in open_months) | entered_lifeline) for month in payable
++            ]
++            meals = "is_approved_for_free_or_reduced_price_school_meals"
+             categorically_eligible = _received_during_acp(
+-                spm_unit, period, payable, [p for p in programs if p != "lifeline"]
++                spm_unit,
++                period,
++                receipt_months,
++                [p for p in programs if p not in ("lifeline", meals)],
+             )
++            if meals in programs:
++                approved = spm_unit(meals, period)
++                covered = spm_unit("school_meal_categorical_eligibility_months", period)
++                # Coverage runs from the first qualifying month through December.
++                late = (covered > 0) & ~np.isin(
++                    covered,
++                    [len(months) - months.index(month) for month in open_months],
++                )
++                exclude = approved & late & ~entered_lifeline
++                if exclude.any():
++                    tiers = _school_meal_tiers_without_household_category(
++                        spm_unit, period, parameters
++                    )
++                    in_school = spm_unit.members("is_in_k12_school", period)
++                    independent = (tiers["breakfast"][1] != "PAID") | (
++                        tiers["lunch"][1] != "PAID"
++                    )
++                    exclude &= ~spm_unit.any(in_school & independent)
++                categorically_eligible |= approved & ~exclude
+             if "lifeline" in programs:
+                 categorically_eligible |= (
+                     spm_unit("lifeline", period) > 0
+                 ) & ~lifeline_categorically_eligible
+             lifeline_categorically_eligible = _received_during_acp(
+-                spm_unit, period, payable, fcc.lifeline.categorical_eligibility
++                spm_unit, period, receipt_months, fcc.lifeline.categorical_eligibility
+             ) | (
+                 is_on_tribal_land
+                 & _received_during_acp(
+                     spm_unit,
+                     period,
+-                    payable,
++                    receipt_months,
+                     fcc.lifeline.tribal_categorical_eligibility,
+                 )
+             )
+@@ -72,7 +116,7 @@ class is_acp_eligible(Variable):
+         ) & ~ebb_enrolled
+ 
+ 
+-def _received_during_acp(spm_unit, period, payable, programs):
++def _received_during_acp(spm_unit, period, receipt_months, programs):
+     # Annual records give no month of receipt. Restrict only the monthly
+     # amounts and receipt flags on the three FCC lists.
+     monthly = {
+@@ -87,6 +131,6 @@ def _received_during_acp(spm_unit, period, payable, programs):
+     annual_programs = [p for p in programs if p not in monthly]
+     monthly_programs = [p for p in programs if p in monthly]
+     received = add(spm_unit, period, annual_programs) > 0
+-    for month in payable:
+-        received |= add(spm_unit, month, monthly_programs) > 0
++    for month, counts in receipt_months:
++        received |= counts & (add(spm_unit, month, monthly_programs) > 0)
+     return received
