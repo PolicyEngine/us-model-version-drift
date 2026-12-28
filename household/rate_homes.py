@@ -27,6 +27,13 @@ def iowa():
     return us_home(YEAR, "IA", pay(41, 30_000), pay(40, 21_000), children=(7,))
 
 
+def iowa_by_code():
+    """The Iowa couple with the state entered as text, as some callers do."""
+    home = iowa(); one = home["households"]["home"]
+    del one["state_name"], one["county_fips"]; one["state_code_str"] = {YEAR: "IA"}
+    return home
+
+
 # name: country, home, policy, what the plain request asks for
 HOMES = {
     "Iowa couple, two earners, one child": lambda: ("us", iowa(), {}, PLAIN),
@@ -44,6 +51,8 @@ HOMES = {
     "New Jersey couple with Social Security and pay": lambda: ("us", us_home(YEAR, "NJ", pay(67, 25_000, social_security_retirement=18_000), pay(64, 15_000)), {}, OTHER),
     "Iowa couple, employer payroll tax reform": lambda: ("us", iowa(), EMPLOYER, OTHER),
     "Iowa couple, reform with a labor supply response": lambda: ("us", iowa(), RESPONSE, {**PLAIN, "people": (*RATES, "employment_income_behavioral_response")}),
+    "Iowa couple, state entered as text": lambda: ("us", iowa_by_code(), {}, PLAIN),
+    "Ohio parent with income from a service business, one child": lambda: ("us", us_home(YEAR, "OH", person(YEAR, 36, sstb_self_employment_income=24_000), children=(6,)), {}, PLAIN),
 }
 PARTS = {
     "1": ["Iowa couple, two earners, one child", "California single parent with pay, two children"],
@@ -54,6 +63,8 @@ PARTS = {
     "6": ["Iowa couple, chart over pay", "UK couple with pay, two children"],
     "7": ["New Jersey couple with Social Security and pay", "Iowa couple, employer payroll tax reform"],
     "8": ["Iowa couple, reform with a labor supply response"],
+    "9": ["Iowa couple, state entered as text"],
+    "10": ["Ohio parent with income from a service business, one child"],
 }
 
 
