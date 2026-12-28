@@ -1,0 +1,4219 @@
+diff --git a/changelog.d/dependent-capital-income-state-lines.fixed.md b/changelog.d/dependent-capital-income-state-lines.fixed.md
+new file mode 100644
+index 000000000000..23323171ead6
+--- /dev/null
++++ b/changelog.d/dependent-capital-income-state-lines.fixed.md
+@@ -0,0 +1,11 @@
++Leave dependents' interest, dividends and capital gains out of state tax lines in AZ, DE, IA, IL, MA, ME, MI, MN, MT, ND, NH, SC, UT, VA, VT, WA, WI and WV.
++Count only the filers' U.S. government interest in the shared subtraction amount.
++Leave dependents' capital gains and losses out of California's young child tax credit loss test and Georgia's and Delaware's retirement exclusions.
++Leave dependents' Social Security benefits out of Maine's fairness credits.
++Correct the Iowa Social Security worksheet, including its treatment of the student loan interest deduction.
++Floor North Dakota's long-term gain subtraction at zero and use the federal return's gains and distributions.
++Include capital gain distributions in Montana's preferential rates and Washington's capital gains tax.
++Include federally excluded section 1202 gains in Vermont's additions and capital gains exclusion from 2026.
++Net Vermont's eligible gains and use Form 4952 investment gains to allocate the election in its percentage exclusion.
++Use the return's capital gain or loss for a sole filer.
++Adjust Washington's millionaires tax base for the long-term gain or loss included in federal adjusted gross income.
+diff --git a/policyengine_us/parameters/gov/states/de/tax/income/subtractions/exclusions/pension/income_sources.yaml b/policyengine_us/parameters/gov/states/de/tax/income/subtractions/exclusions/pension/income_sources.yaml
+index 74344c13e5e8..b7ac6094352e 100644
+--- a/policyengine_us/parameters/gov/states/de/tax/income/subtractions/exclusions/pension/income_sources.yaml
++++ b/policyengine_us/parameters/gov/states/de/tax/income/subtractions/exclusions/pension/income_sources.yaml
+@@ -2,7 +2,9 @@ description: Delaware counts these income sources for the pension exclusion.
+ values:
+   2021-01-01:
+     - dividend_income
+-    - loss_limited_net_capital_gains_person
++    # The filer's own share; a tax unit dependent's losses are on the
++    # dependent's own return.
++    - filer_loss_limited_net_capital_gains_person
+     - taxable_interest_income
+     - rental_income
+     - taxable_pension_income
+diff --git a/policyengine_us/parameters/gov/states/me/tax/income/credits/fairness/income_sources.yaml b/policyengine_us/parameters/gov/states/me/tax/income/credits/fairness/income_sources.yaml
+index 3f9307e70344..344d1ac0b8ab 100644
+--- a/policyengine_us/parameters/gov/states/me/tax/income/credits/fairness/income_sources.yaml
++++ b/policyengine_us/parameters/gov/states/me/tax/income/credits/fairness/income_sources.yaml
+@@ -4,7 +4,7 @@ values:
+     # Federal gross income: trade or business, capital and farm losses are
+     # added back in full, and the Schedule E items only for their net loss.
+     - me_fairness_credit_federal_income
+-    - tax_exempt_social_security
++    - filer_tax_exempt_social_security
+     - tax_exempt_interest_income
+     # "Payments received under the federal Social Security Act" include
+     # supplemental security income (Schedule PTFC/STFC lines 1a and 2b): the
+diff --git a/policyengine_us/tests/core/test_dependent_capital_income_state_tax_invariants.py b/policyengine_us/tests/core/test_dependent_capital_income_state_tax_invariants.py
+new file mode 100644
+index 000000000000..8e4f3a72f6d7
+--- /dev/null
++++ b/policyengine_us/tests/core/test_dependent_capital_income_state_tax_invariants.py
+@@ -0,0 +1,304 @@
++"""Property tests: a dependent's capital income stays off the filers' North
++Dakota and Vermont returns.
++
++Federal adjusted gross income leaves out a tax unit dependent's income
++(irs_gross_income), which the dependent reports on their own return (2025
++Form 8814, line 4; the model does not implement the Form 8814 election). Both
++states start from the filers' federal return:
++
++- N.D.C.C. 57-38-30.3(2) defines North Dakota taxable income as "the federal
++  taxable income of an individual", reduced by 40% of "the taxpayer's net
++  long-term capital gain" ((d)(1); Form ND-1 line 6, from the filer's
++  Schedule D lines 15 and 16, "If zero or less ... no exclusion is allowed")
++  and of qualified dividends ((d)(2); Form ND-1 line 13, from Form 1040 line
++  3a), and by interest on U.S. obligations ((a)).
++- 32 V.S.A. 5811(21) defines Vermont taxable income as the individual's
++  federal adjusted gross income, increased by interest on non-Vermont state
++  and local obligations ((A)(i)) and decreased, "to the extent such income is
++  included in federal adjusted gross income", by interest on U.S. government
++  obligations ((B)(i)) and by 40% of gains on "assets held by the taxpayer for
++  more than three years" ((B)(ii)).
++
++So for every tax unit in either state, and any capital income its dependents
++have (qualified and other dividends, long- and short-term gains and losses,
++capital gain distributions, taxable, tax-exempt and U.S. government interest,
++and Vermont-eligible long-term gains):
++
++1. nd_income_tax and vt_income_tax are the same as when the dependents have
++   none. So are federal adjusted gross income and taxable income, the base
++   both states start from.
++2. nd_qdiv_subtraction is 40% of the filers' qualified dividends, and
++   nd_ltcg_subtraction is 40% of max(0, min(line 15, line 16)) of the filers'
++   own Schedule D, with capital gain distributions on line 15.
++3. vt_percentage_capital_gains_exclusion is 40% of the filers' eligible gains
++   netted against their own Schedule D (no more than max(0, min(line 15,
++   line 16)), Schedule IN-153 line 15), up to the cap. vt_additions is the
++   filers' tax-exempt interest, and us_govt_interest is the filers' U.S.
++   government interest.
++
++The filers earn at least $80,000, so no earned income tax credit is at
++stake: Vermont's is a share of the federal credit, whose investment income
++test (eitc_relevant_investment_income) is not changed here.
++
++Amounts are whole dollars of at most $400,000, so every sum is exact in single
++precision and twins are compared to the cent.
++"""
++
++import numpy as np
++from hypothesis import HealthCheck, given, settings
++from hypothesis import strategies as st
++
++from policyengine_us import Simulation
++
++YEAR = 2025
++TOLERANCE = 0.01
++
++# Each person's capital income inputs.
++CAPITAL_INPUTS = [
++    "qualified_dividend_income",
++    "non_qualified_dividend_income",
++    "long_term_capital_gains",
++    "short_term_capital_gains",
++    "non_sch_d_capital_gains",
++    "taxable_interest_income",
++    "us_govt_interest_person",
++    "tax_exempt_interest_income",
++    "long_term_capital_gains_on_assets_eligible_for_vt_exclusion",
++]
++SAME_AS_WITHOUT_DEPENDENT_INCOME = [
++    "adjusted_gross_income",
++    "taxable_income",
++    "nd_income_tax",
++    "vt_income_tax",
++]
++UNIT_OUTPUTS = SAME_AS_WITHOUT_DEPENDENT_INCOME + [
++    "nd_qdiv_subtraction",
++    "nd_ltcg_subtraction",
++    "vt_percentage_capital_gains_exclusion",
++    "vt_additions",
++    "us_govt_interest",
++]
++
++
++def amount(low, high):
++    return st.integers(low, high).map(float)
++
++
++@st.composite
++def capital_income(draw):
++    """One person's capital income. U.S. government interest is part of
++    taxable interest, and Vermont-eligible gains are part of long-term
++    gains."""
++    long_term = draw(amount(-30_000, 300_000))
++    taxable_interest = draw(amount(0, 50_000))
++    return {
++        "qualified_dividend_income": draw(amount(0, 50_000)),
++        "non_qualified_dividend_income": draw(amount(0, 20_000)),
++        "long_term_capital_gains": long_term,
++        "short_term_capital_gains": draw(amount(-20_000, 50_000)),
++        "non_sch_d_capital_gains": draw(amount(0, 20_000)),
++        "taxable_interest_income": taxable_interest,
++        "us_govt_interest_person": draw(amount(0, int(taxable_interest))),
++        "tax_exempt_interest_income": draw(amount(0, 50_000)),
++        "long_term_capital_gains_on_assets_eligible_for_vt_exclusion": (
++            draw(amount(0, int(long_term))) if long_term > 0 else 0.0
++        ),
++    }
++
++
++@st.composite
++def tax_units(draw):
++    state = draw(st.sampled_from(["ND", "VT"]))
++    n_filers = draw(st.integers(1, 2))
++    filers = [
++        {
++            "age": draw(st.integers(30, 64)),
++            "employment_income": draw(amount(80_000, 400_000)) if i == 0 else 0.0,
++            **draw(capital_income()),
++        }
++        for i in range(n_filers)
++    ]
++    dependents = [
++        {
++            "age": draw(st.integers(1, 17)),
++            **draw(capital_income()),
++        }
++        for _ in range(draw(st.integers(1, 2)))
++    ]
++    return {"state": state, "filers": filers, "dependents": dependents}
++
++
++def without_dependent_income(unit):
++    zero = {name: 0.0 for name in CAPITAL_INPUTS}
++    return {**unit, "dependents": [{**d, **zero} for d in unit["dependents"]]}
++
++
++def build_situation(units):
++    """One tax unit per household: the head, an optional spouse and the
++    dependents, each dependent in a marital unit of their own."""
++    people, tax_units_out, marital_units, households = {}, {}, {}, {}
++    for i, unit in enumerate(units):
++        members = []
++        for j, person in enumerate(unit["filers"] + unit["dependents"]):
++            name = f"person_{i}_{j}"
++            filer = j < len(unit["filers"])
++            people[name] = {
++                "is_tax_unit_head": {YEAR: j == 0},
++                "is_tax_unit_spouse": {YEAR: j == 1 and filer},
++                "is_tax_unit_dependent": {YEAR: not filer},
++                **{key: {YEAR: value} for key, value in person.items()},
++            }
++            members.append(name)
++            if not filer:
++                marital_units[f"dependent_{i}_{j}"] = {"members": [name]}
++        tax_units_out[f"tax_unit_{i}"] = {"members": members}
++        marital_units[f"filers_{i}"] = {"members": members[: len(unit["filers"])]}
++        households[f"household_{i}"] = {
++            "members": members,
++            "state_code": {YEAR: unit["state"]},
++        }
++    return {
++        "people": people,
++        "tax_units": tax_units_out,
++        "marital_units": marital_units,
++        "households": households,
++    }
++
++
++def calculate(units):
++    simulation = Simulation(situation=build_situation(units))
++    results = {
++        variable: np.asarray(simulation.calculate(variable, YEAR))
++        for variable in UNIT_OUTPUTS
++    }
++    p = simulation.tax_benefit_system.parameters(YEAR).gov.states
++    return results, p
++
++
++def filer_total(unit, name):
++    return sum(person[name] for person in unit["filers"])
++
++
++def check(units):
++    twins = [without_dependent_income(unit) for unit in units]
++    results, p = calculate(units + twins)
++    n = len(units)
++
++    # 1. The same taxes and federal base as without the dependents' income.
++    for variable in SAME_AS_WITHOUT_DEPENDENT_INCOME:
++        np.testing.assert_allclose(
++            results[variable][:n],
++            results[variable][n:],
++            atol=TOLERANCE,
++            err_msg=variable,
++        )
++
++    nd = p.nd.tax.income.taxable_income.subtractions
++    vt = p.vt.tax.income.agi.exclusions.capital_gain.percentage
++    is_nd = np.array([unit["state"] == "ND" for unit in units])
++    is_vt = ~is_nd
++    long_term = np.array(
++        [
++            filer_total(u, "long_term_capital_gains")
++            + filer_total(u, "non_sch_d_capital_gains")
++            for u in units
++        ]
++    )
++    short_term = np.array([filer_total(u, "short_term_capital_gains") for u in units])
++    reference = {
++        # 2. North Dakota, from the filers' own amounts.
++        "nd_qdiv_subtraction": nd.qdiv_fraction
++        * np.array([filer_total(u, "qualified_dividend_income") for u in units]),
++        "nd_ltcg_subtraction": nd.ltcg_fraction
++        * np.maximum(0, np.minimum(long_term, long_term + short_term)),
++        # 3. Vermont, from the filers' own amounts.
++        # Schedule IN-153 line 15: eligible gains after netting, no more than
++        # the filers' net gain (the draws have no collectibles or section 1250
++        # gain, so Part I line 4 is max(0, min(line 15, line 16))).
++        "vt_percentage_capital_gains_exclusion": np.minimum(
++            vt.rate
++            * np.minimum(
++                [
++                    filer_total(
++                        u, "long_term_capital_gains_on_assets_eligible_for_vt_exclusion"
++                    )
++                    for u in units
++                ],
++                np.maximum(0, np.minimum(long_term, long_term + short_term)),
++            ),
++            vt.cap,
++        ),
++        "vt_additions": np.array(
++            [filer_total(u, "tax_exempt_interest_income") for u in units]
++        ),
++    }
++    for variable, expected in reference.items():
++        in_state = is_nd if variable.startswith("nd_") else is_vt
++        np.testing.assert_allclose(
++            results[variable][:n][in_state],
++            expected[in_state],
++            atol=TOLERANCE,
++            err_msg=variable,
++        )
++    np.testing.assert_allclose(
++        results["us_govt_interest"][:n],
++        [filer_total(u, "us_govt_interest_person") for u in units],
++        atol=TOLERANCE,
++    )
++
++
++# A simulation's cost is mostly fixed, so each example is a batch of tax
++# units and there are few examples.
++@settings(
++    max_examples=5,
++    deadline=None,
++    derandomize=True,
++    suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
++)
++@given(st.lists(tax_units(), min_size=10, max_size=30))
++def test_dependent_capital_income_stays_off_nd_and_vt_returns(units):
++    check(units)
++
++
++def test_reported_examples():
++    """The two households that showed the leak (TY2025): in North Dakota a
++    head with $50,000 of wages and $1,000 of qualified dividends, and in
++    Vermont a head with $150,000 of wages and a $10,000 long-term gain, each
++    with a dependent child who has dividends or a Vermont-eligible gain."""
++    zero = {name: 0.0 for name in CAPITAL_INPUTS}
++    nd = {
++        "state": "ND",
++        "filers": [
++            {
++                "age": 40,
++                "employment_income": 50_000.0,
++                **zero,
++                "qualified_dividend_income": 1_000.0,
++            }
++        ],
++        "dependents": [{"age": 10, **zero, "qualified_dividend_income": 5_000.0}],
++    }
++    vt = {
++        "state": "VT",
++        "filers": [
++            {
++                "age": 40,
++                "employment_income": 150_000.0,
++                **zero,
++                "long_term_capital_gains": 10_000.0,
++            }
++        ],
++        "dependents": [
++            {
++                "age": 10,
++                **zero,
++                "long_term_capital_gains": 100_000.0,
++                "long_term_capital_gains_on_assets_eligible_for_vt_exclusion": 100_000.0,
++            }
++        ],
++    }
++    check([nd, vt])
++    results, _ = calculate([nd, vt])
++    assert results["nd_qdiv_subtraction"][0] == 400
++    assert results["vt_percentage_capital_gains_exclusion"][1] == 0
++    np.testing.assert_allclose(results["vt_income_tax"][1], 6_623.20, atol=TOLERANCE)
+diff --git a/policyengine_us/tests/core/test_state_tax_head_spouse_swap_invariance.py b/policyengine_us/tests/core/test_state_tax_head_spouse_swap_invariance.py
+index a9bfcba7c336..8cdd4ea4f8f2 100644
+--- a/policyengine_us/tests/core/test_state_tax_head_spouse_swap_invariance.py
++++ b/policyengine_us/tests/core/test_state_tax_head_spouse_swap_invariance.py
+@@ -12,13 +12,10 @@ share up and gives the spouse the remainder, so exchanging labels can change
+ the tax.
+ 
+ On main these depended on the label:
+-- Arkansas, Delaware, Iowa, Mississippi and Montana put the dependents' income
+-  the model counts on the head's column before taxing each column separately.
+-  In Delaware and Montana it now goes on the column of the spouse with the
+-  greater income of their own, and an exact tie splits it
+-  (move_dependent_amounts_to_filer). Arkansas, Iowa and Mississippi now leave
+-  a dependent's income off the filers' columns altogether, since it belongs
+-  on the dependent's own return (PolicyEngine/policyengine-us#9814).
++- Delaware puts a dependent's amounts that it counts on the column of
++  the spouse with more income of their own. It splits the amounts on
++  a tie (move_dependent_amounts_to_filer). Arkansas, Iowa, Mississippi
++  and Montana leave the amounts off both filers' columns.
+ - Delaware's combined separate return routed the EITC and the dependent care
+   credit by label on equal incomes and split the dependent personal credits
+   with a heuristic. They are now chosen together to minimise tax.
+diff --git a/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/filer_loss_limited_net_capital_gains_person.yaml b/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/filer_loss_limited_net_capital_gains_person.yaml
+new file mode 100644
+index 000000000000..7a2c932fc06c
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/filer_loss_limited_net_capital_gains_person.yaml
+@@ -0,0 +1,44 @@
++- name: Both spouses share the loss limit when one spouse has gains
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        long_term_capital_gains: 5_000
++      spouse:
++        age: 40
++        is_tax_unit_spouse: true
++        short_term_capital_gains: -10_000
++    household:
++      state_code: GA
++  output:
++    # The $3,000 limit is 60% of the $5,000 net loss. Scale both shares by 60%.
++    filer_loss_limited_net_capital_gains_person: [3_000, -6_000]
++
++- name: A sole filer gets the supplied return loss
++  period: 2025
++  input:
++    long_term_capital_gains: 5_000
++    net_capital_gains: -1_000
++  output:
++    # The $1,000 return loss is inside the $3,000 limit; the filer gets it all.
++    filer_loss_limited_net_capital_gains_person: -1_000
++
++- name: A sole filer gets the return gain when only the aggregate is supplied
++  period: 2025
++  input:
++    net_capital_gains: 1_000
++  output:
++    # The return has a $1,000 gain and one filer to receive the full amount.
++    filer_loss_limited_net_capital_gains_person: 1_000
++
++- name: A sole filer gets zero when the supplied return gain is zero
++  period: 2025
++  input:
++    long_term_capital_gains: 5_000
++    net_capital_gains: 0
++  output:
++    # The $0 return override replaces the $5,000 component.
++    filer_loss_limited_net_capital_gains_person: 0
+diff --git a/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/loss_limited_net_capital_gains_person.yaml b/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/loss_limited_net_capital_gains_person.yaml
+index 92738cf8ca9b..7430f3970e79 100644
+--- a/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/loss_limited_net_capital_gains_person.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/loss_limited_net_capital_gains_person.yaml
+@@ -70,3 +70,37 @@
+     # Total raw: 12000 (positive, so no limit applied)
+     # Return person's raw amounts unchanged
+     loss_limited_net_capital_gains_person: [-3000, 15000]
++
++- name: The filer-only allocation leaves a dependent's loss out
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 45
++        long_term_capital_gains: 5_000
++      child:
++        age: 15
++        short_term_capital_gains: -10_000
++  output:
++    # The pooled allocation shares the 3,000 limited loss; the filer-only one
++    # keeps the head's 5,000 gain.
++    filer_loss_limited_net_capital_gains_person: [5_000, 0]
++
++- name: The filer-only allocation limits a filers' net loss
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 45
++        long_term_capital_gains: -8_000
++      spouse:
++        is_tax_unit_spouse: true
++        age: 45
++        long_term_capital_gains: -2_000
++      child:
++        age: 15
++        long_term_capital_gains: 50_000
++  output:
++    filer_loss_limited_net_capital_gains_person: [-2_400, -600, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/al/tax/income/al_us_govt_bond_interest.yaml b/policyengine_us/tests/policy/baseline/gov/states/al/tax/income/al_us_govt_bond_interest.yaml
+index 92ca542576cc..e952faeb60de 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/al/tax/income/al_us_govt_bond_interest.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/al/tax/income/al_us_govt_bond_interest.yaml
+@@ -6,3 +6,22 @@
+     us_govt_interest_person: 5_000
+   output:
+     al_agi: 5_000
++
++- name: A dependent's interest, U.S. government interest included, stays off the filer's AGI
++  # Neither the child's interest nor its exemption is on the filer's return;
++  # us_govt_interest counts only the head's and spouse's.
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 100_000
++      child:
++        age: 10
++        taxable_interest_income: 5_000
++        us_govt_interest_person: 5_000
++    household:
++      state_code: AL
++  output:
++    al_agi: 100_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/subtractions/capital_gains/az_long_term_capital_gains_subtraction.yaml b/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/subtractions/capital_gains/az_long_term_capital_gains_subtraction.yaml
+index e84729d129eb..c8dd93d0ba3d 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/subtractions/capital_gains/az_long_term_capital_gains_subtraction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/subtractions/capital_gains/az_long_term_capital_gains_subtraction.yaml
+@@ -102,3 +102,96 @@
+   output:
+     # Net capital gains = 40,000 (gain), so 25% of $50K LTCG = $12,500
+     az_long_term_capital_gains_subtraction: 12_500
++
++- name: A dependent's long-term gains are on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++        long_term_capital_gains: 100_000
++    household:
++      state_code: AZ
++  output:
++    az_long_term_capital_gains_subtraction: 2_500
++
++- name: A supplied federal net capital loss leaves no subtraction
++  period: 2025
++  input:
++    state_code: AZ
++    employment_income: 60_000
++    long_term_capital_gains: 10_000
++    net_capital_gains: -1
++  output:
++    # The federal return has a $1 net loss, so 25% of $0 is $0.
++    filer_loss_limited_net_capital_gains: -1
++    az_long_term_capital_gains_subtraction: 0
++
++- name: A filer's short-term loss does not reduce the subtraction
++  period: 2025
++  input:
++    state_code: AZ
++    employment_income: 60_000
++    long_term_capital_gains: 10_000
++    short_term_capital_gains: -8_000
++  output:
++    # The Form 140 worksheet leaves short-term losses out: 25% of $10,000.
++    az_long_term_capital_gains_subtraction: 2_500
++
++- name: A dependent's short-term loss does not take away the filer's subtraction
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++        short_term_capital_gains: -50_000
++    household:
++      state_code: AZ
++  output:
++    az_long_term_capital_gains_subtraction: 2_500
++
++- name: A dependent's gain stays out in 2013, without an entered filing status
++  period: 2013
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++        long_term_capital_gains: 1_000
++    household:
++      state_code: AZ
++  output:
++    # 10% of the filer's $10,000.
++    az_long_term_capital_gains_subtraction: 1_000
++
++- name: A dependent's gain stays out in 2014, without an entered filing status
++  period: 2014
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++        long_term_capital_gains: 1_000
++    household:
++      state_code: AZ
++  output:
++    # 20% of the filer's $10,000.
++    az_long_term_capital_gains_subtraction: 2_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/tax/income/credits/young_child/ca_yctc.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/tax/income/credits/young_child/ca_yctc.yaml
+index 492268abcccc..4efb8116092c 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/tax/income/credits/young_child/ca_yctc.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/tax/income/credits/young_child/ca_yctc.yaml
+@@ -952,3 +952,58 @@
+     ca_agi: 1_000
+     # 36,000, above the loss threshold.
+     ca_yctc: 0
++
++- name: A dependent's capital loss does not count against the filers' loss limit
++  # FTB 3514 line 23b measures the filers' own net loss; the child's loss is on
++  # the child's own return, so the parent keeps the credit.
++  period: 2025
++  input:
++    people:
++      parent:
++        is_tax_unit_head: true
++        age: 35
++      child:
++        age: 3
++        short_term_capital_gains: -40_000
++    household:
++      state_code: CA
++  output:
++    ca_yctc: 1_189
++
++- name: A dependent's gain cannot restore the credit past the filer's loss limit
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        short_term_capital_gains: -40_000
++      child:
++        age: 3
++        is_tax_unit_dependent: true
++        long_term_capital_gains: 50_000
++    household:
++      state_code: CA
++  output:
++    # The filer has a $40,000 loss before the federal cap.
++    ca_yctc: 0
++
++- name: A dependent's gain cannot put the filer past the credit's loss limit
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        short_term_capital_gains: -30_000
++      child:
++        age: 3
++        is_tax_unit_dependent: true
++        long_term_capital_gains: 50_000
++    household:
++      state_code: CA
++  output:
++    # The filer has a $30,000 loss before the federal cap.
++    ca_yctc: 1_189
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/dc/tax/income/dc_income_subtractions.yaml b/policyengine_us/tests/policy/baseline/gov/states/dc/tax/income/dc_income_subtractions.yaml
+index f7798ff47d43..a5039de49228 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/dc/tax/income/dc_income_subtractions.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/dc/tax/income/dc_income_subtractions.yaml
+@@ -117,3 +117,42 @@
+         state_code: DC
+   output:
+     dc_income_subtractions: [0, 0]
++
++- name: The filer deducts only their $200 in U.S. government interest
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        us_govt_interest_person: 200
++        taxable_interest_income: 200
++      child:
++        age: 10
++        us_govt_interest_person: 50_000
++        taxable_interest_income: 50_000
++    household:
++      state_code: DC
++  output:
++    dc_income_subtractions: [200, 0]
++
++- name: A signed interest input leaves a dependent's subtraction at zero
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        us_govt_interest_person: 200
++        taxable_interest_income: 200
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        us_govt_interest_person: -50
++    household:
++      state_code: DC
++  output:
++    # A dependent's signed input cannot create a filer subtraction.
++    dc_income_subtractions: [200, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/subtractions/de_subtractions.yaml b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/subtractions/de_subtractions.yaml
+index ffe7e7281826..85c840e966d5 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/subtractions/de_subtractions.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/subtractions/de_subtractions.yaml
+@@ -94,3 +94,42 @@
+       state_code: DE
+   output:
+     de_taxable_income_joint: [56_750, 0]
++
++- name: The filer deducts only their $200 in U.S. government interest
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        us_govt_interest_person: 200
++        taxable_interest_income: 200
++      child:
++        age: 10
++        us_govt_interest_person: 50_000
++        taxable_interest_income: 50_000
++    household:
++      state_code: DE
++  output:
++    de_subtractions: [200, 0]
++
++- name: A signed interest input leaves a dependent's subtraction at zero
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        us_govt_interest_person: 200
++        taxable_interest_income: 200
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        us_govt_interest_person: -50
++    household:
++      state_code: DE
++  output:
++    # A dependent's signed input cannot create a filer subtraction.
++    de_subtractions: [200, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/subtractions/pension_exclusion/de_pension_exclusion.yaml b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/subtractions/pension_exclusion/de_pension_exclusion.yaml
+index 6efb5120d365..025e5ff048d9 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/subtractions/pension_exclusion/de_pension_exclusion.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/subtractions/pension_exclusion/de_pension_exclusion.yaml
+@@ -133,6 +133,23 @@
+   output:
+     de_pension_exclusion: 10_000
+ 
++- name: A dependent's capital loss does not reduce the filer's eligible retirement income
++  period: 2024
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 63
++        taxable_pension_income: 10_000
++        long_term_capital_gains: 5_000
++      child:
++        age: 15
++        short_term_capital_gains: -10_000
++    household:
++      state_code: DE
++  output:
++    de_pension_exclusion_income: [15_000, 0]
++
+ # 30 Del. C. 1106(b)(3)f.2, added by 84 Del. Laws c. 437 (approved September
+ # 26, 2024): a United States military pension is "a pension received as a
+ # result of an individual's service", so from 2024 a survivor's annuity takes
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ga/tax/income/subtractions/retirement/ga_retirement_exclusion_countable_capital_gains.yaml b/policyengine_us/tests/policy/baseline/gov/states/ga/tax/income/subtractions/retirement/ga_retirement_exclusion_countable_capital_gains.yaml
+new file mode 100644
+index 000000000000..7e139b378f74
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ga/tax/income/subtractions/retirement/ga_retirement_exclusion_countable_capital_gains.yaml
+@@ -0,0 +1,18 @@
++- name: A dependent's capital loss does not reduce an eligible filer's gains
++  # IT-511 instructions: "Income or losses should be allocated to the person
++  # who owns the item"; the child's loss is on the child's own return.
++  period: 2024
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 63
++        employment_income: 20_000
++        long_term_capital_gains: 5_000
++      child:
++        age: 15
++        short_term_capital_gains: -10_000
++    household:
++      state_code: GA
++  output:
++    ga_retirement_exclusion_countable_capital_gains: [5_000, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ia/tax/income/ia_reportable_social_security.yaml b/policyengine_us/tests/policy/baseline/gov/states/ia/tax/income/ia_reportable_social_security.yaml
+index d0b89d396082..1eaa6a71fc02 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ia/tax/income/ia_reportable_social_security.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ia/tax/income/ia_reportable_social_security.yaml
+@@ -23,7 +23,9 @@
+   output:
+     adjusted_gross_income: 57_600
+     taxable_social_security: [11_760, 7_840]
+-    ia_reportable_social_security: 4_000  # one-half of (income - deduction)
++    # Worksheet: line 2 (half of 40,000) + line 3 (38,000) + line 6 (2,000)
++    # = 60,000; less 32,000 = 28,000; half = 14,000; smaller of 20,000.
++    ia_reportable_social_security: 14_000
+ 
+ - name: IA reportable social security unit test 2
+   absolute_error_margin: 0.01
+@@ -49,3 +51,79 @@
+         state_code: IA
+   output:
+     ia_reportable_social_security: 1_500  # one-half of gross social security
++
++- name: A dependent's tax-exempt interest and benefits are on the dependent's own return
++  period: 2022
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 70
++        social_security_retirement: 30_000
++        taxable_pension_income: 20_000
++      child:
++        age: 10
++        tax_exempt_interest_income: 50_000
++        social_security_survivors: 10_000
++    household:
++      state_code: IA
++  output:
++    # Line 2 (15,000) + line 3 (20,000) = 35,000; less 25,000 = 10,000;
++    # half = 5,000, smaller than 15,000.
++    ia_reportable_social_security: 5_000
++
++- name: Same household without the dependent's income
++  period: 2022
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 70
++        social_security_retirement: 30_000
++        taxable_pension_income: 20_000
++      child:
++        age: 10
++    household:
++      state_code: IA
++  output:
++    # Line 2 (15,000) + line 3 (20,000) = 35,000; less 25,000 = 10,000;
++    # half = 5,000, smaller than 15,000.
++    ia_reportable_social_security: 5_000
++
++- name: A separate filer who lived with their spouse uses the zero threshold
++  period: 2022
++  input:
++    age: 70
++    filing_status: SEPARATE
++    cohabitating_spouses: true
++    social_security_retirement: 20_000
++    state_code: IA
++  output:
++    # Half of benefits is 10,000. Half of the excess over zero is 5,000.
++    ia_reportable_social_security: 5_000
++
++- name: A separate filer who lived apart all year uses the 25,000 threshold
++  period: 2022
++  input:
++    age: 70
++    filing_status: SEPARATE
++    cohabitating_spouses: false
++    social_security_retirement: 20_000
++    state_code: IA
++  output:
++    # Half of benefits is 10,000, which is below the 25,000 threshold.
++    ia_reportable_social_security: 0
++
++- name: Iowa reportable social security leaves out the student loan deduction
++  period: 2022
++  input:
++    age: 70
++    social_security_retirement: 20_000
++    taxable_pension_income: 20_000
++    student_loan_interest: 2_000
++    state_code: IA
++  output:
++    student_loan_interest_ald: 2_000
++    # Half of benefits is 10,000. Pension adds 20,000. Line 8 leaves out
++    # the 2,000 deduction, so half of (30,000 - 25,000) is 2,500.
++    ia_reportable_social_security: 2_500
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/il/tax/income/income/il_base_income_additions.yaml b/policyengine_us/tests/policy/baseline/gov/states/il/tax/income/income/il_base_income_additions.yaml
+new file mode 100644
+index 000000000000..7fd38eec3db9
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/il/tax/income/income/il_base_income_additions.yaml
+@@ -0,0 +1,16 @@
++- name: A dependent's tax-exempt interest is not added
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        tax_exempt_interest_income: 300
++      child:
++        age: 10
++        tax_exempt_interest_income: 5_000
++    household:
++      state_code: IL
++  output:
++    il_base_income_additions: 300
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_long_term_loss_against_dividends.yaml b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_long_term_loss_against_dividends.yaml
+new file mode 100644
+index 000000000000..9fb086ca1be2
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_long_term_loss_against_dividends.yaml
+@@ -0,0 +1,20 @@
++- name: A dependent's dividends and short-term gains stay off the filer's loss worksheet
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        long_term_capital_gains: -3_000
++        dividend_income: 1_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: 3_000
++        dividend_income: 3_000
++    household:
++      state_code: MA
++  output:
++    # The filer has $3,000 of long-term loss and $1,000 of dividends.
++    ma_long_term_loss_against_dividends: 1_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_agi.yaml b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_agi.yaml
+index cd7659953224..fd99c792b2e9 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_agi.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_agi.yaml
+@@ -20,3 +20,25 @@
+     state_code: MA
+   output:
+     ma_part_a_agi: 1_000
++
++- name: A dependent's short-term loss and collectibles stay out of Part A
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        short_term_capital_gains: 4_000
++        long_term_capital_gains: -6_000
++        dividend_income: 3_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -1_000
++        long_term_capital_gains_on_collectibles: 4_000
++    household:
++      state_code: MA
++  output:
++    # $7,000 less $4,000 of short-term gains and $2,000 of dividends.
++    ma_part_a_agi: 1_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_part_c_agi.yaml b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_part_c_agi.yaml
+new file mode 100644
+index 000000000000..cc60fadb9d90
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_part_c_agi.yaml
+@@ -0,0 +1,17 @@
++- name: The filer keeps their Part C gains when a dependent has a short-term loss
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -8_000
++    household:
++      state_code: MA
++  output:
++    ma_part_c_agi: 10_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_short_term_loss_against_dividends.yaml b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_short_term_loss_against_dividends.yaml
+new file mode 100644
+index 000000000000..cdf5a5dec9b2
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/adjusted_gross_income/ma_short_term_loss_against_dividends.yaml
+@@ -0,0 +1,39 @@
++- name: A dependent's dividends do not absorb the filer's short-term loss
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        short_term_capital_gains: -3_000
++        dividend_income: 1_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        dividend_income: 3_000
++    household:
++      state_code: MA
++  output:
++    # The filer can offset only their $1,000 of dividends.
++    ma_short_term_loss_against_dividends: 1_000
++
++- name: A dependent's short-term loss does not offset the filer's dividends
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        short_term_capital_gains: -1_000
++        dividend_income: 3_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -3_000
++    household:
++      state_code: MA
++  output:
++    # The filer has only $1,000 of short-term losses.
++    ma_short_term_loss_against_dividends: 1_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/gross_income/ma_long_term_collectible_gains.yaml b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/gross_income/ma_long_term_collectible_gains.yaml
+new file mode 100644
+index 000000000000..fa13ea4d8655
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/gross_income/ma_long_term_collectible_gains.yaml
+@@ -0,0 +1,43 @@
++- name: A dependent's collectible gain is on the dependent's own return
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        short_term_capital_gains: 1_000
++        long_term_capital_gains: 500
++        collectibles_gain_or_loss: 500
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -400
++        long_term_capital_gains: 2_000
++        collectibles_gain_or_loss: 2_000
++    household:
++      state_code: MA
++  output:
++    ma_long_term_collectible_gains: 500
++    # 1,000 + 500 of the filer's own.
++    ma_part_a_net_capital_gains: 1_500
++
++- name: A dependent's losses do not increase the filer's netted collectible gain
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        long_term_capital_gains: 3_000
++        long_term_capital_gains_on_collectibles: 3_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -8_000
++        long_term_capital_loss_carryover: 1_000
++    household:
++      state_code: MA
++  output:
++    ma_long_term_collectible_gains: 3_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/gross_income/ma_part_a_gross_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/gross_income/ma_part_a_gross_income.yaml
+new file mode 100644
+index 000000000000..a5b5a73c38f8
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/gross_income/ma_part_a_gross_income.yaml
+@@ -0,0 +1,20 @@
++- name: A dependent's dividends and short-term gains are on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        qualified_dividend_income: 1_000
++      child:
++        age: 10
++        qualified_dividend_income: 5_000
++        short_term_capital_gains: 50_000
++    household:
++      state_code: MA
++  output:
++    ma_part_a_gross_income: 1_000
++    ma_part_a_agi: 1_000
++    ma_part_b_gross_income: 60_000
++    ma_part_a_taxable_dividend_income: 1_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/gross_income/ma_part_c_gross_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/gross_income/ma_part_c_gross_income.yaml
+new file mode 100644
+index 000000000000..53081afd50d6
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/gross_income/ma_part_c_gross_income.yaml
+@@ -0,0 +1,54 @@
++- name: A dependent's long-term gains are on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 2_000
++      child:
++        age: 10
++        long_term_capital_gains: 300_000
++    household:
++      state_code: MA
++  output:
++    ma_part_c_gross_income: 2_000
++    ma_part_b_gross_income: 60_000
++    ma_income_tax: 2_170
++
++- name: Same household without the dependent's gains
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 2_000
++      child:
++        age: 10
++    household:
++      state_code: MA
++  output:
++    ma_part_c_gross_income: 2_000
++    ma_part_b_gross_income: 60_000
++    ma_income_tax: 2_170
++
++- name: The filer keeps their Part C gains when a dependent has a short-term loss
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -8_000
++    household:
++      state_code: MA
++  output:
++    ma_part_c_gross_income: 10_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/taxable_income/ma_part_b_taxable_income_deductions.yaml b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/taxable_income/ma_part_b_taxable_income_deductions.yaml
+index 9eb1f9a1b90d..0daeeaf05496 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/taxable_income/ma_part_b_taxable_income_deductions.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ma/tax/income/taxable_income/ma_part_b_taxable_income_deductions.yaml
+@@ -139,3 +139,22 @@
+     # The other cash gift allows min(30,000, 200,000 x 30%, 10,000) = 10,000.
+     # Part B deductions: 90,000 + 10,000 + 2,000 FICA = 102,000.
+     ma_part_b_taxable_income_deductions: 102_000
++
++- name: The filer deducts only their own bank interest
++  period: 2023
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        taxable_interest_income: 40
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        taxable_interest_income: 400
++    household:
++      state_code: MA
++  output:
++    # The filer deducts their $40 of interest, below the $100 cap.
++    ma_part_b_taxable_income_deductions: 40
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/me/tax/income/credits/fairness/me_sales_and_property_tax_fairness_credit_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/me/tax/income/credits/fairness/me_sales_and_property_tax_fairness_credit_income.yaml
+index e3059bcb2ecc..401ef2c0df06 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/me/tax/income/credits/fairness/me_sales_and_property_tax_fairness_credit_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/me/tax/income/credits/fairness/me_sales_and_property_tax_fairness_credit_income.yaml
+@@ -204,3 +204,60 @@
+     # 10,000 - 4,000 = 6,000, plus the 4,000 loss = 10,000.
+     me_fairness_credit_federal_income: 10_000
+     me_sales_and_property_tax_fairness_credit_income: 10_000
++
++- name: A dependent's tax-exempt interest is on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 82
++        social_security_retirement: 18_000
++        taxable_pension_income: 8_000
++        tax_exempt_interest_income: 500
++      child:
++        age: 10
++        tax_exempt_interest_income: 50_000
++    household:
++      state_code: ME
++  output:
++    me_sales_and_property_tax_fairness_credit_income: 26_500
++
++- name: Same household without the dependent's interest
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 82
++        social_security_retirement: 18_000
++        taxable_pension_income: 8_000
++        tax_exempt_interest_income: 500
++      child:
++        age: 10
++    household:
++      state_code: ME
++  output:
++    me_sales_and_property_tax_fairness_credit_income: 26_500
++
++- name: A child's survivor benefits stay off the filer's fairness credit income
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 82
++        is_tax_unit_head: true
++        social_security_retirement: 18_000
++        taxable_pension_income: 8_000
++        tax_exempt_interest_income: 500
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        tax_exempt_interest_income: 50_000
++        social_security_survivors: 10_000
++    household:
++      state_code: ME
++  output:
++    # $8,000 of pension, $18,000 of Social Security and $500 of interest.
++    me_sales_and_property_tax_fairness_credit_income: 26_500
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mi/tax/income/deductions/interest_dividends_capital_gains/mi_interest_dividends_capital_gains_deduction.yaml b/policyengine_us/tests/policy/baseline/gov/states/mi/tax/income/deductions/interest_dividends_capital_gains/mi_interest_dividends_capital_gains_deduction.yaml
+index b57dc7663231..745d347fa1a9 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mi/tax/income/deductions/interest_dividends_capital_gains/mi_interest_dividends_capital_gains_deduction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mi/tax/income/deductions/interest_dividends_capital_gains/mi_interest_dividends_capital_gains_deduction.yaml
+@@ -119,6 +119,24 @@
+   output: # 2025 MI-1040 booklet, Schedule 1 line 28: $14,688 single limit < 50,000
+     mi_interest_dividends_capital_gains_deduction: 14_688
+ 
++- name: A dependent's interest is not in the senior filer's AGI
++  # MCL 206.30(1)(p): interest, dividends and capital gains "included in
++  # adjusted gross income"; the dependent reports theirs on their own return.
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 85
++        employment_income: 100_000
++      child:
++        age: 10
++        taxable_interest_income: 5_000
++    household:
++      state_code: MI
++  output:
++    mi_interest_dividends_capital_gains_deduction: 0
++
+ - name: 2022 single filer with interest and dividends deduction reduced by military retirement and survivor pay
+   period: 2022
+   input:
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mn/tax/income/mn_social_security_subtraction.yaml b/policyengine_us/tests/policy/baseline/gov/states/mn/tax/income/mn_social_security_subtraction.yaml
+index e0ccdff5902b..6fbb9df88603 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mn/tax/income/mn_social_security_subtraction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mn/tax/income/mn_social_security_subtraction.yaml
+@@ -240,3 +240,80 @@
+     # = 85,000, which is 2,230 above 82,770, so 5,450 - 20% * 2,230.
+     above_the_line_deductions: 7_500
+     mn_social_security_subtraction: 5_004
++
++- name: A dependent's tax-exempt interest and benefits are on the dependent's own return
++  period: 2022
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 70
++        social_security_retirement: 30_000
++        taxable_pension_income: 20_000
++      child:
++        age: 10
++        tax_exempt_interest_income: 50_000
++        social_security_survivors: 10_000
++    household:
++      state_code: MN
++  output:
++    mn_social_security_subtraction: 4_260
++
++- name: Same household without the dependent's income
++  period: 2022
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 70
++        social_security_retirement: 30_000
++        taxable_pension_income: 20_000
++      child:
++        age: 10
++    household:
++      state_code: MN
++  output:
++    mn_social_security_subtraction: 4_260
++
++- name: A dependent's student loan interest leaves the filer's subtraction unchanged
++  period: 2022
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 70
++        is_tax_unit_head: true
++        employment_income: 60_000
++        social_security_retirement: 20_000
++      child:
++        age: 20
++        is_tax_unit_dependent: true
++        is_full_time_student: true
++        student_loan_interest_ald: 500
++    tax_units:
++      tax_unit:
++        members: [head, child]
++        above_the_line_deductions: 1_000
++    household:
++      state_code: MN
++  output:
++    # The child's $500 deduction leaves the filer's $1,000 adjustment intact.
++    # $4,260 - 20% * ($60,000 + $10,000 - $1,000 - $64,670) = $3,394.
++    mn_social_security_subtraction: 3_394
++
++- name: Undeducted student loan interest leaves Minnesota worksheet adjustments intact
++  period: 2022
++  absolute_error_margin: 0.01
++  input:
++    age: 70
++    filing_status: SINGLE
++    taxable_pension_income: 60_000
++    social_security_retirement: 30_000
++    student_loan_interest: 2_500
++    student_loan_interest_ald: 0
++    above_the_line_deductions: 3_000
++    state_code: MN
++  output:
++    # Provisional income is 60,000 + 15,000 - (3,000 - 0) = 72,000.
++    # The subtraction is 4,260 - 20% × (72,000 - 64,670) = 2,794.
++    mn_social_security_subtraction: 2_794
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_applicable_threshold_joint.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_applicable_threshold_joint.yaml
+index 4fbe77682553..58a3b284026a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_applicable_threshold_joint.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_applicable_threshold_joint.yaml
+@@ -75,3 +75,23 @@
+     state_code: MT
+   output:
+     mt_capital_gains_tax_applicable_threshold_joint: 31_000
++
++- name: The filer nets their own gains when a dependent has a short-term loss
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        long_term_capital_gains: 10_000
++        mt_taxable_income_joint: 38_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -8_000
++    household:
++      state_code: MT
++  output:
++    # $31,700 less $28,000 of ordinary income.
++    mt_capital_gains_tax_applicable_threshold_joint: 3_700
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_joint.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_joint.yaml
+index 72ea9ba6c389..68658f96d904 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_joint.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_joint.yaml
+@@ -123,3 +123,91 @@
+         state_code: MT
+   output:
+     mt_capital_gains_tax_joint: 409
++
++- name: A dependent's gains are on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 2_000
++      child:
++        age: 10
++        long_term_capital_gains: 300_000
++    household:
++      state_code: MT
++  output:
++    mt_capital_gains_tax_joint: 82
++    mt_regular_income_tax_joint: 1_765.725
++    mt_capital_gains_tax_applicable_threshold_joint: 0
++    mt_income_tax: 1_847.725
++
++- name: Same household without the dependent's gains
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 2_000
++      child:
++        age: 10
++    household:
++      state_code: MT
++  output:
++    mt_capital_gains_tax_joint: 82
++    mt_regular_income_tax_joint: 1_765.725
++    mt_capital_gains_tax_applicable_threshold_joint: 0
++    mt_income_tax: 1_847.725
++
++- name: The filer nets their own gains when a dependent has a short-term loss
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        long_term_capital_gains: 10_000
++        mt_taxable_income_joint: 38_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -8_000
++    household:
++      state_code: MT
++  output:
++    # $3,700 at 3% and $6,300 at 4.1%.
++    mt_capital_gains_tax_joint: 369.3
++
++- name: A distribution reported without Schedule D receives preferential rates
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    state_code: MT
++    filing_status: SINGLE
++    employment_income: 80_000
++    non_sch_d_capital_gains: 10_000
++  output:
++    # Ordinary taxable income is above 21,100, so 10,000 * 4.1% = 410.
++    mt_capital_gains_tax_joint: 410
++
++- name: A capital gain distribution changes the ordinary base and rate threshold
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    state_code: MT
++    filing_status: SINGLE
++    mt_taxable_income_joint: 25_000
++    non_sch_d_capital_gains: 10_000
++  output:
++    # Ordinary taxable income is 25,000 - 10,000 = 15,000.
++    # The threshold is 21,100 - 15,000 = 6,100.
++    # Capital tax is 6,100 * 3% + 3,900 * 4.1% = 342.90.
++    # Ordinary tax is 15,000 * 4.7% = 705.
++    mt_capital_gains_tax_applicable_threshold_joint: 6_100
++    mt_capital_gains_tax_joint: 342.90
++    mt_regular_income_tax_joint: 705
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/credits/mt_capital_gain_credit.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/credits/mt_capital_gain_credit.yaml
+index 6f28a48eb44d..e0ff668fac62 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/credits/mt_capital_gain_credit.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/credits/mt_capital_gain_credit.yaml
+@@ -14,6 +14,23 @@
+   output:
+     mt_capital_gain_credit: 60
+ 
++- name: A dependent's gains give no credit on this return
++  period: 2023
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 2_000
++      child:
++        age: 10
++        long_term_capital_gains: 50_000
++    household:
++      state_code: MT
++  output:
++    mt_capital_gain_credit: [40, 0]
++
+ - name: A net capital loss produces no credit rather than a negative one
+   period: 2022
+   input:
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/exemptions/mt_dependent_exemptions_person.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/exemptions/mt_dependent_exemptions_person.yaml
+index 957e95d7e9d3..1c84db3055a6 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/exemptions/mt_dependent_exemptions_person.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/exemptions/mt_dependent_exemptions_person.yaml
+@@ -521,8 +521,10 @@
+     # (the net gain is only 1,000), so not a Montana dependent.
+     mt_dependent_exemptions_person: [0, 0]
+     # With the exemption on the net 1,000 the tax was 1,711.65;
+-    # 1,711.65 + 182.92 = 1,894.57.
+-    mt_income_tax: 1_894.57
++    # 1,711.65 + 182.92 = 1,894.57. The dependent's net 1,000 gain is on the
++    # dependent's own return, so it no longer gives the filers the 2% capital
++    # gain credit: 1,894.57 + 20 = 1,914.57.
++    mt_income_tax: 1_914.57
+ 
+ - name: Adult dependent whose short-term gain exceeds the exemption amount is not eligible despite a long-term loss
+   period: 2022
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/exemptions/mt_interest_exemption_person.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/exemptions/mt_interest_exemption_person.yaml
+index c1ec3ef42bbe..8578bfaae218 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/exemptions/mt_interest_exemption_person.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/exemptions/mt_interest_exemption_person.yaml
+@@ -58,3 +58,21 @@
+   output:
+     mt_interest_exemption_person: [0, 0]
+   
++
++- name: A dependent's interest does not dilute the filer's share
++  period: 2023
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 70
++        taxable_interest_income: 2_000
++        social_security_retirement: 20_000
++      child:
++        age: 10
++        taxable_interest_income: 50_000
++    household:
++      state_code: MT
++  output:
++    mt_interest_exemption_person: [800, 0]
++    mt_interest_exemption: 800
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_agi_indiv.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_agi_indiv.yaml
+index 157f8aa56a07..8538f597dd29 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_agi_indiv.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_agi_indiv.yaml
+@@ -1,4 +1,6 @@
+-- name: The dependent income goes to the spouse with the greater income
++- name: A dependent's Montana amounts stay off the head's separate AGI
++  # The dependent files their own return; only the head's own amounts
++  # count: 10,000 + 500 - 3,000.
+   period: 2021
+   input:
+     people: 
+@@ -31,7 +33,7 @@
+         members: [person1, person2, person3]
+         state_code: MT
+   output:
+-    mt_agi_indiv: [9_100, 1_600, 0]
++    mt_agi_indiv: [7_500, 1_600, 0]
+ 
+ - name: Test if mt_taxable_social_security works in formula 
+   period: 2021
+@@ -66,9 +68,43 @@
+         members: [person1, person2, person3]
+         state_code: MT
+   output:
+-    mt_agi_indiv: [9_200, 1_600, 0]
++    # 7,500 plus the head's own 100 Montana-taxable benefit difference.
++    mt_agi_indiv: [7_600, 1_600, 0]
+ 
+-- name: The dependent income goes to the spouse with the greater income, here not the head
++- name: A dependent's benefits and interest stay off the filers' separate AGIs
++  # Form 2 runs the Social Security worksheet on the taxpayer's and spouse's
++  # income; the child's are on the child's own return.
++  period: 2021
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 50_000
++      spouse:
++        is_tax_unit_spouse: true
++        age: 40
++        employment_income: 50_000
++      child:
++        age: 10
++        social_security_survivors: 20_000
++        tax_exempt_interest_income: 10_000
++    marital_units:
++      parents:
++        members: [head, spouse]
++      child_unit:
++        members: [child]
++    tax_units:
++      tax_unit:
++        members: [head, spouse, child]
++    households:
++      household:
++        members: [head, spouse, child]
++        state_code: MT
++  output:
++    mt_agi_indiv: [50_000, 50_000, 0]
++
++- name: A dependent's amounts stay off both spouses' separate AGIs when the higher earner is not the head
+   period: 2021
+   input:
+     people:
+@@ -107,10 +143,11 @@
+         members: [person1, person2, person3]
+         state_code: MT
+   output:
+-    # The first test's couple with the head and spouse labels exchanged.
+-    mt_agi_indiv: [9_100, 1_600, 0]
++    # The head and spouse labels exchanged: the spouse's own 10,000 + 500 -
++    # 3,000 and the head's own 2,000 + 300 - 700, whichever is labelled head.
++    mt_agi_indiv: [7_500, 1_600, 0]
+ 
+-- name: Spouses with equal income split the dependent income equally
++- name: Spouses with equal income keep their own amounts, and the dependent's stay off
+   period: 2021
+   input:
+     people:
+@@ -149,4 +186,5 @@
+         members: [person1, person2, person3]
+         state_code: MT
+   output:
+-    mt_agi_indiv: [5_500, 5_500, 0]
++    # The dependent's 1,000 of additions is on the dependent's own return.
++    mt_agi_indiv: [5_000, 5_000, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_agi_joint.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_agi_joint.yaml
+index f1e3425ed948..aef84f3a8071 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_agi_joint.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_agi_joint.yaml
+@@ -1,3 +1,24 @@
++- name: A dependent's U.S. government interest is not subtracted
++  period: 2023
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        us_govt_interest_person: 200
++        taxable_interest_income: 200
++      child:
++        age: 10
++        us_govt_interest_person: 50_000
++        taxable_interest_income: 50_000
++    household:
++      state_code: MT
++  output:
++    # Federal AGI 60,200 includes only the head's interest, and Montana
++    # subtracts only the head's 200: 60,000.
++    mt_agi_joint: 60_000
++
+ - name: A dependent's Montana subtraction stays off the filer's joint Montana AGI
+   period: 2022
+   input:
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_regular_income_tax_joint.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_regular_income_tax_joint.yaml
+index 8355e5b62d0d..7d2a14624b6a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_regular_income_tax_joint.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_regular_income_tax_joint.yaml
+@@ -62,3 +62,23 @@
+         state_code: MT
+   output:
+     mt_regular_income_tax_joint: 141
++
++- name: The filer nets their own gains when a dependent has a short-term loss
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        long_term_capital_gains: 10_000
++        mt_taxable_income_joint: 38_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -8_000
++    household:
++      state_code: MT
++  output:
++    # 4.7% of $28,000 of ordinary income.
++    mt_regular_income_tax_joint: 1_316
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_taxable_social_security_joint.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_taxable_social_security_joint.yaml
+new file mode 100644
+index 000000000000..cfdbf15f01c5
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/tax/income/mt_taxable_social_security_joint.yaml
+@@ -0,0 +1,58 @@
++- name: A dependent's tax-exempt interest and benefits are on the dependent's own return
++  period: 2023
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 70
++        social_security_retirement: 30_000
++        employment_income: 20_000
++      child:
++        age: 10
++        tax_exempt_interest_income: 50_000
++        social_security_survivors: 10_000
++    household:
++      state_code: MT
++  output:
++    mt_taxable_social_security_joint: 5_350
++    taxable_social_security: [5_350, 0]
++
++- name: Same household without the dependent's income
++  period: 2023
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 70
++        social_security_retirement: 30_000
++        employment_income: 20_000
++      child:
++        age: 10
++    household:
++      state_code: MT
++  output:
++    mt_taxable_social_security_joint: 5_350
++    taxable_social_security: [5_350, 0]
++
++- name: A dependent's deductions stay off the filer's Social Security worksheet
++  period: 2023
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 70
++        is_tax_unit_head: true
++        employment_income: 20_000
++        social_security_retirement: 30_000
++      child:
++        age: 20
++        is_tax_unit_dependent: true
++        is_full_time_student: true
++        mt_applicable_ald_deductions: 1_000
++        student_loan_interest_ald: 500
++        mt_subtractions: 1_500
++    household:
++      state_code: MT
++  output:
++    # 50% of $9,000 plus 85% of $1,000.
++    mt_taxable_social_security_joint: 5_350
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/nd/tax/income/nd_ltcg_subtraction.yaml b/policyengine_us/tests/policy/baseline/gov/states/nd/tax/income/nd_ltcg_subtraction.yaml
+index d3a64990c9d0..9ccf8c0fe1d2 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/nd/tax/income/nd_ltcg_subtraction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/nd/tax/income/nd_ltcg_subtraction.yaml
+@@ -31,3 +31,95 @@
+       state_code: ND
+   output:
+     nd_ltcg_subtraction: (7_000 - 2_000) * 0.40
++
++- name: A dependent's long-term capital gains are on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 50_000
++        long_term_capital_gains: 2_000
++      child:
++        age: 10
++        long_term_capital_gains: 10_000
++    household:
++      state_code: ND
++  output:
++    nd_ltcg_subtraction: 800
++
++- name: A dependent's short-term capital loss does not reduce the filer's subtraction
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 50_000
++        long_term_capital_gains: 2_000
++      child:
++        age: 10
++        short_term_capital_gains: -1_500
++    household:
++      state_code: ND
++  output:
++    nd_ltcg_subtraction: 800
++
++- name: No exclusion when the filers have a net long-term capital loss
++  # Form ND-1 line 6 worksheet, line 1: if zero or less, no exclusion.
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 50_000
++        long_term_capital_gains: -2_000
++        short_term_capital_gains: 5_000
++    household:
++      state_code: ND
++  output:
++    nd_ltcg_subtraction: 0
++
++- name: Capital gain distributions reported without Schedule D count
++  # Form ND-1 line 6 worksheet: enter the distributions on line 3.
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 50_000
++        non_sch_d_capital_gains: 1_000
++    household:
++      state_code: ND
++  output:
++    nd_ltcg_subtraction: 400
++
++- name: A negative distribution does not reduce the filer's long-term gain
++  period: 2025
++  input:
++    state_code: ND
++    long_term_capital_gains: 10_000
++    non_sch_d_capital_gains: -1_000
++  output:
++    # 40% of (10,000 + max(0, -1,000)) = 4,000.
++    nd_ltcg_subtraction: 4_000
++
++- name: A negative distribution does not cancel the spouse's distribution
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        long_term_capital_gains: 10_000
++        non_sch_d_capital_gains: -1_000
++      spouse:
++        is_tax_unit_spouse: true
++        non_sch_d_capital_gains: 1_000
++    household:
++      state_code: ND
++  output:
++    # 40% of (10,000 + max(0, -1,000) + 1,000) = 4,400.
++    nd_ltcg_subtraction: 4_400
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/nd/tax/income/nd_qdiv_subtraction.yaml b/policyengine_us/tests/policy/baseline/gov/states/nd/tax/income/nd_qdiv_subtraction.yaml
+index 0680681e7d2a..7d7150b1ea1d 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/nd/tax/income/nd_qdiv_subtraction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/nd/tax/income/nd_qdiv_subtraction.yaml
+@@ -12,3 +12,20 @@
+       state_code: ND
+   output:
+     nd_qdiv_subtraction: 800 * 0.40
++
++- name: A dependent's qualified dividends are on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 50_000
++        qualified_dividend_income: 1_000
++      child:
++        age: 10
++        qualified_dividend_income: 5_000
++    household:
++      state_code: ND
++  output:
++    nd_qdiv_subtraction: 400
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/nh/tax/income/nh_taxable_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/nh/tax/income/nh_taxable_income.yaml
+new file mode 100644
+index 000000000000..285c751a8cb9
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/nh/tax/income/nh_taxable_income.yaml
+@@ -0,0 +1,18 @@
++- name: A dependent's interest and dividends are on the dependent's own return
++  period: 2024
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        taxable_interest_income: 3_000
++      child:
++        age: 10
++        taxable_interest_income: 50_000
++        qualified_dividend_income: 5_000
++    household:
++      state_code: NH
++  output:
++    nh_taxable_income: 600
++    nh_total_exemptions: 2_400
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/oh/tax/income/deductions/oh_deductions.yaml b/policyengine_us/tests/policy/baseline/gov/states/oh/tax/income/deductions/oh_deductions.yaml
+index 258f1c46384b..2ffdd14fcf03 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/oh/tax/income/deductions/oh_deductions.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/oh/tax/income/deductions/oh_deductions.yaml
+@@ -1,3 +1,22 @@
++- name: The filer deducts only their $200 in U.S. government interest
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        us_govt_interest_person: 200
++        taxable_interest_income: 200
++      child:
++        age: 10
++        us_govt_interest_person: 50_000
++        taxable_interest_income: 50_000
++    household:
++      state_code: OH
++  output:
++    oh_deductions: [200, 0]
++
+ - name: Ohio deducts the disability benefits included in federal AGI.
+   period: 2024
+   input:
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/pa/tax/income/forgiveness/pa_eligibility_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/pa/tax/income/forgiveness/pa_eligibility_income.yaml
+index 7bcc9be82e2e..34595a7a4960 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/pa/tax/income/forgiveness/pa_eligibility_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/pa/tax/income/forgiveness/pa_eligibility_income.yaml
+@@ -1,3 +1,38 @@
++- name: A dependent's tax-exempt interest is not the claimant's eligibility income
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 82
++        social_security_retirement: 18_000
++        taxable_pension_income: 8_000
++        tax_exempt_interest_income: 500
++      child:
++        age: 10
++        tax_exempt_interest_income: 50_000
++    household:
++      state_code: PA
++  output:
++    pa_eligibility_income: 500
++
++- name: Same household without the dependent's interest
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 82
++        social_security_retirement: 18_000
++        taxable_pension_income: 8_000
++        tax_exempt_interest_income: 500
++      child:
++        age: 10
++    household:
++      state_code: PA
++  output:
++    pa_eligibility_income: 500
++
+ - name: Case 1, military pension benefits are excluded from PA tax forgiveness eligibility income per PA-40 SP.
+   period: 2025
+   input:
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/sc/tax/income/deductions/net_captial_gain/sc_net_capital_gain_deduction.yaml b/policyengine_us/tests/policy/baseline/gov/states/sc/tax/income/deductions/net_captial_gain/sc_net_capital_gain_deduction.yaml
+index d2906f41389a..0f51ad765888 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/sc/tax/income/deductions/net_captial_gain/sc_net_capital_gain_deduction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/sc/tax/income/deductions/net_captial_gain/sc_net_capital_gain_deduction.yaml
+@@ -33,3 +33,75 @@
+     short_term_capital_gains: -5_000
+   output: 
+     sc_net_capital_gain_deduction: 880
++
++- name: A dependent's gains are on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++        long_term_capital_gains: 100_000
++    household:
++      state_code: SC
++  output:
++    sc_net_capital_gain_deduction: 4_400
++
++- name: The filer keeps their deduction when a dependent has a short-term loss
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -8_000
++    household:
++      state_code: SC
++  output:
++    # 44% of $10,000.
++    sc_net_capital_gain_deduction: 4_400
++
++- name: Capital gain distributions of the filers count, a dependent's gain does not
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        employment_income: 39_918
++        non_sch_d_capital_gains: 10_901
++      spouse:
++        age: 40
++        is_tax_unit_spouse: true
++        employment_income: 62_935
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        long_term_capital_gains: 14_514
++    household:
++      state_code: SC
++  output:
++    # 44% of $10,901.
++    sc_net_capital_gain_deduction: 4_796.44
++
++- name: A short-term loss comes off capital gain distributions too
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    state_code: SC
++    employment_income: 60_000
++    non_sch_d_capital_gains: 1_000
++    short_term_capital_gains: -400
++  output:
++    # 44% of ($1,000 - $400).
++    sc_net_capital_gain_deduction: 264
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ut/tax/income/credits/retirement_credit/ut_retirement_credit_max.yaml b/policyengine_us/tests/policy/baseline/gov/states/ut/tax/income/credits/retirement_credit/ut_retirement_credit_max.yaml
+index 71275114c66f..827777f2f3ab 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ut/tax/income/credits/retirement_credit/ut_retirement_credit_max.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ut/tax/income/credits/retirement_credit/ut_retirement_credit_max.yaml
+@@ -48,24 +48,30 @@
+     people:
+       person1:
+         age: 80
++        is_tax_unit_head: true
+         tax_exempt_interest_income: 500
+-      person2: 
++      person2:
+         age: 64
++        is_tax_unit_dependent: true
+         tax_exempt_interest_income: 500
+       person3:
+         age: 80
++        is_tax_unit_dependent: true
+         tax_exempt_interest_income: 500
+     tax_units:
+       tax_unit:
+-        members: [person1, person2,person3]
++        members: [person1, person2, person3]
+         ut_total_income: 30_000
+         filing_status: SINGLE
+     households:
+       household:
+-        members: [person1, person2]
++        members: [person1, person2, person3]
+         state_code: UT
+-  output:  
+-    ut_retirement_credit_max: 737.5 # phase-out reduction partially eliminates credit: 900-(30000+3*500-25000)/0.025 = 737.5
++  output:
++    # Only the head is a claimant, and only the head's tax-exempt interest
++    # counts; the dependents' is on their own returns (Utah Code 59-10-1019).
++    # 450 - (30_000 + 500 - 25_000) * 0.025 = 312.5.
++    ut_retirement_credit_max: 312.5
+ 
+ - name: UT retirement credit max unit test 4
+   period: 2022
+@@ -115,7 +121,9 @@
+         members: [person1, person2]
+         state_code: UT
+   output:  
+-    ut_retirement_credit_max: 662.5
++    # person2 is a dependent, so only the head's and spouse's tax-exempt
++    # interest counts: 900 - (40_000 + 2 * 500 - 32_000) * 0.025 = 675.
++    ut_retirement_credit_max: 675
+ 
+ - name: Edge case test, birth year
+   period: 2022
+@@ -138,3 +146,20 @@
+         state_code: UT
+   output: 
+     ut_retirement_credit_max: 300
++
++- name: An elderly dependent is not a claimant, and a dependent's interest is on their own return
++  period: 2022
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 75
++        taxable_pension_income: 20_000
++      parent:
++        age: 95
++        is_tax_unit_dependent: true
++        tax_exempt_interest_income: 50_000
++    household:
++      state_code: UT
++  output:
++    ut_retirement_credit_max: 450
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ut/tax/income/credits/ss_benefits_credit/ut_ss_benefits_credit_max.yaml b/policyengine_us/tests/policy/baseline/gov/states/ut/tax/income/credits/ss_benefits_credit/ut_ss_benefits_credit_max.yaml
+index 9f8b8f140771..9f521aaeaf05 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ut/tax/income/credits/ss_benefits_credit/ut_ss_benefits_credit_max.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ut/tax/income/credits/ss_benefits_credit/ut_ss_benefits_credit_max.yaml
+@@ -52,3 +52,36 @@
+     state_code: UT
+   output:
+     ut_ss_benefits_credit_max: 4_700  
++
++- name: A dependent's tax-exempt interest is on the dependent's own return
++  period: 2022
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 70
++        social_security_retirement: 30_000
++        taxable_pension_income: 20_000
++      child:
++        age: 10
++        tax_exempt_interest_income: 50_000
++    household:
++      state_code: UT
++  output:
++    ut_ss_benefits_credit_max: 259.475
++
++- name: Same household without the dependent's interest
++  period: 2022
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 70
++        social_security_retirement: 30_000
++        taxable_pension_income: 20_000
++      child:
++        age: 10
++    household:
++      state_code: UT
++  output:
++    ut_ss_benefits_credit_max: 259.475
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ut/tax/income/credits/ut_ctc_potential.yaml b/policyengine_us/tests/policy/baseline/gov/states/ut/tax/income/credits/ut_ctc_potential.yaml
+new file mode 100644
+index 000000000000..64cf55c34299
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ut/tax/income/credits/ut_ctc_potential.yaml
+@@ -0,0 +1,15 @@
++- name: A dependent's tax-exempt interest is on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 40_000
++      child:
++        age: 3
++        tax_exempt_interest_income: 50_000
++    household:
++      state_code: UT
++  output:
++    ut_ctc_potential: 1_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/va/tax/income/subtractions/va_national_guard_subtraction.yaml b/policyengine_us/tests/policy/baseline/gov/states/va/tax/income/subtractions/va_national_guard_subtraction.yaml
+index 237fc945d667..0fba64b57fa8 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/va/tax/income/subtractions/va_national_guard_subtraction.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/va/tax/income/subtractions/va_national_guard_subtraction.yaml
+@@ -81,3 +81,79 @@
+     # min(7,000, 5,500) = 5,500 for the head; the spouse has no Guard pay.
+     va_national_guard_subtraction_person: [5_500, 0]
+     va_national_guard_subtraction: 5_500
++
++- name: A dependent's Guard pay neither uses up the cap nor shares in it
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 30
++        employment_income: 50_000
++        va_national_guard_pay: 5_500
++      student:
++        age: 20
++        is_tax_unit_dependent: true
++        va_national_guard_pay: 5_500
++    household:
++      state_code: VA
++  output:
++    va_national_guard_subtraction: 5_500
++    va_national_guard_subtraction_person: [5_500, 0]
++    va_subtractions: 5_500
++
++- name: Qualifying Guard pay is counted for a sole filer
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 40_000
++        va_national_guard_pay: 1_200
++      child:
++        age: 20
++        is_tax_unit_dependent: true
++        va_national_guard_pay: 5_500
++    household:
++      state_code: VA
++  output:
++    # The filer receives min($1,200, $5,500). The dependent receives $0.
++    va_national_guard_subtraction: 1_200
++    va_national_guard_subtraction_person: [1_200, 0]
++    va_subtractions: 1_200
++
++- name: Each spouse subtracts their own qualifying pay up to the cap
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 40_000
++        va_national_guard_pay: 6_000
++      spouse:
++        is_tax_unit_spouse: true
++        age: 40
++        employment_income: 40_000
++        va_national_guard_pay: 2_000
++    household:
++      state_code: VA
++  output:
++    # Wages include Guard pay. min(6,000, 5,500) + min(2,000, 5,500) = 7,500.
++    va_national_guard_subtraction: 7_500
++    va_national_guard_subtraction_person: [5_500, 2_000]
++    va_subtractions_person: [5_500, 2_000]
++    va_subtractions: 7_500
++
++- name: Ordinary active-duty pay does not qualify for the Virginia Guard subtraction
++  period: 2025
++  input:
++    state_code: VA
++    employment_income: 40_000
++    military_service_income: 6_000
++  output:
++    # No qualifying Guard wages, so min(0, 5,500) = 0.
++    va_national_guard_subtraction: 0
++    va_national_guard_subtraction_person: 0
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/va/tax/income/va_subtractions.yaml b/policyengine_us/tests/policy/baseline/gov/states/va/tax/income/va_subtractions.yaml
+new file mode 100644
+index 000000000000..3adb2787ed98
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/va/tax/income/va_subtractions.yaml
+@@ -0,0 +1,19 @@
++- name: A dependent's U.S. government interest is not subtracted
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        us_govt_interest_person: 1_000
++        taxable_interest_income: 1_000
++      child:
++        age: 10
++        us_govt_interest_person: 5_000
++        taxable_interest_income: 5_000
++    household:
++      state_code: VA
++  output:
++    va_subtractions: 1_000
++    va_subtractions_person: [1_000, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/agi/vt_additions.yaml b/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/agi/vt_additions.yaml
+new file mode 100644
+index 000000000000..3c16ccdd0ee7
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/agi/vt_additions.yaml
+@@ -0,0 +1,26 @@
++- name: A dependent's tax-exempt interest is not added
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        tax_exempt_interest_income: 300
++      child:
++        age: 10
++        tax_exempt_interest_income: 5_000
++    household:
++      state_code: VT
++  output:
++    vt_additions: 300
++
++- name: Vermont adds amounts supplied in other additions in 2026
++  period: 2026
++  input:
++    state_code: VT
++    tax_exempt_interest_income: 300
++    vt_other_additions: 5_000
++  output:
++    # $300 of filer interest plus $5,000 of other additions.
++    vt_additions: 5_300
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/agi/vt_capital_gains_exclusion.yaml b/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/agi/vt_capital_gains_exclusion.yaml
+index 403e00d94bc2..cda98be48157 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/agi/vt_capital_gains_exclusion.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/agi/vt_capital_gains_exclusion.yaml
+@@ -39,6 +39,9 @@
+     state_code: VT
+     adjusted_net_capital_gain: 12_600
+     taxable_income: 12_700
++    # The VT-eligible gains are part of the filer's long-term gains
++    # (Schedule IN-153 line 15 is no more than net capital gain).
++    long_term_capital_gains: 12_600
+     long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 12_600
+   output:
+     # Flat: min(12600, 5000) = 5000
+@@ -54,6 +57,9 @@
+     state_code: VT
+     adjusted_net_capital_gain: 12_600
+     taxable_income: 12_500
++    # The VT-eligible gains are part of the filer's long-term gains
++    # (Schedule IN-153 line 15 is no more than net capital gain).
++    long_term_capital_gains: 12_600
+     long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 12_600
+   output:
+     # Flat: 5000, Percentage: 5040, Chosen: 5040
+@@ -110,3 +116,51 @@
+     adjusted_net_capital_gain: 4_000
+     # min(4,000, 5,000); 40% of taxable income (54,000 - 23,625) is 12,150.
+     vt_capital_gains_exclusion: 4_000
++
++- name: Other Vermont additions leave the capital gains exclusion cap unchanged
++  period: 2026
++  input:
++    state_code: VT
++    adjusted_net_capital_gain: 5_000
++    taxable_income: 4_000
++    vt_other_additions: 5_000
++  output:
++    # The $5,000 flat exclusion is limited to 40% of $4,000, or $1,600.
++    vt_capital_gains_exclusion: 1_600
++
++- name: Vermont excludes part of the section 1202 gain it adds back
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    state_code: VT
++    employment_income: 80_000
++    vt_federally_excluded_section_1202_gain: 20_000
++    long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 20_000
++  output:
++    # Vermont adds all 20,000 and excludes 40% of 20,000 = 8,000.
++    vt_additions: 20_000
++    vt_percentage_capital_gains_exclusion: 8_000
++    vt_capital_gains_exclusion: 8_000
++
++- name: The Vermont flat exclusion cap includes the section 1202 addition
++  period: 2026
++  input:
++    state_code: VT
++    taxable_income: 0
++    vt_federally_excluded_section_1202_gain: 10_000
++  output:
++    # min(5,000 flat exclusion, 40% of (0 + 10,000)) = 4,000.
++    vt_capital_gains_exclusion: 4_000
++
++- name: Vermont starts adding back section 1202 gains in 2026
++  period: 2025
++  input:
++    state_code: VT
++    employment_income: 80_000
++    vt_federally_excluded_section_1202_gain: 20_000
++    long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 20_000
++  output:
++    # In 2025 the federal exclusion leaves zero gains for Vermont.
++    vt_additions: 0
++    vt_percentage_capital_gains_exclusion: 0
++    vt_capital_gains_exclusion: 0
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/agi/vt_percentage_capital_gains_exclusion.yaml b/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/agi/vt_percentage_capital_gains_exclusion.yaml
+index bd5b9f62e60f..625fbedb0b6a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/agi/vt_percentage_capital_gains_exclusion.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/vt/tax/income/agi/vt_percentage_capital_gains_exclusion.yaml
+@@ -23,6 +23,7 @@
+   period: 2022
+   input:
+     state_code: VT
++    long_term_capital_gains: 1_000  # The eligible gains are part of these.
+     long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 1_000
+   output:
+     vt_percentage_capital_gains_exclusion: 400
+@@ -31,6 +32,7 @@
+   period: 2022
+   input:
+     state_code: VT
++    long_term_capital_gains: 900_000  # The eligible gains are part of these.
+     long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 900_000
+   output:
+     vt_percentage_capital_gains_exclusion: 350_000
+@@ -43,3 +45,164 @@
+     long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 10_000
+   output:
+     vt_percentage_capital_gains_exclusion: 4_000  # 40% of 10k eligible only
++
++- name: A dependent's eligible gains are on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 150_000
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++        long_term_capital_gains: 100_000
++        long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 100_000
++    household:
++      state_code: VT
++  output:
++    vt_percentage_capital_gains_exclusion: 0
++    vt_capital_gains_exclusion: 5_000
++    adjusted_gross_income: 160_000
++    vt_income_tax: 6_623.2
++
++- name: Same household without the dependent's gains
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 150_000
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++    household:
++      state_code: VT
++  output:
++    vt_percentage_capital_gains_exclusion: 0
++    vt_capital_gains_exclusion: 5_000
++    adjusted_gross_income: 160_000
++    vt_income_tax: 6_623.2
++
++- name: Eligible gains are netted against a short-term loss first
++  # Schedule IN-153 Part II starts from Part I line 4, the smaller of
++  # Schedule D lines 15 and 16: min(10,000, 10,000 - 20,000) is a loss.
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 80_000
++        long_term_capital_gains: 10_000
++        long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 10_000
++        short_term_capital_gains: -20_000
++    household:
++      state_code: VT
++  output:
++    vt_percentage_capital_gains_exclusion: 0
++
++- name: Eligible gains are limited to the net gain
++  # Line 15 is no more than the 6,000 net gain: 40% x 6,000.
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 80_000
++        long_term_capital_gains: 10_000
++        long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 10_000
++        short_term_capital_gains: -4_000
++    household:
++      state_code: VT
++  output:
++    vt_percentage_capital_gains_exclusion: 2_400
++
++- name: The Form 4952 election share on gains comes off the eligible gains
++  # Schedule IN-153 line 7 = 100,000 x 100,000 / (100,000 + 100,000) = 50,000;
++  # line 17 = 100,000 - 50,000; 40% = 20,000.
++  period: 2024
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 50
++        employment_income: 80_000
++        long_term_capital_gains: 100_000
++        long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 100_000
++        qualified_dividend_income: 100_000
++        investment_income_elected_form_4952: 100_000
++    household:
++      state_code: VT
++  output:
++    vt_percentage_capital_gains_exclusion: 20_000
++
++- name: The filer allocates their own Form 4952 election using their own qualified dividends
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        long_term_capital_gains: 100_000
++        long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 100_000
++        qualified_dividend_income: 100_000
++        investment_income_elected_form_4952: 100_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        qualified_dividend_income: 100_000
++        investment_income_elected_form_4952: 50_000
++    household:
++      state_code: VT
++  output:
++    # Half the $100,000 election falls on gains. The filer excludes 40% of $50,000.
++    vt_percentage_capital_gains_exclusion: 20_000
++
++- name: Other Vermont additions do not increase the gain ceiling
++  period: 2026
++  input:
++    state_code: VT
++    long_term_capital_gains: 10_000
++    long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 10_000
++    short_term_capital_gains: -4_000
++    vt_other_additions: 100_000
++  output:
++    # Net gain = $10,000 - $4,000 = $6,000. Exclusion = 40% of $6,000.
++    vt_percentage_capital_gains_exclusion: 2_400
++
++- name: The Form 4952 election does not take away gain from land used in a business
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    state_code: VT
++    long_term_capital_gains: 20_000
++    long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 20_000
++    qualified_dividend_income: 10_000
++    investment_income_elected_form_4952: 5_000
++    vt_form_4952_net_capital_gain: 0
++  output:
++    # Line 4e is zero, so the $5,000 election is all dividends.
++    # Vermont excludes 40% of the $20,000 eligible gain = $8,000.
++    vt_percentage_capital_gains_exclusion: 8_000
++
++- name: Gains entered as noninvestment stay out of line 4e when it is blank
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    state_code: VT
++    employment_income: 60_000
++    long_term_capital_gains: 20_000
++    long_term_capital_gains_on_assets_eligible_for_vt_exclusion: 20_000
++    long_term_noninvestment_capital_gains: 20_000
++    qualified_dividend_income: 10_000
++    investment_income_elected_form_4952: 5_000
++  output:
++    # Line 4e = $20,000 - $20,000 = $0, so the election is all dividends:
++    # 40% of $20,000.
++    vt_form_4952_net_capital_gain: 0
++    vt_percentage_capital_gains_exclusion: 8_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wa/tax/income/millionaires_tax/wa_millionaires_tax.yaml b/policyengine_us/tests/policy/baseline/gov/states/wa/tax/income/millionaires_tax/wa_millionaires_tax.yaml
+index 03149587cf23..992fc3049ce0 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/wa/tax/income/millionaires_tax/wa_millionaires_tax.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/wa/tax/income/millionaires_tax/wa_millionaires_tax.yaml
+@@ -188,7 +188,7 @@
+     wa_millionaires_tax_taxable_income: 200_000
+     wa_millionaires_tax: 19_800
+ 
+-- name: Case 18, long-term capital loss is added back into Washington base income.
++- name: Case 18, the federal long-term capital loss deduction is added back.
+   period: 2028
+   absolute_error_margin: 1
+   input:
+@@ -196,10 +196,10 @@
+     adjusted_gross_income: 1_900_000
+     long_term_capital_gains: -100_000
+   output:
+-    # Base income = $1.9M AGI - (-$100K LTCG) = $2M
+-    # Taxable = $2M - $1M standard = $1M
+-    wa_millionaires_tax_base_income: 2_000_000
+-    wa_millionaires_tax: 99_000
++    # $1.9M federal AGI + $3,000 federal loss deduction = $1,903,000.
++    # ($1,903,000 - $1M standard deduction) × 9.9% = $89,397.
++    wa_millionaires_tax_base_income: 1_903_000
++    wa_millionaires_tax: 89_397
+ 
+ - name: Case 19, MFS filer gets half of the combined standard deduction.
+   period: 2028
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wa/tax/income/millionaires_tax/wa_millionaires_tax_base_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/wa/tax/income/millionaires_tax/wa_millionaires_tax_base_income.yaml
+new file mode 100644
+index 000000000000..0f6aed17fa88
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/wa/tax/income/millionaires_tax/wa_millionaires_tax_base_income.yaml
+@@ -0,0 +1,112 @@
++- name: The filer leaves a dependent's gains and interest out of the tax base
++  period: 2028
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        employment_income: 1_200_000
++        long_term_capital_gains: 100_000
++        tax_exempt_interest_income: 1_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        long_term_capital_gains: 50_000
++        tax_exempt_interest_income: 25_000
++    household:
++      state_code: WA
++  output:
++    # $1,300,000 of AGI less $100,000 of gains plus $1,000 of interest.
++    wa_millionaires_tax_base_income: 1_201_000
++
++- name: Long-term loss add-back is limited to the loss in federal AGI
++  period: 2028
++  input:
++    state_code: WA
++    employment_income: 1_500_000
++    long_term_capital_gains: -60_000
++  output:
++    # $1,497,000 federal AGI + $3,000 federal loss deduction = $1,500,000.
++    limited_capital_loss: 3_000
++    adjusted_gross_income: 1_497_000
++    wa_millionaires_tax_base_income: 1_500_000
++
++- name: Short-term capital losses consume the federal deduction first
++  period: 2028
++  input:
++    state_code: WA
++    employment_income: 1_500_000
++    short_term_capital_gains: -2_000
++    long_term_capital_gains: -60_000
++  output:
++    # Of the $3,000 federal deduction, $1,000 is long-term.
++    # $1,497,000 federal AGI + $1,000 = $1,498,000.
++    wa_millionaires_tax_base_income: 1_498_000
++
++- name: A long-term loss can offset short-term gains in federal AGI
++  period: 2028
++  input:
++    state_code: WA
++    employment_income: 1_500_000
++    short_term_capital_gains: 10_000
++    long_term_capital_gains: -60_000
++  output:
++    # The loss offsets $10,000 of gain and $3,000 of other income.
++    # $1,497,000 federal AGI + $13,000 = $1,510,000.
++    wa_millionaires_tax_base_income: 1_510_000
++
++- name: A capital gain distribution is deducted from federal AGI
++  period: 2028
++  input:
++    state_code: WA
++    employment_income: 1_200_000
++    non_sch_d_capital_gains: 20_000
++  output:
++    # 1,220,000 federal AGI - 20,000 long-term distribution = 1,200,000.
++    adjusted_gross_income: 1_220_000
++    wa_millionaires_tax_base_income: 1_200_000
++
++- name: Washington removes the whole long-term gain when a short-term loss offsets part of it
++  period: 2028
++  input:
++    state_code: WA
++    employment_income: 1_200_000
++    long_term_capital_gains: 10_000
++    short_term_capital_gains: -5_000
++  output:
++    # 1,205,000 federal AGI - 10,000 = 1,195,000. The short-term loss stays in.
++    adjusted_gross_income: 1_205_000
++    wa_millionaires_tax_base_income: 1_195_000
++
++- name: Only the filer's gains return to the base when the filer owes the capital gains tax
++  period: 2028
++  absolute_error_margin: 0.1
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        employment_income: 1_200_000
++        long_term_capital_gains: 500_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        long_term_capital_gains: 50_000
++    household:
++      state_code: WA
++  output:
++    # 1,700,000 federal AGI - 500,000 + 500,000 of Washington capital gains.
++    wa_millionaires_tax_base_income: 1_700_000
++
++- name: Fund distributions return to the base when the filer owes the capital gains tax
++  period: 2028
++  absolute_error_margin: 0.1
++  input:
++    state_code: WA
++    employment_income: 1_200_000
++    non_sch_d_capital_gains: 1_200_000
++  output:
++    # 2,400,000 federal AGI - 1,200,000 + 1,200,000 of Washington capital gains.
++    adjusted_gross_income: 2_400_000
++    wa_millionaires_tax_base_income: 2_400_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wa/tax/income/wa_capital_gains_tax.yaml b/policyengine_us/tests/policy/baseline/gov/states/wa/tax/income/wa_capital_gains_tax.yaml
+index c6a2dc943323..214be74806d7 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/wa/tax/income/wa_capital_gains_tax.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/wa/tax/income/wa_capital_gains_tax.yaml
+@@ -94,6 +94,34 @@
+     # 7% x $2,000,000 + 2.9% x $1,000,000 = $169,000
+     wa_capital_gains_tax: 169_000
+ 
++- name: A dependent's gains are on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 100_000
++      child:
++        age: 10
++        long_term_capital_gains: 300_000
++    household:
++      state_code: WA
++  output:
++    wa_capital_gains_tax: 0
++
++- name: Capital gain distributions from a mutual fund are taxed
++  period: 2025
++  absolute_error_margin: 0.1
++  input:
++    long_term_capital_gains: 200_000
++    non_sch_d_capital_gains: 178_000
++    state_code: WA
++  output:
++    # ($200,000 + $178,000 - $278,000) * 7% = $7,000
++    wa_capital_gains_tax: 7_000
++
+ - name: 2024 sub-boxes and total resolved without dropping dollars in WA
+   period: 2024
+   absolute_error_margin: 0.01
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_additions.yaml b/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_additions.yaml
+new file mode 100644
+index 000000000000..10e3aca4f239
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_additions.yaml
+@@ -0,0 +1,16 @@
++- name: A dependent's tax-exempt interest is not added
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        tax_exempt_interest_income: 300
++      child:
++        age: 10
++        tax_exempt_interest_income: 5_000
++    household:
++      state_code: WI
++  output:
++    wi_additions: 300
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_capital_gain_loss_subtration.yaml b/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_capital_gain_loss_subtration.yaml
+index 78a963a6248b..488d38e188c7 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_capital_gain_loss_subtration.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_capital_gain_loss_subtration.yaml
+@@ -546,3 +546,39 @@
+     wi_capital_gain_loss_addition: 2_000
+     wi_capital_gain_loss_subtraction: 0
+     wi_agi: 159_000
++
++- name: A dependent's gains are on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++        long_term_capital_gains: 100_000
++    household:
++      state_code: WI
++  output:
++    wi_capital_gain_loss_subtraction: 3_000
++
++- name: The filer keeps their deduction when a dependent has a short-term loss
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 40
++        is_tax_unit_head: true
++        long_term_capital_gains: 10_000
++      child:
++        age: 10
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -8_000
++    household:
++      state_code: WI
++  output:
++    # 30% of $10,000.
++    wi_capital_gain_loss_subtraction: 3_000
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_capital_loss.yaml b/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_capital_loss.yaml
+index 70ea40fde593..2bc5cb5f2519 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_capital_loss.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/wi/tax/income/wi_capital_loss.yaml
+@@ -171,3 +171,30 @@
+     # Federal AGI and Wisconsin each deduct 3,000 of the 5,000.
+     wi_capital_loss: 3_000
+     wi_agi: 157_000
++
++- name: A dependent's capital loss is on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        long_term_capital_gains: 1_000
++      child:
++        age: 10
++        short_term_capital_gains: -20_000
++    household:
++      state_code: WI
++  output:
++    wi_capital_loss: 0
++
++- name: A capital gain distribution offsets a Wisconsin short-term loss
++  period: 2022
++  input:
++    state_code: WI
++    short_term_capital_gains: -2_500
++    non_sch_d_capital_gains: 2_200
++  output:
++    # Schedule WD line 18 is -2,500 + 2,200 = -300. Line 28 is min(300, 500).
++    wi_capital_loss: 300
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wv/tax/income/credits/liftc/wv_low_income_family_tax_credit_agi.yaml b/policyengine_us/tests/policy/baseline/gov/states/wv/tax/income/credits/liftc/wv_low_income_family_tax_credit_agi.yaml
+new file mode 100644
+index 000000000000..67f5c43b8295
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/wv/tax/income/credits/liftc/wv_low_income_family_tax_credit_agi.yaml
+@@ -0,0 +1,17 @@
++- name: A dependent's tax-exempt interest is on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 82
++        social_security_retirement: 18_000
++        taxable_pension_income: 8_000
++        tax_exempt_interest_income: 500
++      child:
++        age: 10
++        tax_exempt_interest_income: 50_000
++    household:
++      state_code: WV
++  output:
++    wv_low_income_family_tax_credit_agi: 8_500
+diff --git a/policyengine_us/tests/policy/baseline/household/income/tax_unit/us_govt_interest.yaml b/policyengine_us/tests/policy/baseline/household/income/tax_unit/us_govt_interest.yaml
+new file mode 100644
+index 000000000000..d74085f3597e
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/household/income/tax_unit/us_govt_interest.yaml
+@@ -0,0 +1,18 @@
++- name: A dependent's U.S. government interest is on the dependent's own return
++  period: 2025
++  input:
++    people:
++      head:
++        is_tax_unit_head: true
++        age: 40
++        employment_income: 60_000
++        us_govt_interest_person: 1_000
++        taxable_interest_income: 1_000
++      child:
++        age: 10
++        us_govt_interest_person: 5_000
++        taxable_interest_income: 5_000
++    household:
++      state_code: CA
++  output:
++    us_govt_interest: 1_000
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/filer_loss_limited_net_capital_gains_person.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/filer_loss_limited_net_capital_gains_person.py
+index 3b63059ba8dd..53b7ceb6b473 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/filer_loss_limited_net_capital_gains_person.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/filer_loss_limited_net_capital_gains_person.py
+@@ -11,13 +11,12 @@ class filer_loss_limited_net_capital_gains_person(Variable):
+     unit = USD
+     definition_period = YEAR
+     documentation = (
+-        "Each head's or spouse's share of filer_loss_limited_net_capital_gains: "
+-        "the person's own capital gains and losses plus capital gain "
+-        "distributions, with a net loss of the head and spouse limited and "
+-        "allocated in proportion. A tax unit dependent's gains and losses are "
+-        "on the dependent's own return, so the dependent has none here and "
+-        "takes no part in the loss limit, unlike "
+-        "loss_limited_net_capital_gains_person."
++        "A sole filer receives the return's loss-limited net capital gain or "
++        "loss. Joint filers use their own gains, losses and distributions. "
++        "When both the return and their combined components show a net loss, "
++        "each spouse gets a proportional share of the return's loss, scaling "
++        "positive and negative shares by the same factor. A dependent has "
++        "no share of the filers' gains or losses."
+     )
+     reference = "https://www.irs.gov/pub/irs-prior/f1040sd--2025.pdf#page=2"
+ 
+@@ -36,6 +35,10 @@ class filer_loss_limited_net_capital_gains_person(Variable):
+             out=np.zeros_like(own_gains),
+             where=filer_gains != 0,
+         )
+-        # With a net gain each filer keeps their own amount; with a net loss
+-        # the limited loss is shared in proportion to each filer's own.
+-        return where(filer_gains < 0, filer_limited * proportion, own_gains)
++        joint_share = where(
++            (filer_gains < 0) & (filer_limited < 0),
++            filer_limited * proportion,
++            own_gains,
++        )
++        sole_filer = tax_unit.sum(head_or_spouse) == 1
++        return where(sole_filer, head_or_spouse * filer_limited, joint_share)
+diff --git a/policyengine_us/variables/gov/states/az/tax/income/subtractions/capital_gains/az_long_term_capital_gains_subtraction.py b/policyengine_us/variables/gov/states/az/tax/income/subtractions/capital_gains/az_long_term_capital_gains_subtraction.py
+index 4817bc865b6f..d3c2c652163a 100644
+--- a/policyengine_us/variables/gov/states/az/tax/income/subtractions/capital_gains/az_long_term_capital_gains_subtraction.py
++++ b/policyengine_us/variables/gov/states/az/tax/income/subtractions/capital_gains/az_long_term_capital_gains_subtraction.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.irs.tax.federal_income.capital_gains.filer_schedule_d_lines import (
++    filer_schedule_d_lines,
++)
+ 
+ 
+ class az_long_term_capital_gains_subtraction(Variable):
+@@ -10,23 +13,27 @@ class az_long_term_capital_gains_subtraction(Variable):
+     defined_for = StateCode.AZ
+     reference = (
+         "https://www.azleg.gov/ars/43/01022.htm",
++        # PDF pages 13, 32
++        "https://azdor.gov/sites/default/files/document/FORMS_INDIVIDUAL_2025_140i.pdf#page=13",
+         "https://azdor.gov/sites/default/files/2023-03/FORMS_INDIVIDUAL_2022_140i.pdf#page=31",
+     )
+ 
+     def formula(tax_unit, period, parameters):
+         p = parameters(period).gov.states.az.tax.income.subtractions.capital_gains
+ 
+-        # Per ARS 43-1022(22): subtraction is for "net long-term capital gain
+-        # included in federal adjusted gross income". When there's an overall
+-        # capital loss, no LTCG is included in federal AGI.
+-        long_term_capital_gains = add(tax_unit, period, ["long_term_capital_gains"])
+-        net_capital_gains = tax_unit("net_capital_gains", period)
+-
+-        # Only include LTCG when there's a net capital gain overall
+-        ltcg_in_agi = where(
+-            net_capital_gains > 0,
+-            max_(0, long_term_capital_gains),
+-            0,
++        # A.R.S. 43-1022(22) subtracts part of the net long-term capital gain
++        # included in federal AGI. The Form 140 worksheet takes the long-term
++        # gain alone: "Do not include any short-term capital gains or (losses)
++        # in this worksheet". A tax unit dependent's gains are on the
++        # dependent's own return. With an overall loss on the filers' return,
++        # no gain is in federal AGI.
++        # Capital gain distributions reported without Schedule D stay out: the
++        # instructions allow them only with evidence that the fund acquired the
++        # assets after 2011, which the inputs do not record.
++        long_term_capital_gains = tax_unit_non_dep_add(
++            tax_unit, period, ["long_term_capital_gains"]
+         )
++        federal_net_gain = filer_schedule_d_lines(tax_unit, period).line_16
++        ltcg_in_agi = where(federal_net_gain > 0, max_(0, long_term_capital_gains), 0)
+ 
+         return ltcg_in_agi * p.rate
+diff --git a/policyengine_us/variables/gov/states/ca/tax/income/credits/young_child/ca_yctc.py b/policyengine_us/variables/gov/states/ca/tax/income/credits/young_child/ca_yctc.py
+index ebbf1d5f625e..018afcd0c544 100644
+--- a/policyengine_us/variables/gov/states/ca/tax/income/credits/young_child/ca_yctc.py
++++ b/policyengine_us/variables/gov/states/ca/tax/income/credits/young_child/ca_yctc.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.irs.tax.federal_income.capital_gains.filer_schedule_d_lines import (
++    filer_schedule_d_lines,
++)
+ 
+ 
+ class ca_yctc(Variable):
+@@ -47,9 +50,10 @@ class ca_yctc(Variable):
+         # loss_limited_net_capital_gains, which already includes capital gain
+         # distributions (they net against losses on Schedule D line 13), so the
+         # unlimited amount adds them back to net_capital_gains as well.
+-        limited_capital_gains = tax_unit("loss_limited_net_capital_gains", period)
+-        distributions = tax_unit.sum(max_(0, person("non_sch_d_capital_gains", period)))
+-        unlimited_capital_gains = tax_unit("net_capital_gains", period) + distributions
++        # Both are the filers' own: a tax unit dependent's gains and losses are
++        # on the dependent's own return, and federal AGI leaves them out.
++        limited_capital_gains = tax_unit("filer_loss_limited_net_capital_gains", period)
++        unlimited_capital_gains = filer_schedule_d_lines(tax_unit, period).line_16
+         total_income = (
+             tax_unit("ca_agi", period) - limited_capital_gains + unlimited_capital_gains
+         )
+diff --git a/policyengine_us/variables/gov/states/ga/tax/income/subtractions/retirement/ga_retirement_exclusion_countable_capital_gains.py b/policyengine_us/variables/gov/states/ga/tax/income/subtractions/retirement/ga_retirement_exclusion_countable_capital_gains.py
+index ac17b2bbae7f..f4c8115629da 100644
+--- a/policyengine_us/variables/gov/states/ga/tax/income/subtractions/retirement/ga_retirement_exclusion_countable_capital_gains.py
++++ b/policyengine_us/variables/gov/states/ga/tax/income/subtractions/retirement/ga_retirement_exclusion_countable_capital_gains.py
+@@ -14,4 +14,7 @@ class ga_retirement_exclusion_countable_capital_gains(Variable):
+     defined_for = StateCode.GA
+ 
+     def formula(person, period, parameters):
+-        return person("loss_limited_net_capital_gains_person", period)
++        # "Income or losses should be allocated to the person who owns the
++        # item" (IT-511 instructions); a tax unit dependent's losses are on the
++        # dependent's own return and do not reduce a filer's gains.
++        return person("filer_loss_limited_net_capital_gains_person", period)
+diff --git a/policyengine_us/variables/gov/states/ia/tax/income/ia_reportable_social_security.py b/policyengine_us/variables/gov/states/ia/tax/income/ia_reportable_social_security.py
+index 8964b2b87f68..9fa704628b5a 100644
+--- a/policyengine_us/variables/gov/states/ia/tax/income/ia_reportable_social_security.py
++++ b/policyengine_us/variables/gov/states/ia/tax/income/ia_reportable_social_security.py
+@@ -14,15 +14,28 @@ class ia_reportable_social_security(Variable):
+     defined_for = StateCode.IA
+ 
+     def formula(tax_unit, period, parameters):
+-        benefits = add(tax_unit, period, ["social_security"])
++        # The worksheet takes the head's and spouse's amounts from their federal
++        # return; a tax unit dependent's benefits and interest are on the
++        # dependent's own return.
++        benefits = tax_unit_non_dep_add(tax_unit, period, ["social_security"])
++        p = parameters(period).gov.states.ia.tax.income
++        fraction = p.reportable_social_security.fraction
++        # Federal AGI includes taxable benefits and deducts student loan
++        # interest. Iowa uses half of gross benefits and excludes the student
++        # loan interest deduction from the line 8 adjustments.
+         income = (
+-            tax_unit("adjusted_gross_income", period)
++            fraction * benefits
++            + tax_unit("adjusted_gross_income", period)
+             - add(tax_unit, period, ["taxable_social_security"])
+-            + add(tax_unit, period, ["tax_exempt_interest_income"])
++            + tax_unit_non_dep_add(tax_unit, period, ["tax_exempt_interest_income"])
++            + tax_unit_non_dep_add(tax_unit, period, ["student_loan_interest_ald"])
+         )
+-        p = parameters(period).gov.states.ia.tax.income
+         filing_status = tax_unit("filing_status", period)
+-        deduction = p.reportable_social_security.deduction[filing_status]
+-        return p.reportable_social_security.fraction * min_(
+-            benefits, max_(0, income - deduction)
++        separate = filing_status == filing_status.possible_values.SEPARATE
++        lived_with_spouse = tax_unit("cohabitating_spouses", period)
++        deduction = where(
++            separate & lived_with_spouse,
++            0,
++            p.reportable_social_security.deduction[filing_status],
+         )
++        return fraction * min_(benefits, max_(0, income - deduction))
+diff --git a/policyengine_us/variables/gov/states/il/tax/income/base_income/il_base_income_additions.py b/policyengine_us/variables/gov/states/il/tax/income/base_income/il_base_income_additions.py
+index b2e461a9c0eb..2f2e47ebb02d 100644
+--- a/policyengine_us/variables/gov/states/il/tax/income/base_income/il_base_income_additions.py
++++ b/policyengine_us/variables/gov/states/il/tax/income/base_income/il_base_income_additions.py
+@@ -9,4 +9,10 @@ class il_base_income_additions(Variable):
+     definition_period = YEAR
+     defined_for = StateCode.IL
+ 
+-    adds = "gov.states.il.tax.income.base.additions"
++    def formula(tax_unit, period, parameters):
++        # Illinois adds these items to federal adjusted gross income, which
++        # leaves out a tax unit dependent's income (the dependent files their
++        # own return), so only the head's and spouse's amounts count, such as
++        # their federally tax-exempt interest (IL-1040 line 2).
++        p = parameters(period).gov.states.il.tax.income.base
++        return tax_unit_non_dep_add(tax_unit, period, p.additions)
+diff --git a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_long_term_loss_against_dividends.py b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_long_term_loss_against_dividends.py
+index 8e4900aeb714..fe57e623c406 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_long_term_loss_against_dividends.py
++++ b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_long_term_loss_against_dividends.py
+@@ -21,6 +21,9 @@ class ma_long_term_loss_against_dividends(Variable):
+     defined_for = StateCode.MA
+ 
+     def formula(tax_unit, period, parameters):
++        # Part B gross income starts from irs_gross_income, which leaves out
++        # tax unit dependents, whose interest, dividends and gains are on their
++        # own returns, so Parts A and C count only the head's and spouse's.
+         part_a_net_gain = tax_unit("ma_part_a_net_capital_gains", period)
+         # Massachusetts Schedule D, line 13 excludes collectible gains.
+         long_term_capital_gains = tax_unit("ma_long_term_capital_gains", period)
+@@ -29,7 +32,7 @@ class ma_long_term_loss_against_dividends(Variable):
+         remaining_long_term_loss = max_(
+             0, long_term_capital_loss - max_(0, part_a_net_gain)
+         )
+-        dividends = add(tax_unit, period, ["dividend_income"])
++        dividends = tax_unit_non_dep_add(tax_unit, period, ["dividend_income"])
+         short_term_loss_applied = tax_unit(
+             "ma_short_term_loss_against_dividends", period
+         )
+diff --git a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_adjusted_dividends.py b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_adjusted_dividends.py
+index 5e28ac28c6fb..96503dfce6b9 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_adjusted_dividends.py
++++ b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_adjusted_dividends.py
+@@ -15,7 +15,10 @@ class ma_part_a_adjusted_dividends(Variable):
+     defined_for = StateCode.MA
+ 
+     def formula(tax_unit, period, parameters):
+-        dividends = add(tax_unit, period, ["dividend_income"])
++        # Part B gross income starts from irs_gross_income, which leaves out
++        # tax unit dependents, whose interest, dividends and gains are on their
++        # own returns, so Parts A and C count only the head's and spouse's.
++        dividends = tax_unit_non_dep_add(tax_unit, period, ["dividend_income"])
+         losses_applied = add(
+             tax_unit,
+             period,
+diff --git a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_agi.py b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_agi.py
+index 4f47040a682d..40c34173f296 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_agi.py
++++ b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_agi.py
+@@ -11,8 +11,13 @@ class ma_part_a_agi(Variable):
+     defined_for = StateCode.MA
+ 
+     def formula(tax_unit, period, parameters):
++        # Part B gross income starts from irs_gross_income, which leaves out
++        # tax unit dependents, whose interest, dividends and gains are on their
++        # own returns, so Parts A and C count only the head's and spouse's.
+         part_a_gross_income = tax_unit("ma_part_a_gross_income", period)
+-        short_term_capital_gains = add(tax_unit, period, ["short_term_capital_gains"])
++        short_term_capital_gains = tax_unit_non_dep_add(
++            tax_unit, period, ["short_term_capital_gains"]
++        )
+         collectibles = tax_unit("ma_long_term_collectible_gains", period)
+         part_a_net_gain = tax_unit("ma_part_a_net_capital_gains", period)
+         long_term_capital_gains = tax_unit("ma_long_term_capital_gains", period)
+diff --git a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_net_capital_gains.py b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_net_capital_gains.py
+index ef821b24cec5..46ee15f3dbc8 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_net_capital_gains.py
++++ b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_a_net_capital_gains.py
+@@ -10,5 +10,11 @@ class ma_part_a_net_capital_gains(Variable):
+     reference = "https://www.mass.gov/doc/2025-schedule-b-interest-dividends-and-certain-capital-gains-and-losses/download#page=1"
+     defined_for = StateCode.MA
+ 
+-    # Schedule B line 19c nets short-term gains and losses against collectibles.
+-    adds = ["short_term_capital_gains", "ma_long_term_collectible_gains"]
++    def formula(tax_unit, period, parameters):
++        # Schedule B line 19c nets short-term gains and losses against
++        # collectibles. A tax unit dependent's are on the dependent's own return.
++        return tax_unit_non_dep_add(
++            tax_unit,
++            period,
++            ["short_term_capital_gains", "ma_long_term_collectible_gains"],
++        )
+diff --git a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_c_agi.py b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_c_agi.py
+index 59b9310f8b61..78ca03558c65 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_c_agi.py
++++ b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_part_c_agi.py
+@@ -15,6 +15,9 @@ class ma_part_c_agi(Variable):
+     defined_for = StateCode.MA
+ 
+     def formula(tax_unit, period, parameters):
++        # Part B gross income starts from irs_gross_income, which leaves out
++        # tax unit dependents, whose interest, dividends and gains are on their
++        # own returns, so Parts A and C count only the head's and spouse's.
+         # Schedule B applies a Part A net loss first against up to $2,000
+         # of dividends (line 20). Only the rest (line 21) offsets Part C
+         # gains (line 22 and Schedule D, lines 14 and 15).
+diff --git a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_short_term_loss_against_dividends.py b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_short_term_loss_against_dividends.py
+index af3f60f7b307..75c12ee636de 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_short_term_loss_against_dividends.py
++++ b/policyengine_us/variables/gov/states/ma/tax/income/adjusted_gross_income/ma_short_term_loss_against_dividends.py
+@@ -20,9 +20,12 @@ class ma_short_term_loss_against_dividends(Variable):
+     defined_for = StateCode.MA
+ 
+     def formula(tax_unit, period, parameters):
++        # Part B gross income starts from irs_gross_income, which leaves out
++        # tax unit dependents, whose interest, dividends and gains are on their
++        # own returns, so Parts A and C count only the head's and spouse's.
+         part_a_net_gain = tax_unit("ma_part_a_net_capital_gains", period)
+         part_a_loss = max_(0, -part_a_net_gain)
+-        dividends = add(tax_unit, period, ["dividend_income"])
++        dividends = tax_unit_non_dep_add(tax_unit, period, ["dividend_income"])
+         cap = parameters(
+             period
+         ).gov.states.ma.tax.income.capital_gains.deductible_against_interest_dividends
+diff --git a/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_long_term_capital_gains.py b/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_long_term_capital_gains.py
+index 9f84db3a07c7..3bc5cb88dc73 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_long_term_capital_gains.py
++++ b/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_long_term_capital_gains.py
+@@ -11,7 +11,8 @@ class ma_long_term_capital_gains(Variable):
+         "reported without a federal Schedule D (line 6) and Form 4797, Part II gains and losses "
+         "(line 7). PolicyEngine has a single Form 4797 input, so it also "
+         "counts any gain or loss on business property held one year or less, "
+-        "which belongs on Schedule B, lines 12 and 17."
++        "which belongs on Schedule B, lines 12 and 17. Only the head's and "
++        "spouse's amounts count."
+     )
+     unit = USD
+     definition_period = YEAR
+@@ -20,10 +21,14 @@ class ma_long_term_capital_gains(Variable):
+         "https://taxsim.nber.org/historical_state_tax_forms/MA/2023/dor-2023-inc-form1-instructions.pdf#page=27",
+     )
+     defined_for = StateCode.MA
+-    adds = [
+-        "long_term_capital_gains",
+-        "non_sch_d_capital_gains",
+-        "other_net_gain",
+-    ]
+-    # Schedule D line 13 subtracts line 12, the gain transferred to Part A.
+-    subtracts = ["ma_long_term_collectible_gains"]
++
++    def formula(tax_unit, period, parameters):
++        # A dependent's gains are on the dependent's own return, as
++        # irs_gross_income leaves them out of the filers' federal AGI.
++        long_term = tax_unit_non_dep_add(
++            tax_unit,
++            period,
++            ["long_term_capital_gains", "non_sch_d_capital_gains", "other_net_gain"],
++        )
++        # Schedule D line 13 subtracts line 12, the gain transferred to Part A.
++        return long_term - tax_unit("ma_long_term_collectible_gains", period)
+diff --git a/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_long_term_collectible_gains.py b/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_long_term_collectible_gains.py
+index 23a1055d742e..1d9ec47365fa 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_long_term_collectible_gains.py
++++ b/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_long_term_collectible_gains.py
+@@ -23,18 +23,27 @@ class ma_long_term_collectible_gains(Variable):
+ 
+     def formula_2002(tax_unit, period, parameters):
+         # Schedule D line 12 transfers gains to Schedule B. Collectible
+-        # losses stay with the other long-term losses in Schedule D.
++        # losses stay with the other long-term losses in Schedule D. A tax
++        # unit dependent's gains and losses are on the dependent's own return.
+         person = tax_unit.members
++        filer = ~person("is_tax_unit_dependent", period)
+         before_offsets = person("collectibles_gain_or_loss", period)
+         federal_memo = person("long_term_capital_gains_on_collectibles", period)
+-        reported_gain = tax_unit.sum(max_(0, before_offsets))
++        reported_gain = tax_unit.sum(filer * max_(0, before_offsets))
+         net_federal_gain = tax_unit.sum(
+-            where(before_offsets == 0, max_(0, federal_memo), 0)
++            filer * where(before_offsets == 0, max_(0, federal_memo), 0)
+         )
+         # Reconstruct a positive federal memo before the identifiable
+         # offsets so they can be applied in Massachusetts' order.
+-        short_term_loss = max_(0, -add(tax_unit, period, ["short_term_capital_gains"]))
+-        carryover = max_(0, add(tax_unit, period, ["long_term_capital_loss_carryover"]))
++        short_term_loss = max_(
++            0, -tax_unit_non_dep_add(tax_unit, period, ["short_term_capital_gains"])
++        )
++        carryover = max_(
++            0,
++            tax_unit_non_dep_add(
++                tax_unit, period, ["long_term_capital_loss_carryover"]
++            ),
++        )
+         return reported_gain + where(
+             net_federal_gain > 0, net_federal_gain + short_term_loss + carryover, 0
+         )
+diff --git a/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_part_a_gross_income.py b/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_part_a_gross_income.py
+index 98b7939dfb76..93124f4bb7a6 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_part_a_gross_income.py
++++ b/policyengine_us/variables/gov/states/ma/tax/income/gross_income/ma_part_a_gross_income.py
+@@ -11,9 +11,12 @@ class ma_part_a_gross_income(Variable):
+     defined_for = StateCode.MA
+ 
+     def formula(tax_unit, period, parameters):
+-        dividends = add(tax_unit, period, ["dividend_income"])
++        # Part B gross income starts from irs_gross_income, which leaves out
++        # tax unit dependents, whose interest, dividends and gains are on their
++        # own returns, so Parts A and C count only the head's and spouse's.
++        dividends = tax_unit_non_dep_add(tax_unit, period, ["dividend_income"])
+         nonnegative_short_term_capital_gains = max_(
+-            0, add(tax_unit, period, ["short_term_capital_gains"])
++            0, tax_unit_non_dep_add(tax_unit, period, ["short_term_capital_gains"])
+         )
+         collectibles = tax_unit("ma_long_term_collectible_gains", period)
+         # M.G.L. c. 62, § 2(b)(1) includes long-term collectible gains in Part A.
+diff --git a/policyengine_us/variables/gov/states/ma/tax/income/taxable_income/ma_part_b_taxable_income_deductions.py b/policyengine_us/variables/gov/states/ma/tax/income/taxable_income/ma_part_b_taxable_income_deductions.py
+index e70d52f0bcf0..c9fdbd72d159 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/income/taxable_income/ma_part_b_taxable_income_deductions.py
++++ b/policyengine_us/variables/gov/states/ma/tax/income/taxable_income/ma_part_b_taxable_income_deductions.py
+@@ -35,7 +35,11 @@ class ma_part_b_taxable_income_deductions(Variable):
+         # Bank interest deduction.
+         filing_status = tax_unit("ma_filing_status", period)
+         if tax.exemptions.interest.in_effect:
+-            bank_interest = add(tax_unit, period, ["taxable_interest_income"])
++            # The head's and spouse's interest: a tax unit dependent's is on
++            # the dependent's own return.
++            bank_interest = tax_unit_non_dep_add(
++                tax_unit, period, ["taxable_interest_income"]
++            )
+             bank_interest_deduction = min_(
+                 tax.exemptions.interest.amount[filing_status],
+                 bank_interest,
+diff --git a/policyengine_us/variables/gov/states/me/tax/income/credits/fairness/me_sales_and_property_tax_fairness_credit_income.py b/policyengine_us/variables/gov/states/me/tax/income/credits/fairness/me_sales_and_property_tax_fairness_credit_income.py
+index 7511a063e490..d1a62fd9e239 100644
+--- a/policyengine_us/variables/gov/states/me/tax/income/credits/fairness/me_sales_and_property_tax_fairness_credit_income.py
++++ b/policyengine_us/variables/gov/states/me/tax/income/credits/fairness/me_sales_and_property_tax_fairness_credit_income.py
+@@ -8,8 +8,15 @@ class me_sales_and_property_tax_fairness_credit_income(Variable):
+     label = "Maine sales and property tax fairness credit total income"
+     definition_period = YEAR
+     reference = (
+-        "https://legislature.maine.gov/statutes/36/title36sec5219-KK.html"  # 1. D.
++        "https://legislature.maine.gov/statutes/36/title36sec5219-KK.html",  # 1. D.
++        "https://legislature.maine.gov/statutes/36/title36sec5213-A.html",  # 1. B.
+     )
+     defined_for = StateCode.ME
+ 
+-    adds = "gov.states.me.tax.income.credits.fairness.income_sources"
++    def formula(tax_unit, period, parameters):
++        # 36 M.R.S. 5213-A(1)(B) and 5219-KK(1)(D): federal adjusted gross
++        # income increased by interest received to the extent not included in
++        # it. Federal AGI is the head's and spouse's, so the interest is too: a
++        # tax unit dependent's is on the dependent's own return.
++        p = parameters(period).gov.states.me.tax.income.credits.fairness
++        return tax_unit_non_dep_add(tax_unit, period, p.income_sources)
+diff --git a/policyengine_us/variables/gov/states/mi/tax/income/deductions/interest_dividends_capital_gains/mi_interest_dividends_capital_gains_deduction.py b/policyengine_us/variables/gov/states/mi/tax/income/deductions/interest_dividends_capital_gains/mi_interest_dividends_capital_gains_deduction.py
+index 72915236ecf0..16185cd554b2 100644
+--- a/policyengine_us/variables/gov/states/mi/tax/income/deductions/interest_dividends_capital_gains/mi_interest_dividends_capital_gains_deduction.py
++++ b/policyengine_us/variables/gov/states/mi/tax/income/deductions/interest_dividends_capital_gains/mi_interest_dividends_capital_gains_deduction.py
+@@ -26,11 +26,16 @@ class mi_interest_dividends_capital_gains_deduction(Variable):
+         person = tax_unit.members
+ 
+         # Senior citizens may subtract interest, dividends, and capital gains included in AGI.
+-        income = add(tax_unit, period, p.income_types)
++        # A tax unit dependent's are on the dependent's own return, not in the
++        # filer's AGI, so only the head's and spouse's count.
++        income = tax_unit_non_dep_add(tax_unit, period, p.income_types)
+         if not above_the_line(parameters, period, ["loss_ald"]):
+             # A reform repealed the loss deduction, so federal AGI includes
+-            # each person's gains with no loss taken off (irs_gross_income).
+-            income = income + tax_unit.sum(max_(0, -person("capital_gains", period)))
++            # each filer's gains with no loss taken off (irs_gross_income).
++            filer = ~person("is_tax_unit_dependent", period)
++            income = income + tax_unit.sum(
++                filer * max_(0, -person("capital_gains", period))
++            )
+         # The maximum amount of the deduction must be reduced by any deduction for
+         # Military (including Michigan National Guard) retirement benefits
+         # Public and private retirement and pension benefits
+diff --git a/policyengine_us/variables/gov/states/mn/tax/income/subtractions/mn_social_security_subtraction.py b/policyengine_us/variables/gov/states/mn/tax/income/subtractions/mn_social_security_subtraction.py
+index 67a483f3ea07..074879e9995b 100644
+--- a/policyengine_us/variables/gov/states/mn/tax/income/subtractions/mn_social_security_subtraction.py
++++ b/policyengine_us/variables/gov/states/mn/tax/income/subtractions/mn_social_security_subtraction.py
+@@ -9,7 +9,7 @@ class mn_social_security_subtraction(Variable):
+     definition_period = YEAR
+     reference = (
+         "https://www.taxformfinder.org/forms/2021/2021-minnesota-form-m1m.pdf",
+-        "https://www.revenue.state.mn.us/sites/default/files/2024-01/m1m-22.pdf",
++        "https://www.revenue.state.mn.us/sites/default/files/2024-01/m1m-22.pdf#page=4",
+         # 2020 Schedule M1M instructions, line 39 worksheet, step 8: federal
+         # Schedule 1 adjustments only, not Form 1040 line 10b.
+         "https://www.revenue.state.mn.us/sites/default/files/2024-01/m1m_20.pdf#page=8",
+@@ -44,16 +44,24 @@ class mn_social_security_subtraction(Variable):
+         # ... alternative benefit subtraction amount
+         us_gross_income = add(tax_unit, period, ["irs_gross_income"])
+         adj_income = us_gross_income - us_taxable_oasdi
+-        total_oasdi = add(tax_unit, period, ["social_security"])
++        # The worksheet takes the head's and spouse's amounts from their federal
++        # return. A dependent reports their benefits and tax-exempt interest
++        # on their own return.
++        total_oasdi = tax_unit_non_dep_add(tax_unit, period, ["social_security"])
+         oasdi_amount = total_oasdi * total_benefit_fraction
+-        tax_exempt_int = add(tax_unit, period, ["tax_exempt_interest_income"])
++        tax_exempt_int = tax_unit_non_dep_add(
++            tax_unit, period, ["tax_exempt_interest_income"]
++        )
+         sum_income = adj_income + oasdi_amount + tax_exempt_int
+         us_ald = tax_unit("above_the_line_deductions", period)
+-        student_loan_int = add(tax_unit, period, ["student_loan_interest_ald"])
+-        # Step 8 counts the Schedule 1 adjustments, so not the 2020
+-        # charitable deduction for non-itemizers (Form 1040 line 10b).
++        # The worksheet subtracts Schedule 1 line 21 (student loan interest
++        # deducted) from the total Schedule 1 adjustments. The 2020 charitable
++        # deduction for non-itemizers was on Form 1040 line 10b.
++        student_loan_ald = tax_unit_non_dep_add(
++            tax_unit, period, ["student_loan_interest_ald"]
++        )
+         charitable_ald = tax_unit("charitable_contributions_ald", period)
+-        mn_ald = max_(0, us_ald - student_loan_int - charitable_ald)
++        mn_ald = max_(0, us_ald - student_loan_ald - charitable_ald)
+         income = max_(0, sum_income - mn_ald)
+         net_income = max_(0, income - income_amount)
+         alt_sub_amt = max_(0, alt_amount - (net_income * p.net_income_fraction))
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/base/mt_agi_indiv.py b/policyengine_us/variables/gov/states/mt/tax/income/base/mt_agi_indiv.py
+index b0b05308f43e..6946a6638ef0 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/base/mt_agi_indiv.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/base/mt_agi_indiv.py
+@@ -13,10 +13,7 @@ class mt_agi_indiv(Variable):
+     reference = (
+         # Filing separately: each column is its own return
+         "https://revenuefiles.mt.gov/files/Forms/Montana-Individual-Income-Tax-Return-Form-2-Instructions/2023_Montana_Individual_Income_Tax_Return_Form_2_Instructions.pdf#page=12",
+-        # Borrowed for dependents' income: parents filing separately report a
+-        # child's income on the return of the parent with the greater
+-        # taxable income
+-        "https://www.law.cornell.edu/uscode/text/26/1#g_5_B",
++        # Form 8814 election (not modeled): otherwise a dependent reports their income on their own return.
+         "https://www.irs.gov/instructions/i8814",
+     )
+     defined_for = "mt_married_filing_separately_on_same_return_eligible"
+@@ -49,8 +46,8 @@ class mt_agi_indiv(Variable):
+             # 2024 and after: no longer apply the social security adjustment
+             tax_unit_mt_agi = reduced_agi
+ 
+-        # The dependents' income the model counts here goes on the return of
+-        # the spouse with the greater income (a modelling convention; see the
+-        # helper). The instructions' Line 5 exclusion of a child's income
+-        # reported on federal Form 8814 is not modelled.
+-        return move_dependent_amounts_to_filer(person, period, tax_unit_mt_agi)
++        # A tax unit dependent's income, and the Montana-taxable benefits the
++        # worksheet finds from it, are on the dependent's own return (Form 2
++        # uses the taxpayer's and spouse's income), as in mt_agi_joint.
++        is_dependent = person("is_tax_unit_dependent", period)
++        return ~is_dependent * tax_unit_mt_agi
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/base/mt_taxable_social_security_joint.py b/policyengine_us/variables/gov/states/mt/tax/income/base/mt_taxable_social_security_joint.py
+index 878a1fb61362..a241e13fc448 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/base/mt_taxable_social_security_joint.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/base/mt_taxable_social_security_joint.py
+@@ -21,8 +21,8 @@ class mt_taxable_social_security_joint(Variable):
+         # Joint filers run the Taxable Social Security Benefits Schedule once
+         # in a single column, combining both spouses' lines 1-9 and applying
+         # the joint base amounts once (Form 2, page 6). Only head and spouse
+-        # benefits, tax-exempt interest, and subtractions belong on the
+-        # spouses' return (IRS Pub 915, p. 5).
++        # benefits, tax-exempt interest, adjustments and subtractions belong on
++        # the spouses' return (IRS Pub 915, p. 5).
+         # line 1 total net SS amount (floored at 0 after netting repayments; IRS Pub 915 p. 15)
+         social_security = max_(
+             0, tax_unit.sum(person("social_security", period) * head_or_spouse)
+@@ -44,9 +44,9 @@ class mt_taxable_social_security_joint(Variable):
+             + tax_exempt_interest_income
+         )
+         # line 7: Remove the student loans from the above the line deductions
+-        ald_less_student_loan = add(
++        ald_less_student_loan = tax_unit_non_dep_add(
+             tax_unit, period, ["mt_applicable_ald_deductions"]
+-        ) - add(tax_unit, period, ["student_loan_interest_ald"])
++        ) - tax_unit_non_dep_add(tax_unit, period, ["student_loan_interest_ald"])
+         # line 8: Montana subtractions + ald
+         # Subtractions Schedule line 35 includes the partial pension, annuity,
+         # and IRA income exemption (line 34) and uses the joint 529 tuition
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_applicable_threshold_joint.py b/policyengine_us/variables/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_applicable_threshold_joint.py
+index d25a9981bc5e..0725b26605d6 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_applicable_threshold_joint.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_applicable_threshold_joint.py
+@@ -12,9 +12,7 @@ class mt_capital_gains_tax_applicable_threshold_joint(Variable):
+ 
+     def formula(tax_unit, period, parameters):
+         p = parameters(period).gov.states.mt.tax.income.main.capital_gains
+-        ltcg = add(tax_unit, period, ["long_term_capital_gains"])
+-        stcg = add(tax_unit, period, ["short_term_capital_gains"])
+-        capital_gains = max_(min_(ltcg, ltcg + stcg), 0)
++        capital_gains = tax_unit("mt_net_long_term_capital_gain", period)
+         taxable_income = add(tax_unit, period, ["mt_taxable_income_joint"])
+         filing_status = tax_unit("filing_status", period)
+         status = filing_status.possible_values
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_joint.py b/policyengine_us/variables/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_joint.py
+index ac9960a67f92..190fad6c12c7 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_joint.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/capital_gains/mt_capital_gains_tax_joint.py
+@@ -18,11 +18,8 @@ class mt_capital_gains_tax_joint(Variable):
+             # https://revenue.mt.gov/files/Forms/Montana-Individual-Income-Tax-Return-Form-2/2024_Montana_Individual_Income_Tax_Return_Form_2.pdf#page=2
+             # Line 1 — aggregate across persons for joint filing
+             taxable_income = add(tax_unit, period, ["mt_taxable_income_joint"])
+-            # Line 2 — lesser of net LTCG and total net capital gain
+-            ltcg = add(tax_unit, period, ["long_term_capital_gains"])
+-            stcg = add(tax_unit, period, ["short_term_capital_gains"])
+-            net_cg = ltcg + stcg
+-            capital_gains = max_(min_(ltcg, net_cg), 0)
++            # Line 2 — net long-term capital gain on the filers' return.
++            capital_gains = tax_unit("mt_net_long_term_capital_gain", period)
+             # Line 3
+             lesser_of_cg_and_taxable_income = min_(capital_gains, taxable_income)
+             filing_status = tax_unit("filing_status", period)
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/capital_gains/mt_net_long_term_capital_gain.py b/policyengine_us/variables/gov/states/mt/tax/income/capital_gains/mt_net_long_term_capital_gain.py
+new file mode 100644
+index 000000000000..615fc9715a9a
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/mt/tax/income/capital_gains/mt_net_long_term_capital_gain.py
+@@ -0,0 +1,18 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.irs.tax.federal_income.capital_gains.filer_schedule_d_lines import (
++    filer_schedule_d_lines,
++)
++
++
++class mt_net_long_term_capital_gain(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "Montana net long-term capital gain for preferential rates"
++    unit = USD
++    definition_period = YEAR
++    defined_for = StateCode.MT
++    reference = "https://revenue.mt.gov/files/forms/Montana-Individual-Income-Tax-Return-Form-2-Instructions/2025_Montana_Individual_Income_Tax_Return_Form_2_Instructions.pdf#page=17"
++
++    def formula(tax_unit, period):
++        lines = filer_schedule_d_lines(tax_unit, period)
++        return max_(0, min_(lines.line_15, lines.line_16))
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/credits/capital_gain/mt_capital_gain_credit.py b/policyengine_us/variables/gov/states/mt/tax/income/credits/capital_gain/mt_capital_gain_credit.py
+index 03982ead3d3d..3d995c17fa71 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/credits/capital_gain/mt_capital_gain_credit.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/credits/capital_gain/mt_capital_gain_credit.py
+@@ -16,4 +16,7 @@ class mt_capital_gain_credit(Variable):
+         # The credit is 2% of net capital gains (Form 2 instructions, Line 1),
+         # so a net capital loss produces no credit rather than a negative one.
+         net_capital_gain = max_(person("capital_gains", period), 0)
+-        return p.percentage * net_capital_gain
++        # A tax unit dependent's gains are on the dependent's own return, so
++        # the dependent has no credit on this one.
++        head_or_spouse = ~person("is_tax_unit_dependent", period)
++        return p.percentage * net_capital_gain * head_or_spouse
+diff --git a/policyengine_us/variables/gov/states/mt/tax/income/tax_calculation/mt_regular_income_tax_joint.py b/policyengine_us/variables/gov/states/mt/tax/income/tax_calculation/mt_regular_income_tax_joint.py
+index 5dfab7c37077..a2055a1dacf6 100644
+--- a/policyengine_us/variables/gov/states/mt/tax/income/tax_calculation/mt_regular_income_tax_joint.py
++++ b/policyengine_us/variables/gov/states/mt/tax/income/tax_calculation/mt_regular_income_tax_joint.py
+@@ -16,12 +16,7 @@ class mt_regular_income_tax_joint(Variable):
+         status = filing_status.possible_values
+ 
+         if p.capital_gains.in_effect:
+-            ltcg = add(tax_unit, period, ["long_term_capital_gains"])
+-            stcg = add(tax_unit, period, ["short_term_capital_gains"])
+-            net_cg = ltcg + stcg
+-            # Montana Form 2 line 2 uses the federal net long-term capital gain
+-            # amount, which is limited by any short-term capital losses.
+-            cg_to_subtract = max_(min_(ltcg, net_cg), 0)
++            cg_to_subtract = tax_unit("mt_net_long_term_capital_gain", period)
+             taxable_income = max_(taxable_income - cg_to_subtract, 0)
+         return select(
+             [
+diff --git a/policyengine_us/variables/gov/states/nd/tax/income/subtractions/nd_ltcg_subtraction.py b/policyengine_us/variables/gov/states/nd/tax/income/subtractions/nd_ltcg_subtraction.py
+index cadce9d85f40..6fe8b8df2f02 100644
+--- a/policyengine_us/variables/gov/states/nd/tax/income/subtractions/nd_ltcg_subtraction.py
++++ b/policyengine_us/variables/gov/states/nd/tax/income/subtractions/nd_ltcg_subtraction.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.irs.tax.federal_income.capital_gains.filer_schedule_d_lines import (
++    filer_schedule_d_lines,
++)
+ 
+ 
+ class nd_ltcg_subtraction(Variable):
+@@ -14,12 +17,23 @@ class nd_ltcg_subtraction(Variable):
+         "https://www.tax.nd.gov/sites/www/files/documents/forms/individual/2021-iit/individual-income-tax-booklet-2021.pdf#page=14",
+         "https://www.tax.nd.gov/sites/www/files/documents/forms/individual/2022-iit/form-nd-1-2022.pdf#page=1",  # line 7
+         "https://www.tax.nd.gov/sites/www/files/documents/forms/individual/2022-iit/2022-individual-income-tax-booklet.pdf#page=14",
++        # PDF pages 14-15
++        "https://www.tax.nd.gov/sites/www/files/documents/forms/individual/2025-iit/2025-individual-income-tax-booklet.pdf#page=14",
++        "https://ndlegis.gov/cencode/t57c38.pdf#nameddest=57-38-30p3",  # 2(d)(1)
+     )
+     defined_for = StateCode.ND
+ 
+     def formula(tax_unit, period, parameters):
+-        ltcg = add(tax_unit, period, ["long_term_capital_gains"])
+-        stcg = add(tax_unit, period, ["short_term_capital_gains"])
+-        net_ltcg = min_(ltcg, ltcg + stcg)
++        # N.D.C.C. 57-38-30.3(2)(d)(1) reduces the individual's federal taxable
++        # income by 40% of "the taxpayer's net long-term capital gain"; the
++        # Form ND-1 line 6 worksheet takes it from the filer's Schedule D. A tax
++        # unit dependent's gains are on the dependent's own return.
++        # Worksheet line 1 is Schedule D line 15, the net long-term gain with
++        # capital gain distributions, which are long-term (26 U.S.C.
++        # 852(b)(3)(B)) and go on line 3 when there is no Schedule D. Line 2 is
++        # Schedule D line 16, which adds the net short-term gain or loss. If
++        # either is zero or less, no exclusion is allowed.
++        lines = filer_schedule_d_lines(tax_unit, period)
++        net_ltcg = max_(0, min_(lines.line_15, lines.line_16))
+         p = parameters(period).gov.states.nd.tax.income
+         return net_ltcg * p.taxable_income.subtractions.ltcg_fraction
+diff --git a/policyengine_us/variables/gov/states/nd/tax/income/subtractions/nd_qdiv_subtraction.py b/policyengine_us/variables/gov/states/nd/tax/income/subtractions/nd_qdiv_subtraction.py
+index e8c8364f9785..0b8652be9dd7 100644
+--- a/policyengine_us/variables/gov/states/nd/tax/income/subtractions/nd_qdiv_subtraction.py
++++ b/policyengine_us/variables/gov/states/nd/tax/income/subtractions/nd_qdiv_subtraction.py
+@@ -12,10 +12,16 @@ class nd_qdiv_subtraction(Variable):
+         "https://www.tax.nd.gov/sites/www/files/documents/forms/individual/2021-iit/individual-income-tax-booklet-2021.pdf#page=15",
+         "https://www.tax.nd.gov/sites/www/files/documents/forms/individual/2022-iit/form-nd-1-2022.pdf#page=1",  # line 13
+         "https://www.tax.nd.gov/sites/www/files/documents/forms/individual/2022-iit/2022-individual-income-tax-booklet.pdf#page=15",
++        "https://www.tax.nd.gov/sites/www/files/documents/forms/individual/2025-iit/2025-individual-income-tax-booklet.pdf#page=15",  # line 13
++        "https://ndlegis.gov/cencode/t57c38.pdf#nameddest=57-38-30p3",  # 2(d)(2)
+     )
+     defined_for = StateCode.ND
+ 
+     def formula(tax_unit, period, parameters):
+-        qdiv = add(tax_unit, period, ["qualified_dividend_income"])
++        # N.D.C.C. 57-38-30.3(2)(d)(2) reduces the individual's federal taxable
++        # income by 40% of qualified dividends; Form ND-1 line 13 takes them
++        # from Form 1040 line 3a. A tax unit dependent's dividends are on the
++        # dependent's own return, so only the head's and spouse's count.
++        qdiv = tax_unit_non_dep_add(tax_unit, period, ["qualified_dividend_income"])
+         p = parameters(period).gov.states.nd.tax.income
+         return qdiv * p.taxable_income.subtractions.qdiv_fraction
+diff --git a/policyengine_us/variables/gov/states/nh/tax/income/nh_taxable_income.py b/policyengine_us/variables/gov/states/nh/tax/income/nh_taxable_income.py
+index 7f1a9ef1c3d0..255b15f477fa 100644
+--- a/policyengine_us/variables/gov/states/nh/tax/income/nh_taxable_income.py
++++ b/policyengine_us/variables/gov/states/nh/tax/income/nh_taxable_income.py
+@@ -13,7 +13,12 @@ class nh_taxable_income(Variable):
+     )
+     defined_for = StateCode.NH
+ 
+-    # New Hampshire allows for negative taxable income.
+-    # It limits tax to nonnegative values in the tax computation instead.
+-    adds = ["dividend_income", "interest_income"]
+-    subtracts = ["nh_total_exemptions"]
++    def formula(tax_unit, period, parameters):
++        # The head's and spouse's interest and dividends: a tax unit dependent
++        # is a separate individual who reports their own on their own return.
++        income = tax_unit_non_dep_add(
++            tax_unit, period, ["dividend_income", "interest_income"]
++        )
++        # New Hampshire allows for negative taxable income.
++        # It limits tax to nonnegative values in the tax computation instead.
++        return income - tax_unit("nh_total_exemptions", period)
+diff --git a/policyengine_us/variables/gov/states/pa/tax/income/forgiveness/pa_eligibility_income.py b/policyengine_us/variables/gov/states/pa/tax/income/forgiveness/pa_eligibility_income.py
+index 89f5a5f05780..589047395282 100644
+--- a/policyengine_us/variables/gov/states/pa/tax/income/forgiveness/pa_eligibility_income.py
++++ b/policyengine_us/variables/gov/states/pa/tax/income/forgiveness/pa_eligibility_income.py
+@@ -9,7 +9,10 @@ class pa_eligibility_income(Variable):
+     label = "PA eligibility income"
+     unit = USD
+     definition_period = YEAR
+-    reference = "https://www.pa.gov/content/dam/copapwp-pagov/en/revenue/documents/formsandpublications/formsforindividuals/pit/documents/2021/2021_pa-40sp.pdf"
++    reference = (
++        "https://www.pa.gov/content/dam/copapwp-pagov/en/revenue/documents/formsandpublications/formsforindividuals/pit/documents/2021/2021_pa-40sp.pdf",
++        "https://www.pa.gov/en/agencies/revenue/forms-and-publications/pa-personal-income-tax-guide/tax-forgiveness.html",
++    )
+     defined_for = StateCode.PA
+ 
+     def formula(tax_unit, period, parameters):
+diff --git a/policyengine_us/variables/gov/states/sc/tax/income/deductions/net_capital_gain/sc_net_capital_gain_deduction.py b/policyengine_us/variables/gov/states/sc/tax/income/deductions/net_capital_gain/sc_net_capital_gain_deduction.py
+index 307963dcb824..ef5f27a8c7c5 100644
+--- a/policyengine_us/variables/gov/states/sc/tax/income/deductions/net_capital_gain/sc_net_capital_gain_deduction.py
++++ b/policyengine_us/variables/gov/states/sc/tax/income/deductions/net_capital_gain/sc_net_capital_gain_deduction.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.irs.tax.federal_income.capital_gains.filer_schedule_d_lines import (
++    filer_schedule_d_lines,
++)
+ 
+ 
+ class sc_net_capital_gain_deduction(Variable):
+@@ -15,9 +18,12 @@ class sc_net_capital_gain_deduction(Variable):
+     )
+ 
+     def formula(tax_unit, period, parameters):
+-        ltcg = add(tax_unit, period, ["long_term_capital_gains"])
+-        stcg = add(tax_unit, period, ["short_term_capital_gains"])
+-        capped_stcg = min_(0, stcg)
+-        base = max_(0, ltcg + capped_stcg)
++        # S.C. Code 12-6-1150(A) deducts 44% of the net capital gain included
++        # in the individual's federal taxable income. A tax unit dependent's
++        # gains are on the dependent's own return, so only the head's and
++        # spouse's gains count. Capital gain distributions qualify too (2025
++        # SC1040 book, line i).
++        lines = filer_schedule_d_lines(tax_unit, period)
++        base = max_(0, min_(lines.line_15, lines.line_16))
+         p = parameters(period).gov.states.sc.tax.income.deductions.net_capital_gain
+         return base * p.rate
+diff --git a/policyengine_us/variables/gov/states/ut/tax/income/credits/retirement_credit/ut_retirement_credit_max.py b/policyengine_us/variables/gov/states/ut/tax/income/credits/retirement_credit/ut_retirement_credit_max.py
+index c47a3a17b5ca..6470cd0e46f0 100644
+--- a/policyengine_us/variables/gov/states/ut/tax/income/credits/retirement_credit/ut_retirement_credit_max.py
++++ b/policyengine_us/variables/gov/states/ut/tax/income/credits/retirement_credit/ut_retirement_credit_max.py
+@@ -17,12 +17,20 @@ class ut_retirement_credit_max(Variable):
+         """
+         p = parameters(period).gov.states.ut.tax.income
+         p_credit = p.credits.retirement
+-        age = tax_unit.members("age", period)
++        person = tax_unit.members
++        age = person("age", period)
+         birth_year = -(age - period.start.year)
+-        meets_age_conditions = birth_year <= p_credit.birth_year
++        # The credit is for the claimant and, on a joint return, the spouse;
++        # a tax unit dependent is not a claimant on this return.
++        head_or_spouse = person("is_tax_unit_head_or_spouse", period)
++        meets_age_conditions = (birth_year <= p_credit.birth_year) & head_or_spouse
+         max_value = p_credit.max * tax_unit.sum(meets_age_conditions)
+         total_income = tax_unit("ut_total_income", period)
+-        tax_exempt_interest = add(tax_unit, period, ["tax_exempt_interest_income"])
++        # The head's and spouse's municipal bond interest, as Utah total
++        # income leaves out a tax unit dependent's income.
++        tax_exempt_interest = tax_unit_non_dep_add(
++            tax_unit, period, ["tax_exempt_interest_income"]
++        )
+         modified_agi = total_income + tax_exempt_interest
+         filing_status = tax_unit("filing_status", period)
+         phase_out_income = max_(
+diff --git a/policyengine_us/variables/gov/states/ut/tax/income/credits/ss_benefits_credit/ut_ss_benefits_credit_max.py b/policyengine_us/variables/gov/states/ut/tax/income/credits/ss_benefits_credit/ut_ss_benefits_credit_max.py
+index 8cf7f52a4581..fa8fcaa6b2ac 100644
+--- a/policyengine_us/variables/gov/states/ut/tax/income/credits/ss_benefits_credit/ut_ss_benefits_credit_max.py
++++ b/policyengine_us/variables/gov/states/ut/tax/income/credits/ss_benefits_credit/ut_ss_benefits_credit_max.py
+@@ -22,7 +22,9 @@ class ut_ss_benefits_credit_max(Variable):
+         # Skip line 3 (muncipal bond interest)
+         # Skip line 4 (subtract line 3 from line 2)
+ 
+-        tax_exempt_interest = add(
++        # The head's and spouse's municipal bond interest, as Utah total
++        # income leaves out a tax unit dependent's income.
++        tax_exempt_interest = tax_unit_non_dep_add(
+             tax_unit, period, ["tax_exempt_interest_income"]
+         )  # Line 5
+         modified_agi = total_income + tax_exempt_interest  # Line 6
+diff --git a/policyengine_us/variables/gov/states/va/tax/income/subtractions/va_qualified_national_guard_pay.py b/policyengine_us/variables/gov/states/va/tax/income/subtractions/va_qualified_national_guard_pay.py
+new file mode 100644
+index 000000000000..e69de29bb2d1
+diff --git a/policyengine_us/variables/gov/states/va/tax/income/va_subtractions.py b/policyengine_us/variables/gov/states/va/tax/income/va_subtractions.py
+index 40c8b89df853..6b034571c5d4 100644
+--- a/policyengine_us/variables/gov/states/va/tax/income/va_subtractions.py
++++ b/policyengine_us/variables/gov/states/va/tax/income/va_subtractions.py
+@@ -11,7 +11,12 @@ class va_subtractions(Variable):
+ 
+     def formula(tax_unit, period, parameters):
+         p = parameters(period).gov.states.va.tax.income.subtractions
+-        total_subtractions = add(tax_unit, period, p.subtractions) + add(
++        # Virginia subtracts these items from federal adjusted gross income,
++        # which leaves out a tax unit dependent's income (the dependent files
++        # their own return), so only the head's and spouse's amounts count.
++        total_subtractions = tax_unit_non_dep_add(
++            tax_unit, period, p.subtractions
++        ) + add(
+             tax_unit, period, ["va_conformity_subtraction", "va_other_subtractions"]
+         )
+         # Prevent negative subtractions from acting as additions
+diff --git a/policyengine_us/variables/gov/states/va/tax/income/va_subtractions_person.py b/policyengine_us/variables/gov/states/va/tax/income/va_subtractions_person.py
+index 7e32dab15b52..8f5789cc49c6 100644
+--- a/policyengine_us/variables/gov/states/va/tax/income/va_subtractions_person.py
++++ b/policyengine_us/variables/gov/states/va/tax/income/va_subtractions_person.py
+@@ -41,5 +41,8 @@ class va_subtractions_person(Variable):
+             ["va_conformity_subtraction", "va_other_subtractions"],
+         )
+         total_subtractions = person_subtractions + tax_unit_subtractions * prorate
++        # A tax unit dependent's income is on the dependent's own return, so
++        # the dependent has no subtractions on this one, as in va_subtractions.
++        head_or_spouse = ~person("is_tax_unit_dependent", period)
+         # Prevent negative subtractions from acting as additions.
+-        return max_(0, total_subtractions)
++        return max_(0, total_subtractions) * head_or_spouse
+diff --git a/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/subtractions/vt_capital_gain_exclusion/vt_capital_gains_exclusion.py b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/subtractions/vt_capital_gain_exclusion/vt_capital_gains_exclusion.py
+index f178a6c1207e..0ec878e8c675 100644
+--- a/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/subtractions/vt_capital_gain_exclusion/vt_capital_gains_exclusion.py
++++ b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/subtractions/vt_capital_gain_exclusion/vt_capital_gains_exclusion.py
+@@ -9,6 +9,7 @@ class vt_capital_gains_exclusion(Variable):
+     definition_period = YEAR
+     defined_for = StateCode.VT
+     reference = (
++        # PDF pages 1-2
+         "https://tax.vermont.gov/sites/tax/files/documents/IN-153-2024.pdf#page=1",
+         "https://legislature.vermont.gov/statutes/section/32/151/05811",
+     )
+@@ -18,25 +19,28 @@ class vt_capital_gains_exclusion(Variable):
+         # federal amount, the qualified dividends taken out of it are the head
+         # and spouse's; a tax unit dependent's are on the dependent's own return.
+         adjusted_net_capital_gain = tax_unit("adjusted_net_capital_gain", period)
++        section_1202_addition = tax_unit("vt_section_1202_addition", period)
+         qualified_dividend_income = tax_unit_non_dep_add(
+             tax_unit, period, ["qualified_dividend_income"]
+         )
+         reduced_adjusted_net_capital_gain = max_(
+-            adjusted_net_capital_gain - qualified_dividend_income, 0
++            adjusted_net_capital_gain
++            - qualified_dividend_income
++            + section_1202_addition,
++            0,
+         )
+         p = parameters(period).gov.states.vt.tax.income.agi.exclusions.capital_gain
+ 
+-        # Flat $5,000 exclusion applies to ALL capital gains (including financial instruments)
++        # The flat exclusion includes gains on financial instruments.
+         flat_exclusion = min_(reduced_adjusted_net_capital_gain, p.flat.cap)
+ 
+-        # 40% exclusion only applies to explicitly eligible capital gains
+-        # (excludes stocks, bonds, financial instruments, real estate)
++        # The percentage exclusion applies only to eligible assets.
+         percentage_exclusion = tax_unit("vt_percentage_capital_gains_exclusion", period)
+ 
+         # Filer chooses the larger exclusion
+         chosen_exclusion = max_(flat_exclusion, percentage_exclusion)
+ 
+-        # The chosen exclusion cannot exceed 40% of federal taxable income
++        # Vermont includes the section 1202 addition in the income ceiling.
+         federal_taxable_income = tax_unit("taxable_income", period)
+-        cap = federal_taxable_income * p.income_share_cap
++        cap = (federal_taxable_income + section_1202_addition) * p.income_share_cap
+         return min_(chosen_exclusion, cap)
+diff --git a/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/subtractions/vt_capital_gain_exclusion/vt_form_4952_net_capital_gain.py b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/subtractions/vt_capital_gain_exclusion/vt_form_4952_net_capital_gain.py
+new file mode 100644
+index 000000000000..48729e2d5784
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/subtractions/vt_capital_gain_exclusion/vt_form_4952_net_capital_gain.py
+@@ -0,0 +1,30 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.irs.tax.federal_income.capital_gains.filer_schedule_d_lines import (
++    filer_schedule_d_lines,
++)
++
++
++class vt_form_4952_net_capital_gain(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "Form 4952 line 4e net capital gain for Vermont"
++    documentation = (
++        "Enter federal Form 4952 line 4e for the filers, including zero if "
++        "none of their gains are from property held for investment. When "
++        "omitted, all net long-term capital gain is treated as investment gain, "
++        "except the gains entered as noninvestment."
++    )
++    unit = USD
++    definition_period = YEAR
++    defined_for = StateCode.VT
++    reference = "https://www.irs.gov/pub/irs-prior/f4952--2025.pdf#page=1"
++
++    def formula(tax_unit, period):
++        lines = filer_schedule_d_lines(tax_unit, period)
++        noninvestment = max_(
++            0,
++            tax_unit_non_dep_add(
++                tax_unit, period, ["long_term_noninvestment_capital_gains"]
++            ),
++        )
++        return max_(0, min_(lines.line_15, lines.line_16) - noninvestment)
+diff --git a/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/subtractions/vt_capital_gain_exclusion/vt_percentage_capital_gains_exclusion.py b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/subtractions/vt_capital_gain_exclusion/vt_percentage_capital_gains_exclusion.py
+index d3e8aef242ac..2a70760371c9 100644
+--- a/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/subtractions/vt_capital_gain_exclusion/vt_percentage_capital_gains_exclusion.py
++++ b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/subtractions/vt_capital_gain_exclusion/vt_percentage_capital_gains_exclusion.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.irs.tax.federal_income.capital_gains.filer_schedule_d_lines import (
++    filer_schedule_d_lines,
++)
+ 
+ 
+ class vt_percentage_capital_gains_exclusion(Variable):
+@@ -9,21 +12,52 @@ class vt_percentage_capital_gains_exclusion(Variable):
+     definition_period = YEAR
+     defined_for = StateCode.VT
+     reference = (
+-        "https://tax.vermont.gov/sites/tax/files/documents/IN-153-2024.pdf#page=2",
++        # PDF pages 1-2
++        "https://tax.vermont.gov/sites/tax/files/documents/IN-153-2024.pdf#page=1",
+         "https://legislature.vermont.gov/statutes/section/32/151/05811",
+     )
+ 
+     def formula(tax_unit, period, parameters):
+-        # Per VT Schedule IN-153: The 40% exclusion only applies to eligible assets.
+-        # Eligible assets exclude: stocks/bonds traded on exchanges, financial instruments,
+-        # depreciable personal property (except farm property/timber), and real estate.
+-        # Since standard capital gains inputs map to financial instruments (ineligible),
+-        # we only use explicitly designated VT-eligible capital gains.
+-        eligible_gains = add(
++        # Schedule IN-153 only applies the percentage to gains from eligible
++        # assets held for more than three years. Only the filers' gains count.
++        eligible_gains = tax_unit_non_dep_add(
+             tax_unit,
+             period,
+             ["long_term_capital_gains_on_assets_eligible_for_vt_exclusion"],
+         )
++        # Schedule IN-153 line 15: eligible gains after netting, so no more
++        # than Part I line 4, the smaller of the filers' Schedule D lines 15
++        # and 16 less lines 18 and 19. Line 4 comes before the Form 4952
++        # election, which IN-153 allocates separately (lines 5-7 and 16).
++        lines = filer_schedule_d_lines(tax_unit, period)
++        federal_net_gain = min_(lines.line_15, lines.line_16) - (
++            tax_unit("capital_gains_28_percent_rate_gain", period)
++            + tax_unit("schedule_d_unrecaptured_section_1250_gain", period)
++        )
++        net_gain = federal_net_gain + tax_unit("vt_section_1202_addition", period)
++        eligible_gains = max_(0, min_(eligible_gains, net_gain))
++        # Lines 5-7 and 16: the share of the filers' Form 4952 election that
++        # falls on investment net capital gain, line 4g x line 4e /
++        # (line 4b + line 4e). Use the filers' qualified dividends for line 4b.
++        # Line 16 uses this share when no investment interest is for ineligible assets.
++        election = max_(
++            0,
++            tax_unit_non_dep_add(
++                tax_unit, period, ["investment_income_elected_form_4952"]
++            ),
++        )
++        net_capital_gain = max_(0, tax_unit("vt_form_4952_net_capital_gain", period))
++        qualified_dividends = max_(
++            0, tax_unit_non_dep_add(tax_unit, period, ["qualified_dividend_income"])
++        )
++        denominator = qualified_dividends + net_capital_gain
++        election_on_gain = np.divide(
++            election * net_capital_gain,
++            denominator,
++            out=np.zeros_like(denominator),
++            where=denominator > 0,
++        )
++        eligible_gains = max_(0, eligible_gains - election_on_gain)
+         p = parameters(period).gov.states.vt.tax.income.agi.exclusions.capital_gain
+         percentage_exclusion = eligible_gains * p.percentage.rate
+         return min_(percentage_exclusion, p.percentage.cap)
+diff --git a/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/vt_additions.py b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/vt_additions.py
+index 1a3893d6db38..7366d905b97c 100644
+--- a/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/vt_additions.py
++++ b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/vt_additions.py
+@@ -14,4 +14,17 @@ class vt_additions(Variable):
+         "https://legislature.vermont.gov/statutes/section/32/151/05811",
+     )
+ 
+-    adds = ["tax_exempt_interest_income", "vt_other_additions"]
++    def formula(tax_unit, period, parameters):
++        # 32 V.S.A. 5811(21)(A)(i) adds the taxpayer's interest income from
++        # non-Vermont state and local obligations excluded from federal
++        # adjusted gross income. A tax unit dependent's interest is on the
++        # dependent's own return, so only the head's and spouse's count.
++        return tax_unit_non_dep_add(
++            tax_unit,
++            period,
++            [
++                "tax_exempt_interest_income",
++                "vt_other_additions",
++                "vt_section_1202_addition",
++            ],
++        )
+diff --git a/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/vt_federally_excluded_section_1202_gain.py b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/vt_federally_excluded_section_1202_gain.py
+new file mode 100644
+index 000000000000..e75ab9c28a0a
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/vt_federally_excluded_section_1202_gain.py
+@@ -0,0 +1,16 @@
++from policyengine_us.model_api import *
++
++
++class vt_federally_excluded_section_1202_gain(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "Vermont gain from qualified small business stock excluded federally"
++    unit = USD
++    definition_period = YEAR
++    defined_for = StateCode.VT
++    documentation = (
++        "Gain of the head or spouse from qualified small business stock "
++        "excluded from federal gross income under Section 1202(a). For 2026 "
++        "and later, enter this amount here instead of in vt_other_additions."
++    )
++    reference = "https://legislature.vermont.gov/statutes/section/32/151/05811"
+diff --git a/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/vt_section_1202_addition.py b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/vt_section_1202_addition.py
+new file mode 100644
+index 000000000000..ce6733602a67
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/vt/tax/income/adjusted_gross_income/vt_section_1202_addition.py
+@@ -0,0 +1,15 @@
++from policyengine_us.model_api import *
++
++
++class vt_section_1202_addition(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "Vermont section 1202 gain addition"
++    unit = USD
++    definition_period = YEAR
++    defined_for = StateCode.VT
++    reference = "https://legislature.vermont.gov/statutes/section/32/151/05811"
++
++    def formula_2026(tax_unit, period, parameters):
++        # 32 V.S.A. 5811(21)(A)(v) adds this gain to Vermont income from 2026.
++        return tax_unit("vt_federally_excluded_section_1202_gain", period)
+diff --git a/policyengine_us/variables/gov/states/wa/tax/income/millionaires_tax/wa_millionaires_tax_base_income.py b/policyengine_us/variables/gov/states/wa/tax/income/millionaires_tax/wa_millionaires_tax_base_income.py
+index 745af1650d85..211a66bafdc8 100644
+--- a/policyengine_us/variables/gov/states/wa/tax/income/millionaires_tax/wa_millionaires_tax_base_income.py
++++ b/policyengine_us/variables/gov/states/wa/tax/income/millionaires_tax/wa_millionaires_tax_base_income.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.irs.tax.federal_income.capital_gains.filer_schedule_d_lines import (
++    filer_schedule_d_lines,
++)
+ 
+ 
+ class wa_millionaires_tax_base_income(Variable):
+@@ -8,15 +11,20 @@ class wa_millionaires_tax_base_income(Variable):
+     unit = USD
+     definition_period = YEAR
+     reference = (
+-        "https://lawfilesext.leg.wa.gov/biennium/2025-26/Pdf/Bills/Senate%20Passed%20Legislature/6346-S.PL.pdf#page=7",
+-        "https://lawfilesext.leg.wa.gov/biennium/2025-26/Pdf/Bills/Senate%20Passed%20Legislature/6346-S.PL.pdf#page=11",
++        # PDF pages 7, 9-11; section 302 is on page 9
++        "https://lawfilesext.leg.wa.gov/biennium/2025-26/Pdf/Bills/Session%20Laws/Senate/6346-S.SL.pdf#page=9",
++        "https://www.irs.gov/pub/irs-prior/i1040sd--2025.pdf#page=10",
+     )
+     defined_for = "wa_millionaires_tax_applies"
+ 
+     def formula(tax_unit, period, parameters):
+         agi = tax_unit("adjusted_gross_income", period)
+-        long_term_capital_gains = add(tax_unit, period, ["long_term_capital_gains"])
+-        tax_exempt_interest = add(tax_unit, period, ["tax_exempt_interest_income"])
++        # Federal adjusted gross income leaves out a tax unit dependent's
++        # income, so the gains and interest are the head's and spouse's too.
++        lines = filer_schedule_d_lines(tax_unit, period)
++        tax_exempt_interest = tax_unit_non_dep_add(
++            tax_unit, period, ["tax_exempt_interest_income"]
++        )
+ 
+         p = parameters(period).gov.states.wa.tax.income.capital_gains
+         charitable_contributions = add(tax_unit, period, ["total_charitable_donations"])
+@@ -27,14 +35,28 @@ class wa_millionaires_tax_base_income(Variable):
+             charitable_contributions_above_exemption,
+             p.deductions.charitable.cap,
+         )
+-        washington_capital_gains = max_(
+-            0, long_term_capital_gains - charitable_deduction
+-        )
++        washington_capital_gains = max_(0, lines.line_15 - charitable_deduction)
+         owes_washington_capital_gains_tax = tax_unit("wa_capital_gains_tax", period) > 0
+ 
++        # Section 302(1) deducts "any long-term capital gains that have been
++        # included in computing federal adjusted gross income", so also the part
++        # that a short-term loss offsets on the federal return.
++        federal_long_term_gain = max_(0, lines.line_15)
++        # Section 302(2) adds back the long-term loss used in federal AGI.
++        # The federal loss deduction offsets net short-term losses first. A net
++        # long-term loss also offsets net short-term gain before the deduction.
++        federal_loss_deduction = tax_unit("limited_capital_loss", period)
++        long_term_loss_deduction = max_(
++            0, federal_loss_deduction - max_(0, -lines.line_7)
++        )
++        long_term_loss_addback = min_(
++            max_(0, -lines.line_15),
++            max_(0, lines.line_7) + long_term_loss_deduction,
++        )
+         return (
+             agi
+-            - long_term_capital_gains
++            - federal_long_term_gain
++            + long_term_loss_addback
+             + tax_exempt_interest
+             + washington_capital_gains * owes_washington_capital_gains_tax
+         )
+diff --git a/policyengine_us/variables/gov/states/wa/tax/income/wa_capital_gains_tax.py b/policyengine_us/variables/gov/states/wa/tax/income/wa_capital_gains_tax.py
+index 13efc404621a..aea520022060 100644
+--- a/policyengine_us/variables/gov/states/wa/tax/income/wa_capital_gains_tax.py
++++ b/policyengine_us/variables/gov/states/wa/tax/income/wa_capital_gains_tax.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.irs.tax.federal_income.capital_gains.filer_schedule_d_lines import (
++    filer_schedule_d_lines,
++)
+ 
+ 
+ class wa_capital_gains_tax(Variable):
+@@ -8,12 +11,21 @@ class wa_capital_gains_tax(Variable):
+     unit = USD
+     definition_period = YEAR
+     defined_for = StateCode.WA
++    reference = (
++        "https://app.leg.wa.gov/RCW/default.aspx?cite=82.87.020",  # (1), (3)
++        "https://dor.wa.gov/taxes-rates/other-taxes/capital-gains-tax/frequently-asked-questions-about-washingtons-capital-gains-tax",
++    )
+ 
+     def formula(tax_unit, period, parameters):
+         in_effect = parameters(period).gov.states.wa.tax.income.in_effect
+         if in_effect:
+             p = parameters(period).gov.states.wa.tax.income.capital_gains
+-            ltcg = add(tax_unit, period, ["long_term_capital_gains"])
++            # The tax is on each individual's (and spouses' combined) long-term
++            # capital gains from the federal return. A tax unit dependent's
++            # gains are on the dependent's own return. Schedule D line 15
++            # includes capital gain distributions from mutual funds, which the
++            # Department of Revenue counts too.
++            ltcg = filer_schedule_d_lines(tax_unit, period).line_15
+             # Deduct charitable contributions.
+             charitable_contributions = add(
+                 tax_unit, period, ["total_charitable_donations"]
+diff --git a/policyengine_us/variables/gov/states/wi/tax/income/additions/wi_additions.py b/policyengine_us/variables/gov/states/wi/tax/income/additions/wi_additions.py
+index 4f18cea68697..2e03a046c204 100644
+--- a/policyengine_us/variables/gov/states/wi/tax/income/additions/wi_additions.py
++++ b/policyengine_us/variables/gov/states/wi/tax/income/additions/wi_additions.py
+@@ -14,4 +14,11 @@ class wi_additions(Variable):
+         "https://www.revenue.wi.gov/TaxForms2022/2022-ScheduleAD-Inst.pdf",
+     )
+     defined_for = StateCode.WI
+-    adds = "gov.states.wi.tax.income.additions.sources"
++
++    def formula(tax_unit, period, parameters):
++        # Wisconsin adds these items to federal adjusted gross income, which
++        # leaves out a tax unit dependent's income (the dependent files their
++        # own return), so only the head's and spouse's amounts count, such as
++        # their interest on other states' and municipalities' obligations.
++        p = parameters(period).gov.states.wi.tax.income.additions
++        return tax_unit_non_dep_add(tax_unit, period, p.sources)
+diff --git a/policyengine_us/variables/gov/states/wv/tax/income/credits/liftc/wv_low_income_family_tax_credit_agi.py b/policyengine_us/variables/gov/states/wv/tax/income/credits/liftc/wv_low_income_family_tax_credit_agi.py
+index 2ec93c1a18ea..04fec2fe9c82 100644
+--- a/policyengine_us/variables/gov/states/wv/tax/income/credits/liftc/wv_low_income_family_tax_credit_agi.py
++++ b/policyengine_us/variables/gov/states/wv/tax/income/credits/liftc/wv_low_income_family_tax_credit_agi.py
+@@ -7,11 +7,18 @@ class wv_low_income_family_tax_credit_agi(Variable):
+     label = "Adjusted gross income for the West Virginia low-income family tax credit"
+     unit = USD
+     definition_period = YEAR
+-    reference = "https://code.wvlegislature.gov/11-21-12/"  # §11-21-12 (b)
++    # W. Va. Code 11-21-22a(d): "the federal adjusted gross income plus any
++    # applicable increasing West Virginia modifications plus any tax exempt
++    # interest income reported on the federal tax return".
++    reference = "https://code.wvlegislature.gov/11-21-22a/"
+     defined_for = "wv_low_income_family_tax_credit_eligible"
+ 
+-    adds = [
+-        "adjusted_gross_income",
+-        "tax_exempt_interest_income",
+-        "wv_additions",
+-    ]
++    def formula(tax_unit, period, parameters):
++        # The tax-exempt interest is the head's and spouse's, reported on
++        # their federal return; a tax unit dependent's is on the dependent's
++        # own return, as federal adjusted gross income leaves it out.
++        return tax_unit_non_dep_add(
++            tax_unit,
++            period,
++            ["adjusted_gross_income", "tax_exempt_interest_income", "wv_additions"],
++        )
+diff --git a/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_gains_on_assets_eligible_for_vt_exclusion.py b/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_gains_on_assets_eligible_for_vt_exclusion.py
+index 9b6ae285b7ec..c9dbba9c3001 100644
+--- a/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_gains_on_assets_eligible_for_vt_exclusion.py
++++ b/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_gains_on_assets_eligible_for_vt_exclusion.py
+@@ -5,6 +5,14 @@ class long_term_capital_gains_on_assets_eligible_for_vt_exclusion(Variable):
+     value_type = float
+     entity = Person
+     label = "Long-term capital gains on assets eligible for Vermont's 40% exclusion"
++    documentation = (
++        "Gains from assets held more than three years that qualify for Vermont's "
++        "percentage exclusion (Schedule IN-153 Part II). From 2026 include "
++        "eligible gains reported in vt_federally_excluded_section_1202_gain. "
++        "Exclude residences, depreciable personal property other than farm "
++        "property and standing timber, and publicly traded stocks, bonds and "
++        "other financial instruments, except for qualifying small business stock."
++    )
+     unit = USD
+     definition_period = YEAR
+     uprating = "calibration.gov.irs.soi.long_term_capital_gains"
+diff --git a/policyengine_us/variables/household/income/tax_unit/us_govt_interest.py b/policyengine_us/variables/household/income/tax_unit/us_govt_interest.py
+index 7604476910d7..a2bbed102116 100644
+--- a/policyengine_us/variables/household/income/tax_unit/us_govt_interest.py
++++ b/policyengine_us/variables/household/income/tax_unit/us_govt_interest.py
+@@ -7,6 +7,19 @@ class us_govt_interest(Variable):
+     label = "Interest on U.S. government obligations"
+     unit = USD
+     definition_period = YEAR
+-    documentation = "Interest on U.S. government obligations such as U.S. savings bonds, U.S. Treasury bills, and U.S. government certificates."
++    documentation = "Interest on U.S. government obligations such as U.S. savings bonds, U.S. Treasury bills, and U.S. government certificates, received by the head and spouse."
++    reference = (
++        # 31 U.S.C. 3124(a) exempts the interest from state income tax; states
++        # subtract it from federal adjusted gross income, which includes only
++        # the filer's own interest.
++        "https://www.govinfo.gov/link/uscode/31/3124",
++        "https://legislature.vermont.gov/statutes/section/32/151/05811",  # (21)(B)(i)
++        "https://ndlegis.gov/cencode/t57c38.pdf#nameddest=57-38-30p3",  # 2(a)
++    )
+ 
+-    adds = ["us_govt_interest_person"]
++    def formula(tax_unit, period, parameters):
++        # States subtract this interest from federal adjusted gross income or
++        # taxable income. A tax unit dependent's interest is on the dependent's
++        # own return and never in the filer's federal AGI, so only the head's
++        # and spouse's interest counts.
++        return tax_unit_non_dep_add(tax_unit, period, ["us_govt_interest_person"])
