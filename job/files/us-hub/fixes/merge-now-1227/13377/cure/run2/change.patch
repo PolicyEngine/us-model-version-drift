@@ -1,0 +1,182 @@
+diff --git a/docs/usage/chunked-calculations.md b/docs/usage/chunked-calculations.md
+index 400ea8a1419e..3f370642f8d2 100644
+--- a/docs/usage/chunked-calculations.md
++++ b/docs/usage/chunked-calculations.md
+@@ -88,7 +88,12 @@ claiming-tax-unit links crossing households are also rejected. The SSI spouse
+ pairing also tests whether the whole simulation holds a single marital unit, so
+ a chunk holding exactly one of several marital units can pair spouses
+ differently from the whole file; such partitions are rejected before any chunk
+-is built. A file that is a single marital unit is accepted. Custom reform
++is built. A file that is a single marital unit is accepted. The Washington
++property tax exemption (`wa_pte_tax_exempt_social_security`) takes a zero entered
++for `filer_tax_exempt_social_security` or `tax_exempt_social_security` as an
++answer only when the simulation holds one tax unit. If the file stores either
++amount, a chunk holding exactly one of several tax units is rejected in the same
++way. Amounts that the factory itself enters are not checked. Custom reform
+ formulas remain the caller's responsibility: cross-household reductions,
+ order-dependent random draws and other global dependencies are unsupported.
+ These are calculation restrictions, not an assumption that every model variable
+diff --git a/policyengine_us/tests/core/test_calculate_chunked_validation.py b/policyengine_us/tests/core/test_calculate_chunked_validation.py
+index 76665ef42ec1..f8e55c209692 100644
+--- a/policyengine_us/tests/core/test_calculate_chunked_validation.py
++++ b/policyengine_us/tests/core/test_calculate_chunked_validation.py
+@@ -699,6 +699,11 @@ _CHUNK_SAFE_POPULATION_READERS = {
+     "gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py": "chunk guard",
+     # The state retained-pair test makes the same one-marital-unit test.
+     "gov/states/_spouses.py": "chunk guard",
++    # Takes an entered zero as an answer only when the simulation holds one tax
++    # unit. calculate_chunked rejects a chunk holding exactly one of several tax
++    # units when the file stores either amount this applies to.
++    "gov/states/wa/dor/property_tax_exemption/senior_disabled/income/"
++    "wa_pte_tax_exempt_social_security.py": "chunk guard",
+ }
+ _POPULATION_SIGNAL = re.compile(
+     r"MicroSeries|[\"'](?:"
+@@ -892,3 +897,80 @@ def test_rejects_stored_names_only_the_factory_system_defines(tmp_path, dataset)
+             dataset=str(path),
+         )
+     assert _chunk_directories() == before
++
++
++@pytest.mark.parametrize(
++    "name", ["filer_tax_exempt_social_security", "tax_exempt_social_security"]
++)
++@pytest.mark.parametrize("layout", ["single_year", "multi_year", "variable_centric"])
++def test_rejects_one_tax_unit_chunk_if_untaxed_benefits_are_stored(
++    tmp_path, dataset, layout, name
++):
++    # Each default chunk holds one of the file's two tax units.
++    source = dataset
++    if layout == "multi_year":
++        # Only the second year stores the amount.
++        later = dataset.copy()
++        later.time_period = str(YEAR + 1)
++        later.tax_unit[name] = [0.0, 0.0]
++        source = USMultiYearDataset(datasets=[dataset, later])
++    else:
++        dataset.tax_unit[name] = [0.0, 0.0]
++    if layout == "variable_centric":
++        source = str(write_variable_centric(tmp_path / "population.h5", dataset))
++    with pytest.raises(ValueError, match=f"exactly one tax unit.* {name} differently"):
++        calculate(source)
++
++
++def _washington_homes(count):
++    """Homes of a 70-year-old with $30,000 of Social Security and a grandchild.
++
++    Each home is one tax unit and two marital units, and the file stores a zero
++    for the filer's untaxed benefits.
++    """
++    homes = np.arange(count) + 1
++    person = pd.DataFrame(
++        {
++            "person_id": np.arange(2 * count) + 1,
++            "age": [70, 10] * count,
++            "is_tax_unit_dependent": [False, True] * count,
++            "social_security_retirement": [30_000.0, 0.0] * count,
++        }
++    )
++    tables = {"person": person}
++    for entity in US_ENTITIES:
++        if entity != "person":
++            ids = person.person_id if entity == "marital_unit" else np.repeat(homes, 2)
++            person[f"person_{entity}_id"] = ids
++            tables[entity] = pd.DataFrame({f"{entity}_id": np.unique(ids)})
++    tables["household"]["household_weight"] = 1.0
++    tables["household"]["state_fips"] = 53
++    tables["tax_unit"]["filer_tax_exempt_social_security"] = 0.0
++    single = USSingleYearDataset(**tables, time_period=YEAR)
++    return USMultiYearDataset(datasets=[single])
++
++
++def test_one_tax_unit_alone_reads_a_stored_zero_differently():
++    from policyengine_us import Microsimulation
++
++    name = "wa_pte_tax_exempt_social_security"
++
++    def untaxed(count, household_chunks):
++        result = calculate_chunked(
++            lambda chunk: Microsimulation(dataset=chunk),
++            [name],
++            YEAR,
++            2,
++            dataset=_washington_homes(count),
++            household_chunks=household_chunks,
++        )
++        return result.entities["tax_unit"][name].tolist()
++
++    # A file of one home: the stored zero is the answer.
++    assert untaxed(1, [0]) == [0]
++    # Two homes: the zero can be a row that Core filled in, so each home gets
++    # its benefits less their taxable part, which is zero at this income.
++    assert untaxed(2, [0, 0]) == [30_000, 30_000]
++    # Each home in a chunk of its own would get the first answer.
++    with pytest.raises(ValueError, match="exactly one tax unit"):
++        untaxed(2, [0, 1])
+diff --git a/policyengine_us/tools/calculate_chunked.py b/policyengine_us/tools/calculate_chunked.py
+index 9250c8324b08..865b4566cd09 100644
+--- a/policyengine_us/tools/calculate_chunked.py
++++ b/policyengine_us/tools/calculate_chunked.py
+@@ -47,6 +47,12 @@ POPULATION_AGGREGATE_VARIABLES = STATE_AGGREGATE_VARIABLES | frozenset(
+     )
+ )
+ _POPULATION_AGGREGATES = POPULATION_AGGREGATE_VARIABLES
++# wa_pte_tax_exempt_social_security.py takes a zero entered for these amounts as
++# an answer only when the simulation holds one tax unit.
++_SINGLE_TAX_UNIT_INPUTS = (
++    "filer_tax_exempt_social_security",
++    "tax_exempt_social_security",
++)
+ 
+ 
+ class _HouseholdLocalCalculations:
+@@ -260,6 +266,13 @@ class _EntityTables:
+     def ids(self, entity):
+         return getattr(self.years[0], entity)[f"{entity}_id"].to_numpy()
+ 
++    def stores(self, name):
++        return any(
++            name in getattr(year, entity)
++            for year in self.years
++            for entity in US_ENTITIES
++        )
++
+     def chunk(self, masks):
+         subsets = [
+             USSingleYearDataset(
+@@ -410,6 +423,9 @@ class _VariableCentricFile:
+     def ids(self, entity):
+         return self.structure[f"{entity}_id"]
+ 
++    def stores(self, name):
++        return name in self.arrays
++
+     def chunk(self, masks):
+         import h5py
+ 
+@@ -478,6 +494,9 @@ def calculate_chunked(
+     returns that value, since no formula runs. External claiming-tax-unit
+     links, and a chunk holding exactly one of several marital units (which
+     can pair SSI spouses differently), are rejected before any chunk is built.
++    So is a chunk holding exactly one of several tax units when the file stores
++    ``filer_tax_exempt_social_security`` or ``tax_exempt_social_security``: the
++    Washington property tax exemption can read a stored zero differently.
+     Custom reform formulas must also be household-local: population
+     reductions, ranking and random draws depending on population order are
+     not supported.
+@@ -525,6 +544,15 @@ def calculate_chunked(
+             "differently from the whole file (_ssi_spouses.py); use fewer "
+             "chunks or different household_chunks."
+         )
++    stored = [name for name in _SINGLE_TAX_UNIT_INPUTS if source.stores(name)]
++    _, tax_units = np.unique(assignments[positions["tax_unit"]], return_counts=True)
++    if stored and len(positions["tax_unit"]) > 1 and (tax_units == 1).any():
++        raise ValueError(
++            "A chunk holding exactly one tax unit can read a stored zero of "
++            f"{' or '.join(stored)} differently from the whole file "
++            "(wa_pte_tax_exempt_social_security.py); use fewer chunks or "
++            "different household_chunks."
++        )
+     tables = {}
+     variable_entities = {}
+     for chunk in np.unique(assignments):
