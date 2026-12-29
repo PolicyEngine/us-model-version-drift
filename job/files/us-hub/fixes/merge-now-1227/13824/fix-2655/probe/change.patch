@@ -1,0 +1,114 @@
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ny/hhs/medicaid/ny_non_magi_daca_separate_returns.yaml b/policyengine_us/tests/policy/baseline/gov/states/ny/hhs/medicaid/ny_non_magi_daca_separate_returns.yaml
+new file mode 100644
+index 000000000000..bf6da82f385d
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ny/hhs/medicaid/ny_non_magi_daca_separate_returns.yaml
+@@ -0,0 +1,64 @@
++- name: A couple's joint ratio doesn't put a separate filer above the plan's limit
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      applicant1: {age: 35, immigration_status: DACA, is_blind: true, employment_income: 14_289.75}
++      spouse1: {age: 34, employment_income: 39_810.26}
++      applicant2: {age: 35, immigration_status: DACA, is_blind: true, employment_income: 41_000}
++      spouse2: {age: 34, employment_income: 36_000}
++      worker: {age: 35, immigration_status: DACA, is_blind: true, employment_income: 41_000}
++    tax_units:
++      applicant1: {members: [applicant1], cohabitating_spouses: true}
++      spouse1: {members: [spouse1], cohabitating_spouses: true}
++      applicant2: {members: [applicant2], cohabitating_spouses: true}
++      spouse2: {members: [spouse2], cohabitating_spouses: true}
++      worker: {members: [worker]}
++    marital_units:
++      couple1: {members: [applicant1, spouse1]}
++      couple2: {members: [applicant2, spouse2]}
++      worker: {members: [worker]}
++    families:
++      couple1: {members: [applicant1, spouse1]}
++      couple2: {members: [applicant2, spouse2]}
++      worker: {members: [worker]}
++    spm_units:
++      couple1: {members: [applicant1, spouse1]}
++      couple2: {members: [applicant2, spouse2]}
++      worker: {members: [worker]}
++    households:
++      couple1: {members: [applicant1, spouse1], state_code: NY}
++      couple2: {members: [applicant2, spouse2], state_code: NY}
++      worker: {members: [worker], state_code: NY}
++  output:
++    # The first applicant's own wages are under $39,900, the plan's limit for one
++    # person, and too low to require a return. The others earn more than that.
++    ny_non_magi_daca_medicaid_eligible: [false, false, true, false, true]
++
++- name: An entered Medicaid ratio stands for the tax family only if both count the same people
++  period: 2026
++  input:
++    people:
++      applicant1: {age: 35, immigration_status: DACA, is_blind: true, employment_income: 36_000, other_medical_expenses: 22_000, medicaid_household_size: 2}
++      spouse1: {age: 34, employment_income: 41_000, medicaid_household_size: 2}
++      worker: {age: 35, immigration_status: DACA, is_blind: true, employment_income: 41_000, medicaid_household_size: 1}
++    tax_units:
++      applicant1: {members: [applicant1], cohabitating_spouses: true}
++      spouse1: {members: [spouse1], cohabitating_spouses: true}
++      worker: {members: [worker]}
++    marital_units:
++      couple1: {members: [applicant1, spouse1]}
++      worker: {members: [worker]}
++    families:
++      couple1: {members: [applicant1, spouse1]}
++      worker: {members: [worker]}
++    spm_units:
++      couple1: {members: [applicant1, spouse1]}
++      worker: {members: [worker]}
++    households:
++      couple1: {members: [applicant1, spouse1], state_code: NY}
++      worker: {members: [worker], state_code: NY}
++  output:
++    # $77,000 is above the limit for two, but the applicant's own return shows
++    # $36,000, below $39,900.
++    ny_non_magi_daca_medicaid_eligible: [false, false, true]
+diff --git a/policyengine_us/variables/gov/hhs/basic_health_program/_income.py b/policyengine_us/variables/gov/hhs/basic_health_program/_income.py
+index 1d09f8913379..9e49a9854e2a 100644
+--- a/policyengine_us/variables/gov/hhs/basic_health_program/_income.py
++++ b/policyengine_us/variables/gov/hhs/basic_health_program/_income.py
+@@ -237,16 +237,22 @@ def exceeds_own_floor(person, period, parameters, floor):
+     return above | (at_floor & (last_year < this_year) & ~in_bigger_family)
+ 
+ 
+-def income_exceeds(person, period, parameters, *shares):
++def income_exceeds(person, period, parameters, *shares, same_size_only=False):
+     """Whether income is above each of these shares of the poverty line.
+ 
+     Compares dollars, to the cent, for the family and the income that 42 CFR
+     600.5 names: those of 26 CFR 1.36B-1(d) and (e)(1). The stored ratio of the
+     Medicaid household decides if the entries don't settle that family or the
+-    side of a limit on which its income falls.
++    side of a limit on which its income falls. With same_size_only it decides only
++    where it counts as many people as the tax family, so a couple's joint income
++    never stands for one spouse's own return.
+     """
+     level = person("medicaid_income_level", period)
+     exceeds = [level > share for share in shares]
++    if same_size_only:
++        members = medicaid_household_members(person, period)
++        same_size = tax_family_size(person, period) == members
++        exceeds = [above & same_size for above in exceeds]
+     entries = ["income_level", "household_income", "household_size"]
+     if any(
+         has_input_for_period(person.simulation, f"medicaid_{entry}", period)
+diff --git a/policyengine_us/variables/gov/states/ny/hhs/medicaid/ny_non_magi_daca_medicaid_eligible.py b/policyengine_us/variables/gov/states/ny/hhs/medicaid/ny_non_magi_daca_medicaid_eligible.py
+index 2be8c2197e0e..d4e1e03d443b 100644
+--- a/policyengine_us/variables/gov/states/ny/hhs/medicaid/ny_non_magi_daca_medicaid_eligible.py
++++ b/policyengine_us/variables/gov/states/ny/hhs/medicaid/ny_non_magi_daca_medicaid_eligible.py
+@@ -54,7 +54,9 @@ class ny_non_magi_daca_medicaid_eligible(Variable):
+         )
+         # The tax family under 42 CFR 600.5 can differ from Medicaid's
+         # household, for example when spouses file separate returns.
+-        (above_plan_limit,) = income_exceeds(person, period, parameters, limit)
++        (above_plan_limit,) = income_exceeds(
++            person, period, parameters, limit, same_size_only=True
++        )
+         above_both = (
+             person("medicaid_income_level", period) > limit
+         ) & above_plan_limit
