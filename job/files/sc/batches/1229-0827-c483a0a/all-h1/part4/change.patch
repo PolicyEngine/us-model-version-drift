@@ -1,0 +1,1161 @@
+diff --git a/changelog.d/11051-followup.fixed.md b/changelog.d/11051-followup.fixed.md
+new file mode 100644
+index 000000000000..c83c912c0df0
+--- /dev/null
++++ b/changelog.d/11051-followup.fixed.md
+@@ -0,0 +1 @@
++Pennsylvania's Property Tax/Rent Rebate now accepts signed gains and losses in `pa_property_tax_or_rent_rebate_property_sales_while_apart`. In 2026, renters earning $8,000 and $44,000 with a $44,000 gain while apart and an equal loss afterward receive $0 using this entry, down from $1,000 using the general entry. A renter earning $8,000 whose separately filing spouse earns $46,000 and has lived apart since 2025 receives $1,000 instead of $0 when another couple reports a 2026 change. Joint returns now apply the spouse's amounts while apart even when the couple reports living apart all year.
+diff --git a/changelog.d/13503-followup.fixed.md b/changelog.d/13503-followup.fixed.md
+new file mode 100644
+index 000000000000..f7342c0fee32
+--- /dev/null
++++ b/changelog.d/13503-followup.fixed.md
+@@ -0,0 +1 @@
++For Pennsylvania PA-1000 Schedule D line 3, each spouse should enter both spouses' rent after subsidies for the months that claimant received cash public assistance. With $4,200 annual rent and $2,100 paid in shared months, entering $2,100 each instead of $2,100 and $0 corrects the 2026 rebate from $840 to $420. If you enter `pre_subsidy_rent` without a subsidy, set `takes_up_housing_assistance_if_eligible` to false for your SPM unit. A Philadelphia renter with $15,600 in pension income, $9,600 in rent and $4,800 on line 3 then receives $770. Identical inputs still give identical results. Older income tables remain a separate issue.
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..376f41186748
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,73 @@
++"""Main's two formula and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize("words", [("check-formulas",), ("rules", "guard")])
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/microsimulation/test_marital_unit_inputs.py b/policyengine_us/tests/microsimulation/test_marital_unit_inputs.py
+index 84e816c8993d..b5fb00508469 100644
+--- a/policyengine_us/tests/microsimulation/test_marital_unit_inputs.py
++++ b/policyengine_us/tests/microsimulation/test_marital_unit_inputs.py
+@@ -1141,3 +1141,42 @@ def test_is_married_axis_preserves_initial_student_split_alongside_age_sweep():
+         ],
+     ]
+     assert _fallback_pairs(people, axes=axes) == []
++
++
++def test_complete_residence_history_preserves_mapping_identity():
++    units = {
++        "a": {"members": ["a", "b"], "marital_unit_lived_apart": {"2025": True}},
++        "c": {"members": ["c", "d"]},
++    }
++    situation = {"marital_units": units}
++    result = infer_missing_marital_units(situation)
++    assert result is situation
++    assert result["marital_units"] is units
++
++
++def test_filling_residence_history_leaves_supplied_units_unchanged():
++    key = "marital_unit_lived_apart"
++    situation = {
++        "marital_units": {
++            "a": {"members": ["a", "b"], key: True},
++            "c": {"members": ["c", "d"], key: {"2026": False}},
++        }
++    }
++    original = deepcopy(situation)
++    units = infer_missing_marital_units(situation, "2025")["marital_units"]
++    assert situation == original
++    assert units["a"] == {"members": ["a", "b"], key: {"2025": True, "2026": True}}
++    assert units["c"] == original["marital_units"]["c"]
++
++
++def test_residence_history_respects_each_explicit_change():
++    key = "marital_unit_lived_apart"
++    situation = {
++        "marital_units": {
++            "a": {"members": ["a", "b"], key: {2024: True, 2026: False}},
++            "c": {"members": ["c", "d"], key: {"2025": False, "2027": True}},
++        }
++    }
++    units = infer_missing_marital_units(situation)["marital_units"]
++    assert units["a"][key] == {2024: True, "2025": True, 2026: False, "2027": False}
++    assert units["c"][key] == {"2025": False, "2026": False, "2027": True}
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/pa/tax/property/property_tax_or_rent_rebate/history/pa_property_tax_or_rent_rebate.yaml b/policyengine_us/tests/policy/baseline/gov/states/pa/tax/property/property_tax_or_rent_rebate/history/pa_property_tax_or_rent_rebate.yaml
+index df8af01ebcb3..f5c883d7cae4 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/pa/tax/property/property_tax_or_rent_rebate/history/pa_property_tax_or_rent_rebate.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/pa/tax/property/property_tax_or_rent_rebate/history/pa_property_tax_or_rent_rebate.yaml
+@@ -460,8 +460,9 @@
+ 
+ - name: Case 13, separate insurance payments keep ordinary proceeds countable.
+   period: 2026
+-  # The first two couples have $49,000 in wages and $2,000 in ordinary
+-  # proceeds, the third has $48,000 and $3,000.
++  # The first two couples have $49,000 in wages and $2,000 in ordinary proceeds.
++  # The third has $48,000 and $3,000. The fourth reports $50,000 in wages
++  # and $4,000 of proceeds without identifying a separate death benefit.
+   # The $3,000 death benefit is fully excluded, so $51,000 yields $0.
+   # The second household's general proceeds include the death benefit.
+   # The legacy household counts $50,000 + max($0, $4,000 - $5,000)
+@@ -989,3 +990,303 @@
+   output:
+     pa_property_tax_or_rent_rebate_income: [58_000, 30_000]
+     pa_property_tax_or_rent_rebate: [0, 380]
++
++- name: Case 30, inferred couples apart
++  period: 2026
++  # Apart returns count only their own wages ($8,000 gives $1,000, $46,000 with no rent gives $0).
++  # Together returns count $8,000 + $46,000 = $54,000 > $50,080, giving $0.
++  input:
++    people:
++      apart: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      apart_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++    tax_units:
++      apart: {members: [apart], filing_status: SEPARATE, cohabitating_spouses: {2024: true, 2025: false}}
++      apart_spouse:
++        members: [apart_spouse]
++        filing_status: SEPARATE
++        cohabitating_spouses: {2024: true, 2025: false}
++    households:
++      apart: {members: [apart, apart_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [8_000, 46_000]
++    pa_property_tax_or_rent_rebate: [1_000, 0]
++
++- name: Case 31, inferred couples back
++  period: 2026
++  # Apart returns count only their own wages ($8,000 gives $1,000, $46,000 with no rent gives $0).
++  # Together returns count $8,000 + $46,000 = $54,000 > $50,080, giving $0.
++  input:
++    people:
++      back: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      back_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++    tax_units:
++      back: {members: [back], filing_status: SEPARATE, cohabitating_spouses: {2025: false, 2026: true}}
++      back_spouse:
++        members: [back_spouse]
++        filing_status: SEPARATE
++        cohabitating_spouses: {2025: false, 2026: true}
++    households:
++      back: {members: [back, back_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [54_000, 54_000]
++    pa_property_tax_or_rent_rebate: [0, 0]
++
++- name: Case 32, inferred couples apart, back
++  period: 2026
++  # Apart returns count only their own wages ($8,000 gives $1,000, $46,000 with no rent gives $0).
++  # Together returns count $8,000 + $46,000 = $54,000 > $50,080, giving $0.
++  input:
++    people:
++      apart: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      apart_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++      back: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      back_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++    tax_units:
++      apart: {members: [apart], filing_status: SEPARATE, cohabitating_spouses: {2024: true, 2025: false}}
++      apart_spouse:
++        members: [apart_spouse]
++        filing_status: SEPARATE
++        cohabitating_spouses: {2024: true, 2025: false}
++      back: {members: [back], filing_status: SEPARATE, cohabitating_spouses: {2025: false, 2026: true}}
++      back_spouse:
++        members: [back_spouse]
++        filing_status: SEPARATE
++        cohabitating_spouses: {2025: false, 2026: true}
++    households:
++      apart: {members: [apart, apart_spouse], state_code: PA}
++      back: {members: [back, back_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [8_000, 46_000, 54_000, 54_000]
++    pa_property_tax_or_rent_rebate: [1_000, 0, 0, 0]
++
++- name: Case 33, inferred couples back, apart
++  period: 2026
++  # Apart returns count only their own wages ($8,000 gives $1,000, $46,000 with no rent gives $0).
++  # Together returns count $8,000 + $46,000 = $54,000 > $50,080, giving $0.
++  input:
++    people:
++      back: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      back_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++      apart: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      apart_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++    tax_units:
++      back: {members: [back], filing_status: SEPARATE, cohabitating_spouses: {2025: false, 2026: true}}
++      back_spouse:
++        members: [back_spouse]
++        filing_status: SEPARATE
++        cohabitating_spouses: {2025: false, 2026: true}
++      apart: {members: [apart], filing_status: SEPARATE, cohabitating_spouses: {2024: true, 2025: false}}
++      apart_spouse:
++        members: [apart_spouse]
++        filing_status: SEPARATE
++        cohabitating_spouses: {2024: true, 2025: false}
++    households:
++      back: {members: [back, back_spouse], state_code: PA}
++      apart: {members: [apart, apart_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [54_000, 54_000, 8_000, 46_000]
++    pa_property_tax_or_rent_rebate: [0, 0, 1_000, 0]
++
++- name: Case 34, inferred couples apart, back, together, unknown
++  period: 2026
++  # Apart returns count only their own wages ($8,000 gives $1,000, $46,000 with no rent gives $0).
++  # Together returns count $8,000 + $46,000 = $54,000 > $50,080, giving $0.
++  input:
++    people:
++      apart: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      apart_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++      back: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      back_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++      together: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      together_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++      unknown: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      unknown_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++    tax_units:
++      apart: {members: [apart], filing_status: SEPARATE, cohabitating_spouses: {2024: true, 2025: false}}
++      apart_spouse:
++        members: [apart_spouse]
++        filing_status: SEPARATE
++        cohabitating_spouses: {2024: true, 2025: false}
++      back: {members: [back], filing_status: SEPARATE, cohabitating_spouses: {2025: false, 2026: true}}
++      back_spouse:
++        members: [back_spouse]
++        filing_status: SEPARATE
++        cohabitating_spouses: {2025: false, 2026: true}
++      together: {members: [together], filing_status: SEPARATE, cohabitating_spouses: {2024: false, 2025: true}}
++      together_spouse:
++        members: [together_spouse]
++        filing_status: SEPARATE
++        cohabitating_spouses: {2024: false, 2025: true}
++      unknown: {members: [unknown], filing_status: SEPARATE}
++      unknown_spouse: {members: [unknown_spouse], filing_status: SEPARATE}
++    households:
++      apart: {members: [apart, apart_spouse], state_code: PA}
++      back: {members: [back, back_spouse], state_code: PA}
++      together: {members: [together, together_spouse], state_code: PA}
++      unknown: {members: [unknown, unknown_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [8_000, 46_000, 54_000, 54_000, 54_000, 54_000, 54_000, 54_000]
++    pa_property_tax_or_rent_rebate: [1_000, 0, 0, 0, 0, 0, 0, 0]
++
++- name: Case 35, listed couples apart
++  period: 2026
++  # Apart returns count only their own wages ($8,000 gives $1,000, $46,000 with no rent gives $0).
++  # Together returns count $8,000 + $46,000 = $54,000 > $50,080, giving $0.
++  input:
++    people:
++      apart: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      apart_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++    tax_units:
++      apart: {members: [apart], filing_status: SEPARATE}
++      apart_spouse: {members: [apart_spouse], filing_status: SEPARATE}
++    marital_units:
++      apart: {members: [apart, apart_spouse], marital_unit_lived_apart: {2025: true}}
++    households:
++      apart: {members: [apart, apart_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [8_000, 46_000]
++    pa_property_tax_or_rent_rebate: [1_000, 0]
++
++- name: Case 36, listed couples back
++  period: 2026
++  # Apart returns count only their own wages ($8,000 gives $1,000, $46,000 with no rent gives $0).
++  # Together returns count $8,000 + $46,000 = $54,000 > $50,080, giving $0.
++  input:
++    people:
++      back: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      back_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++    tax_units:
++      back: {members: [back], filing_status: SEPARATE}
++      back_spouse: {members: [back_spouse], filing_status: SEPARATE}
++    marital_units:
++      back: {members: [back, back_spouse], marital_unit_lived_apart: {2026: false}}
++    households:
++      back: {members: [back, back_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [54_000, 54_000]
++    pa_property_tax_or_rent_rebate: [0, 0]
++
++- name: Case 37, listed couples apart, back
++  period: 2026
++  # Apart returns count only their own wages ($8,000 gives $1,000, $46,000 with no rent gives $0).
++  # Together returns count $8,000 + $46,000 = $54,000 > $50,080, giving $0.
++  input:
++    people:
++      apart: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      apart_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++      back: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      back_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++    tax_units:
++      apart: {members: [apart], filing_status: SEPARATE}
++      apart_spouse: {members: [apart_spouse], filing_status: SEPARATE}
++      back: {members: [back], filing_status: SEPARATE}
++      back_spouse: {members: [back_spouse], filing_status: SEPARATE}
++    marital_units:
++      apart: {members: [apart, apart_spouse], marital_unit_lived_apart: {2025: true}}
++      back: {members: [back, back_spouse], marital_unit_lived_apart: {2026: false}}
++    households:
++      apart: {members: [apart, apart_spouse], state_code: PA}
++      back: {members: [back, back_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [8_000, 46_000, 54_000, 54_000]
++    pa_property_tax_or_rent_rebate: [1_000, 0, 0, 0]
++
++- name: Case 38, listed couples back, apart
++  period: 2026
++  # Apart returns count only their own wages ($8,000 gives $1,000, $46,000 with no rent gives $0).
++  # Together returns count $8,000 + $46,000 = $54,000 > $50,080, giving $0.
++  input:
++    people:
++      back: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      back_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++      apart: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      apart_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++    tax_units:
++      back: {members: [back], filing_status: SEPARATE}
++      back_spouse: {members: [back_spouse], filing_status: SEPARATE}
++      apart: {members: [apart], filing_status: SEPARATE}
++      apart_spouse: {members: [apart_spouse], filing_status: SEPARATE}
++    marital_units:
++      back: {members: [back, back_spouse], marital_unit_lived_apart: {2026: false}}
++      apart: {members: [apart, apart_spouse], marital_unit_lived_apart: {2025: true}}
++    households:
++      back: {members: [back, back_spouse], state_code: PA}
++      apart: {members: [apart, apart_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [54_000, 54_000, 8_000, 46_000]
++    pa_property_tax_or_rent_rebate: [0, 0, 1_000, 0]
++
++- name: Case 39, listed couples apart, back, together, unknown
++  period: 2026
++  # Apart returns count only their own wages ($8,000 gives $1,000, $46,000 with no rent gives $0).
++  # Together returns count $8,000 + $46,000 = $54,000 > $50,080, giving $0.
++  input:
++    people:
++      apart: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      apart_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++      back: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      back_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++      together: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      together_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++      unknown: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      unknown_spouse: {age: 60, ssi: 0, pa_ssp: 0, employment_income: 46_000}
++    tax_units:
++      apart: {members: [apart], filing_status: SEPARATE}
++      apart_spouse: {members: [apart_spouse], filing_status: SEPARATE}
++      back: {members: [back], filing_status: SEPARATE}
++      back_spouse: {members: [back_spouse], filing_status: SEPARATE}
++      together: {members: [together], filing_status: SEPARATE}
++      together_spouse: {members: [together_spouse], filing_status: SEPARATE}
++      unknown: {members: [unknown], filing_status: SEPARATE}
++      unknown_spouse: {members: [unknown_spouse], filing_status: SEPARATE}
++    marital_units:
++      apart: {members: [apart, apart_spouse], marital_unit_lived_apart: {2025: true}}
++      back: {members: [back, back_spouse], marital_unit_lived_apart: {2026: false}}
++      together: {members: [together, together_spouse], marital_unit_lived_apart: {2024: true, 2025: false}}
++      unknown: {members: [unknown, unknown_spouse]}
++    households:
++      apart: {members: [apart, apart_spouse], state_code: PA}
++      back: {members: [back, back_spouse], state_code: PA}
++      together: {members: [together, together_spouse], state_code: PA}
++      unknown: {members: [unknown, unknown_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [8_000, 46_000, 54_000, 54_000, 54_000, 54_000, 54_000, 54_000]
++    pa_property_tax_or_rent_rebate: [1_000, 0, 0, 0, 0, 0, 0, 0]
++
++- name: Case 40, joint returns use amounts regardless of the residence flag
++  period: 2026
++  # 30,000 + 25,000 - 25,000 = 30,000 gives $380 with either flag.
++  # Without amounts, 30,000 + 25,000 = 55,000 > 50,080, giving $0.
++  input:
++    people:
++      apart: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 30_000, real_estate_taxes: 2_000}
++      apart_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 25_000
++        pa_property_tax_or_rent_rebate_income_while_apart: 25_000
++      omitted: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 30_000, real_estate_taxes: 2_000}
++      omitted_spouse: {age: 64, ssi: 0, pa_ssp: 0, employment_income: 25_000}
++      together: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 30_000, real_estate_taxes: 2_000}
++      together_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 25_000
++        pa_property_tax_or_rent_rebate_income_while_apart: 25_000
++    tax_units:
++      apart: {members: [apart, apart_spouse], filing_status: JOINT}
++      omitted: {members: [omitted, omitted_spouse], filing_status: JOINT}
++      together: {members: [together, together_spouse], filing_status: JOINT}
++    marital_units:
++      apart: {members: [apart, apart_spouse], marital_unit_lived_apart: true}
++      omitted: {members: [omitted, omitted_spouse], marital_unit_lived_apart: true}
++      together: {members: [together, together_spouse], marital_unit_lived_apart: false}
++    households:
++      apart: {members: [apart, apart_spouse], state_code: PA}
++      omitted: {members: [omitted, omitted_spouse], state_code: PA}
++      together: {members: [together, together_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [30_000, 55_000, 30_000]
++    pa_property_tax_or_rent_rebate: [380, 0, 380]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_property_sales_while_apart.yaml b/policyengine_us/tests/policy/baseline/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_property_sales_while_apart.yaml
+new file mode 100644
+index 000000000000..ebc43be85e49
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_property_sales_while_apart.yaml
+@@ -0,0 +1,323 @@
++# PA-1000 line 8, DFO-03 pp. 38–39. The rent cap is 20% of $10,000 = $2,000.
++- name: A sale loss cannot reduce either wage
++  period: 2026
++  # 8,000 + 44,000 + max(0, 44,000 - 44,000 - 44,000) = 52,000 > 50,080, so $0.
++  input:
++    people:
++      renter: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 8_000, rent: 10_000}
++      renter_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 44_000
++        long_term_capital_gains: 44_000
++        short_term_capital_gains: -44_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 44_000
++    tax_units:
++      renter: {members: [renter, renter_spouse], filing_status: JOINT}
++    marital_units:
++      renter: {members: [renter, renter_spouse]}
++    households:
++      renter: {members: [renter, renter_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [52_000]
++    pa_property_tax_or_rent_rebate: [0]
++
++- name: A loss leaves municipal interest intact
++  period: 2026
++  # 15,000 + 3,000 + max(0, 1,000 - 4,000) = 18,000, in the $460 band.
++  # The separate spouse counts 15,000 plus the full-year interest and net gain
++  # (19,000 with interest or 15,000 with a net loss). The child counts only $30,000.
++  # Only the 70-year-olds pay rent. The others receive $0.
++  input:
++    people:
++      joint: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 15_000, rent: 10_000}
++      joint_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 0
++        long_term_capital_gains: 4_000
++        short_term_capital_gains: -3_000
++        tax_exempt_interest_income: 3_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 4_000
++      separate: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 15_000, rent: 10_000}
++      separate_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 0
++        long_term_capital_gains: 4_000
++        short_term_capital_gains: -3_000
++        tax_exempt_interest_income: 3_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 4_000
++      dependent: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 15_000, rent: 10_000}
++      dependent_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 0
++        long_term_capital_gains: 4_000
++        short_term_capital_gains: -3_000
++        tax_exempt_interest_income: 3_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 4_000
++        tax_unit_role_input: DEPENDENT
++      dependent_child: {age: 40, ssi: 0, pa_ssp: 0, employment_income: 30_000, tax_unit_role_input: HEAD}
++    tax_units:
++      joint: {members: [joint, joint_spouse], filing_status: JOINT}
++      separate: {members: [separate], filing_status: SEPARATE}
++      separate_spouse: {members: [separate_spouse], filing_status: SEPARATE}
++      dependent: {members: [dependent], filing_status: SEPARATE}
++      dependent_spouse: {members: [dependent_child, dependent_spouse], filing_status: SINGLE}
++    marital_units:
++      joint: {members: [joint, joint_spouse]}
++      separate: {members: [separate, separate_spouse]}
++      dependent: {members: [dependent, dependent_spouse]}
++      dependent_child: {members: [dependent_child]}
++    households:
++      joint: {members: [joint, joint_spouse], state_code: PA}
++      separate: {members: [separate, separate_spouse], state_code: PA}
++      dependent: {members: [dependent, dependent_spouse, dependent_child], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [18_000, 18_000, 19_000, 18_000, 30_000]
++    pa_property_tax_or_rent_rebate: [460, 460, 0, 460, 0]
++
++- name: A prior loss cannot absorb a later gain
++  period: 2026
++  # 15,000 + max(0, -2,000 + 3,000) = 16,000, in the $770 band.
++  # The separate spouse counts 15,000 plus the full-year interest and net gain
++  # (19,000 with interest or 15,000 with a net loss). The child counts only $30,000.
++  # Only the 70-year-olds pay rent. The others receive $0.
++  input:
++    people:
++      joint: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 15_000, rent: 10_000}
++      joint_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 0
++        long_term_capital_gains: 1_000
++        short_term_capital_gains: -3_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: -3_000
++      separate: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 15_000, rent: 10_000}
++      separate_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 0
++        long_term_capital_gains: 1_000
++        short_term_capital_gains: -3_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: -3_000
++      dependent: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 15_000, rent: 10_000}
++      dependent_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 0
++        long_term_capital_gains: 1_000
++        short_term_capital_gains: -3_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: -3_000
++        tax_unit_role_input: DEPENDENT
++      dependent_child: {age: 40, ssi: 0, pa_ssp: 0, employment_income: 30_000, tax_unit_role_input: HEAD}
++    tax_units:
++      joint: {members: [joint, joint_spouse], filing_status: JOINT}
++      separate: {members: [separate], filing_status: SEPARATE}
++      separate_spouse: {members: [separate_spouse], filing_status: SEPARATE}
++      dependent: {members: [dependent], filing_status: SEPARATE}
++      dependent_spouse: {members: [dependent_child, dependent_spouse], filing_status: SINGLE}
++    marital_units:
++      joint: {members: [joint, joint_spouse]}
++      separate: {members: [separate, separate_spouse]}
++      dependent: {members: [dependent, dependent_spouse]}
++      dependent_child: {members: [dependent_child]}
++    households:
++      joint: {members: [joint, joint_spouse], state_code: PA}
++      separate: {members: [separate, separate_spouse], state_code: PA}
++      dependent: {members: [dependent, dependent_spouse, dependent_child], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [16_000, 16_000, 15_000, 16_000, 30_000]
++    pa_property_tax_or_rent_rebate: [770, 770, 0, 770, 0]
++
++- name: A separate filer keeps the spouse’s wages
++  period: 2026
++  # 46,000 + 6,000 + max(0, 0 - 8,000) = 52,000 > 50,080 for both, so $0.
++  input:
++    people:
++      renter: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 46_000, rent: 10_000}
++      renter_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 6_000
++        long_term_capital_gains: 8_000
++        short_term_capital_gains: -8_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 8_000
++    tax_units:
++      renter: {members: [renter], filing_status: SEPARATE}
++      renter_spouse: {members: [renter_spouse], filing_status: SEPARATE}
++    marital_units:
++      renter: {members: [renter, renter_spouse]}
++    households:
++      renter: {members: [renter, renter_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [52_000, 52_000]
++    pa_property_tax_or_rent_rebate: [0, 0]
++
++- name: The last qualifying dollar and the next dollar
++  period: 2026
++  # Each adds max(0, 8,000 - 8,000 - 8,000) = 0.
++  # 50,080 gets $380 and 50,081 exceeds the limit by $1, giving $0.
++  input:
++    people:
++      limit: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 50_080, rent: 10_000}
++      limit_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 0
++        long_term_capital_gains: 8_000
++        short_term_capital_gains: -8_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 8_000
++      above: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 50_081, rent: 10_000}
++      above_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 0
++        long_term_capital_gains: 8_000
++        short_term_capital_gains: -8_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 8_000
++    tax_units:
++      limit: {members: [limit, limit_spouse], filing_status: JOINT}
++      above: {members: [above, above_spouse], filing_status: JOINT}
++    marital_units:
++      limit: {members: [limit, limit_spouse]}
++      above: {members: [above, above_spouse]}
++    households:
++      limit: {members: [limit, limit_spouse], state_code: PA}
++      above: {members: [above, above_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [50_080, 50_081]
++    pa_property_tax_or_rent_rebate: [380, 0]
++
++- name: Only one of two unrelated couples reports the gain while apart
++  period: 2026
++  # 15,000 + (4,000 - 4,000) = 15,000 gives $770.
++  # 15,000 + 4,000 = 19,000 gives $460 without an entry.
++  input:
++    people:
++      reported: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 15_000, rent: 10_000}
++      reported_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 0
++        long_term_capital_gains: 4_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 4_000
++      omitted: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 15_000, rent: 10_000}
++      omitted_spouse: {age: 64, ssi: 0, pa_ssp: 0, employment_income: 0, long_term_capital_gains: 4_000}
++    tax_units:
++      reported: {members: [reported, reported_spouse], filing_status: JOINT}
++      omitted: {members: [omitted, omitted_spouse], filing_status: JOINT}
++    marital_units:
++      reported: {members: [reported, reported_spouse]}
++      omitted: {members: [omitted, omitted_spouse]}
++    households:
++      reported: {members: [reported, reported_spouse], state_code: PA}
++      omitted: {members: [omitted, omitted_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [15_000, 19_000]
++    pa_property_tax_or_rent_rebate: [770, 460]
++
++- name: Legacy reporting, explicit zeros and a claimant’s own entry
++  period: 2026
++  # Legacy reporting gives 15,000 + 4,000 - 4,000 = 15,000 and $770.
++  # Both controls count 15,000 + 4,000 = 19,000 and get $460.
++  input:
++    people:
++      legacy: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 15_000, rent: 10_000}
++      legacy_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 0
++        long_term_capital_gains: 4_000
++        pa_property_tax_or_rent_rebate_income_while_apart: 4_000
++      zeros:
++        age: 70
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 15_000
++        rent: 10_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 0
++      zeros_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 0
++        long_term_capital_gains: 4_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 0
++      own:
++        age: 70
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 15_000
++        rent: 10_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 4_000
++      own_spouse: {age: 64, ssi: 0, pa_ssp: 0, employment_income: 0, long_term_capital_gains: 4_000}
++    tax_units:
++      legacy: {members: [legacy, legacy_spouse], filing_status: JOINT}
++      zeros: {members: [zeros, zeros_spouse], filing_status: JOINT}
++      own: {members: [own, own_spouse], filing_status: JOINT}
++    marital_units:
++      legacy: {members: [legacy, legacy_spouse]}
++      zeros: {members: [zeros, zeros_spouse]}
++      own: {members: [own, own_spouse]}
++    households:
++      legacy: {members: [legacy, legacy_spouse], state_code: PA}
++      zeros: {members: [zeros, zeros_spouse], state_code: PA}
++      own: {members: [own, own_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [15_000, 19_000, 19_000]
++    pa_property_tax_or_rent_rebate: [770, 460, 460]
++
++- name: Wages, business and property sales are adjusted separately
++  period: 2026
++  # 30,000 + (20,000 - 20,000) + (5,000 - 5,000) + max(0, 4,000 - 6,000)
++  # = 30,000 gives $380. Without entries, 30,000 + 20,000 + 5,000 + 4,000
++  # = 59,000 exceeds 50,080, giving $0.
++  input:
++    people:
++      reported: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 30_000, rent: 10_000}
++      reported_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 20_000
++        long_term_capital_gains: 6_000
++        short_term_capital_gains: -2_000
++        partnership_s_corp_income: 5_000
++        pa_property_tax_or_rent_rebate_property_sales_while_apart: 6_000
++        pa_property_tax_or_rent_rebate_income_while_apart: 20_000
++        pa_property_tax_or_rent_rebate_business_income_while_apart: 5_000
++      omitted: {age: 70, ssi: 0, pa_ssp: 0, employment_income: 30_000, rent: 10_000}
++      omitted_spouse:
++        age: 64
++        ssi: 0
++        pa_ssp: 0
++        employment_income: 20_000
++        long_term_capital_gains: 6_000
++        short_term_capital_gains: -2_000
++        partnership_s_corp_income: 5_000
++    tax_units:
++      reported: {members: [reported, reported_spouse], filing_status: JOINT}
++      omitted: {members: [omitted, omitted_spouse], filing_status: JOINT}
++    marital_units:
++      reported: {members: [reported, reported_spouse]}
++      omitted: {members: [omitted, omitted_spouse]}
++    households:
++      reported: {members: [reported, reported_spouse], state_code: PA}
++      omitted: {members: [omitted, omitted_spouse], state_code: PA}
++  output:
++    pa_property_tax_or_rent_rebate_income: [30_000, 59_000]
++    pa_property_tax_or_rent_rebate: [380, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months.yaml b/policyengine_us/tests/policy/baseline/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months.yaml
+index 2d3b6758a5de..78d578ab0c43 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months.yaml
+@@ -254,3 +254,115 @@
+     # 20% x 4,800 = 960 and 20% x 2,400 = 480.
+     pa_property_tax_or_rent_rebate_countable_rent: [4_800, 2_400]
+     pa_property_tax_or_rent_rebate: [960, 480]
++
++- name: Spouses report combined rent for each claimant's own six assistance months.
++  period: 2026
++  input:
++    people:
++      split:
++        age: 68
++        employment_income: 3_600
++        rent: 2100
++        ssi: 0
++        pa_ssp: 0
++        real_estate_taxes: 0
++        pa_property_tax_or_rent_rebate_public_assistance_months: 6
++        pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months: 2100
++      split_spouse:
++        age: 60
++        rent: 2100
++        ssi: 0
++        pa_ssp: 0
++        real_estate_taxes: 0
++        pa_property_tax_or_rent_rebate_public_assistance_months: 6
++        pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months: 2100
++      split_child: {age: 8, ssi: 0, pa_ssp: 0, real_estate_taxes: 0}
++      common:
++        age: 68
++        employment_income: 3_600
++        rent: 4200
++        ssi: 0
++        pa_ssp: 0
++        real_estate_taxes: 0
++        pa_property_tax_or_rent_rebate_public_assistance_months: 6
++        pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months: 4200
++      common_spouse:
++        age: 60
++        rent: 0
++        ssi: 0
++        pa_ssp: 0
++        real_estate_taxes: 0
++        pa_property_tax_or_rent_rebate_public_assistance_months: 6
++        pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months: 4200
++      common_child: {age: 8, ssi: 0, pa_ssp: 0, real_estate_taxes: 0}
++      disjoint:
++        age: 68
++        employment_income: 3_600
++        rent: 4200
++        ssi: 0
++        pa_ssp: 0
++        real_estate_taxes: 0
++        pa_property_tax_or_rent_rebate_public_assistance_months: 6
++        pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months: 4200
++      disjoint_spouse:
++        age: 60
++        rent: 0
++        ssi: 0
++        pa_ssp: 0
++        real_estate_taxes: 0
++        pa_property_tax_or_rent_rebate_public_assistance_months: 6
++        pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months: 0
++      disjoint_child: {age: 8, ssi: 0, pa_ssp: 0, real_estate_taxes: 0}
++    tax_units:
++      split: {members: [split, split_spouse, split_child], filing_status: JOINT}
++      common: {members: [common, common_spouse, common_child], filing_status: JOINT}
++      disjoint: {members: [disjoint, disjoint_spouse, disjoint_child], filing_status: JOINT}
++    spm_units:
++      split: {members: [split, split_spouse, split_child], tanf: 600}
++      common: {members: [common, common_spouse, common_child], tanf: 600}
++      disjoint: {members: [disjoint, disjoint_spouse, disjoint_child], tanf: 600}
++    households:
++      split: {members: [split, split_spouse, split_child], state_code: PA}
++      common: {members: [common, common_spouse, common_child], state_code: PA}
++      disjoint: {members: [disjoint, disjoint_spouse, disjoint_child], state_code: PA}
++  output:
++    # All three couples are in the $1,000 band.
++    # Split payments: one pays during the shared months and one outside.
++    # Both enter 2,100, leaving 4,200 - 2,100 = 2,100. At 20%, that pays 420.
++    # Common months: one pays all 4,200 then. Both exclude it, leaving zero.
++    # Disjoint months: all rent falls in the first claimant's months.
++    # The same entries would be wrong for separate shares in shared months.
++    # Here 20% x max(0, 4,200) = 840.
++    pa_property_tax_or_rent_rebate_countable_rent: [2_100, 0, 4_200]
++    pa_property_tax_or_rent_rebate: [420, 0, 840]
++
++- name: A Philadelphia renter without a subsidy uses actual rent for both annual rent and line 3.
++  period: 2026
++  input:
++    people:
++      renter:
++        age: 70
++        taxable_private_pension_income: 15_600
++        ssi: 0
++        pa_ssp: 0
++        real_estate_taxes: 0
++        pre_subsidy_rent: 9_600
++        pa_property_tax_or_rent_rebate_public_assistance_months: 6
++        pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months: 4_800
++    spm_units:
++      unit:
++        members: [renter]
++        takes_up_housing_assistance_if_eligible: false
++    households:
++      home:
++        members: [renter]
++        state_code: PA
++        county: PHILADELPHIA_COUNTY_PA
++        # HUD uses the county FIPS code to look up local limits.
++        county_fips: "42101"
++  output:
++    # 9,600 - 4,800 = 4,800. At 15,600 income, min(770, 20% x 4,800) = 770.
++    housing_assistance: 0
++    rent: 9_600
++    pa_property_tax_or_rent_rebate_countable_rent: 4_800
++    pa_property_tax_or_rent_rebate: 770
+diff --git a/policyengine_us/tools/marital_units.py b/policyengine_us/tools/marital_units.py
+index b2e46ff831ae..c823ff5df8b8 100644
+--- a/policyengine_us/tools/marital_units.py
++++ b/policyengine_us/tools/marital_units.py
+@@ -164,6 +164,52 @@ def _explicitly_unmarried(pair, situation, families):
+     return bool(supplied) and not any(_is_true(value) for value in supplied)
+ 
+ 
++def _fill_lived_apart(situation, default_period):
++    """Carry each unit's last answer across years supplied by other units."""
++    units = situation["marital_units"]
++    if not isinstance(units, dict):
++        return situation
++    key = "marital_unit_lived_apart"
++    histories = {}
++    years = set()
++    for name, unit in units.items():
++        if not isinstance(unit, dict) or key not in unit:
++            continue
++        values = unit[key]
++        if not isinstance(values, dict):
++            values = {str(default_period): values}
++        history = {}
++        for date, value in values.items():
++            try:
++                period = periods.period(date)
++            except (TypeError, ValueError):
++                # Leave invalid periods to Core's input validation.
++                continue
++            if period.unit == "year" and period.size == 1 and value is not None:
++                history[period.start.year] = value
++        if history:
++            histories[name] = values, history
++            years.update(history)
++
++    ordered_years = sorted(years)
++    changes = {}
++    for name, (values, history) in histories.items():
++        previous = None
++        missing = {}
++        for year in ordered_years:
++            if year in history:
++                previous = history[year]
++            elif (
++                previous is not None and str(year) not in values and year not in values
++            ):
++                missing[str(year)] = previous
++        if missing:
++            changes[name] = {**units[name], key: {**values, **missing}}
++    if not changes:
++        return situation
++    return {**situation, "marital_units": {**units, **changes}}
++
++
+ def infer_missing_marital_units(situation, default_period=None, system=None):
+     """Pair likely couples when a situation omits marital units.
+ 
+@@ -226,7 +272,7 @@ def infer_missing_marital_units(situation, default_period=None, system=None):
+     malformed input is left to its validation.
+     """
+     if situation.get("marital_units") is not None:
+-        return situation
++        return _fill_lived_apart(situation, default_period)
+     people = situation.get("people", {})
+     # Leave malformed entity objects to the builder's standard validation.
+     if not isinstance(people, dict) or any(
+@@ -245,8 +291,7 @@ def infer_missing_marital_units(situation, default_period=None, system=None):
+         units = _infer_units(situation, people, default_period, system)
+     except _LeaveToCore:
+         return situation
+-    situation["marital_units"] = units
+-    return situation
++    return _fill_lived_apart({**situation, "marital_units": units}, default_period)
+ 
+ 
+ _MAX_PAIRING_POINTS = 256
+diff --git a/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_income.py b/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_income.py
+index 9c39b244bc4e..336a961a83a1 100644
+--- a/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_income.py
++++ b/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_income.py
+@@ -132,15 +132,20 @@ class pa_property_tax_or_rent_rebate_income(Variable):
+         marital_unit = person.marital_unit
+         household_id = person.household.reference_entity.members_entity_id
+         tax_unit_id = tax_unit.members_entity_id
+-        living_together = (
++        same_household_couple = (
+             (marital_unit.nb_persons() == 2)
+             & marital_unit.any(head)
+             & (marital_unit.min(household_id) == marital_unit.max(household_id))
+-            & ~marital_unit("marital_unit_lived_apart", period)
+         )
+         same_return = marital_unit.min(tax_unit_id) == marital_unit.max(tax_unit_id)
+-        joint_spouse = living_together & same_return & head_or_spouse & ~head
+-        linked_across_returns = living_together & ~same_return
++        # Joint returns already include both incomes. Use the spouse's
++        # timing entries even when the couple lived apart all year.
++        joint_spouse = same_household_couple & same_return & head_or_spouse & ~head
++        linked_across_returns = (
++            same_household_couple
++            & ~same_return
++            & ~marital_unit("marital_unit_lived_apart", period)
++        )
+         cross_return_head = linked_across_returns & head
+ 
+         # Remove while-apart business income or loss before flooring line 10.
+@@ -158,7 +163,18 @@ class pa_property_tax_or_rent_rebate_income(Variable):
+         business_adjustment = (
+             max_(0, business_income - business_while_apart) - countable_business
+         )
+-        adjustment_while_together = business_adjustment - max_(0, income_while_apart)
++        # PA-1000 line 8 floors each owner's net result after excluding
++        # sales while apart. A loss cannot offset another income category.
++        capital_gains = person("capital_gains", period)
++        sales_while_apart = person(
++            "pa_property_tax_or_rent_rebate_property_sales_while_apart", period
++        )
++        sales_adjustment = max_(0, capital_gains - sales_while_apart) - max_(
++            0, capital_gains
++        )
++        adjustment_while_together = (
++            business_adjustment + sales_adjustment - max_(0, income_while_apart)
++        )
+         death_benefits_while_together = max_(
+             0,
+             death_payments
+@@ -192,7 +208,7 @@ class pa_property_tax_or_rent_rebate_income(Variable):
+                 # there can't reduce other income. The dependent's gross
+                 # income counts gains before losses.
+                 - gross_capital_gains(person, period)
+-                + max_(0, person("capital_gains", period))
++                + max_(0, capital_gains)
+                 # Section 1303 counts "All income from whatever source
+                 # derived". The dependent's gross income leaves out these
+                 # benefits. A filer's are in adjusted_gross_income.
+diff --git a/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_income_while_apart.py b/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_income_while_apart.py
+index 0e7f2effa62c..0081074618cc 100644
+--- a/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_income_while_apart.py
++++ b/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_income_while_apart.py
+@@ -11,10 +11,13 @@ class pa_property_tax_or_rent_rebate_income_while_apart(Variable):
+         "Pennsylvania rebate income earned or received while living apart, "
+         "excluding death benefits. Report signed business income separately "
+         "with pa_property_tax_or_rent_rebate_business_income_while_apart. "
++        "Report property sale gains and losses only in "
++        "pa_property_tax_or_rent_rebate_property_sales_while_apart. "
+         "A negative amount here defaults to a business loss while apart. "
+         "The timing inputs adjust the other spouse's claim when they share a "
+         "modeled household. On a joint tax return, the tax-unit head is the "
+-        "claimant. Defaults to zero."
++        "claimant. Without timing entries, the spouse's full year of income "
++        "counts when the spouses live together."
+     )
+     reference = (
+         "https://www.pa.gov/content/dam/copapwp-pagov/en/revenue/documents/"
+diff --git a/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_property_sales_while_apart.py b/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_property_sales_while_apart.py
+new file mode 100644
+index 000000000000..d80ad960df17
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_property_sales_while_apart.py
+@@ -0,0 +1,24 @@
++from policyengine_us.model_api import *
++
++
++class pa_property_tax_or_rent_rebate_property_sales_while_apart(Variable):
++    value_type = float
++    entity = Person
++    label = "Pennsylvania rebate net gain or loss on property sales while apart"
++    unit = USD
++    definition_period = YEAR
++    default_value = 0
++    documentation = (
++        "Net gain or loss from sales or exchanges of property (PA-1000 line 8) "
++        "while living apart from the claimant. Enter a loss as a negative amount. "
++        "Omit this amount from all other while-apart entries. It adjusts only "
++        "the other spouse's claim. On a joint return the head is the claimant."
++    )
++    reference = (
++        "https://www.pa.gov/content/dam/copapwp-pagov/en/revenue/documents/"
++        "formsandpublications/formsforindividuals/ptrr/documents/"
++        "2025_pa-1000_inst.pdf#page=8",
++        "https://www.pa.gov/content/dam/copapwp-pagov/en/revenue/documents/"
++        "formsandpublications/formsforindividuals/ptrr/documents/"
++        "dfo-03.pdf#page=39",
++    )
+diff --git a/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months.py b/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months.py
+index 6f25c5bac914..fb6754963ae3 100644
+--- a/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months.py
++++ b/policyengine_us/variables/gov/states/pa/tax/property/property_tax_or_rent_rebate/pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months.py
+@@ -10,12 +10,24 @@ class pa_property_tax_or_rent_rebate_rent_paid_in_public_assistance_months(Varia
+     default_value = -1
+     defined_for = StateCode.PA
+     documentation = (
+-        "PA-1000 Schedule D, line 3: Total rent you paid during the months "
+-        "that you received cash public assistance. Enter rent after housing "
+-        "subsidies, as for rent. Enter 0 if you paid no rent in those months. "
+-        "The default of -1 means not entered."
++        "PA-1000 Schedule D, line 3: Enter the total rent you and your spouse "
++        "paid after housing subsidies during the months you personally received "
++        "cash public assistance. Each eligible spouse uses their own assistance "
++        "months. If those months match, both spouses enter the same total. "
++        "Enter 0 if neither of you paid rent in those months. Leave -1 if "
++        "the amount is unknown. If you enter pre_subsidy_rent and receive no "
++        "housing subsidy, set takes_up_housing_assistance_if_eligible to false "
++        "for your SPM unit. The default of true can subtract estimated housing "
++        "assistance from annual rent."
+     )
+     reference = (
++        # 61 Pa. Code §§ 401.41, 401.52 and 401.54
++        "https://www.pacodeandbulletin.gov/secure/pacode/data/061/chapter401/s401.41.html",
++        "https://www.pacodeandbulletin.gov/secure/pacode/data/061/chapter401/s401.52.html",
++        "https://www.pacodeandbulletin.gov/secure/pacode/data/061/chapter401/s401.54.html",
++        "https://www.pa.gov/content/dam/copapwp-pagov/en/revenue/documents/"
++        "formsandpublications/formsforindividuals/ptrr/documents/"
++        "2025_pa-1000_inst.pdf#page=11",
+         # Taxpayer Relief Act, section 1304(c)(2)
+         "https://www.legis.state.pa.us/WU01/LI/LI/US/HTM/2006/1/0001..HTM",
+         "https://www.pa.gov/content/dam/copapwp-pagov/en/revenue/documents/"
+diff --git a/policyengine_us/variables/household/demographic/marital_unit/marital_unit_lived_apart.py b/policyengine_us/variables/household/demographic/marital_unit/marital_unit_lived_apart.py
+index 433df7cc476b..5187b599393b 100644
+--- a/policyengine_us/variables/household/demographic/marital_unit/marital_unit_lived_apart.py
++++ b/policyengine_us/variables/household/demographic/marital_unit/marital_unit_lived_apart.py
+@@ -13,11 +13,11 @@ class marital_unit_lived_apart(Variable):
+         "couple listed together in a marital unit. If no marital units are "
+         "listed, the model sets it for two separate filers whose "
+         "cohabitating_spouses entries say that they lived apart in this year "
+-        "and together in another. An entry carries forward to later years "
+-        "until the next entry. On a joint return, leave it false and enter the "
++        "and together in another. Each marital unit's entry carries forward "
++        "until its own next entry. On a joint return this flag alone does not "
++        "exclude the spouse's income from Pennsylvania's rebate. Enter the "
+         "spouse's amounts in pa_property_tax_or_rent_rebate_income_while_apart, "
+-        "pa_property_tax_or_rent_rebate_business_income_while_apart and "
+-        "pa_property_tax_or_rent_rebate_death_benefits_while_apart, because "
+-        "this entry doesn't take them out of Pennsylvania's Property Tax/Rent "
+-        "Rebate."
++        "pa_property_tax_or_rent_rebate_business_income_while_apart, "
++        "pa_property_tax_or_rent_rebate_property_sales_while_apart and "
++        "pa_property_tax_or_rent_rebate_death_benefits_while_apart."
+     )
+diff --git a/policyengine_us/variables/household/demographic/tax_unit/cohabitating_spouses.py b/policyengine_us/variables/household/demographic/tax_unit/cohabitating_spouses.py
+index 45f1573789ea..30978d9a1f8d 100644
+--- a/policyengine_us/variables/household/demographic/tax_unit/cohabitating_spouses.py
++++ b/policyengine_us/variables/household/demographic/tax_unit/cohabitating_spouses.py
+@@ -12,6 +12,7 @@ class cohabitating_spouses(Variable):
+         "Tax/Rent Rebate reads marital_unit_lived_apart instead of this entry. If "
+         "no marital units are listed, false in every year doesn't separate two "
+         "separate filers in one home for that rebate, because false is also the "
+-        "default. If they lived apart, list a marital unit for each, or one for "
+-        "both with marital_unit_lived_apart true."
++        "default. If they are not married to each other, list one marital unit "
++        "per person. For spouses who lived apart all year, list one unit for both "
++        "with marital_unit_lived_apart true."
+     )
