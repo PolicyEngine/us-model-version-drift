@@ -1,0 +1,3010 @@
+diff --git a/changelog.d/ca-premium-subsidy-coverage-months-and-plan-cap.fixed.md b/changelog.d/ca-premium-subsidy-coverage-months-and-plan-cap.fixed.md
+new file mode 100644
+index 000000000000..e22066c074b7
+--- /dev/null
++++ b/changelog.d/ca-premium-subsidy-coverage-months-and-plan-cap.fixed.md
+@@ -0,0 +1 @@
++From 2027, calculate California's federal credit and state subsidy by month, up to the plan's price. Spread a yearly premium over the months with coverage. Use the same premium for net premiums and household health costs as for the credit.
+diff --git a/policyengine_us/parameters/gov/household/household_health_costs.yaml b/policyengine_us/parameters/gov/household/household_health_costs.yaml
+index 6eb5cd92cbc7..db663473c9d7 100644
+--- a/policyengine_us/parameters/gov/household/household_health_costs.yaml
++++ b/policyengine_us/parameters/gov/household/household_health_costs.yaml
+@@ -5,7 +5,8 @@ values:
+     # The whole premium: household net income counts the premium tax credit
+     # that pays part of it as a refundable credit, so the net premium would
+     # count the credit twice.
+-    - selected_marketplace_plan_premium_proxy
++    # California from 2027 uses the same monthly prices as the credit.
++    - marketplace_gross_premium
+ 
+ metadata:
+   unit: list
+diff --git a/policyengine_us/reforms/aca/aca_ptc_minimum_premium.py b/policyengine_us/reforms/aca/aca_ptc_minimum_premium.py
+index 659227acceb0..d504fad496bf 100644
+--- a/policyengine_us/reforms/aca/aca_ptc_minimum_premium.py
++++ b/policyengine_us/reforms/aca/aca_ptc_minimum_premium.py
+@@ -1,10 +1,47 @@
+ from policyengine_us.model_api import *
+ from policyengine_core.periods import period as period_
++from policyengine_us.variables.gov.aca.ptc.aca_ptc_before_filing_gate_by_month import (
++    coverage_month_credit_before_filing,
++    used_coverage_month_credit,
++)
+ from policyengine_us.variables.gov.aca.ptc.aca_ptc_coverage_family_premium import (
+     coverage_family_selected_plan_premium,
+ )
+ 
+ 
++def annual_credit_before_filing(tax_unit, period, parameters):
++    # The benchmark and premiums of the coverage family (26 CFR
++    # 1.36B-3(d)(1) and (f)), which leave out an enrollee who can be
++    # claimed on another return.
++    plan_cost = tax_unit("aca_ptc_slcsp", period)
++    # Form 8962 line 3: "If the total is less than zero, enter -0-".
++    income = max_(0, tax_unit("aca_magi", period))
++    applicable_figure = tax_unit("aca_required_contribution_percentage", period)
++    credit = max_(0, plan_cost - income * applicable_figure)
++    enrolled_premium = max_(
++        plan_cost,
++        coverage_family_selected_plan_premium(
++            tax_unit,
++            period,
++            parameters,
++            use_enrollment_gate=False,
++            include_active_price_response_draws=True,
++        ),
++    )
++    minimum = tax_unit("aca_ptc_minimum_premium", period)
++    return min_(credit, max_(0, enrolled_premium - minimum))
++
++
++def annual_used_credit(tax_unit, period, parameters):
++    share = tax_unit("marketplace_share_of_year_outside_family_medicaid", period)
++    plan_premium = tax_unit("aca_ptc_coverage_family_premium", period)
++    minimum = tax_unit("aca_ptc_minimum_premium", period)
++    return min_(
++        tax_unit("aca_ptc_for_marketplace_months", period),
++        max_(0, plan_premium - minimum * share),
++    )
++
++
+ def create_aca_ptc_minimum_premium() -> Reform:
+     class aca_ptc_minimum_premium(Variable):
+         value_type = float
+@@ -44,7 +81,8 @@ def create_aca_ptc_minimum_premium() -> Reform:
+             "(aca_ptc_coverage_family_premium), or the benchmark premium when "
+             "that is higher, since the credit is otherwise computed as if the "
+             "tax unit enrolled in the benchmark plan; used_aca_ptc applies the "
+-            "cap for a cheaper selected plan."
++            "cap for a cheaper selected plan. In California starting in 2027, "
++            "each award uses the enrolled premium and minimum for its month."
+         )
+         defined_for = "is_aca_ptc_eligible"
+ 
+@@ -77,26 +115,12 @@ def create_aca_ptc_minimum_premium() -> Reform:
+             return min_(credit, max_(0, enrolled_premium - minimum))
+ 
+         def formula_2018(tax_unit, period, parameters):
+-            # The benchmark and premiums of the coverage family (26 CFR
+-            # 1.36B-3(d)(1) and (f)), which leave out an enrollee who can be
+-            # claimed on another return.
+-            plan_cost = tax_unit("aca_ptc_slcsp", period)
+-            # Form 8962 line 3: "If the total is less than zero, enter -0-".
+-            income = max_(0, tax_unit("aca_magi", period))
+-            applicable_figure = tax_unit("aca_required_contribution_percentage", period)
+-            credit = max_(0, plan_cost - income * applicable_figure)
+-            enrolled_premium = max_(
+-                plan_cost,
+-                coverage_family_selected_plan_premium(
+-                    tax_unit,
+-                    period,
+-                    parameters,
+-                    use_enrollment_gate=False,
+-                    include_active_price_response_draws=True,
+-                ),
++            return annual_credit_before_filing(tax_unit, period, parameters)
++
++        def formula_2027(tax_unit, period, parameters):
++            return coverage_month_credit_before_filing(
++                tax_unit, period, parameters, annual_credit_before_filing
+             )
+-            minimum = tax_unit("aca_ptc_minimum_premium", period)
+-            return min_(credit, max_(0, enrolled_premium - minimum))
+ 
+     class used_aca_ptc(Variable):
+         value_type = float
+@@ -112,14 +136,11 @@ def create_aca_ptc_minimum_premium() -> Reform:
+         )
+ 
+         def formula(tax_unit, period, parameters):
+-            share = tax_unit(
+-                "marketplace_share_of_year_outside_family_medicaid", period
+-            )
+-            plan_premium = tax_unit("aca_ptc_coverage_family_premium", period)
+-            minimum = tax_unit("aca_ptc_minimum_premium", period)
+-            return min_(
+-                tax_unit("aca_ptc_for_marketplace_months", period),
+-                max_(0, plan_premium - minimum * share),
++            return annual_used_credit(tax_unit, period, parameters)
++
++        def formula_2027(tax_unit, period, parameters):
++            return used_coverage_month_credit(
++                tax_unit, period, parameters, annual_used_credit
+             )
+ 
+     class reform(Reform):
+diff --git a/policyengine_us/tests/policy/baseline/gov/aca/ptc/aca_ptc_for_marketplace_months_california.yaml b/policyengine_us/tests/policy/baseline/gov/aca/ptc/aca_ptc_for_marketplace_months_california.yaml
+new file mode 100644
+index 000000000000..dc9183bb8243
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/aca/ptc/aca_ptc_for_marketplace_months_california.yaml
+@@ -0,0 +1,60 @@
++- name: Six covered months of a plan cheaper than the benchmark in California and Texas
++  # $500 a month for the benchmark plan, nothing expected of the family and
++  # $300 a month for its own plan from July.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: &six_months
++        age: 40
++        is_medicaid_eligible: false
++        medicaid_transitional_coverage_months: 6
++        is_aca_ptc_eligible: true
++        is_aca_marketplace_enrollee: true
++      b: *six_months
++    tax_units:
++      a:
++        <<: &plan_from_july
++          tax_unit_is_filer: true
++          aca_magi: 20_000
++          aca_required_contribution_percentage: 0
++          slcsp:
++            2027-01: 500
++            2027-02: 500
++            2027-03: 500
++            2027-04: 500
++            2027-05: 500
++            2027-06: 500
++            2027-07: 500
++            2027-08: 500
++            2027-09: 500
++            2027-10: 500
++            2027-11: 500
++            2027-12: 500
++          monthly_selected_marketplace_plan_premium_proxy:
++            2027-01: 0
++            2027-02: 0
++            2027-03: 0
++            2027-04: 0
++            2027-05: 0
++            2027-06: 0
++            2027-07: 300
++            2027-08: 300
++            2027-09: 300
++            2027-10: 300
++            2027-11: 300
++            2027-12: 300
++        members: [a]
++      b:
++        <<: *plan_from_july
++        members: [b]
++    households:
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: TX}
++  output:
++    # California awards 6 x min(500, 300) and leaves nothing unused. Texas
++    # awards 6 x 500, of which 6 x 300 pays for the plan.
++    aca_ptc: [1_800, 6_000]
++    assigned_aca_ptc: [1_800, 3_000]
++    used_aca_ptc: [1_800, 1_800]
++    unused_aca_ptc: [0, 1_200]
+diff --git a/policyengine_us/tests/policy/baseline/gov/aca/ptc/california_monthly_credit.yaml b/policyengine_us/tests/policy/baseline/gov/aca/ptc/california_monthly_credit.yaml
+new file mode 100644
+index 000000000000..0d3e51d210fe
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/aca/ptc/california_monthly_credit.yaml
+@@ -0,0 +1,405 @@
++# One adult at 200% of the poverty line with a benchmark plan of $688 a month and
++# a contribution of 6.78%: 12 * (688 - 31,920 * 0.0678 / 12) = 6,091.824.
++# Before the repair, the first five cases stopped with a circular definition.
++- name: The Texas adult in a run with California does not buy at full price
++  period: 2027
++  absolute_error_margin: 0.01
++  input: &texas_does_not_buy
++    people:
++      a: &enrollee {age: 40, is_aca_ptc_eligible: true, is_aca_marketplace_enrollee: true}
++      b: *enrollee
++    tax_units:
++      a:
++        <<: &adult {tax_unit_is_filer: true, aca_fpg: 15_960, aca_magi: 31_920, slcsp: 8_256, aca_required_contribution_percentage: 0.0678}
++        members: [a]
++        takes_up_unsubsidized_aca_marketplace: true
++      b:
++        <<: *adult
++        members: [b]
++        takes_up_unsubsidized_aca_marketplace: false
++    households:
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: TX}
++  output: &both_adults
++    assigned_aca_ptc: [6_091.824, 6_091.824]
++    used_aca_ptc: [6_091.824, 6_091.824]
++    enrolls_in_aca_marketplace: [true, true]
++
++- name: The Texas adult in a run with California does not buy at full price in 2028
++  period: 2028
++  absolute_error_margin: 0.01
++  input: *texas_does_not_buy
++  output: *both_adults
++
++- name: The California adult in a run with Texas does not buy at full price
++  period: 2027
++  absolute_error_margin: 0.01
++  input: &california_does_not_buy
++    people:
++      a: *enrollee
++      b: *enrollee
++    tax_units:
++      a:
++        <<: *adult
++        members: [a]
++        takes_up_unsubsidized_aca_marketplace: false
++      b:
++        <<: *adult
++        members: [b]
++        takes_up_unsubsidized_aca_marketplace: true
++    households:
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: TX}
++  output: *both_adults
++
++- name: The California adult in a run with Texas does not buy at full price in 2028
++  period: 2028
++  absolute_error_margin: 0.01
++  input: *california_does_not_buy
++  output: *both_adults
++
++- name: A Texas adult without a credit who does not buy at full price leaves California alone
++  # No credit and no purchase at full price: no enrollment and nothing used.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: *enrollee
++      b: {age: 40, is_aca_ptc_eligible: false, is_aca_marketplace_enrollee: true}
++    tax_units:
++      a:
++        <<: *adult
++        members: [a]
++      b:
++        <<: *adult
++        members: [b]
++        aca_magi: 79_800
++        takes_up_unsubsidized_aca_marketplace: false
++    households:
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: TX}
++  output:
++    assigned_aca_ptc: [6_091.824, 0]
++    used_aca_ptc: [6_091.824, 0]
++    enrolls_in_aca_marketplace: [true, false]
++
++- name: One adult in every state and D.C. in one run for 2026, the Texas adult does not buy at full price
++  period: 2026
++  absolute_error_margin: 0.01
++  input: &every_state
++    people:
++      al: *enrollee
++      ak: *enrollee
++      az: *enrollee
++      ar: *enrollee
++      ca: *enrollee
++      co: *enrollee
++      ct: *enrollee
++      de: *enrollee
++      dc: *enrollee
++      fl: *enrollee
++      ga: *enrollee
++      hi: *enrollee
++      id: *enrollee
++      il: *enrollee
++      in: *enrollee
++      ia: *enrollee
++      ks: *enrollee
++      ky: *enrollee
++      la: *enrollee
++      me: *enrollee
++      md: *enrollee
++      ma: *enrollee
++      mi: *enrollee
++      mn: *enrollee
++      ms: *enrollee
++      mo: *enrollee
++      mt: *enrollee
++      ne: *enrollee
++      nv: *enrollee
++      nh: *enrollee
++      nj: *enrollee
++      nm: *enrollee
++      ny: *enrollee
++      nc: *enrollee
++      nd: *enrollee
++      oh: *enrollee
++      ok: *enrollee
++      or: *enrollee
++      pa: *enrollee
++      ri: *enrollee
++      sc: *enrollee
++      sd: *enrollee
++      tn: *enrollee
++      tx: *enrollee
++      ut: *enrollee
++      vt: *enrollee
++      va: *enrollee
++      wa: *enrollee
++      wv: *enrollee
++      wi: *enrollee
++      wy: *enrollee
++    tax_units:
++      al: {<<: *adult, members: [al]}
++      ak: {<<: *adult, members: [ak]}
++      az: {<<: *adult, members: [az]}
++      ar: {<<: *adult, members: [ar]}
++      ca: {<<: *adult, members: [ca]}
++      co: {<<: *adult, members: [co]}
++      ct: {<<: *adult, members: [ct]}
++      de: {<<: *adult, members: [de]}
++      dc: {<<: *adult, members: [dc]}
++      fl: {<<: *adult, members: [fl]}
++      ga: {<<: *adult, members: [ga]}
++      hi: {<<: *adult, members: [hi]}
++      id: {<<: *adult, members: [id]}
++      il: {<<: *adult, members: [il]}
++      in: {<<: *adult, members: [in]}
++      ia: {<<: *adult, members: [ia]}
++      ks: {<<: *adult, members: [ks]}
++      ky: {<<: *adult, members: [ky]}
++      la: {<<: *adult, members: [la]}
++      me: {<<: *adult, members: [me]}
++      md: {<<: *adult, members: [md]}
++      ma: {<<: *adult, members: [ma]}
++      mi: {<<: *adult, members: [mi]}
++      mn: {<<: *adult, members: [mn]}
++      ms: {<<: *adult, members: [ms]}
++      mo: {<<: *adult, members: [mo]}
++      mt: {<<: *adult, members: [mt]}
++      ne: {<<: *adult, members: [ne]}
++      nv: {<<: *adult, members: [nv]}
++      nh: {<<: *adult, members: [nh]}
++      nj: {<<: *adult, members: [nj]}
++      nm: {<<: *adult, members: [nm]}
++      ny: {<<: *adult, members: [ny]}
++      nc: {<<: *adult, members: [nc]}
++      nd: {<<: *adult, members: [nd]}
++      oh: {<<: *adult, members: [oh]}
++      ok: {<<: *adult, members: [ok]}
++      or: {<<: *adult, members: [or]}
++      pa: {<<: *adult, members: [pa]}
++      ri: {<<: *adult, members: [ri]}
++      sc: {<<: *adult, members: [sc]}
++      sd: {<<: *adult, members: [sd]}
++      tn: {<<: *adult, members: [tn]}
++      tx: {<<: *adult, members: [tx], takes_up_unsubsidized_aca_marketplace: false}
++      ut: {<<: *adult, members: [ut]}
++      vt: {<<: *adult, members: [vt]}
++      va: {<<: *adult, members: [va]}
++      wa: {<<: *adult, members: [wa]}
++      wv: {<<: *adult, members: [wv]}
++      wi: {<<: *adult, members: [wi]}
++      wy: {<<: *adult, members: [wy]}
++    households:
++      al: {members: [al], state_code: AL}
++      ak: {members: [ak], state_code: AK}
++      az: {members: [az], state_code: AZ}
++      ar: {members: [ar], state_code: AR}
++      ca: {members: [ca], state_code: CA}
++      co: {members: [co], state_code: CO}
++      ct: {members: [ct], state_code: CT}
++      de: {members: [de], state_code: DE}
++      dc: {members: [dc], state_code: DC}
++      fl: {members: [fl], state_code: FL}
++      ga: {members: [ga], state_code: GA}
++      hi: {members: [hi], state_code: HI}
++      id: {members: [id], state_code: ID}
++      il: {members: [il], state_code: IL}
++      in: {members: [in], state_code: IN}
++      ia: {members: [ia], state_code: IA}
++      ks: {members: [ks], state_code: KS}
++      ky: {members: [ky], state_code: KY}
++      la: {members: [la], state_code: LA}
++      me: {members: [me], state_code: ME}
++      md: {members: [md], state_code: MD}
++      ma: {members: [ma], state_code: MA}
++      mi: {members: [mi], state_code: MI}
++      mn: {members: [mn], state_code: MN}
++      ms: {members: [ms], state_code: MS}
++      mo: {members: [mo], state_code: MO}
++      mt: {members: [mt], state_code: MT}
++      ne: {members: [ne], state_code: NE}
++      nv: {members: [nv], state_code: NV}
++      nh: {members: [nh], state_code: NH}
++      nj: {members: [nj], state_code: NJ}
++      nm: {members: [nm], state_code: NM}
++      ny: {members: [ny], state_code: NY}
++      nc: {members: [nc], state_code: NC}
++      nd: {members: [nd], state_code: ND}
++      oh: {members: [oh], state_code: OH}
++      ok: {members: [ok], state_code: OK}
++      or: {members: [or], state_code: OR}
++      pa: {members: [pa], state_code: PA}
++      ri: {members: [ri], state_code: RI}
++      sc: {members: [sc], state_code: SC}
++      sd: {members: [sd], state_code: SD}
++      tn: {members: [tn], state_code: TN}
++      tx: {members: [tx], state_code: TX}
++      ut: {members: [ut], state_code: UT}
++      vt: {members: [vt], state_code: VT}
++      va: {members: [va], state_code: VA}
++      wa: {members: [wa], state_code: WA}
++      wv: {members: [wv], state_code: WV}
++      wi: {members: [wi], state_code: WI}
++      wy: {members: [wy], state_code: WY}
++  output:
++    assigned_aca_ptc: &every_credit [6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824, 6_091.824]
++    used_aca_ptc: *every_credit
++
++- name: One adult in every state and D.C. in one run for 2027, the Texas adult does not buy at full price
++  period: 2027
++  absolute_error_margin: 0.01
++  input: *every_state
++  output:
++    assigned_aca_ptc: *every_credit
++    used_aca_ptc: *every_credit
++
++- name: One adult in every state and D.C. in one run for 2028, the Texas adult does not buy at full price
++  period: 2028
++  absolute_error_margin: 0.01
++  input: *every_state
++  output:
++    assigned_aca_ptc: *every_credit
++    used_aca_ptc: *every_credit
++
++- name: Six months of family Medicaid leave six months of California credit
++  # 6 * 507.652 = 3,045.912. The state subsidy still counts the whole year,
++  # as for every state: 12 * (688 - 140.448 - 507.652) = 478.80.
++  period: 2027
++  absolute_error_margin: 0.01
++  input: &six_medicaid_months
++    state_code: CA
++    age: 40
++    is_medicaid_eligible: false
++    medicaid_transitional_coverage_months: 6
++    is_aca_ptc_eligible: true
++    is_aca_marketplace_enrollee: true
++    tax_unit_is_filer: true
++    aca_fpg: 15_960
++    aca_magi: 31_920
++    slcsp: 8_256
++  output:
++    aca_ptc: 6_091.824
++    assigned_aca_ptc: 3_045.912
++    used_aca_ptc: 3_045.912
++    marketplace_net_premium: 1_082.088  # 6 * 688 - 3,045.912
++    ca_premium_subsidy: 478.80
++
++- name: One month of family Medicaid leaves eleven months of California credit
++  # 11 * 507.652 = 5,584.172.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *six_medicaid_months
++    medicaid_transitional_coverage_months: 1
++  output:
++    assigned_aca_ptc: 5_584.172
++    used_aca_ptc: 5_584.172
++
++- name: A yearly plan premium pays for the months outside family Medicaid
++  # 3,120 / 6 = 520 a month, above the monthly credit of 507.652.
++  # 6 * 507.652 = 3,045.912 and 3,120 - 3,045.912 = 74.088.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *six_medicaid_months
++    selected_marketplace_plan_premium_proxy: 3_120
++  output:
++    aca_ptc: 6_091.824
++    assigned_aca_ptc: 3_045.912
++    used_aca_ptc: 3_045.912
++    marketplace_net_premium: 74.088
++
++- name: Months entered without a premium are not taken off again for family Medicaid
++  # Premiums from January to June, and six months of family Medicaid:
++  # 6 * 507.652 = 3,045.912, not half of it.
++  period: 2027
++  absolute_error_margin: 0.01
++  input: &premiums_to_june
++    <<: *six_medicaid_months
++    monthly_selected_marketplace_plan_premium_proxy:
++      2027-01: 688
++      2027-02: 688
++      2027-03: 688
++      2027-04: 688
++      2027-05: 688
++      2027-06: 688
++      2027-07: 0
++      2027-08: 0
++      2027-09: 0
++      2027-10: 0
++      2027-11: 0
++      2027-12: 0
++  output:
++    assigned_aca_ptc: 3_045.912
++    used_aca_ptc: 3_045.912
++
++- name: More family Medicaid than months without a premium leaves the rest
++  # Premiums in six months, nine months of family Medicaid: 3 * 507.652 = 1,522.956.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *premiums_to_june
++    medicaid_transitional_coverage_months: 9
++  output:
++    assigned_aca_ptc: 1_522.956
++    used_aca_ptc: 1_522.956
++
++- name: A cheaper California plan does not make the benchmark plan look dearer
++  # The stored draw of 0.55 is below the reference take-up of 60%. The net price
++  # of the benchmark plan hasn't changed, so the adult still takes up coverage.
++  # The plan costs $450 a month: 12 * min(450, 507.652) = 5,400.
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    state_code: CA
++    age: 40
++    employment_income: 31_920
++    slcsp: 8_256
++    selected_marketplace_plan_benchmark_ratio: 0.65406977
++    aca_take_up_draw: 0.55
++    aca_take_up_reference_probability: 0.6
++    aca_take_up_reference_net_premium_share: 0.0678
++    aca_take_up_reference_coshare: 0.2621337
++  output:
++    effective_takes_up_aca: true
++    used_aca_ptc: 5_400
++
++- name: The family's yearly premium limits the credit, and a home that left it out keeps its own
++  # A pays $5,400 for the year: min(450, 507.652) * 12 = 5,400 and no state
++  # subsidy. B left the premium out and counts as buying the $688 benchmark plan.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: *enrollee
++      b: *enrollee
++    tax_units:
++      a:
++        <<: *adult
++        members: [a]
++        aca_ptc_coverage_family_premium: 5_400
++      b:
++        <<: *adult
++        members: [b]
++    households:
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: CA}
++  output:
++    used_aca_ptc: [5_400, 6_091.824]
++    ca_premium_subsidy: [0, 478.80]
++
++- name: The default of the monthly family premium entered for the year changes nothing
++  # -1 for the year is -1 / 12 a month, which is still no answer.
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    state_code: CA
++    age: 40
++    employment_income: 31_920
++    slcsp: 8_256
++    monthly_enrolled_coverage_family_premium: -1
++  output:
++    used_aca_ptc: 6_091.824
++    ca_premium_subsidy: 478.80
+diff --git a/policyengine_us/tests/policy/baseline/gov/aca/ptc/california_monthly_premiums.yaml b/policyengine_us/tests/policy/baseline/gov/aca/ptc/california_monthly_premiums.yaml
+new file mode 100644
+index 000000000000..69984564098a
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/aca/ptc/california_monthly_premiums.yaml
+@@ -0,0 +1,655 @@
++# At 200% of poverty the monthly federal and state ceilings are
++# 688 - 180.348 = 507.652 and 688 - 140.448 = 547.552.
++- name: An explicit refusal of enrollment excludes the modeled premium
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: &adult {state_code: CA, age: 35, employment_income: 31920, slcsp: 8256}
++    enrolls_in_aca_marketplace: false
++  output:
++    used_aca_ptc: 0
++    ca_premium_subsidy: 478.8
++    marketplace_net_premium: 0
++
++- name: Stored false also covers a blank row but an entered plan still counts
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: &worker {age: 35, employment_income: 31920}
++      b: *worker
++      c: *worker
++    tax_units:
++      a: {members: [a], slcsp: 8256, enrolls_in_aca_marketplace: false}
++      b: {members: [b], slcsp: 8256}
++      c: {members: [c], slcsp: 8256, selected_marketplace_plan_premium_proxy: 5400}
++    households:
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: CA}
++      c: {members: [c], state_code: CA}
++  output:
++    used_aca_ptc: [0, 0, 5400]
++    ca_premium_subsidy: [478.8, 478.8, 0]
++    marketplace_net_premium: [0, 0, 0]
++
++- name: A free family policy leaves a California estimate and the Texas annual cap intact
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 35, employment_income: 31920}
++      b: *worker
++      c: *worker
++    tax_units:
++      a: {members: [a], slcsp: 8256, aca_ptc_coverage_family_premium: 0}
++      b: {members: [b], slcsp: 8256}
++      c: {members: [c], slcsp: 8256}
++    households:
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: CA}
++      c: {members: [c], state_code: TX}
++  output:
++    used_aca_ptc: [0, 6091.82, 0]
++    ca_premium_subsidy: [0, 478.8, 0]
++    marketplace_net_premium: [0, 2164.18, 8256]
++
++- name: A January quote leaves other premiums alone
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: {age: 35, employment_income: 31920}
++      b: *worker
++      c: *worker
++    tax_units:
++      a: {members: [a], slcsp: 8256, monthly_selected_marketplace_plan_premium_proxy: {2027-01: 300}}
++      b: {members: [b], slcsp: 8256}
++      c: {members: [c], slcsp: 8256}
++    households:
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: CA}
++      c: {members: [c], state_code: CA}
++  output:
++    used_aca_ptc: [5884.17, 6091.82, 6091.82]
++    ca_premium_subsidy: [438.9, 478.8, 478.8]
++    marketplace_net_premium: [1983.83, 2164.18, 2164.18]
++
++- name: A yearly quote leaves the other California estimate and both health costs intact
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    gov.simulation.include_health_benefits_in_net_income: true
++    families: &separate_units
++      a: {members: [a]}
++      b: {members: [b]}
++      c: {members: [c]}
++    spm_units: *separate_units
++    marital_units: *separate_units
++    people:
++      a: {age: 35, employment_income: 31920}
++      b: *worker
++      c: *worker
++    tax_units:
++      a: {members: [a], slcsp: 8256, selected_marketplace_plan_premium_proxy: 5400}
++      b: {members: [b], slcsp: 8256}
++      c: {members: [c], slcsp: 8256}
++    households:
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: CA}
++      c: {members: [c], state_code: TX}
++  output:
++    used_aca_ptc: [5400, 6091.82, 0]
++    ca_premium_subsidy: [0, 478.8, 0]
++    marketplace_net_premium: [0, 2164.18, 0]
++    households:
++      b: {household_net_income: 25853.95}
++      c: {household_net_income: 27895.72}
++
++- name: A family premium below the federal ceiling
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    aca_ptc_coverage_family_premium: 5400
++  output:
++    used_aca_ptc: 5400
++    ca_premium_subsidy: 0
++    marketplace_net_premium: 0
++
++- name: Free family coverage every month
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    monthly_enrolled_coverage_family_premium: 0
++  output:
++    used_aca_ptc: 0
++    ca_premium_subsidy: 0
++    marketplace_net_premium: 0
++
++- name: Free silver coverage
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_benchmark_ratio: 0
++  output:
++    used_aca_ptc: 0
++    ca_premium_subsidy: 0
++    marketplace_net_premium: 0
++
++- name: Six months with 1800 dollars of family premium
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: &half {2027-01: 688, 2027-02: 688, 2027-03: 688, 2027-04: 688, 2027-05: 688, 2027-06: 688, 2027-07: 0, 2027-08: 0, 2027-09: 0, 2027-10: 0, 2027-11: 0, 2027-12: 0}
++    aca_ptc_coverage_family_premium: 1800
++  output:
++    used_aca_ptc: 1800
++    ca_premium_subsidy: 0
++    marketplace_net_premium: 0
++
++- name: Six months with 1800 dollars of plan premium
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    selected_marketplace_plan_premium_proxy: 1800
++  output:
++    used_aca_ptc: 1800
++    ca_premium_subsidy: 0
++    marketplace_net_premium: 0
++
++- name: Six months with 1800 dollars of family premium and monthly plan prices
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    aca_ptc_coverage_family_premium: 1800
++    monthly_selected_marketplace_plan_premium_proxy: {2027-01: 300, 2027-02: 300, 2027-03: 300, 2027-04: 300, 2027-05: 300, 2027-06: 300, 2027-07: 0, 2027-08: 0, 2027-09: 0, 2027-10: 0, 2027-11: 0, 2027-12: 0}
++  output:
++    used_aca_ptc: 1800
++    ca_premium_subsidy: 0
++    marketplace_net_premium: 0
++
++- name: Six months with 2700 dollars of family premium
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    aca_ptc_coverage_family_premium: 2700
++  output:
++    used_aca_ptc: 2700
++    ca_premium_subsidy: 0
++    marketplace_net_premium: 0
++
++- name: Six months with 2700 dollars of plan premium
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    selected_marketplace_plan_premium_proxy: 2700
++  output:
++    used_aca_ptc: 2700
++    ca_premium_subsidy: 0
++    marketplace_net_premium: 0
++
++- name: Six months with 2700 dollars of family premium and monthly plan prices
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    aca_ptc_coverage_family_premium: 2700
++    monthly_selected_marketplace_plan_premium_proxy: {2027-01: 450, 2027-02: 450, 2027-03: 450, 2027-04: 450, 2027-05: 450, 2027-06: 450, 2027-07: 0, 2027-08: 0, 2027-09: 0, 2027-10: 0, 2027-11: 0, 2027-12: 0}
++  output:
++    used_aca_ptc: 2700
++    ca_premium_subsidy: 0
++    marketplace_net_premium: 0
++
++- name: Six months with 3120 dollars of family premium
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    aca_ptc_coverage_family_premium: 3120
++  output:
++    used_aca_ptc: 3045.91
++    ca_premium_subsidy: 74.09
++    marketplace_net_premium: 74.09
++
++- name: Six months with 3120 dollars of plan premium
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    selected_marketplace_plan_premium_proxy: 3120
++  output:
++    used_aca_ptc: 3045.91
++    ca_premium_subsidy: 74.09
++    marketplace_net_premium: 74.09
++
++- name: Six months with 3120 dollars of family premium and monthly plan prices
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    aca_ptc_coverage_family_premium: 3120
++    monthly_selected_marketplace_plan_premium_proxy: {2027-01: 520, 2027-02: 520, 2027-03: 520, 2027-04: 520, 2027-05: 520, 2027-06: 520, 2027-07: 0, 2027-08: 0, 2027-09: 0, 2027-10: 0, 2027-11: 0, 2027-12: 0}
++  output:
++    used_aca_ptc: 3045.91
++    ca_premium_subsidy: 74.09
++    marketplace_net_premium: 74.09
++
++- name: Six months with 4128 dollars of family premium
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    aca_ptc_coverage_family_premium: 4128
++  output:
++    used_aca_ptc: 3045.91
++    ca_premium_subsidy: 239.4
++    marketplace_net_premium: 1082.09
++
++- name: Six months with 4128 dollars of plan premium
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    selected_marketplace_plan_premium_proxy: 4128
++  output:
++    used_aca_ptc: 3045.91
++    ca_premium_subsidy: 239.4
++    marketplace_net_premium: 1082.09
++
++- name: Six months with 4128 dollars of family premium and monthly plan prices
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    aca_ptc_coverage_family_premium: 4128
++    monthly_selected_marketplace_plan_premium_proxy: {2027-01: 688, 2027-02: 688, 2027-03: 688, 2027-04: 688, 2027-05: 688, 2027-06: 688, 2027-07: 0, 2027-08: 0, 2027-09: 0, 2027-10: 0, 2027-11: 0, 2027-12: 0}
++  output:
++    used_aca_ptc: 3045.91
++    ca_premium_subsidy: 239.4
++    marketplace_net_premium: 1082.09
++
++- name: Alternating benchmarks and plan prices preserve the entered award
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: {2027-01: 300, 2027-02: 688, 2027-03: 300, 2027-04: 688, 2027-05: 300, 2027-06: 688, 2027-07: 300, 2027-08: 688, 2027-09: 300, 2027-10: 688, 2027-11: 300, 2027-12: 688}
++    monthly_selected_marketplace_plan_premium_proxy: &alternating {2027-01: 300, 2027-02: 740, 2027-03: 300, 2027-04: 740, 2027-05: 300, 2027-06: 740, 2027-07: 300, 2027-08: 740, 2027-09: 300, 2027-10: 740, 2027-11: 300, 2027-12: 740}
++    aca_ptc_coverage_family_premium: 6240
++    aca_ptc: 3763.824
++  output:
++    ca_premium_subsidy: 478.8
++
++- name: Only the six dearer months leave room for state help
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    monthly_selected_marketplace_plan_premium_proxy: *alternating
++    aca_ptc_coverage_family_premium: 6240
++  output:
++    used_aca_ptc: 4845.91
++    ca_premium_subsidy: 239.4
++
++- name: January costs 0 dollars and eleven months share the balance
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6240
++    monthly_selected_marketplace_plan_premium_proxy: {2027-01: 0}
++  output:
++    used_aca_ptc: 5584.17
++    ca_premium_subsidy: 438.9
++    marketplace_net_premium: 655.83
++
++- name: January costs 300 dollars and eleven months share the balance
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6240
++    monthly_selected_marketplace_plan_premium_proxy: {2027-01: 300}
++  output:
++    used_aca_ptc: 5884.17
++    ca_premium_subsidy: 355.83
++    marketplace_net_premium: 355.83
++
++- name: Complete family prices replace the annual plan estimate
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6240
++    monthly_selected_marketplace_plan_premium_proxy: {2027-01: 0}
++    monthly_enrolled_coverage_family_premium: {2027-01: 0, 2027-02: 520, 2027-03: 520, 2027-04: 520, 2027-05: 520, 2027-06: 520, 2027-07: 520, 2027-08: 520, 2027-09: 520, 2027-10: 520, 2027-11: 520, 2027-12: 520}
++  output:
++    used_aca_ptc: 5584.17
++    ca_premium_subsidy: 135.83
++    marketplace_net_premium: 135.83
++
++- name: The five dollar minimum applies once to a 300 dollar January policy
++  period: 2027
++  absolute_error_margin: 0.01
++  reforms: policyengine_us.reforms.aca.aca_ptc_minimum_premium.aca_ptc_minimum_premium
++  input:
++    <<: *adult
++    gov.contrib.aca.minimum_premium.in_effect: true
++    slcsp: {2027-01: 688, 2027-02: 0, 2027-03: 0, 2027-04: 0, 2027-05: 0, 2027-06: 0, 2027-07: 0, 2027-08: 0, 2027-09: 0, 2027-10: 0, 2027-11: 0, 2027-12: 0}
++    monthly_selected_marketplace_plan_premium_proxy: {2027-01: 300}
++    aca_ptc_coverage_family_premium: 300
++    aca_ptc: 295
++  output:
++    used_aca_ptc: 295
++    ca_premium_subsidy: 5
++    marketplace_net_premium: 5
++    assigned_aca_ptc: 295
++
++- name: The five dollar minimum applies once to a 36 dollar January policy
++  period: 2027
++  absolute_error_margin: 0.01
++  reforms: policyengine_us.reforms.aca.aca_ptc_minimum_premium.aca_ptc_minimum_premium
++  input:
++    <<: *adult
++    gov.contrib.aca.minimum_premium.in_effect: true
++    slcsp: {2027-01: 688, 2027-02: 0, 2027-03: 0, 2027-04: 0, 2027-05: 0, 2027-06: 0, 2027-07: 0, 2027-08: 0, 2027-09: 0, 2027-10: 0, 2027-11: 0, 2027-12: 0}
++    monthly_selected_marketplace_plan_premium_proxy: {2027-01: 36}
++    aca_ptc_coverage_family_premium: 36
++    aca_ptc: 31
++  output:
++    used_aca_ptc: 31
++    ca_premium_subsidy: 5
++    marketplace_net_premium: 5
++    assigned_aca_ptc: 31
++
++- name: Six priced months and 6 months of family Medicaid
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    is_medicaid_eligible: false
++    medicaid_transitional_coverage_months: 6
++  output:
++    used_aca_ptc: 3045.91
++    ca_premium_subsidy: 239.4
++    marketplace_net_premium: 1082.09
++
++- name: Six priced months and 9 months of family Medicaid
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *half
++    is_medicaid_eligible: false
++    medicaid_transitional_coverage_months: 9
++  output:
++    used_aca_ptc: 1522.96
++    ca_premium_subsidy: 239.4
++    marketplace_net_premium: 541.04
++
++- name: Changing benchmarks with a stored draw of 0.44
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: &varying {2027-01: 100, 2027-02: 100, 2027-03: 100, 2027-04: 100, 2027-05: 100, 2027-06: 100, 2027-07: 688, 2027-08: 688, 2027-09: 688, 2027-10: 688, 2027-11: 688, 2027-12: 688}
++    aca_take_up_reference_probability: 0.60
++    aca_take_up_reference_net_premium_share: 0.0678
++    aca_take_up_reference_coshare: 0.2621337
++    aca_take_up_draw: 0.44
++  output:
++    effective_takes_up_aca: true
++
++- name: Changing benchmarks with a stored draw of 0.45
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *varying
++    aca_take_up_reference_probability: 0.60
++    aca_take_up_reference_net_premium_share: 0.0678
++    aca_take_up_reference_coshare: 0.2621337
++    aca_take_up_draw: 0.45
++  output:
++    effective_takes_up_aca: false
++
++- name: Changing benchmarks with a stored draw of 0.54
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    slcsp: *varying
++    aca_take_up_reference_probability: 0.60
++    aca_take_up_reference_net_premium_share: 0.0678
++    aca_take_up_reference_coshare: 0.2621337
++    aca_take_up_draw: 0.54
++  output:
++    effective_takes_up_aca: false
++
++- name: Monthly price of $507.642 near the federal and state ceilings
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6091.704
++  output:
++    used_aca_ptc: 6091.704
++    ca_premium_subsidy: 0.000
++
++- name: Monthly price of $507.65 near the federal and state ceilings
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6091.800
++  output:
++    used_aca_ptc: 6091.800
++    ca_premium_subsidy: 0.000
++
++- name: Monthly price of $507.652 near the federal and state ceilings
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6091.824
++  output:
++    used_aca_ptc: 6091.824
++    ca_premium_subsidy: 0.000
++
++- name: Monthly price of $507.66 near the federal and state ceilings
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6091.920
++  output:
++    used_aca_ptc: 6091.824
++    ca_premium_subsidy: 0.096
++
++- name: Monthly price of $507.662 near the federal and state ceilings
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6091.944
++  output:
++    used_aca_ptc: 6091.824
++    ca_premium_subsidy: 0.120
++
++- name: Monthly price of $547.542 near the federal and state ceilings
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6570.504
++  output:
++    used_aca_ptc: 6091.824
++    ca_premium_subsidy: 478.680
++
++- name: Monthly price of $547.55 near the federal and state ceilings
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6570.600
++  output:
++    used_aca_ptc: 6091.824
++    ca_premium_subsidy: 478.776
++
++- name: Monthly price of $547.552 near the federal and state ceilings
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6570.624
++  output:
++    used_aca_ptc: 6091.824
++    ca_premium_subsidy: 478.800
++
++- name: Monthly price of $547.56 near the federal and state ceilings
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6570.720
++  output:
++    used_aca_ptc: 6091.824
++    ca_premium_subsidy: 478.800
++
++- name: Monthly price of $547.562 near the federal and state ceilings
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_premium_proxy: 6570.744
++  output:
++    used_aca_ptc: 6091.824
++    ca_premium_subsidy: 478.800
++
++- name: Wages of $23939.99 near the California contribution boundaries
++  # Federal rate 0.0424, California rate 0.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    employment_income: 23939.99
++  output:
++    used_aca_ptc: 7240.944
++    ca_premium_subsidy: 1015.056
++
++- name: Wages of $23940 near the California contribution boundaries
++  # Federal rate 0.043, California rate 0.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    employment_income: 23940
++  output:
++    used_aca_ptc: 7226.580
++    ca_premium_subsidy: 1029.420
++
++- name: Wages of $23940.01 near the California contribution boundaries
++  # Federal rate 0.043, California rate 0.028.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    employment_income: 23940.01
++  output:
++    used_aca_ptc: 7226.580
++    ca_premium_subsidy: 359.100
++
++- name: Wages of $31919.99 near the California contribution boundaries
++  # Federal rate 0.0673, California rate 0.052304.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    employment_income: 31919.99
++  output:
++    used_aca_ptc: 6107.785
++    ca_premium_subsidy: 478.672
++
++- name: Wages of $31920 near the California contribution boundaries
++  # Federal rate 0.0678, California rate 0.0528.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    employment_income: 31920
++  output:
++    used_aca_ptc: 6091.824
++    ca_premium_subsidy: 478.800
++
++- name: Wages of $31920.01 near the California contribution boundaries
++  # Federal rate 0.0678, above the California income limit.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    employment_income: 31920.01
++  output:
++    used_aca_ptc: 6091.823
++    ca_premium_subsidy: 0
++
++- name: Declining take-up leaves an unrelated adult's coverage intact
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a: *worker
++      b: *worker
++    tax_units:
++      a: {members: [a], slcsp: 8256, takes_up_aca_if_eligible: false}
++      b: {members: [b], slcsp: 8256}
++    households:
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: CA}
++  output:
++    used_aca_ptc: [0, 6091.824]
++    marketplace_gross_premium: [0, 8256]
++
++- name: A yearly family premium already excludes the six Medicaid months
++  # $2,700 / 6 = $450 per paid month, all covered by federal credit.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    is_medicaid_eligible: false
++    medicaid_transitional_coverage_months: 6
++    aca_ptc_coverage_family_premium: 2700
++  output:
++    used_aca_ptc: 2700
++    marketplace_gross_premium: 2700
++    marketplace_net_premium: 0
++
++- name: A supplied free bronze price leaves no room for either credit
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *adult
++    selected_marketplace_plan_category: BRONZE
++    lcbp: 0
++  output:
++    used_aca_ptc: 0
++    ca_premium_subsidy: 0
++    marketplace_net_premium: 0
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/hbex/premium_subsidy/ca_premium_subsidy.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/hbex/premium_subsidy/ca_premium_subsidy.yaml
+index fb076b697e64..ec2c568532d6 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/hbex/premium_subsidy/ca_premium_subsidy.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/hbex/premium_subsidy/ca_premium_subsidy.yaml
+@@ -1300,3 +1300,643 @@
+     aca_ptc: 0
+     ca_premium_subsidy_eligible: false
+     ca_premium_subsidy: 0
++
++- name: PY2027 six months of coverage use six monthly contributions
++  # Final 2027 Program Design (a) and (b)(1)(B), p. 1, and (d)(4), p. 2.
++  # At 200% FPL, the monthly contribution is 31_920 * 5.28% / 12 = 140.448.
++  # Six months at 688 less the supplied APTC: 6 * (688 - 140.448) - 3_045.912 = 239.40.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    state_code: CA
++    tax_unit_is_filer: true
++    is_aca_ptc_eligible: true
++    aca_fpg: 15_960
++    aca_magi: 31_920
++    aca_ptc: 3_045.912
++    aca_ptc_slcsp:
++      2027-01: 688
++      2027-02: 688
++      2027-03: 688
++      2027-04: 688
++      2027-05: 688
++      2027-06: 688
++      2027-07: 0
++      2027-08: 0
++      2027-09: 0
++      2027-10: 0
++      2027-11: 0
++      2027-12: 0
++  output:
++    ca_premium_subsidy: 239.40
++
++- name: PY2027 a low benchmark month leaves other monthly assistance intact
++  # Final 2027 Program Design (b)(1)(B), p. 1, and (d)(4), p. 2.
++  # At 200% FPL, the monthly contribution is 31_920 * 5.28% / 12 = 140.448.
++  # max(0, 100 - 140.448) + max(0, 688 - 140.448) - 507.652 = 39.90.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    state_code: CA
++    tax_unit_is_filer: true
++    is_aca_ptc_eligible: true
++    aca_fpg: 15_960
++    aca_magi: 31_920
++    aca_ptc: 507.652
++    aca_ptc_slcsp:
++      2027-01: 100
++      2027-02: 688
++      2027-03: 0
++      2027-04: 0
++      2027-05: 0
++      2027-06: 0
++      2027-07: 0
++      2027-08: 0
++      2027-09: 0
++      2027-10: 0
++      2027-11: 0
++      2027-12: 0
++  output:
++    ca_premium_subsidy: 39.90
++
++- name: Full-year enrolled plan costs less than benchmark after contribution
++  # At 200% FPL, California requires 31,920 * 5.28% / 12 = 140.448 per month.
++  # Federal credit is 688 - 31,920 * 6.78% / 12 = 507.652 per month.
++  # 12 * (min(6,240 / 12, 688 - 140.448) - 507.652) = 148.176.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: &single_at_200_fpl
++      state_code: CA
++      tax_unit_is_filer: true
++      is_aca_ptc_eligible: true
++      aca_fpg: 15_960
++      aca_magi: 31_920
++    slcsp: 8_256
++    selected_marketplace_plan_premium_proxy: 6_240
++    aca_ptc: 6_091.824
++  output:
++    ca_premium_subsidy: 148.176
++
++- name: Apply the enrolled-plan cap before summing differently priced months
++  # January: max(0, min(300, 688 - 140.448) - 300) = 0.
++  # February: max(0, min(740, 688 - 140.448) - 507.652) = 39.90.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *single_at_200_fpl
++    aca_ptc_slcsp: &two_benchmark_months
++      2027-01: 688
++      2027-02: 688
++      2027-03: 0
++      2027-04: 0
++      2027-05: 0
++      2027-06: 0
++      2027-07: 0
++      2027-08: 0
++      2027-09: 0
++      2027-10: 0
++      2027-11: 0
++      2027-12: 0
++    monthly_selected_marketplace_plan_premium_proxy:
++      <<: *two_benchmark_months
++      2027-01: 300
++      2027-02: 740
++    aca_ptc: 807.652
++  output:
++    ca_premium_subsidy: 39.90
++
++- name: Derive federal credit for six coverage months
++  # Federal credit is 6 * (688 - 180.348) = 3,045.912.
++  # California subsidy is 6 * (688 - 140.448 - 507.652) = 239.40.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *single_at_200_fpl
++    aca_ptc_slcsp: &six_benchmark_months
++      <<: *two_benchmark_months
++      2027-03: 688
++      2027-04: 688
++      2027-05: 688
++      2027-06: 688
++    monthly_selected_marketplace_plan_premium_proxy: *six_benchmark_months
++  output:
++    aca_ptc: 3_045.912
++    assigned_aca_ptc: 3_045.912
++    used_aca_ptc: 3_045.912
++    ca_premium_subsidy: 239.40
++
++- name: Turning off California assistance preserves the federal credit
++  # Federal credit is still 6 * (688 - 180.348) = 3,045.912.
++  # The state switch removes the $239.40 state subsidy.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *single_at_200_fpl
++    aca_ptc_slcsp: *six_benchmark_months
++    monthly_selected_marketplace_plan_premium_proxy: *six_benchmark_months
++    gov.states.ca.hbex.premium_subsidy.in_effect: false
++  output:
++    aca_ptc: 3_045.912
++    assigned_aca_ptc: 3_045.912
++    used_aca_ptc: 3_045.912
++    ca_premium_subsidy: 0
++
++- name: Coverage months determine the federal credit above the California income limit
++  # At 250% FPL, federal credit is 6 * (688 - 39,900 * 8.66% / 12)
++  # = 2,400.330. State assistance ends at 200% FPL.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *single_at_200_fpl
++    aca_magi: 39_900
++    aca_ptc_slcsp: *six_benchmark_months
++    monthly_selected_marketplace_plan_premium_proxy: *six_benchmark_months
++    gov.states.ca.hbex.premium_subsidy.in_effect: false
++  output:
++    aca_ptc: 2_400.330
++    assigned_aca_ptc: 2_400.330
++    used_aca_ptc: 2_400.330
++    ca_premium_subsidy: 0
++
++- name: Derive federal credit with one benchmark below both contributions
++  # A $100 benchmark gives zero federal and state assistance.
++  # The $688 month gives 688 - 180.348 = 507.652 federal credit and
++  # 688 - 140.448 - 507.652 = 39.90 in state assistance.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *single_at_200_fpl
++    aca_ptc_slcsp: &low_and_high_benchmark_months
++      <<: *two_benchmark_months
++      2027-01: 100
++    monthly_selected_marketplace_plan_premium_proxy: *low_and_high_benchmark_months
++  output:
++    ca_premium_subsidy: 39.90
++
++- name: An exact zero monthly residual cannot reduce another month's subsidy
++  # January: 140.448 - 140.448 = 0 state residual and zero federal credit.
++  # February: 688 - 140.448 - 507.652 = 39.90.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *single_at_200_fpl
++    aca_ptc_slcsp:
++      <<: *two_benchmark_months
++      2027-01: 140.448
++    monthly_selected_marketplace_plan_premium_proxy: *two_benchmark_months
++    aca_ptc: 507.652
++  output:
++    ca_premium_subsidy: 39.90
++
++- name: A free January leaves the annual premium for February alone
++  # January's $0 enrollment premium gives no credit or subsidy.
++  # February gets all $6,240, so min(6240, 688 - 140.448) - 507.652 = 39.90.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *single_at_200_fpl
++    aca_ptc_slcsp: *two_benchmark_months
++    selected_marketplace_plan_premium_proxy: 6_240
++    monthly_selected_marketplace_plan_premium_proxy:
++      2027-01: 0
++  output:
++    ca_premium_subsidy: 39.90
++
++- name: A zero premium in one tax unit does not set another unit's premium
++  # A has eleven months at $39.90. B has twelve at $39.90.
++  # C uses its modeled $520 premium all year: 12 * (520 - 507.652).
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a:
++        is_aca_ptc_eligible: true
++      b:
++        is_aca_ptc_eligible: true
++      c:
++        is_aca_ptc_eligible: true
++        pays_aca_premium: true
++    tax_units:
++      a:
++        <<: &full_year_plan
++          tax_unit_is_filer: true
++          aca_fpg: 15_960
++          aca_magi: 31_920
++          aca_ptc_slcsp: 8_256
++        members: [a]
++        selected_marketplace_plan_premium_proxy: 8_256
++        monthly_selected_marketplace_plan_premium_proxy:
++          2027-01: 0
++      b:
++        <<: *full_year_plan
++        members: [b]
++        selected_marketplace_plan_premium_proxy: 8_256
++      c:
++        <<: *full_year_plan
++        members: [c]
++        slcsp: 8_256
++        selected_marketplace_plan_benchmark_ratio: 0.7558139534883721
++    households:
++      a:
++        members: [a]
++        state_code: CA
++      b:
++        members: [b]
++        state_code: CA
++      c:
++        members: [c]
++        state_code: CA
++  output:
++    ca_premium_subsidy: [438.90, 478.80, 148.176]
++
++- name: Both signs of a zero monthly premium override the annual quote
++  # A and B owe $0 for January. C uses $8,256 / 12 = $688 and receives
++  # $688 - $180.348 = $507.652 federal and $688 - $140.448 - $507.652 = $39.90 state.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    people: &zero_quote_people
++      a: {is_aca_ptc_eligible: true}
++      b: {is_aca_ptc_eligible: true}
++      c: {is_aca_ptc_eligible: true}
++    tax_units:
++      a:
++        <<: &january_filer
++          tax_unit_is_filer: true
++          aca_fpg: 15_960
++          aca_magi: 31_920
++          aca_ptc_slcsp: &january_benchmark
++            <<: *two_benchmark_months
++            2027-02: 0
++          selected_marketplace_plan_premium_proxy: 8_256
++        members: [a]
++        monthly_selected_marketplace_plan_premium_proxy: {2027-01: 0}
++      b:
++        <<: *january_filer
++        members: [b]
++        monthly_selected_marketplace_plan_premium_proxy: {2027-01: -0.0}
++      c:
++        <<: *january_filer
++        members: [c]
++    households: &zero_quote_households
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: CA}
++      c: {members: [c], state_code: CA}
++  output:
++    aca_ptc: [0, 0, 507.652]
++    ca_premium_subsidy: [0, 0, 39.90]
++
++- name: Both signs of a zero annual premium override the benchmark fallback
++  # A and B owe $0 for January. With no quote, C uses its $688 benchmark.
++  # Its credits are $688 - $180.348 = $507.652 and $688 - $140.448 - $507.652 = $39.90.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    people: *zero_quote_people
++    tax_units:
++      a:
++        <<: &unquoted_january_filer
++          tax_unit_is_filer: true
++          aca_fpg: 15_960
++          aca_magi: 31_920
++          aca_ptc_slcsp: *january_benchmark
++        members: [a]
++        selected_marketplace_plan_premium_proxy: 0
++      b:
++        <<: *unquoted_january_filer
++        members: [b]
++        selected_marketplace_plan_premium_proxy: -0.0
++      c:
++        <<: *unquoted_january_filer
++        members: [c]
++    households: *zero_quote_households
++  output:
++    aca_ptc: [0, 0, 507.652]
++    ca_premium_subsidy: [0, 0, 39.90]
++
++- name: The premium cap uses only the coverage family's share of a policy
++  # The benchmarks are $688 each. The coverage family's share of $800 is
++  # 800 * 688 / (688 + 688) = 400, below both benchmark residuals.
++  # The $400 federal credit covers the $400 state cap.
++  period: 2027
++  absolute_error_margin: 0.01
++  input: &two_enrollees
++    people:
++      a:
++        age: 40
++        is_aca_marketplace_enrollee: true
++        is_aca_tax_family_member: true
++        is_aca_ptc_eligible: true
++      b:
++        age: 40
++        is_aca_marketplace_enrollee: true
++        claimable_as_dependent_on_another_return: true
++        is_aca_tax_family_member: false
++        is_aca_ptc_eligible: false
++        slcsp_age_curve_amount_person_uncapped:
++          2027-01: 688
++    tax_units:
++      unit: &two_enrollee_tax_unit
++        members: [a, b]
++        tax_unit_is_filer: true
++        aca_fpg: 15_960
++        aca_magi: 31_920
++        aca_ptc_slcsp: &one_benchmark_month
++          <<: *two_benchmark_months
++          2027-02: 0
++        monthly_selected_marketplace_plan_premium_proxy:
++          <<: *one_benchmark_month
++          2027-01: 800
++    households:
++      household:
++        members: [a, b]
++        state_code: CA
++  output:
++    aca_ptc: 400
++    aca_ptc_coverage_family_premium_by_month:
++      2027-01: 400
++    ca_premium_subsidy: 0
++
++- name: Use the supplied coverage-family premium for separately priced plans
++  # Two $400 plans cost $800. Only the taxpayer's $400 plan is in the
++  # coverage family, so both the enrolled-plan cap and federal credit are $400.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *two_enrollees
++    people:
++      a: &eligible_enrollee
++        age: 40
++        is_aca_marketplace_enrollee: true
++        is_aca_tax_family_member: true
++        is_aca_ptc_eligible: true
++      b:
++        <<: *eligible_enrollee
++        claimable_as_dependent_on_another_return: true
++        is_aca_tax_family_member: false
++        is_aca_ptc_eligible: false
++        slcsp_age_curve_amount_person_uncapped:
++          2027-01: 300
++    tax_units:
++      unit:
++        <<: *two_enrollee_tax_unit
++        monthly_enrolled_coverage_family_premium:
++          2027-01: 400
++  output:
++    aca_ptc: 400
++    ca_premium_subsidy: 0
++
++- name: A separately priced PTC family uses the same federal credit in both readers
++  # The family buys a $400 policy. The award and both readers use
++  # min(400, 688 - 180.348) = 400. The $1,000 outsider benchmark applies
++  # to a different policy, and min(400, 688 - 140.448) - 400 = 0 state subsidy.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *two_enrollees
++    people:
++      a: *eligible_enrollee
++      b:
++        <<: *eligible_enrollee
++        claimable_as_dependent_on_another_return: true
++        is_aca_tax_family_member: false
++        is_aca_ptc_eligible: false
++        slcsp_age_curve_amount_person_uncapped: {2027-01: 1_000}
++    tax_units:
++      unit:
++        <<: *two_enrollee_tax_unit
++        monthly_enrolled_coverage_family_premium: {2027-01: 400}
++  output:
++    aca_ptc: 400
++    assigned_aca_ptc: 400
++    used_aca_ptc: 400
++    premium_tax_credit_in_force: 400
++    ca_premium_subsidy: 0
++
++- name: Redistribute annual federal credit that exceeds one month's premium
++  # January absorbs $300. February absorbs 830 - 300 = 530.
++  # January's subsidy is zero. February's is 688 - 140.448 - 530 = 17.552.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *single_at_200_fpl
++    aca_ptc_slcsp: *two_benchmark_months
++    monthly_selected_marketplace_plan_premium_proxy:
++      <<: *two_benchmark_months
++      2027-01: 300
++      2027-02: 740
++    aca_ptc: 830
++  output:
++    assigned_aca_ptc: 830
++    used_aca_ptc: 830
++    ca_premium_subsidy: 17.552
++
++- name: The federal minimum premium increases the California offset gap
++  # The synthetic $200 monthly minimum caps federal credit at 688 - 200 = 488.
++  # Federal credit is 12 * 488 = 5,856. State subsidy is
++  # 12 * (688 - 140.448 - 488) = 714.624.
++  period: 2027
++  absolute_error_margin: 0.01
++  reforms: policyengine_us.reforms.aca.aca_ptc_minimum_premium.aca_ptc_minimum_premium
++  input:
++    <<: *single_at_200_fpl
++    aca_ptc_slcsp: 8_256
++    selected_marketplace_plan_premium_proxy: 8_256
++    gov.contrib.aca.minimum_premium.in_effect: true
++    gov.contrib.aca.minimum_premium.amount: 200
++  output:
++    ca_premium_subsidy: 714.624
++    aca_ptc: 5_856
++
++- name: Taking up a one-month credit supplies the reason to file
++  # The federal credit is 688 - 180.348 = 507.652. Taking it up triggers
++  # filing and the state subsidy is 688 - 140.448 - 507.652 = 39.90.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *single_at_200_fpl
++    tax_unit_is_filer: false
++    takes_up_aca_if_eligible: true
++    aca_ptc_slcsp: *one_benchmark_month
++    monthly_selected_marketplace_plan_premium_proxy: *one_benchmark_month
++  output:
++    files_return_for_aca_ptc: true
++    aca_ptc: 507.652
++    ca_premium_subsidy: 39.90
++
++- name: Eleven months share the yearly balance after January costs $300
++  # January's $300 cap is fully covered by federal credit.
++  # ($6,240 - $300) / 11 = $540 each. State subsidy is
++  # 11 * ($540 - $507.652) = $355.828.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *single_at_200_fpl
++    aca_ptc_slcsp: 8_256
++    selected_marketplace_plan_premium_proxy: 6_240
++    monthly_selected_marketplace_plan_premium_proxy:
++      2027-01: 300
++  output:
++    ca_premium_subsidy: 355.828
++
++- name: Household 1 of 2027, a parent and one child with the benchmark plan
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    people:
++      a: {age: 35, employment_income: 40_000}
++      b: {age: 8}
++    tax_units:
++      unit: {members: [a, b], slcsp: 7_200}
++    households:
++      home: {members: [a, b], state_code: CA}
++  output:
++    used_aca_ptc: 4_804.00
++    ca_premium_subsidy: 601.44
++
++- name: Household 2 of 2027, a parent and two children with the benchmark plan
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    people:
++      a: {age: 35, employment_income: 50_000}
++      b: {age: 5}
++      c: {age: 8}
++    tax_units:
++      unit: {members: [a, b, c], slcsp: 7_200}
++    households:
++      home: {members: [a, b, c], state_code: CA}
++  output:
++    used_aca_ptc: 4_230.00
++    ca_premium_subsidy: 751.60
++
++- name: Household 3 of 2027, a couple with the benchmark plan
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    people:
++      a: {age: 40, employment_income: 40_000}
++      b: {age: 40}
++    tax_units:
++      unit: {members: [a, b], slcsp: 14_400}
++    households:
++      home: {members: [a, b], state_code: CA}
++  output:
++    used_aca_ptc: 12_004.00
++    ca_premium_subsidy: 601.44
++
++- name: Household 4 of 2027, a couple with a plan of $900 a month
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    people:
++      a: {age: 40, employment_income: 40_000}
++      b: {age: 40}
++    tax_units:
++      unit: {members: [a, b], slcsp: 14_400, selected_marketplace_plan_benchmark_ratio: 0.75}
++    households:
++      home: {members: [a, b], state_code: CA}
++  output:
++    used_aca_ptc: 10_800
++    ca_premium_subsidy: 0
++
++- name: Household 5 of 2027, a parent, a child and a grandparent with Medicare, plan of $500 a month
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    people:
++      a: {age: 45, employment_income: 45_000}
++      b: {age: 10}
++      c: {age: 68}
++    tax_units:
++      unit: {members: [a, b, c], slcsp: 7_680, selected_marketplace_plan_benchmark_ratio: 0.78125}
++    households:
++      home: {members: [a, b, c], state_code: CA}
++  output:
++    used_aca_ptc: 5_434.50
++    ca_premium_subsidy: 565.50
++
++- name: Household 6 of 2027, one adult with the benchmark plan
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    people:
++      a: {age: 40, employment_income: 31_920}
++    tax_units:
++      unit: {members: [a], slcsp: 8_256}
++    households:
++      home: {members: [a], state_code: CA}
++  output:
++    used_aca_ptc: 6_091.824
++    ca_premium_subsidy: 478.80
++
++- name: Household 7 of 2027, one adult with a plan of $520 a month
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    people:
++      a: {age: 40, employment_income: 31_920}
++    tax_units:
++      unit: {members: [a], slcsp: 8_256, selected_marketplace_plan_benchmark_ratio: 0.75581395}
++    households:
++      home: {members: [a], state_code: CA}
++  output:
++    used_aca_ptc: 6_091.824
++    ca_premium_subsidy: 148.176
++
++- name: Household 8 of 2027, one adult with a plan of $450 a month
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    people:
++      a: {age: 40, employment_income: 31_920}
++    tax_units:
++      unit: {members: [a], slcsp: 8_256, selected_marketplace_plan_benchmark_ratio: 0.65406977}
++    households:
++      home: {members: [a], state_code: CA}
++  output:
++    used_aca_ptc: 5_400
++    ca_premium_subsidy: 0
++
++- name: Household 9 of 2027, one adult at 150% of the poverty line
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    people:
++      a: {age: 40, employment_income: 23_940}
++    tax_units:
++      unit: {members: [a], slcsp: 8_256}
++    households:
++      home: {members: [a], state_code: CA}
++  output:
++    used_aca_ptc: 7_226.58
++    ca_premium_subsidy: 1_029.42
++
++- name: Household 10 of 2027, one adult one cent above 150% of the poverty line
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    people:
++      a: {age: 40, employment_income: 23_940.01}
++    tax_units:
++      unit: {members: [a], slcsp: 8_256}
++    households:
++      home: {members: [a], state_code: CA}
++  output:
++    used_aca_ptc: 7_226.58
++    ca_premium_subsidy: 359.10
++
++- name: Household 11 of 2027, one adult at 250% of the poverty line with a plan of $380 a month
++  period: 2027
++  absolute_error_margin: 0.02
++  input:
++    people:
++      a: {age: 40, employment_income: 39_900}
++    tax_units:
++      unit: {members: [a], slcsp: 8_256, selected_marketplace_plan_benchmark_ratio: 0.55232558}
++    households:
++      home: {members: [a], state_code: CA}
++  output:
++    used_aca_ptc: 4_560
++    ca_premium_subsidy: 0
+diff --git a/policyengine_us/tests/policy/baseline/household/healthcare_benefit_value.yaml b/policyengine_us/tests/policy/baseline/household/healthcare_benefit_value.yaml
+index 2e24c8f981f5..1e5ff1f8abcc 100644
+--- a/policyengine_us/tests/policy/baseline/household/healthcare_benefit_value.yaml
++++ b/policyengine_us/tests/policy/baseline/household/healthcare_benefit_value.yaml
+@@ -674,3 +674,67 @@
+     wa_cascade_care_savings: [660, 660]
+     assigned_wa_cascade_care_savings: [660, 0]
+     healthcare_benefit_value: 660
++
++- name: California household health value uses the same six coverage months for both credits
++  # Federal: 6 * (688 - 180.348) = 3,045.912.
++  # California: 6 * (688 - 140.448 - 507.652) = 239.40.
++  # Health value is their sum, 3,285.312. Net income already includes
++  # the federal credit, so it increases by the state subsidy only.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: &california_marketplace
++      state_code: CA
++      tax_unit_is_filer: true
++      is_aca_ptc_eligible: true
++      aca_fpg: 15_960
++      aca_magi: 31_920
++      medicaid_cost: 0
++      msp_cost: 0
++      chip: 0
++      basic_health_program: 0
++      takes_up_aca_if_eligible: true
++      takes_up_ca_premium_subsidy_if_eligible: true
++      household_net_income: 10_000
++    aca_ptc_slcsp: &six_california_months
++      2027-01: 688
++      2027-02: 688
++      2027-03: 688
++      2027-04: 688
++      2027-05: 688
++      2027-06: 688
++      2027-07: 0
++      2027-08: 0
++      2027-09: 0
++      2027-10: 0
++      2027-11: 0
++      2027-12: 0
++    monthly_selected_marketplace_plan_premium_proxy: *six_california_months
++  output:
++    aca_ptc: 3_045.912
++    assigned_aca_ptc: 3_045.912
++    assigned_ca_premium_subsidy: 239.40
++    healthcare_benefit_value: 3_285.312
++    household_net_income_including_health_benefits: 10_239.40
++
++- name: A low benchmark month does not reduce another month's household health value
++  # Neither credit pays in the $100 month. The $688 month pays
++  # $507.652 federal plus $39.90 state, totaling $547.552.
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    <<: *california_marketplace
++    aca_ptc_slcsp: &uneven_california_months
++      <<: *six_california_months
++      2027-01: 100
++      2027-03: 0
++      2027-04: 0
++      2027-05: 0
++      2027-06: 0
++    monthly_selected_marketplace_plan_premium_proxy: *uneven_california_months
++  output:
++    aca_ptc: 507.652
++    assigned_aca_ptc: 507.652
++    assigned_ca_premium_subsidy: 39.90
++    healthcare_benefit_value: 547.552
++    household_net_income_including_health_benefits: 10_039.90
+diff --git a/policyengine_us/tests/policy/contrib/aca/ptc_minimum_premium.yaml b/policyengine_us/tests/policy/contrib/aca/ptc_minimum_premium.yaml
+index 53f0e3dcc1a2..5f01c36dd4d9 100644
+--- a/policyengine_us/tests/policy/contrib/aca/ptc_minimum_premium.yaml
++++ b/policyengine_us/tests/policy/contrib/aca/ptc_minimum_premium.yaml
+@@ -186,6 +186,7 @@
+   absolute_error_margin: 0.01
+   reforms: policyengine_us.reforms.aca.aca_ptc_minimum_premium.aca_ptc_minimum_premium
+   input:
++    state_code: CA
+     gov.contrib.aca.minimum_premium.in_effect: true
+     is_aca_ptc_eligible: true
+     is_aca_marketplace_enrollee: true
+@@ -195,8 +196,8 @@
+     tax_unit_is_filer: true
+     selected_marketplace_plan_premium_proxy: 3_000
+   output:
+-    aca_ptc: 5_940  # min(6,000, max(6,000, 3,000) - 60)
+-    used_aca_ptc: 2_940  # min(5,940, 3,000 - 60)
++    aca_ptc: 2_940  # 12 * min(6,000 / 12, 3,000 / 12 - 5)
++    used_aca_ptc: 2_940
+     marketplace_net_premium: 60  # 3,000 - 2,940
+ 
+ - name: An inactive minimum premium preserves the historical credit in 2014
+@@ -813,3 +814,106 @@
+     assigned_aca_ptc: 6600
+     used_aca_ptc: 6570
+     unused_aca_ptc: 30
++
++- name: A California plan with one covered month leaves one five-dollar minimum
++  # $31,920 * 6.78% / 12 = $180.348; min(688 - 180.348, 300 - 5) = 295.
++  # Net premium is 300 - 295 = 5. The state cap is min(688 - 140.448, 300)
++  # = 300, leaving $5 of state assistance after the federal credit.
++  period: 2027
++  absolute_error_margin: 0.01
++  reforms: policyengine_us.reforms.aca.aca_ptc_minimum_premium.aca_ptc_minimum_premium
++  input:
++    state_code: CA
++    tax_unit_is_filer: true
++    is_aca_ptc_eligible: true
++    aca_fpg: 15_960
++    aca_magi: 31_920
++    aca_ptc_slcsp:
++      2027-01: 688
++      2027-02: 0
++      2027-03: 0
++      2027-04: 0
++      2027-05: 0
++      2027-06: 0
++      2027-07: 0
++      2027-08: 0
++      2027-09: 0
++      2027-10: 0
++      2027-11: 0
++      2027-12: 0
++    monthly_selected_marketplace_plan_premium_proxy: {2027-01: 300}
++    gov.contrib.aca.minimum_premium.in_effect: true
++  output:
++    aca_ptc: 295
++    assigned_aca_ptc: 295
++    used_aca_ptc: 295
++    premium_tax_credit_in_force: 295
++    marketplace_net_premium: 5
++    ca_premium_subsidy: 5
++
++- name: Outside California a cheaper plan still limits only the credit used
++  period: 2027
++  absolute_error_margin: 0.01
++  reforms: policyengine_us.reforms.aca.aca_ptc_minimum_premium.aca_ptc_minimum_premium
++  input:
++    state_code: TX
++    gov.contrib.aca.minimum_premium.in_effect: true
++    is_aca_ptc_eligible: true
++    is_aca_marketplace_enrollee: true
++    slcsp: 6_000
++    aca_magi: 20_000
++    aca_required_contribution_percentage: 0
++    tax_unit_is_filer: true
++    selected_marketplace_plan_premium_proxy: 3_000
++  output:
++    aca_ptc: 5_940  # min(6,000, max(6,000, 3,000) - 60)
++    used_aca_ptc: 2_940  # min(5,940, 3,000 - 60)
++    marketplace_net_premium: 60  # 3,000 - 2,940
++
++- name: Six Marketplace months halve California's credit and minimum premium
++  period: 2027
++  absolute_error_margin: 0.01
++  reforms: policyengine_us.reforms.aca.aca_ptc_minimum_premium.aca_ptc_minimum_premium
++  input:
++    gov.contrib.aca.minimum_premium.in_effect: true
++    state_code: CA
++    age: 40
++    is_medicaid_eligible: false
++    medicaid_transitional_coverage_months: 6
++    is_aca_ptc_eligible: true
++    is_aca_marketplace_enrollee: true
++    slcsp: 6_000
++    selected_marketplace_plan_premium_proxy: 3_000
++    aca_magi: 20_000
++    aca_required_contribution_percentage: 0
++    tax_unit_is_filer: true
++  output:
++    # The premium covers six months: 3,000 / 6 = 500 a month.
++    # 12 * min(500, 500 - 5) = 5,940, and six of these months are 2,970.
++    aca_ptc: 5_940
++    used_aca_ptc: 2_970
++    marketplace_net_premium: 30
++
++- name: California and Texas in one run with the minimum premium, neither buys at full price
++  period: 2027
++  absolute_error_margin: 0.01
++  reforms: policyengine_us.reforms.aca.aca_ptc_minimum_premium.aca_ptc_minimum_premium
++  input:
++    gov.contrib.aca.minimum_premium.in_effect: true
++    people:
++      a: &minimum_enrollee {age: 40, is_aca_ptc_eligible: true, is_aca_marketplace_enrollee: true}
++      b: *minimum_enrollee
++    tax_units:
++      a:
++        <<: &minimum_adult {tax_unit_is_filer: true, slcsp: 6_000, aca_magi: 20_000, aca_required_contribution_percentage: 0, takes_up_unsubsidized_aca_marketplace: false}
++        members: [a]
++      b:
++        <<: *minimum_adult
++        members: [b]
++    households:
++      a: {members: [a], state_code: CA}
++      b: {members: [b], state_code: TX}
++  output:
++    # 12 * (500 - 5) = 5,940 in both states.
++    assigned_aca_ptc: [5_940, 5_940]
++    used_aca_ptc: [5_940, 5_940]
+diff --git a/policyengine_us/tests/test_income_concept_parity.py b/policyengine_us/tests/test_income_concept_parity.py
+index b45bcc3507fe..39d7789b2dc2 100644
+--- a/policyengine_us/tests/test_income_concept_parity.py
++++ b/policyengine_us/tests/test_income_concept_parity.py
+@@ -415,6 +415,7 @@ HOUSING_TEST = (
+     "child support included, to test for a housing allowance"
+ )
+ FORMULA_READS = {
++    "used_aca_ptc": "a tax credit paid to the insurer",
+     "ak_ssp": SPLITS,
+     "ar_tea": INCOME_TEST,
+     "ca_capi_person": OFFSET,
+@@ -632,6 +633,7 @@ READS_BY_COMPUTED_NAME = {
+     "social_security_disability",
+     "social_security_retirement",
+     "social_security_survivors",
++    "used_aca_ptc",
+     "wa_rca",
+     "wa_sfa",
+     "wa_tanf",
+diff --git a/policyengine_us/tests/test_state_benefit_railroad_income.py b/policyengine_us/tests/test_state_benefit_railroad_income.py
+index d3edff55774e..f63fe3995ce4 100644
+--- a/policyengine_us/tests/test_state_benefit_railroad_income.py
++++ b/policyengine_us/tests/test_state_benefit_railroad_income.py
+@@ -934,6 +934,9 @@ FEDERAL_GAPS = {
+ }
+ # Names R5 finds that carry no railroad gap, and why.
+ NOT_A_GAP = {
++    "aca_ptc_coverage_family_premium_by_month": (
++        "the price of a health plan; the household's income isn't read here"
++    ),
+     # The deduction's parts read gov.irs.gross_income.sources only to see whether
+     # capital gains are on it, and il_scretd_household_income names loss_ald only
+     # to see whether a reform repealed it. No Social Security amount enters either.
+diff --git a/policyengine_us/variables/gov/aca/effective_takes_up_aca.py b/policyengine_us/variables/gov/aca/effective_takes_up_aca.py
+index daa17b508b94..9b5c8dbd5f61 100644
+--- a/policyengine_us/variables/gov/aca/effective_takes_up_aca.py
++++ b/policyengine_us/variables/gov/aca/effective_takes_up_aca.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.aca.ptc.aca_ptc_before_filing_gate_by_month import (
++    benchmark_plan_credit,
++    uses_coverage_month_credit,
++)
+ 
+ # Unitless threshold for treating net Silver premium share as strictly positive,
+ # preventing float32 rounding noise near $0 from triggering the zero-price jump
+@@ -51,6 +55,12 @@ class effective_takes_up_aca(Variable):
+ 
+         slcsp = max_(0.0, tax_unit("aca_ptc_slcsp", period))
+         ptc = max_(0.0, tax_unit("aca_ptc_before_filing_gate", period))
++        if period.start.year >= 2027:
++            ptc = where(
++                uses_coverage_month_credit(tax_unit, period),
++                benchmark_plan_credit(tax_unit, period, parameters),
++                ptc,
++            )
+         net_prem = max_(0.0, slcsp - ptc)
+ 
+         magi = tax_unit("aca_magi", period)
+diff --git a/policyengine_us/variables/gov/aca/ptc/aca_ptc_before_filing_gate.py b/policyengine_us/variables/gov/aca/ptc/aca_ptc_before_filing_gate.py
+index 73a8d644fc59..6849c9563524 100644
+--- a/policyengine_us/variables/gov/aca/ptc/aca_ptc_before_filing_gate.py
++++ b/policyengine_us/variables/gov/aca/ptc/aca_ptc_before_filing_gate.py
+@@ -1,4 +1,17 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.aca.ptc.aca_ptc_before_filing_gate_by_month import (
++    coverage_month_credit_before_filing,
++)
++
++
++def annual_credit_before_filing(tax_unit, period, parameters):
++    # The benchmark for the coverage family (26 CFR 1.36B-3(f)), which
++    # leaves out an enrollee who can be claimed on another return.
++    plan_cost = tax_unit("aca_ptc_slcsp", period)
++    # Form 8962 line 3: "If the total is less than zero, enter -0-".
++    income = max_(0, tax_unit("aca_magi", period))
++    applicable_figure = tax_unit("aca_required_contribution_percentage", period)
++    return max_(0, plan_cost - income * applicable_figure)
+ 
+ 
+ class aca_ptc_before_filing_gate(Variable):
+@@ -35,10 +48,9 @@ class aca_ptc_before_filing_gate(Variable):
+         return max_(0, plan_cost - income * applicable_figure)
+ 
+     def formula_2018(tax_unit, period, parameters):
+-        # The benchmark for the coverage family (26 CFR 1.36B-3(f)), which
+-        # leaves out an enrollee who can be claimed on another return.
+-        plan_cost = tax_unit("aca_ptc_slcsp", period)
+-        # Form 8962 line 3: "If the total is less than zero, enter -0-".
+-        income = max_(0, tax_unit("aca_magi", period))
+-        applicable_figure = tax_unit("aca_required_contribution_percentage", period)
+-        return max_(0, plan_cost - income * applicable_figure)
++        return annual_credit_before_filing(tax_unit, period, parameters)
++
++    def formula_2027(tax_unit, period, parameters):
++        return coverage_month_credit_before_filing(
++            tax_unit, period, parameters, annual_credit_before_filing
++        )
+diff --git a/policyengine_us/variables/gov/aca/ptc/aca_ptc_before_filing_gate_by_month.py b/policyengine_us/variables/gov/aca/ptc/aca_ptc_before_filing_gate_by_month.py
+new file mode 100644
+index 000000000000..04aaa9deb7a5
+--- /dev/null
++++ b/policyengine_us/variables/gov/aca/ptc/aca_ptc_before_filing_gate_by_month.py
+@@ -0,0 +1,147 @@
++from policyengine_us.model_api import *
++
++
++def uses_coverage_month_credit(tax_unit, period):
++    # The federal coverage-month calculation starts in California in 2027.
++    return tax_unit.household("state_code", period) == StateCode.CA
++
++
++def coverage_month_credit_before_filing(tax_unit, period, parameters, annual_formula):
++    use_monthly = uses_coverage_month_credit(tax_unit, period)
++    if not use_monthly.any():
++        return annual_formula(tax_unit, period, parameters)
++    monthly_credit = add(tax_unit, period, ["aca_ptc_before_filing_gate_by_month"])
++    if use_monthly.all():
++        return monthly_credit
++    return where(
++        use_monthly, monthly_credit, annual_formula(tax_unit, period, parameters)
++    )
++
++
++def benchmark_plan_credit(tax_unit, period, parameters):
++    """Return California's yearly credit for the benchmark plan, or zero elsewhere.
++
++    Take-up uses the yearly benchmark price. Neither a cheaper selected
++    plan nor a change in prices within the year changes that decision.
++    """
++    income = max_(0, tax_unit("aca_magi", period))
++    contribution = income * tax_unit("aca_required_contribution_percentage", period)
++    p = parameters(period).gov.contrib.aca.minimum_premium
++    if p.in_effect:
++        contribution = max_(contribution, p.amount * MONTHS_IN_YEAR)
++    eligible = add(tax_unit, period, ["is_aca_ptc_eligible"]) > 0
++    return where(
++        uses_coverage_month_credit(tax_unit, period) & eligible,
++        max_(0, tax_unit("aca_ptc_slcsp", period) - contribution),
++        0,
++    )
++
++
++class aca_ptc_before_filing_gate_by_month(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "ACA premium tax credit before the filing condition by month"
++    unit = USD
++    definition_period = MONTH
++    reference = "https://www.ecfr.gov/current/title-26/section-1.36B-3#p-1.36B-3(d)"
++    defined_for = "is_aca_ptc_eligible"
++
++    def formula(tax_unit, period, parameters):
++        year = period.this_year
++        income = max_(0, tax_unit("aca_magi", year))
++        percentage = tax_unit("aca_required_contribution_percentage", year)
++        contribution = income * percentage / MONTHS_IN_YEAR
++        benchmark = tax_unit("aca_ptc_slcsp", period)
++        enrolled = tax_unit("aca_ptc_coverage_family_premium_by_month", period)
++
++        p = parameters(year).gov.contrib.aca.minimum_premium
++        minimum = p.amount if p.in_effect else 0
++
++        return min_(max_(0, benchmark - contribution), max_(0, enrolled - minimum))
++
++
++def monthly_values(tax_unit, months, name):
++    return np.stack([tax_unit(name, month) for month in months])
++
++
++def creditable_premiums(tax_unit, months):
++    """Return the enrolled premiums of the months that have a benchmark plan."""
++    return where(
++        monthly_values(tax_unit, months, "aca_ptc_slcsp") > 0,
++        monthly_values(tax_unit, months, "aca_ptc_coverage_family_premium_by_month"),
++        0,
++    ).astype(np.float64)
++
++
++def applied_aca_ptc_by_month(tax_unit, period):
++    """Allocate the annual federal award across coverage months.
++
++    Use the monthly credits as weights. When a month fills up, redistribute
++    the remainder across months that still have room. If their estimated
++    credits are zero, allocate by their remaining enrollment premiums.
++    """
++    credit = max_(0, tax_unit("aca_ptc", period))
++    months = period.get_subperiods(MONTH)
++    estimates = monthly_values(
++        tax_unit, months, "aca_ptc_before_filing_gate_by_month"
++    ).astype(np.float64)
++    capacity = creditable_premiums(tax_unit, months)
++    remaining = min_(credit, capacity.sum(axis=0))
++    applied = np.zeros_like(estimates)
++    for _ in months:
++        room = capacity - applied
++        weights = where(room > 0, estimates, 0)
++        weights = where(weights.sum(axis=0) > 0, weights, room)
++        total = weights.sum(axis=0)
++        portion = np.divide(
++            weights * remaining, total, out=np.zeros_like(weights), where=total > 0
++        )
++        portion = min_(portion, room)
++        applied += portion
++        remaining = max_(0, remaining - portion.sum(axis=0))
++        if not (remaining > 1e-9).any():
++            break
++    return applied
++
++
++def paid_coverage_month_credit(tax_unit, period, *, check_enrollment=False):
++    """Return the credits for the Marketplace months of a unit that takes up coverage.
++
++    Reported months of family Medicaid have no dates. They limit how many
++    months the credit pays for, so a month that already has no premium isn't
++    taken off a second time.
++    """
++    applied = applied_aca_ptc_by_month(tax_unit, period)
++    # Enrollment itself reads assigned credit. Only a stored answer can
++    # restrict the used credit, and an entered premium still counts.
++    if check_enrollment and has_input_for_period(
++        tax_unit.simulation, "enrolls_in_aca_marketplace", period
++    ):
++        enrolled = tax_unit("enrolls_in_aca_marketplace", period)
++        for index, month in enumerate(period.get_subperiods(MONTH)):
++            supplied = enrolled.copy()
++            for name, date in (
++                ("monthly_selected_marketplace_plan_premium_proxy", month),
++                ("selected_marketplace_plan_premium_proxy", period),
++                ("monthly_enrolled_coverage_family_premium", month),
++                ("aca_ptc_coverage_family_premium", period),
++            ):
++                if has_input_for_period(tax_unit.simulation, name, date):
++                    supplied |= tax_unit(name, date) >= 0
++            applied[index] *= supplied
++    premiums = creditable_premiums(tax_unit, period.get_subperiods(MONTH))
++    premium_months = max_(1, (premiums > 0).sum(axis=0))
++    share = tax_unit("marketplace_share_of_year_outside_family_medicaid", period)
++    paid = min_(1, MONTHS_IN_YEAR * share / premium_months)
++    return applied.sum(axis=0) * paid * tax_unit("effective_takes_up_aca", period)
++
++
++def used_coverage_month_credit(tax_unit, period, parameters, annual_formula):
++    use_monthly = uses_coverage_month_credit(tax_unit, period)
++    if not use_monthly.any():
++        return annual_formula(tax_unit, period, parameters)
++
++    used = paid_coverage_month_credit(tax_unit, period, check_enrollment=True)
++    if use_monthly.all():
++        return used
++    return where(use_monthly, used, annual_formula(tax_unit, period, parameters))
+diff --git a/policyengine_us/variables/gov/aca/ptc/aca_ptc_coverage_family_premium.py b/policyengine_us/variables/gov/aca/ptc/aca_ptc_coverage_family_premium.py
+index 0491f75f5d66..b9ce4e2d353d 100644
+--- a/policyengine_us/variables/gov/aca/ptc/aca_ptc_coverage_family_premium.py
++++ b/policyengine_us/variables/gov/aca/ptc/aca_ptc_coverage_family_premium.py
+@@ -10,6 +10,43 @@ from policyengine_us.variables.gov.aca.slspc.aca_ptc_slcsp import (
+ )
+ 
+ 
++def coverage_family_share(
++    tax_unit, month, parameters, member, enrolled, *, monthly_quote=False
++):
++    sim = tax_unit.simulation
++    # Both benchmarks price Marketplace enrollees, so they split the same
++    # policy; in Vermont aca_ptc_slcsp can count supplied premium payers
++    # instead, as slcsp does. A supplied aca_ptc_slcsp is the tax family's
++    # applicable benchmark. It is compared with the other enrollees'
++    # benchmark only if the age-zero price behind that one is supplied
++    # too. Otherwise the model's own prices give both sides, so that a
++    # supplied price is never set against a default one.
++    coverage_family_benchmark = benchmark_premium(
++        tax_unit, month, parameters, member, enrolled
++    )
++    if has_input_for_period(sim, "aca_ptc_slcsp", month):
++        supplied = tax_unit("aca_ptc_slcsp", month)
++        if has_input_for_period(sim, "slcsp_age_0", month) or (
++            monthly_quote
++            and has_input_for_period(
++                sim, "slcsp_age_curve_amount_person_uncapped", month
++            )
++        ):
++            coverage_family_benchmark = supplied
++        else:
++            coverage_family_benchmark = where(
++                coverage_family_benchmark > 0, coverage_family_benchmark, supplied
++            )
++    other_benchmark = benchmark_premium(tax_unit, month, parameters, ~member, enrolled)
++    total = coverage_family_benchmark + other_benchmark
++    return np.divide(
++        coverage_family_benchmark,
++        total,
++        out=np.zeros_like(total),
++        where=total > 0,
++    )
++
++
+ def coverage_family_selected_plan_premium(
+     tax_unit,
+     period,
+@@ -62,7 +99,7 @@ def coverage_family_selected_plan_premium(
+         pays_marketplace_premium = tax_unit.any(person("pays_aca_premium", period))
+         fallback_mask = takes_up & pays_marketplace_premium
+         monthly_premiums = [
+-            tax_unit("monthly_selected_marketplace_plan_premium_proxy", month)
++            max_(0, tax_unit("monthly_selected_marketplace_plan_premium_proxy", month))
+             if is_supplied
+             else where(
+                 fallback_mask,
+@@ -76,9 +113,10 @@ def coverage_family_selected_plan_premium(
+         premium = (
+             tax_unit("selected_marketplace_plan_premium_proxy", period)
+             if annual_supplied
+-            else sum(monthly_premiums)
++            else np.sum(monthly_premiums, axis=0)
+         )
+ 
++    premium = max_(0, premium)
+     # A premium supplied without enrollment: the supplied premium shows
+     # that someone enrolled, so when the model finds no enrollee it is
+     # the tax family's.
+@@ -100,7 +138,8 @@ def coverage_family_selected_plan_premium(
+             tax_unit("monthly_selected_marketplace_plan_premium_proxy", month)
+             for month in months
+         ]
+-    annual_proxy = sum(monthly_premiums)
++    monthly_premiums = max_(0, np.stack(monthly_premiums))
++    annual_proxy = monthly_premiums.sum(axis=0)
+     allocated_share = 0
+     for month, monthly_premium in zip(months, monthly_premiums):
+         # Preserve a supplied annual premium while retaining the monthly
+@@ -112,34 +151,7 @@ def coverage_family_selected_plan_premium(
+             out=np.full_like(annual_proxy, 1 / len(months)),
+             where=annual_proxy > 0,
+         )
+-        # Both benchmarks price Marketplace enrollees, so they split the same
+-        # policy; in Vermont aca_ptc_slcsp can count supplied premium payers
+-        # instead, as slcsp does. A supplied aca_ptc_slcsp is the tax family's
+-        # applicable benchmark. It is compared with the other enrollees'
+-        # benchmark only if the age-zero price behind that one is supplied
+-        # too. Otherwise the model's own prices give both sides, so that a
+-        # supplied price is never set against a default one.
+-        coverage_family_benchmark = benchmark_premium(
+-            tax_unit, month, parameters, member, enrolled
+-        )
+-        if has_input_for_period(sim, "aca_ptc_slcsp", month):
+-            supplied = tax_unit("aca_ptc_slcsp", month)
+-            if has_input_for_period(sim, "slcsp_age_0", month):
+-                coverage_family_benchmark = supplied
+-            else:
+-                coverage_family_benchmark = where(
+-                    coverage_family_benchmark > 0, coverage_family_benchmark, supplied
+-                )
+-        other_benchmark = benchmark_premium(
+-            tax_unit, month, parameters, ~member, enrolled
+-        )
+-        total = coverage_family_benchmark + other_benchmark
+-        share = np.divide(
+-            coverage_family_benchmark,
+-            total,
+-            out=np.zeros_like(total),
+-            where=total > 0,
+-        )
++        share = coverage_family_share(tax_unit, month, parameters, member, enrolled)
+         allocated_share += month_weight * share
+     return where(
+         any_enrollee_covered,
+@@ -150,12 +162,15 @@ def coverage_family_selected_plan_premium(
+ 
+ class aca_ptc_coverage_family_premium(Variable):
+     value_type = float
++    default_value = -1.0
+     entity = TaxUnit
+     label = "Selected Marketplace plan premium allocated to the coverage family"
+     unit = USD
+     definition_period = YEAR
+     reference = "https://www.law.cornell.edu/cfr/text/26/1.36B-3#d_1"
+     documentation = (
++        "Zero is a free policy. A missing input (-1) counts as zero in the "
++        "annual cap. California from 2027 estimates missing prices by month. "
+         "The enrollment premiums for the premium tax credit's lesser-of test "
+         "(26 CFR 1.36B-3(d)(1)(i)). The model prices one policy per tax unit. "
+         "When it also covers enrollees outside the coverage family (someone "
+diff --git a/policyengine_us/variables/gov/aca/ptc/aca_ptc_coverage_family_premium_by_month.py b/policyengine_us/variables/gov/aca/ptc/aca_ptc_coverage_family_premium_by_month.py
+new file mode 100644
+index 000000000000..eac1d5780b0e
+--- /dev/null
++++ b/policyengine_us/variables/gov/aca/ptc/aca_ptc_coverage_family_premium_by_month.py
+@@ -0,0 +1,165 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.aca.ptc.aca_ptc_coverage_family_premium import (
++    coverage_family_share,
++)
++from policyengine_us.variables.gov.aca.ptc.monthly_selected_marketplace_plan_premium_proxy import (
++    unconditional_monthly_selected_marketplace_plan_premium,
++)
++from policyengine_us.variables.gov.aca.eligibility.is_aca_coverage_family_member import (
++    in_ptc_coverage_family,
++)
++
++
++def premium_input(tax_unit, name, period):
++    # The selected-plan formulas read enrollment, which reads assigned credit.
++    if has_input_for_period(tax_unit.simulation, name, period):
++        return tax_unit(name, period)
++    return tax_unit.filled_array(-1.0)
++
++
++def priced_month_share(prices, months_outside):
++    return min_(1, months_outside / max_(1, (prices > 0).sum(axis=0)))
++
++
++def distribute_premium(annual, supplied, estimates, months_outside):
++    """Keep entered months fixed and divide the annual balance by relative price."""
++    fixed = supplied >= 0
++    prices = where(fixed, supplied, estimates)
++    if (annual < 0).all():
++        return prices
++    weights = where(fixed, 0, estimates)
++    weights = where(weights.sum(axis=0) > 0, weights, ~fixed)
++    # A reported annual total already excludes months of family Medicaid.
++    # Count even the equal-weight fallback months when they receive a price.
++    fixed_total = where(fixed, supplied, 0).sum(axis=0)
++    paid = priced_month_share(where(fixed, supplied, weights), months_outside)
++    balance = max_(0, annual / paid - fixed_total)
++    total = weights.sum(axis=0)
++    allocated = np.divide(
++        weights * balance,
++        total,
++        out=np.zeros_like(prices, dtype=float),
++        where=total > 0,
++    )
++    return where(fixed | (annual < 0), prices, allocated)
++
++
++def marketplace_prices(tax_unit, year, parameters, months):
++    """Return whole-policy and family prices before the Medicaid adjustment."""
++    person = tax_unit.members
++    pays = tax_unit.any(person("pays_aca_premium", year))
++    category = tax_unit("selected_marketplace_plan_category", year)
++    free_silver = (category == category.possible_values.SILVER) & (
++        tax_unit("selected_marketplace_plan_benchmark_ratio", year) == 0
++    )
++    benchmarks = np.stack([tax_unit("aca_ptc_slcsp", month) for month in months])
++    modeled = np.stack(
++        [
++            unconditional_monthly_selected_marketplace_plan_premium(tax_unit, month)
++            for month in months
++        ]
++    )
++    # A supplied bronze quote, like a zero silver ratio, can be free.
++    bronze = category == category.possible_values.BRONZE
++    quoted_bronze = (
++        bronze
++        & np.array(
++            [
++                has_input_for_period(tax_unit.simulation, "lcbp", month)
++                for month in months
++            ]
++        )[:, None]
++    )
++    known = (modeled > 0) | free_silver | (quoted_bronze & (modeled == 0))
++    estimates = where(pays & known, modeled, benchmarks)
++    annual_plan = premium_input(
++        tax_unit, "selected_marketplace_plan_premium_proxy", year
++    )
++    monthly_plan = np.stack(
++        [
++            premium_input(
++                tax_unit, "monthly_selected_marketplace_plan_premium_proxy", month
++            )
++            for month in months
++        ]
++    )
++    months_outside = max_(
++        1,
++        MONTHS_IN_YEAR
++        * tax_unit("marketplace_share_of_year_outside_family_medicaid", year),
++    )
++    plan = distribute_premium(
++        annual_plan, monthly_plan, where(benchmarks > 0, estimates, 0), months_outside
++    )
++    # A zero family benchmark gives no weight to an unquoted month.
++    # Enrollees outside the credit family can still pay a whole-policy price.
++    whole_policy = where((annual_plan < 0) & (monthly_plan < 0), estimates, plan)
++    member = in_ptc_coverage_family(person, year)
++    shared = tax_unit.filled_array(False)
++    family_prices = plan
++    if not member.all():
++        enrolled = person("is_aca_marketplace_enrollee", year)
++        shared = tax_unit.any(enrolled & ~member)
++        if shared.any():
++            shares = np.stack(
++                [
++                    coverage_family_share(
++                        tax_unit,
++                        month,
++                        parameters,
++                        member,
++                        enrolled,
++                        monthly_quote=True,
++                    )
++                    for month in months
++                ]
++            )
++            family_prices = plan * where(shared, shares, 1)
++    annual_family = premium_input(tax_unit, "aca_ptc_coverage_family_premium", year)
++    monthly_family = np.stack(
++        [
++            premium_input(tax_unit, "monthly_enrolled_coverage_family_premium", month)
++            for month in months
++        ]
++    )
++    family = distribute_premium(
++        annual_family, monthly_family, family_prices, months_outside
++    )
++    return (
++        whole_policy,
++        family,
++        shared,
++        (annual_plan >= 0) | (monthly_plan >= 0),
++        months_outside,
++    )
++
++
++class aca_ptc_coverage_family_premium_by_month(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "Marketplace premium for the coverage family by month"
++    unit = USD
++    definition_period = MONTH
++    reference = (
++        "https://www.ecfr.gov/current/title-26/section-1.36B-3#p-1.36B-3(d)(1)(i)"
++    )
++    documentation = (
++        "Entered monthly family premiums, including zero, take precedence. "
++        "A negative price means missing. Spread each annual balance over "
++        "unquoted months by plan price, using benchmark shares for a shared "
++        "policy. The annual total excludes reported family Medicaid months."
++    )
++
++    def formula(tax_unit, period, parameters):
++        year = period.this_year
++        # Only annual inputs need prices from other months.
++        annual = any(
++            has_input_for_period(tax_unit.simulation, name, year)
++            for name in (
++                "selected_marketplace_plan_premium_proxy",
++                "aca_ptc_coverage_family_premium",
++            )
++        )
++        months = year.get_subperiods(MONTH) if annual else [period]
++        _, family, _, _, _ = marketplace_prices(tax_unit, year, parameters, months)
++        return family[months.index(period)]
+diff --git a/policyengine_us/variables/gov/aca/ptc/aca_ptc_for_marketplace_months.py b/policyengine_us/variables/gov/aca/ptc/aca_ptc_for_marketplace_months.py
+index c93a766dd6a2..80b88331f62c 100644
+--- a/policyengine_us/variables/gov/aca/ptc/aca_ptc_for_marketplace_months.py
++++ b/policyengine_us/variables/gov/aca/ptc/aca_ptc_for_marketplace_months.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.aca.ptc.aca_ptc_before_filing_gate_by_month import (
++    uses_coverage_month_credit,
++)
+ 
+ 
+ class aca_ptc_for_marketplace_months(Variable):
+@@ -36,9 +39,17 @@ class aca_ptc_for_marketplace_months(Variable):
+         income = max_(0, tax_unit("aca_magi", period))
+         rate = tax_unit("aca_required_contribution_percentage", period)
+         contribution = income * rate / MONTHS_IN_YEAR
++        by_month = period.start.year >= 2027 and uses_coverage_month_credit(
++            tax_unit, period
++        )
+         credit = np.zeros(tax_unit.count)
+         for month, on_plan in covered.items():
+             if (matches & on_plan).any():
+                 benchmark = tax_unit("aca_ptc_slcsp", month)
+-                credit += where(on_plan, max_(0, benchmark - contribution), 0)
++                available = max_(0, benchmark - contribution)
++                if np.any(by_month):
++                    # Each month's award already stops at that month's premium.
++                    award = tax_unit("aca_ptc_before_filing_gate_by_month", month)
++                    available = where(by_month, award, available)
++                credit += where(on_plan, available, 0)
+         return where(matches, credit, prorated)
+diff --git a/policyengine_us/variables/gov/aca/ptc/assigned_aca_ptc.py b/policyengine_us/variables/gov/aca/ptc/assigned_aca_ptc.py
+index 04ac7bbc4bfa..6ccff45fbb8e 100644
+--- a/policyengine_us/variables/gov/aca/ptc/assigned_aca_ptc.py
++++ b/policyengine_us/variables/gov/aca/ptc/assigned_aca_ptc.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.aca.ptc.aca_ptc_before_filing_gate_by_month import (
++    paid_coverage_month_credit,
++    uses_coverage_month_credit,
++)
+ 
+ 
+ class assigned_aca_ptc(Variable):
+@@ -10,7 +14,9 @@ class assigned_aca_ptc(Variable):
+         "The available ACA premium tax credit (aca_ptc) for a tax unit that "
+         "takes up subsidized Marketplace coverage (effective_takes_up_aca), "
+         "and zero otherwise. This is the amount before the cap at the coverage "
+-        "family's selected-plan premium applied by used_aca_ptc."
++        "family's selected-plan premium applied by used_aca_ptc, except in "
++        "California from 2027, where both use monthly amounts. A stored "
++        "false enrollment excludes modeled premiums from used credit only."
+     )
+     unit = USD
+     definition_period = YEAR
+@@ -20,3 +26,16 @@ class assigned_aca_ptc(Variable):
+         return tax_unit("aca_ptc_for_marketplace_months", period) * tax_unit(
+             "effective_takes_up_aca", period
+         )
++
++    def formula_2027(tax_unit, period, parameters):
++        use_monthly = uses_coverage_month_credit(tax_unit, period)
++        annual_credit = tax_unit("aca_ptc_for_marketplace_months", period) * tax_unit(
++            "effective_takes_up_aca", period
++        )
++        if not use_monthly.any():
++            return annual_credit
++        # used_aca_ptc isn't read here: outside California it reads enrollment,
++        # and enrollment reads assigned_aca_ptc.
++        return where(
++            use_monthly, paid_coverage_month_credit(tax_unit, period), annual_credit
++        )
+diff --git a/policyengine_us/variables/gov/aca/ptc/marketplace_gross_premium.py b/policyengine_us/variables/gov/aca/ptc/marketplace_gross_premium.py
+new file mode 100644
+index 000000000000..1700bf61b6fe
+--- /dev/null
++++ b/policyengine_us/variables/gov/aca/ptc/marketplace_gross_premium.py
+@@ -0,0 +1,44 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.aca.ptc.aca_ptc_before_filing_gate_by_month import (
++    uses_coverage_month_credit,
++)
++from policyengine_us.variables.gov.aca.ptc.aca_ptc_coverage_family_premium_by_month import (
++    marketplace_prices,
++    priced_month_share,
++)
++
++
++class marketplace_gross_premium(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "Marketplace premium before tax credits"
++    unit = USD
++    definition_period = YEAR
++    documentation = (
++        "The whole policy price. California from 2027 uses the monthly prices "
++        "behind the credit, before allocating shared policies. An entered plan "
++        "price counts even without enrollment. An entered family premium prices "
++        "the whole policy only when every enrollee belongs to that family."
++    )
++
++    def formula(tax_unit, period, parameters):
++        return max_(0, tax_unit("selected_marketplace_plan_premium_proxy", period))
++
++    def formula_2027(tax_unit, period, parameters):
++        california = uses_coverage_month_credit(tax_unit, period)
++        if not california.all():
++            annual = max_(
++                0, tax_unit("selected_marketplace_plan_premium_proxy", period)
++            )
++            if not california.any():
++                return annual
++
++        plan, family, shared, quoted, months_outside = marketplace_prices(
++            tax_unit, period, parameters, period.get_subperiods(MONTH)
++        )
++        enrolled = tax_unit("enrolls_in_aca_marketplace", period)
++        prices = where(enrolled, where(shared, plan, family), where(quoted, plan, 0))
++        gross = prices.sum(axis=0) * priced_month_share(prices, months_outside)
++        if california.all():
++            return gross
++        return where(california, gross, annual)
+diff --git a/policyengine_us/variables/gov/aca/ptc/marketplace_net_premium.py b/policyengine_us/variables/gov/aca/ptc/marketplace_net_premium.py
+index 0c6c5d23d599..142d5c757aed 100644
+--- a/policyengine_us/variables/gov/aca/ptc/marketplace_net_premium.py
++++ b/policyengine_us/variables/gov/aca/ptc/marketplace_net_premium.py
+@@ -10,15 +10,15 @@ class marketplace_net_premium(Variable):
+     documentation = (
+         "Annual net premium paid by a tax unit for its selected Marketplace "
+         "plan, after the advance premium tax credit is applied. Equal to "
+-        "the plan premium proxy minus the PTC actually used and minus any "
++        "the gross policy premium minus the PTC actually used and minus any "
+         "excess advance payments, which also lowered the premium and which "
+-        "the federal return takes back through the income tax. Zero for "
+-        "households not taking up Marketplace coverage."
++        "the federal return takes back through the income tax. An entered "
++        "plan premium can apply even without modeled enrollment."
+     )
+     reference = "https://uscode.house.gov/us/usc/t26/s36B/"
+ 
+     def formula(tax_unit, period, parameters):
+-        plan_cost = tax_unit("selected_marketplace_plan_premium_proxy", period)
++        plan_cost = tax_unit("marketplace_gross_premium", period)
+         used_ptc = tax_unit("used_aca_ptc", period)
+         repaid_advance = tax_unit("excess_advance_ptc_repayment", period)
+         return max_(plan_cost - used_ptc - repaid_advance, 0)
+diff --git a/policyengine_us/variables/gov/aca/ptc/monthly_enrolled_coverage_family_premium.py b/policyengine_us/variables/gov/aca/ptc/monthly_enrolled_coverage_family_premium.py
+new file mode 100644
+index 000000000000..514860c25c36
+--- /dev/null
++++ b/policyengine_us/variables/gov/aca/ptc/monthly_enrolled_coverage_family_premium.py
+@@ -0,0 +1,15 @@
++from policyengine_us.model_api import *
++
++
++class monthly_enrolled_coverage_family_premium(Variable):
++    value_type = float
++    entity = TaxUnit
++    label = "Supplied monthly enrolled premium for the coverage family"
++    unit = USD
++    definition_period = MONTH
++    default_value = -1.0
++    documentation = (
++        "Use when the policy premiums for the coverage family are known. "
++        "Supply zero for a month with no premium. The default of -1 indicates "
++        "that the model should estimate the family's premium."
++    )
+diff --git a/policyengine_us/variables/gov/aca/ptc/monthly_selected_marketplace_plan_premium_proxy.py b/policyengine_us/variables/gov/aca/ptc/monthly_selected_marketplace_plan_premium_proxy.py
+index 6727b9bdea76..0099722a1f9e 100644
+--- a/policyengine_us/variables/gov/aca/ptc/monthly_selected_marketplace_plan_premium_proxy.py
++++ b/policyengine_us/variables/gov/aca/ptc/monthly_selected_marketplace_plan_premium_proxy.py
+@@ -1,6 +1,10 @@
+ from policyengine_us.model_api import *
+ 
+ 
++# Core uses the default to fill omitted rows in an input array.
++MISSING_PLAN_PREMIUM = -1.0
++
++
+ def unconditional_monthly_selected_marketplace_plan_premium(tax_unit, period):
+     """Return the monthly selected Marketplace plan premium before enrollment gating."""
+     year = period.this_year
+@@ -17,6 +21,7 @@ def unconditional_monthly_selected_marketplace_plan_premium(tax_unit, period):
+ 
+ class monthly_selected_marketplace_plan_premium_proxy(Variable):
+     value_type = float
++    default_value = MISSING_PLAN_PREMIUM
+     entity = TaxUnit
+     label = "Monthly selected Marketplace plan premium proxy"
+     unit = USD
+diff --git a/policyengine_us/variables/gov/aca/ptc/selected_marketplace_plan_premium_proxy.py b/policyengine_us/variables/gov/aca/ptc/selected_marketplace_plan_premium_proxy.py
+index c7026fa6d657..06b7ff67ef1d 100644
+--- a/policyengine_us/variables/gov/aca/ptc/selected_marketplace_plan_premium_proxy.py
++++ b/policyengine_us/variables/gov/aca/ptc/selected_marketplace_plan_premium_proxy.py
+@@ -1,10 +1,25 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.aca.ptc.monthly_selected_marketplace_plan_premium_proxy import (
++    MISSING_PLAN_PREMIUM,
++)
+ 
+ 
+ class selected_marketplace_plan_premium_proxy(Variable):
+     value_type = float
++    default_value = MISSING_PLAN_PREMIUM
+     entity = TaxUnit
+     label = "Selected marketplace plan premium proxy"
+     unit = USD
+     definition_period = YEAR
+-    adds = ["monthly_selected_marketplace_plan_premium_proxy"]
++
++    def formula(tax_unit, period, parameters):
++        return np.sum(
++            [
++                max_(
++                    0,
++                    tax_unit("monthly_selected_marketplace_plan_premium_proxy", month),
++                )
++                for month in period.get_subperiods(MONTH)
++            ],
++            axis=0,
++        )
+diff --git a/policyengine_us/variables/gov/aca/ptc/used_aca_ptc.py b/policyengine_us/variables/gov/aca/ptc/used_aca_ptc.py
+index 4efb49bb1a5e..ea1310310efb 100644
+--- a/policyengine_us/variables/gov/aca/ptc/used_aca_ptc.py
++++ b/policyengine_us/variables/gov/aca/ptc/used_aca_ptc.py
+@@ -1,4 +1,17 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.aca.ptc.aca_ptc_before_filing_gate_by_month import (
++    used_coverage_month_credit,
++)
++
++
++def annual_used_credit(tax_unit, period, parameters):
++    # The credit cannot exceed the enrollment premiums of the coverage
++    # family (26 CFR 1.36B-3(d)(1)(i)); an enrollee outside the tax family
++    # pays their own share of the policy.
++    return min_(
++        tax_unit("aca_ptc_for_marketplace_months", period),
++        max_(0, tax_unit("aca_ptc_coverage_family_premium", period)),
++    )
+ 
+ 
+ class used_aca_ptc(Variable):
+@@ -7,8 +20,12 @@ class used_aca_ptc(Variable):
+     label = "Used ACA premium tax credit for Marketplace months"
+     documentation = (
+         "Matching part-year family Medicaid counts reduce the credit to the remaining months. "
+-        "The ACA premium tax credit the tax unit receives. In the baseline, "
+-        "this is the lesser of aca_ptc and the coverage family's selected "
++        "California from 2027 sums monthly credits capped by the family's "
++        "premium. A negative price means missing and permits an estimate. "
++        "Zero is a free month. Stored non-enrollment excludes estimated "
++        "prices but allows supplied premiums. Elsewhere the annual cap "
++        "treats a missing premium as zero and the credit "
++        "is the lesser of aca_ptc and the coverage family's selected "
+         "Marketplace plan premium (aca_ptc_coverage_family_premium), modeling "
+         "the enrollment-premium cap in 26 CFR 1.36B-3(d)(1). The calculated "
+         "selected premium is zero without modeled Marketplace enrollment. "
+@@ -19,13 +36,12 @@ class used_aca_ptc(Variable):
+     )
+     unit = USD
+     definition_period = YEAR
+-    reference = "https://www.law.cornell.edu/cfr/text/26/1.36B-3#d_1"
++    reference = "https://www.ecfr.gov/current/title-26/section-1.36B-3#p-1.36B-3(d)(1)"
+ 
+     def formula(tax_unit, period, parameters):
+-        # The credit cannot exceed the enrollment premiums of the coverage
+-        # family (26 CFR 1.36B-3(d)(1)(i)); an enrollee outside the tax family
+-        # pays their own share of the policy.
+-        return min_(
+-            tax_unit("aca_ptc_for_marketplace_months", period),
+-            tax_unit("aca_ptc_coverage_family_premium", period),
++        return annual_used_credit(tax_unit, period, parameters)
++
++    def formula_2027(tax_unit, period, parameters):
++        return used_coverage_month_credit(
++            tax_unit, period, parameters, annual_used_credit
+         )
+diff --git a/policyengine_us/variables/gov/states/ca/hbex/premium_subsidy/ca_premium_subsidy.py b/policyengine_us/variables/gov/states/ca/hbex/premium_subsidy/ca_premium_subsidy.py
+index 7ff43c2073aa..c072d7813ff6 100644
+--- a/policyengine_us/variables/gov/states/ca/hbex/premium_subsidy/ca_premium_subsidy.py
++++ b/policyengine_us/variables/gov/states/ca/hbex/premium_subsidy/ca_premium_subsidy.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.aca.ptc.aca_ptc_before_filing_gate_by_month import (
++    applied_aca_ptc_by_month,
++)
+ 
+ 
+ class ca_premium_subsidy(Variable):
+@@ -14,9 +17,8 @@ class ca_premium_subsidy(Variable):
+         # contribution toward the benchmark second lowest cost silver plan
+         # from the federal residual to the lower California applicable
+         # percentage, net of the federal advance premium tax credit, floored
+-        # at zero. The statutory cap at the enrolled-plan premiums is
+-        # approximated by the benchmark SLCSP residual, matching the federal
+-        # PTC and New Mexico conventions. FTB reconciliation, repayment caps,
++        # at zero. Before 2027, the benchmark SLCSP residual approximates
++        # the enrolled-plan cap. FTB reconciliation, repayment caps,
+         # the annual appropriation cap, and advance-payment mechanics are not
+         # modeled. Take-up gating is applied downstream via
+         # assigned_ca_premium_subsidy (parallel to assigned_aca_ptc).
+@@ -26,6 +28,7 @@ class ca_premium_subsidy(Variable):
+         # PDF pages 1-2: the Final 2027 Program Design keeps the same formula
+         # in (a) and (b) on page 1 and (d)(5) on page 2.
+         "https://hbex.coveredca.com/data-research/Final-2027-California-Premium-Subsidy-Program-Design.pdf#page=1",
++        "https://www.ecfr.gov/current/title-26/section-1.36B-3#p-1.36B-3(d)",
+         # GC Title 25 Section 100805 authorizes the subsidy; Section 100810
+         # sets the applicable percentage and eligibility.
+         "https://leginfo.legislature.ca.gov/faces/codes_displaySection.xhtml?lawCode=GOV&sectionNum=100805.",
+@@ -44,3 +47,22 @@ class ca_premium_subsidy(Variable):
+         ca_pct = tax_unit("ca_premium_subsidy_applicable_percentage", period)
+         # Eligibility is enforced by defined_for = ca_premium_subsidy_eligible.
+         return max_(0, slcsp - aca_ptc - ca_pct * income)
++
++    def formula_2027(tax_unit, period, parameters):
++        income = max_(tax_unit("aca_magi", period), 0)
++        ca_pct = tax_unit("ca_premium_subsidy_applicable_percentage", period)
++        months = period.get_subperiods(MONTH)
++        monthly_contribution = ca_pct * income / len(months)
++
++        benchmark = np.stack([tax_unit("aca_ptc_slcsp", month) for month in months])
++        enrolled = np.stack(
++            [
++                tax_unit("aca_ptc_coverage_family_premium_by_month", month)
++                for month in months
++            ]
++        )
++        federal_credit = applied_aca_ptc_by_month(tax_unit, period)
++
++        # The Final 2027 Program Design (a) and (b) cap and floor each month.
++        state_assistance = min_(enrolled, max_(0, benchmark - monthly_contribution))
++        return max_(0, state_assistance - federal_credit).sum(axis=0)
