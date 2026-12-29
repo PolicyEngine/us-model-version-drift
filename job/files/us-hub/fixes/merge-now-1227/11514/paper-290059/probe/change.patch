@@ -1,0 +1,1624 @@
+diff --git a/changelog.d/sc-oss-resource-and-immigration-tests.fixed.md b/changelog.d/sc-oss-resource-and-immigration-tests.fixed.md
+new file mode 100644
+index 000000000000..c290dcb75c4e
+--- /dev/null
++++ b/changelog.d/sc-oss-resource-and-immigration-tests.fixed.md
+@@ -0,0 +1 @@
++Applied first-of-month resource and SSI immigration eligibility rules to South Carolina Optional State Supplementation.
+diff --git a/policyengine_us/tests/core/_social_security_state_backend.py b/policyengine_us/tests/core/_social_security_state_backend.py
+index eb8ee457e090..03c3fd7c50ec 100644
+--- a/policyengine_us/tests/core/_social_security_state_backend.py
++++ b/policyengine_us/tests/core/_social_security_state_backend.py
+@@ -1090,6 +1090,10 @@ class Backend:
+         }
+         exec(compiled_definitions(ROOT / "tools/social_security/stage1_gate.py"), gate)
+         gate["_tree_reader"] = lambda: own_parameters
++        # The hook's imports are stripped here. Load its real situation
++        # adapter too, without importing the country or its formulas.
++        oss = {"MONTH": periods.MONTH, "to_period": as_period, "np": np}
++        exec(compiled_definitions(ROOT / "tools/sc_oss_inputs.py"), oss)
+         hook_module = module(
+             "_social_security_state_hooks",
+             json=json,
+@@ -1106,6 +1110,8 @@ class Backend:
+             NpEncoder=core_value("NpEncoder"),
+             MONTH=periods.MONTH,
+             _untraced=core_value("_untraced"),
++            OSS_PRESENCE=oss["OSS_PRESENCE"],
++            preserve_sc_oss_inputs=oss["preserve_sc_oss_inputs"],
+             WATCHED=gate["WATCHED"],
+             projection_on=gate["projection_on"],
+             switch_ever_on=gate["switch_ever_on"],
+diff --git a/policyengine_us/tests/core/test_sc_oss_inputs.py b/policyengine_us/tests/core/test_sc_oss_inputs.py
+new file mode 100644
+index 000000000000..5319f759f54b
+--- /dev/null
++++ b/policyengine_us/tests/core/test_sc_oss_inputs.py
+@@ -0,0 +1,32 @@
++"""A saved resource override must keep its original owner, including zero."""
++
++from policyengine_us import Simulation
++from policyengine_us.tools.social_security_inputs import (
++    export_source_inputs,
++    reload_source_inputs,
++)
++
++
++def test_oss_resource_presence_survives_snapshot_and_full_replacement():
++    people = {
++        name: {"age": {"2026": 70}, "bank_account_assets": {"2026": 2_001}}
++        for name in ("first", "second")
++    }
++    people["second"]["ssi_countable_resources"] = {"2026": 0}
++    units = ("families", "tax_units", "marital_units", "spm_units", "households")
++    situation = {
++        unit: {name: {"members": [name]} for name in people} for unit in units
++    }
++    situation["people"] = people
++    for home in situation["households"].values():
++        home["state_code"] = {"2026": "SC"}
++    simulation = Simulation(situation=situation)
++    variable = "sc_ssi_state_supplement_countable_resources"
++    # Both own $2,001. Only the second person reports $0 after exclusions.
++    assert simulation.calculate(variable, "2026-01").tolist() == [2_001, 0]
++    restored = reload_source_inputs(export_source_inputs(simulation))
++    assert restored.calculate(variable, "2026-01").tolist() == [2_001, 0]
++
++    # A later complete array replaces both balances, including the new zero.
++    restored.set_input("ssi_countable_resources", "2026", [0, 1_999])
++    assert restored.calculate(variable, "2026-01").tolist() == [0, 1_999]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_eligible_resources_and_immigration.yaml b/policyengine_us/tests/policy/baseline/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_eligible_resources_and_immigration.yaml
+new file mode 100644
+index 000000000000..8345789687b6
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_eligible_resources_and_immigration.yaml
+@@ -0,0 +1,827 @@
++- name: Exactly 2000 dollars in countable resources
++  period: 2026-01
++  input:
++    age: {2026: 70}
++    state_code: {2026: SC}
++    is_in_residential_care_facility: true
++    bank_account_assets: {2026: 2_000}
++    pension_income: {2026: 18_000}
++    ssi: 0
++  output:
++    # MPPM 403.06 includes $2,000 at the limit.
++    # Countable income is $18,000 / 12 - $20 = $1,480.
++    # The supplement is $1,804 - $1,480 = $324.
++    sc_ssi_state_supplement_eligible: true
++    sc_ssi_state_supplement: 324
++
++- name: One dollar over the countable resource ceiling
++  period: 2026-01
++  input:
++    age: {2026: 70}
++    state_code: {2026: SC}
++    is_in_residential_care_facility: true
++    bank_account_assets: {2026: 2_001}
++    pension_income: {2026: 18_000}
++    ssi: 0
++  output:
++    # Countable income is $18,000 / 12 - $20 = $1,480.
++    # $2,001 exceeds the $2,000 limit, so the supplement is $0.
++    sc_ssi_state_supplement_eligible: false
++    sc_ssi_state_supplement: 0
++
++- name: Undocumented resident in a community residential care facility
++  period: 2026-01
++  input:
++    age: {2026: 70}
++    state_code: {2026: SC}
++    immigration_status: {2026: UNDOCUMENTED}
++    is_in_residential_care_facility: true
++    pension_income: {2026: 17_925.60}
++    ssi: 0
++  output:
++    # Countable income is $17,925.60 / 12 - $20 = $1,473.80.
++    # The applicant fails the citizenship or immigration test, so the supplement is $0.
++    sc_ssi_state_supplement_eligible: false
++    sc_ssi_state_supplement: 0
++
++- name: Exactly 2000 dollars split across liquid assets
++  period: 2026-01
++  input:
++    <<: &adult
++      age: {2026: 70}
++      state_code: {2026: SC}
++      is_in_residential_care_facility: true
++      pension_income: {2026: 18_000}
++      ssi: 0
++    bank_account_assets: {2026: 1.01}
++    stock_assets: {2026: 1_875.81}
++    bond_assets: {2026: 123.18}
++  output:
++    # $1.01 + $1,875.81 + $123.18 = $2,000.00.
++    # $1,804 - ($18,000 / 12 - $20) = $324 and the other-income PNA is $105.
++    <<: &eligible
++      sc_ssi_state_supplement_eligible: true
++      sc_ssi_state_supplement: 324
++    sc_ssi_state_supplement_pna: 105
++
++- name: One cent over the resource ceiling
++  period: 2026-01
++  input: {<<: *adult, bank_account_assets: {2026: 2_000.01}}
++  output:
++    # $2,000.01 > $2,000.00, so OSS is $0.
++    <<: &ineligible
++      sc_ssi_state_supplement_eligible: false
++      sc_ssi_state_supplement: 0
++
++- name: First-of-month balances determine each month's eligibility
++  period: 2026-01
++  input:
++    <<: *adult
++    bank_account_assets: {2026-01: 2_000, 2026-02: 2_001}
++    is_in_residential_care_facility: {2026-01: true, 2026-02: true}
++    ssi: {2026-01: 0, 2026-02: 0}
++  output:
++    # January's $2,000 passes and pays $1,804 - $1,480 = $324.
++    # February's $2,001 exceeds $2,000 and pays $0.
++    sc_ssi_state_supplement_eligible: {2026-01: true, 2026-02: false}
++    sc_ssi_state_supplement: {2026-01: 324, 2026-02: 0}
++
++- name: Checking overdraft leaves unrelated stock countable
++  period: 2026-01
++  input:
++    <<: *adult
++    bank_account_assets: {2026: -100}
++    stock_assets: {2026: 2_050}
++  # $0 of checking plus $2,050 of stock exceeds $2,000.
++  output: *ineligible
++
++- name: Saleable unencumbered second home counts
++  period: 2026-01
++  input: {<<: *adult, second_residence_value: {2026: 2_500}}
++  # $2,500 - $0 of secured debt exceeds $2,000.
++  output: *ineligible
++
++- name: Secured debt reduces second home equity
++  period: 2026-01
++  input:
++    <<: *adult
++    second_residence_value: {2026: 2_500}
++    second_home_mortgage_balance: {2026: 500}
++  # $2,500 - $500 = $2,000, so OSS is $1,804 - $1,480 = $324.
++  output: *eligible
++
++- name: Only one co-resident spouse applies
++  period: 2026-01
++  input:
++    people:
++      a: &head
++        <<: &resident
++          age: {2026: 70}
++          is_in_residential_care_facility: true
++          bank_account_assets: {2026: 2_000}
++          ssi_countable_income_monthly: 1_480
++          ssi: 0
++        is_tax_unit_head: {2026: true}
++      b:
++        <<: &partner
++          <<: *resident
++          is_tax_unit_spouse: {2026: true}
++        bank_account_assets: {2026: 1_500}
++        sc_ssi_state_supplement_applies: false
++    households: &couple_household
++      h: {members: [a, b], state_code: {2026: SC}}
++    marital_units: &couple_marriage
++      m: {members: [a, b]}
++    tax_units: *couple_marriage
++  output:
++    # $2,000 + $1,500 = $3,500 > $3,000. Only a applies and neither is paid.
++    sc_ssi_state_supplement_eligible: [false, false]
++    sc_ssi_state_supplement: [0, 0]
++
++- name: One applicant can qualify at the deemed couple ceiling
++  period: 2026-01
++  input:
++    people:
++      a: *head
++      b:
++        <<: *partner
++        is_in_residential_care_facility: false
++        bank_account_assets: {2026: 1_000}
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++  output:
++    # $2,000 + $1,000 = $3,000, so a receives $1,804 - $1,480 = $324.
++    sc_ssi_state_supplement_eligible: [true, false]
++    sc_ssi_state_supplement: [324, 0]
++
++- name: Both spouses apply and each owns 2000 dollars separately
++  period: 2026-01
++  input:
++    people: {a: *head, b: *partner}
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++  output:
++    # Each has $2,000 at the limit. Each gets $1,804 - $1,480 = $324.
++    sc_ssi_state_supplement_eligible: [true, true]
++    sc_ssi_state_supplement: [324, 324]
++
++- name: Five-year bar blocks LPR with 40 quarters after two years
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: LEGAL_PERMANENT_RESIDENT}
++    years_since_us_entry: {2026: 2}
++    ssi_qualifying_quarters_earnings: {2026: 40}
++  # 2 < 5 years, so 40 quarters cannot establish SSI eligibility and OSS is $0.
++  output: *ineligible
++
++- name: LPR at five years qualifies with exactly 40 credited quarters
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: LEGAL_PERMANENT_RESIDENT}
++    years_since_us_entry: {2026: 5}
++    ssi_qualifying_quarters_earnings: {2026: 40}
++  # 5 >= 5 years and 40 >= 40 quarters, so OSS is $1,804 - $1,480 = $324.
++  output: *eligible
++
++- name: LPR after five years with 39 credited quarters
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: LEGAL_PERMANENT_RESIDENT}
++    years_since_us_entry: {2026: 10}
++    ssi_qualifying_quarters_earnings: {2026: 39}
++  # 39 < 40 quarters, so OSS is $0.
++  output: *ineligible
++
++- name: Omitted quarters are distinct from credited quarters in a couple
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: &lpr_resident
++          <<: *resident
++          immigration_status: {2026: LEGAL_PERMANENT_RESIDENT}
++          years_since_us_entry: {2026: 10}
++        is_tax_unit_head: {2026: true}
++      b:
++        <<: *lpr_resident
++        is_tax_unit_spouse: {2026: true}
++        ssi_qualifying_quarters_earnings: {2026: 40}
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++  output:
++    # Only b establishes 40 qualifying quarters. b receives $1,804 - $1,480.
++    sc_ssi_state_supplement_eligible: [false, true]
++    sc_ssi_state_supplement: [0, 324]
++
++- name: Refugee admitted six years ago qualifies within the seven-year window
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: REFUGEE}
++    years_since_us_entry: {2026: 6}
++  # 6 < 7 years, so OSS is $1,804 - $1,480 = $324.
++  output: *eligible
++
++- name: Refugee admitted eight years ago exceeds the seven-year window
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: REFUGEE}
++    years_since_us_entry: {2026: 8}
++  # 8 > 7 years with no other exception, so OSS is $0.
++  output: *ineligible
++
++- name: Ordinary parolee has no separate path to SSI eligibility
++  period: 2026-01
++  input: {<<: *adult, immigration_status: {2026: PAROLED_ONE_YEAR}}
++  # One year of parole confers qualified status alone, so OSS is $0.
++  output: *ineligible
++
++- name: LPR with qualifying military service and 39 credited quarters
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: LEGAL_PERMANENT_RESIDENT}
++    years_since_us_entry: {2026: 10}
++    ssi_qualifying_quarters_earnings: {2026: 39}
++    is_veteran: {2026: true}
++  # Honorable qualifying service exempts the resident from the 40-quarter test.
++  # OSS is $1,804 - $1,480 = $324.
++  output: *eligible
++
++- name: January ignores a new February balance and keeps a spouse's annual balance
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: *head
++        bank_account_assets: {2026-02: 1_600}
++        is_in_residential_care_facility: {2026-01: true, 2026-02: true}
++        ssi_countable_income_monthly: {2026-01: 1_480, 2026-02: 1_480}
++        ssi: {2026-01: 0, 2026-02: 0}
++      b:
++        <<: *partner
++        is_in_residential_care_facility: false
++        bank_account_assets: {2026: 1_500}
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++  output:
++    # January has $0 + $1,500, so a gets $1,804 - $1,480 = $324.
++    # February has $1,600 + $1,500 = $3,100 > $3,000. Both get $0.
++    sc_ssi_state_supplement_eligible: {2026-01: [true, false], 2026-02: [false, false]}
++    sc_ssi_state_supplement: {2026-01: [324, 0], 2026-02: [0, 0]}
++
++- name: Institutional exemption excludes a non-applicant spouse's resources
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: *head
++        sc_ssi_state_supplement_spousal_deeming_exempt: true
++      b:
++        <<: *partner
++        is_in_residential_care_facility: false
++        bank_account_assets: {2026: 1_500}
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++  output:
++    # a's own $2,000 passes, so a gets $1,804 - $1,480 = $324. b gets $0.
++    sc_ssi_state_supplement_eligible: [true, false]
++    sc_ssi_state_supplement: [324, 0]
++
++- name: LPR with no supplied qualifying quarters
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: LEGAL_PERMANENT_RESIDENT}
++    years_since_us_entry: {2026: 10}
++  # No credited quarters are established, so OSS is $0.
++  output: *ineligible
++
++- name: An empty person record gives no payment
++  period: 2026-01
++  input:
++    people:
++      a: {}
++    households:
++      home: {members: [a], state_code: {2026: SC}}
++  output:
++    # No facility residence. Neither the payment nor the allowance is due.
++    sc_ssi_state_supplement: [0]
++    sc_ssi_state_supplement_pna: [0]
++
++- name: A resident with no new entries keeps the ordinary payment
++  period: 2026-01
++  input: *adult
++  output:
++    # $0 resources. $1,804 - ($18,000 / 12 - $20) = $324, below the $810 cap.
++    # The pension gives the $105 other-income allowance.
++    sc_ssi_state_supplement_countable_resources: 0
++    sc_ssi_state_supplement: 324
++    sc_ssi_state_supplement_pna: 105
++
++- name: Entering the defaults preserves the pensioner's payment
++  period: 2026-01
++  input:
++    <<: *adult
++    bank_account_assets: {2026: 0}
++    stock_assets: {2026: 0}
++    bond_assets: {2026: 0}
++    second_residence_value: {2026: 0}
++    immigration_status: {2026: CITIZEN}
++    is_veteran: {2026: false}
++    sc_ssi_state_supplement_applies: true
++    sc_ssi_state_supplement_facility_has_agreement: true
++    sc_ssi_state_supplement_spousal_deeming_exempt: false
++  # $0 + $0 + $0 + $0 = $0. Need is $1,804 - $1,480 = $324.
++  output: *eligible
++
++- name: One cent below the individual ceiling
++  period: 2026-01
++  input: {<<: *adult, bank_account_assets: {2026: 1_999.99}}
++  # $1,999.99 < $2,000. Need is $1,804 - $1,480 = $324.
++  output: *eligible
++
++- name: An adjudicated zero leaves the other home's excess resources intact
++  period: 2026-01
++  input:
++    people:
++      a: &over
++        age: {2026: 70}
++        is_in_residential_care_facility: true
++        pension_income: {2026: 18_000}
++        bank_account_assets: {2026: 2_001}
++        ssi: 0
++      b:
++        <<: *over
++        ssi_countable_resources: {2026: 0}
++    households: &homes
++      first: {members: [a], state_code: {2026: SC}}
++      second: {members: [b], state_code: {2026: SC}}
++    tax_units: &singles
++      first: {members: [a]}
++      second: {members: [b]}
++    families: *singles
++    spm_units: *singles
++    marital_units: *singles
++  output:
++    # a has $2,001 > $2,000, as when alone. b reports $0 after exclusions.
++    # Only b gets $1,804 - ($18,000 / 12 - $20) = $324 and the $105 tier.
++    sc_ssi_state_supplement_countable_resources: [2_001, 0]
++    sc_ssi_state_supplement_eligible: [false, true]
++    sc_ssi_state_supplement: [0, 324]
++    sc_ssi_state_supplement_pna: [0, 105]
++
++- name: A reported balance above the ceiling affects only its owner
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: *resident
++        ssi_countable_resources: {2026: 2_000.01}
++      b: *resident
++    households: *homes
++    tax_units: *singles
++    families: *singles
++    spm_units: *singles
++    marital_units: *singles
++  output:
++    # a reports $2,000.01 > $2,000 and gets $0. b has $2,000 of savings
++    # and keeps $1,804 - $1,480 = $324.
++    sc_ssi_state_supplement: [0, 324]
++
++- name: An unrelated adult in the same marital unit cannot reduce the payment
++  period: 2026-01
++  input:
++    people:
++      a: *resident
++      b:
++        <<: *resident
++        bank_account_assets: {2026: 1_500}
++        sc_ssi_state_supplement_applies: false
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++  output:
++    # No spouse role. a has $2,000 and gets $1,804 - $1,480 = $324.
++    # b does not apply and gets $0.
++    sc_ssi_state_supplement: [324, 0]
++
++- name: An unrelated roommate cannot raise the ceiling either
++  period: 2026-01
++  input:
++    people:
++      a: *over
++      b: {age: {2026: 70}}
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++  output:
++    # a has $2,001 > $2,000, even with a roommate who has $0.
++    # b lives outside the facility. Each payment is $0.
++    sc_ssi_state_supplement: [0, 0]
++
++- name: One applicant with combined resources one cent below the couple limit
++  period: 2026-01
++  input:
++    people:
++      a: *head
++      b:
++        <<: *partner
++        sc_ssi_state_supplement_applies: false
++        bank_account_assets: {2026: 999.99}
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++  output:
++    # $2,000 + $999.99 = $2,999.99. Only a gets $1,804 - $1,480 = $324.
++    sc_ssi_state_supplement: [324, 0]
++
++- name: One applicant with combined resources one cent above the couple limit
++  period: 2026-01
++  input:
++    people:
++      a: *head
++      b: &nonapplicant
++        <<: *partner
++        sc_ssi_state_supplement_applies: false
++        bank_account_assets: {2026: 1_000.01}
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++  output:
++    # $2,000 + $1,000.01 = $3,000.01 > $3,000. Neither receives OSS.
++    sc_ssi_state_supplement: [0, 0]
++
++- name: Spouses who lived apart all year have separate resource tests
++  period: 2026-01
++  input:
++    people: {a: *head, b: *nonapplicant}
++    households: *couple_household
++    marital_units:
++      m: {members: [a, b], marital_unit_lived_apart: {2026: true}}
++    tax_units: *couple_marriage
++  output:
++    # a has $2,000 alone and gets $1,804 - $1,480 = $324. b did not apply.
++    sc_ssi_state_supplement: [324, 0]
++
++- name: A spouse in a separate household contributes no resources
++  period: 2026-01
++  input:
++    people: {a: *head, b: *nonapplicant}
++    households: *homes
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++    families: *singles
++    spm_units: *singles
++  output:
++    # a has $2,000. b lives elsewhere and does not apply.
++    # Only a gets $1,804 - $1,480 = $324.
++    sc_ssi_state_supplement: [324, 0]
++
++- name: Exclude only the spouse's qualifying military balance when deeming
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: *resident
++        tax_unit_role_input: {2026: HEAD}
++      b:
++        <<: *resident
++        tax_unit_role_input: {2026: SPOUSE}
++        sc_ssi_state_supplement_applies: false
++        bank_account_assets: {2026: 1_500}
++        ssi_resource_deeming_excluded_military_resources: 500
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++  output:
++    # $2,000 + ($1,500 - $500) = $3,000. Only a gets $1,804 - $1,480 = $324.
++    sc_ssi_state_supplement: [324, 0]
++
++- name: Two applicants share the debt on their second residence by ownership
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: *head
++        bank_account_assets: {2026: 0}
++        second_residence_value: {2026: 3_000}
++      b:
++        <<: *partner
++        bank_account_assets: {2026: 1_000.01}
++        second_residence_value: {2026: 1_500}
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units:
++      m: {members: [a, b], second_home_mortgage_balance: {2026: 1_500}}
++  output:
++    # Net equity is $4,500 - $1,500 = $3,000. a owns 2/3, or $2,000,
++    # and gets $1,804 - $1,480 = $324. b has $1,000 + $1,000.01 and gets $0.
++    sc_ssi_state_supplement: [324, 0]
++
++- name: A November balance lasts through December and resets in January
++  period: 2025-11
++  input:
++    age: {2025: 70, 2026: 71}
++    state_code: {2025: SC, 2026: SC}
++    is_in_residential_care_facility: {2025-11: true, 2025-12: true, 2026-01: true}
++    bank_account_assets: {2025-11: 2_001}
++    pension_income: {2025: 18_000, 2026: 18_000}
++    ssi: {2025-11: 0, 2025-12: 0, 2026-01: 0}
++  output:
++    # $2,001 > $2,000 in both 2025 months. January starts at $0.
++    # January pays $1,804 - ($18,000 / 12 - $20) = $324.
++    sc_ssi_state_supplement_countable_resources:
++      2025-11: 2_001
++      2025-12: 2_001
++      2026-01: 0
++    sc_ssi_state_supplement: {2025-11: 0, 2025-12: 0, 2026-01: 324}
++
++- name: A dated zero replaces the year's opening balance and carries forward
++  period: 2026-01
++  input:
++    <<: *adult
++    bank_account_assets: {2026: 2_001, 2026-02: 0}
++    is_in_residential_care_facility: {2026-01: true, 2026-02: true, 2026-03: true}
++    ssi: {2026-01: 0, 2026-02: 0, 2026-03: 0}
++  output:
++    # $2,001 > $2,000 in January. $0 in February and March leaves
++    # $1,804 - $1,480 = $324 in each month.
++    sc_ssi_state_supplement: {2026-01: 0, 2026-02: 324, 2026-03: 324}
++
++- name: One household reports 40 quarters and another reports none
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: *lpr_resident
++        ssi_qualifying_quarters_earnings: {2026: 40}
++      b: *lpr_resident
++    households: *homes
++    tax_units: *singles
++    families: *singles
++    spm_units: *singles
++    marital_units: *singles
++  output:
++    # Both have ten years. a has 40 quarters and gets $1,804 - $1,480 = $324.
++    # b established zero quarters, below 40, and gets $0.
++    sc_ssi_state_supplement_credited_quarters: {2026: [40, 0]}
++    sc_ssi_state_supplement: [324, 0]
++
++- name: A veteran's exception does not cover a neighbor with the same status
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: *lpr_resident
++        is_veteran: {2026: true}
++      b:
++        <<: *lpr_resident
++        ssi_qualifying_quarters_earnings: {2026: 0}
++    households: *homes
++    tax_units: *singles
++    families: *singles
++    spm_units: *singles
++    marital_units: *singles
++  output:
++    # Neither has 40 quarters. Only a reports qualifying service.
++    # a gets $1,804 - $1,480 = $324. b gets $0.
++    sc_ssi_state_supplement_immigration_eligible: [true, false]
++    sc_ssi_state_supplement: [324, 0]
++
++- name: Veterans benefits alone do not establish the service exception
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: LEGAL_PERMANENT_RESIDENT}
++    years_since_us_entry: {2026: 10}
++    ssi_qualifying_quarters_earnings: {2026: 39}
++    veterans_benefits: {2026: 120}
++  # $120 / 12 = $10 of benefits cannot prove service. 39 < 40, so OSS is $0.
++  output: *ineligible
++
++- name: A status enum in one home leaves the other home's status string intact
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: *resident
++        immigration_status: {2026: CITIZEN}
++      b:
++        <<: *resident
++        immigration_status_str: {2026: UNDOCUMENTED}
++    households: *homes
++    tax_units: *singles
++    families: *singles
++    spm_units: *singles
++    marital_units: *singles
++  output:
++    # a gets $1,804 - $1,480 = $324. b has no qualifying status and gets $0.
++    sc_ssi_state_supplement: [324, 0]
++
++- name: A permanent resident just short of five years with 41 quarters
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: LEGAL_PERMANENT_RESIDENT}
++    years_since_us_entry: {2026: 4.99}
++    ssi_qualifying_quarters_earnings: {2026: 41}
++  # 41 >= 40, but 4.99 < 5 years, so OSS is $0.
++  output: *ineligible
++
++- name: A permanent resident just past five years with 41 quarters
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: LEGAL_PERMANENT_RESIDENT}
++    years_since_us_entry: {2026: 5.01}
++    ssi_qualifying_quarters_earnings: {2026: 41}
++  # 41 >= 40 and 5.01 >= 5. OSS is $1,804 - $1,480 = $324.
++  output: *eligible
++
++- name: An asylee just inside seven years
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: ASYLEE}
++    years_since_us_entry: {2026: 6.99}
++  # 6.99 < 7. OSS is $1,804 - $1,480 = $324.
++  output: *eligible
++
++- name: A refugee at the seven-year boundary of the years input
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: REFUGEE}
++    years_since_us_entry: {2026: 7}
++  # The years proxy includes 7. OSS is $1,804 - $1,480 = $324.
++  output: *eligible
++
++- name: A refugee just past seven years
++  period: 2026-01
++  input:
++    <<: *adult
++    immigration_status: {2026: REFUGEE}
++    years_since_us_entry: {2026: 7.01}
++  # 7.01 > 7 with no exception, so OSS is $0.
++  output: *ineligible
++
++- name: A participating facility and a nonparticipating facility at the same limit
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: *resident
++        sc_ssi_state_supplement_facility_has_agreement: false
++      b: *resident
++    households: *homes
++    tax_units: *singles
++    families: *singles
++    spm_units: *singles
++    marital_units: *singles
++  output:
++    # $2,000 passes for both. a's facility lacks an agreement, so a gets $0.
++    # b gets $1,804 - $1,480 = $324 and the $105 other-income allowance.
++    sc_ssi_state_supplement: [0, 324]
++    sc_ssi_state_supplement_pna: [0, 105]
++
++- name: Use the state income budget at the strict income limit
++  period: 2026-01
++  input:
++    <<: *adult
++    bank_account_assets: {2026: 2_000}
++    pension_income: {2026: 21_888}
++    sc_ssi_state_supplement_unearned_income_withheld: 0.01
++  output:
++    # $21,888 / 12 - $0.01 withheld - $20 = $1,803.99.
++    # Income is below $1,804. $1,804 - $1,803.99 = $0.01.
++    sc_ssi_state_supplement_eligible: true
++    sc_ssi_state_supplement: 0.01
++
++- name: One cent over the strict income limit after the general exclusion
++  period: 2026-01
++  input:
++    <<: *adult
++    pension_income: {2026: 21_888.12}
++  # $21,888.12 / 12 - $20 = $1,804.01 > $1,804. OSS is $0.
++  output: *ineligible
++
++- name: A resident reaches 65 in February
++  period: 2026-01
++  input:
++    <<: *adult
++    age: {2026: 65}
++    monthly_age: {2026-01: 64, 2026-02: 65}
++    is_in_residential_care_facility: {2026-01: true, 2026-02: true}
++    ssi: {2026-01: 0, 2026-02: 0}
++  output:
++    # Age 64 gives $0 in January. At 65, $1,804 - $1,480 = $324.
++    sc_ssi_state_supplement: {2026-01: 0, 2026-02: 324}
++
++- name: The year before the first modeled South Carolina income limit
++  period: 2014-12
++  input:
++    age: {2014: 70}
++    state_code: {2014: SC}
++    is_in_residential_care_facility: true
++    ssi: 0
++  output:
++    # No 2014 limit in the series. Before the formula starts the model
++    # returns false and $0. This does not estimate a historical benefit.
++    sc_ssi_state_supplement_eligible: false
++    sc_ssi_state_supplement: 0
++
++- name: The first modeled month keeps the baseline income limit
++  period: 2015-01
++  input:
++    age: {2015: 70}
++    state_code: {2015: SC}
++    is_in_residential_care_facility: true
++    ssi_countable_income_monthly: 1_480
++    ssi: 0
++    bank_account_assets: {2015: 2_000}
++  output:
++    # $2,000 passes. The retained baseline gives $1,626 - $1,480 = $146.
++    sc_ssi_state_supplement_eligible: true
++    sc_ssi_state_supplement: 146
++
++- name: Exactly at the strict income limit with resources at the inclusive ceiling
++  period: 2026-01
++  input:
++    <<: *adult
++    bank_account_assets: {2026: 2_000}
++    pension_income: {2026: 21_888}
++  # $2,000 passes, but $21,888 / 12 - $20 = $1,804. No shortfall means $0.
++  output: *ineligible
++
++- name: A full year for two pensioners one cent apart in savings
++  period: 2026
++  input:
++    people:
++      a: &pensioner
++        age: 70
++        is_in_residential_care_facility: true
++        pension_income: 18_000
++        bank_account_assets: 2_000
++      b:
++        <<: *pensioner
++        bank_account_assets: 2_000.01
++    households: *homes
++    tax_units: *singles
++    families: *singles
++    spm_units: *singles
++    marital_units: *singles
++  output:
++    # Each has $18,000 / 12 - $20 = $1,480 countable, above $994, so SSI is $0.
++    # a receives 12 x ($1,804 - $1,480) = $3,888 and 12 x $105 = $1,260.
++    # b has $2,000.01 > $2,000 and receives $0 of both.
++    sc_ssi_state_supplement: [3_888, 0]
++    sc_ssi_state_supplement_pna: [1_260, 0]
++
++- name: The couple limit also applies when only the applicant owns savings
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: *resident
++        tax_unit_role_input: {2026: HEAD}
++        bank_account_assets: {2026: 3_000}
++      b:
++        <<: *resident
++        tax_unit_role_input: {2026: SPOUSE}
++        is_in_residential_care_facility: false
++        bank_account_assets: {2026: 0}
++    households: *couple_household
++    marital_units: *couple_marriage
++    tax_units: *couple_marriage
++  output:
++    # $3,000 + $0 = $3,000. Only a applies and gets $1,804 - $1,480 = $324.
++    sc_ssi_state_supplement: [324, 0]
++
++- name: A disability decision in one home leaves another resident's age test intact
++  period: 2026-01
++  input:
++    people:
++      a:
++        <<: *resident
++        age: {2026: 64}
++        is_ssi_aged_blind_disabled: {2026: false}
++      b: *resident
++    households: *homes
++    tax_units: *singles
++    families: *singles
++    spm_units: *singles
++    marital_units: *singles
++  output:
++    # a is 64 without blindness or disability and gets $0. b is 70 with
++    # $2,000 at the ceiling and gets $1,804 - $1,480 = $324.
++    sc_ssi_state_supplement: [0, 324]
+diff --git a/policyengine_us/tools/sc_oss_inputs.py b/policyengine_us/tools/sc_oss_inputs.py
+index ff5c3cc06212..e1b94f9d0ff2 100644
+--- a/policyengine_us/tools/sc_oss_inputs.py
++++ b/policyengine_us/tools/sc_oss_inputs.py
+@@ -1,6 +1,7 @@
+-"""Preserve person-level presence of legacy SSI inputs for South Carolina OSS."""
++"""Preserve each person’s dated entries for South Carolina OSS."""
+ 
+ import numpy as np
++from policyengine_core.periods import MONTH
+ from policyengine_core.periods import period as to_period
+ 
+ from policyengine_us.tools.general import has_input_for_period
+@@ -16,6 +17,89 @@ SSI_INCOME_PRESENCE = {
+     "ssi_countable_income": "sc_ssi_annual_income_supplied",
+     "ssi_countable_income_monthly": "sc_ssi_monthly_income_supplied",
+ }
++OSS_ANNUAL_PRESENCE = {
++    "ssi_countable_resources": "sc_ssi_resources_supplied",
++    "ssi_qualifying_quarters_earnings": "sc_ssi_quarters_supplied",
++    "is_veteran": "sc_ssi_veteran_supplied",
++    "is_tax_unit_spouse": "sc_ssi_spouse_supplied",
++    "immigration_status": "sc_ssi_status_supplied",
++    "is_ssi_aged_blind_disabled": "sc_ssi_abd_supplied",
++}
++OSS_PRESENCE = {**SSI_INCOME_PRESENCE, **OSS_ANNUAL_PRESENCE}
++SC_OSS_ASSET_INPUTS = {
++    "bank_account_assets": "sc_ssi_state_supplement_bank_balance",
++    "stock_assets": "sc_ssi_state_supplement_stock_value",
++    "bond_assets": "sc_ssi_state_supplement_bond_value",
++    "second_residence_value": "sc_ssi_state_supplement_second_home_value",
++}
++MISSING_SC_OSS_BALANCE = -1e30
++
++
++def _monthly_balances(values, default_period):
++    if not isinstance(values, dict):
++        values = {default_period: values}
++    balances = {}
++    for date, amount in values.items():
++        if date is None or amount is None:
++            continue
++        try:
++            date = to_period(str(date))
++        except ValueError:
++            # Leave invalid source input for the situation builder to report.
++            continue
++        if date.size == 1:
++            balances[date] = amount
++
++    years = {date.this_year for date in balances if date.unit == MONTH}
++    snapshots = {}
++    for year in sorted(years):
++        balance = balances.get(year, 0)
++        for month in year.get_subperiods(MONTH):
++            balance = balances.get(month, balance)
++            snapshots[str(month)] = balance
++    return snapshots
++
++
++def _preserve_person_inputs(inputs, default_period):
++    if not isinstance(inputs, dict):
++        return inputs
++    preserved = {}
++    # The annual stock holder loses the dates of the monthly entries.
++    for source, target in SC_OSS_ASSET_INPUTS.items():
++        if source in inputs and target not in inputs:
++            snapshots = _monthly_balances(inputs[source], default_period)
++            if snapshots:
++                preserved[target] = snapshots
++
++    # Core fills omitted quarters with 40, amounts with zero, and flags
++    # with false. A dense snapshot may already contain the original masks.
++    for source, target in OSS_ANNUAL_PRESENCE.items():
++        values = inputs.get(source)
++        if values is None or target in inputs:
++            continue
++        if isinstance(values, dict):
++            dates = {date: True for date, value in values.items() if value is not None}
++            if dates:
++                preserved[target] = dates
++        else:
++            preserved[target] = True
++    return {**inputs, **preserved} if preserved else inputs
++
++
++def preserve_sc_oss_inputs(situation, default_period):
++    """Record sparse entries before any of Core's situation builders run."""
++    if isinstance(situation.get("people"), dict):
++        people = {
++            name: _preserve_person_inputs(inputs, default_period)
++            for name, inputs in situation["people"].items()
++        }
++        return {**situation, "people": people}
++    if "person" in situation:
++        return {
++            **situation,
++            "person": _preserve_person_inputs(situation["person"], default_period),
++        }
++    return _preserve_person_inputs(situation, default_period)
+ 
+ 
+ def mark_oss_income_inputs(situation, default_period):
+@@ -44,7 +128,7 @@ def mark_oss_income_inputs(situation, default_period):
+         for axis in tuple(axes):
+             if not isinstance(axis, dict):
+                 continue
+-            presence = SSI_INCOME_PRESENCE.get(axis.get("name"))
++            presence = OSS_PRESENCE.get(axis.get("name"))
+             if presence is not None:
+                 axes.append(dict(axis, name=presence, min=1, max=1))
+ 
+@@ -54,7 +138,6 @@ def mark_oss_income_inputs(situation, default_period):
+ def oss_income_input(person, name, period, parameters):
+     """Return a legacy input and its person mask, or None if none was supplied."""
+     simulation = person.simulation
+-    holder = simulation.get_holder(name)
+     # The SSI adapters record input dependencies and return zero for a
+     # neutralized income. Only actual entries need a person-level mask.
+     if name == "ssi_countable_income":
+@@ -68,20 +151,41 @@ def oss_income_input(person, name, period, parameters):
+     ):
+         return 0, True
+ 
+-    presence = SSI_INCOME_PRESENCE[name]
++    return value, _oss_mask(person, name, period)
++
++
++def _oss_mask(person, name, period):
++    """A sparse mask applies only to the values stored alongside it."""
++    simulation = person.simulation
++    holder = simulation.get_holder(name)
++    presence = OSS_PRESENCE[name]
+     mask_holder = simulation.get_holder(presence)
+     branch = simulation.branch_name
+     if has_input_for_period(simulation, presence, period) and (
+         mask_holder._branch_storing(period, branch)
+         == holder._branch_storing(period, branch)
+     ):
+-        return value, person(presence, period)
+-    return value, True
++        return person(presence, period)
++    # An array written directly, without a situation, supplies every row.
++    return True
++
++
++def oss_annual_input(person, name, year, fallback):
++    """Use only this person's entry for this year, including an entered zero."""
++    if name == "immigration_status":
++        # A status derived from the string is also valid when no enum
++        # overrides exist. Compare names, not enumeration storage codes.
++        value = person(name, year).decode_to_str()
++    else:
++        value = annual_input(person, year, name)
++        if value is None:
++            return fallback
++    return np.where(_oss_mask(person, name, year), value, fallback)
+ 
+ 
+ def mark_full_oss_income_input(simulation, name, period):
+     """A programmatic array supplies a value for every person."""
+-    presence = SSI_INCOME_PRESENCE.get(name)
++    presence = OSS_PRESENCE.get(name)
+     if presence is None:
+         return
+     period = to_period(period)
+diff --git a/policyengine_us/tools/social_security_inputs.py b/policyengine_us/tools/social_security_inputs.py
+index 69488a0a516c..43240b54e71c 100644
+--- a/policyengine_us/tools/social_security_inputs.py
++++ b/policyengine_us/tools/social_security_inputs.py
+@@ -34,6 +34,7 @@ from policyengine_core.periods import MONTH
+ from policyengine_core.periods import period as to_period
+ from policyengine_core.simulations.simulation import NpEncoder, _untraced
+ 
++from policyengine_us.tools.sc_oss_inputs import OSS_PRESENCE, preserve_sc_oss_inputs
+ from policyengine_us.tools.social_security.stage1_gate import (
+     WATCHED,
+     projection_on,
+@@ -1123,6 +1124,7 @@ def install_social_security_input_compatibility():
+             )
+             if not getattr(system, "_social_security_input_compatibility", False):
+                 return original(first, *args, **kwargs)
++            outermost = not _initial_social_security_ingress.get()
+             metadata = None
+             from_dataset = False
+             if dataset:
+@@ -1145,10 +1147,6 @@ def install_social_security_input_compatibility():
+                         for k, v in input_dict.items()
+                         if k not in (_PROVENANCE, _DATASET_INPUTS)
+                     }
+-                    if len(args) > 1:
+-                        args = (args[0], input_dict, *args[2:])
+-                    else:
+-                        kwargs = {**kwargs, "input_dict": input_dict}
+                 # Core builds the arm afterward, so only an overwrite can
+                 # already be part of a pair here.
+                 overwritten = kwargs.get("simulation")
+@@ -1170,7 +1168,16 @@ def install_social_security_input_compatibility():
+                         "reform=, or overwrite one built without reform=. "
+                         "See PolicyEngine/policyengine-us#11284."
+                     )
+-            outermost = not _initial_social_security_ingress.get()
++                # Capture sparse entries before the builder pads each array.
++                # Nested calls and dataset snapshots already have dense inputs.
++                if outermost and not from_dataset:
++                    input_dict = preserve_sc_oss_inputs(
++                        input_dict, first.default_period
++                    )
++                if len(args) > 1:
++                    args = (args[0], input_dict, *args[2:])
++                else:
++                    kwargs = {**kwargs, "input_dict": input_dict}
+             token = _initial_social_security_ingress.set(True)
+             writes = _initial_social_security_writes.get()
+             if writes is None:
+@@ -1633,12 +1640,20 @@ def reload_source_inputs(payload, **simulation_kwargs):
+         sources = {**sources, _DATASET_INPUTS: True}
+     simulation = Simulation(situation=sources, **simulation_kwargs)
+     overrides = dict(payload["overrides"])
+-    marker = "medicaid_ltss_monthly_age_explicit_marker"
+-    if "monthly_age" in overrides and marker in simulation.tax_benefit_system.variables:
++    markers = {
++        "monthly_age": "medicaid_ltss_monthly_age_explicit_marker",
++        **OSS_PRESENCE,
++    }
++    for source, marker in markers.items():
++        if (
++            source not in overrides
++            or marker not in simulation.tax_benefit_system.variables
++        ):
++            continue
+         import numpy as np
+ 
+-        # A monthly_age vector marks every row as entered. Replay the mask
+-        # last, including masks stored as per-person inputs in older snapshots.
++        # Writing a full vector marks every row as entered. Replay its
++        # original mask last, including masks stored as per-person inputs.
+         masks = {
+             str(period): np.array(
+                 simulation._get_recorded_input_array(marker, period), copy=True
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/_oss.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/_oss.py
+new file mode 100644
+index 000000000000..7df0acb45d9c
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/_oss.py
+@@ -0,0 +1,51 @@
++"""Monthly resource and household rules for South Carolina OSS."""
++
++import numpy as np
++
++from policyengine_us.tools.sc_oss_inputs import (
++    MISSING_SC_OSS_BALANCE,
++    SC_OSS_ASSET_INPUTS,
++    oss_annual_input,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input import (
++    annual_input,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_spouse_index,
++)
++
++
++def cents(dollars):
++    return np.rint(np.asarray(dollars, dtype=np.float64) * 100).astype(np.int64)
++
++
++def countable_asset(person, period, asset):
++    monthly = person(SC_OSS_ASSET_INPUTS[asset], period)
++    # A December observation must not seed January through an annual
++    # stock's automatic carry. Use only an entry for the requested year.
++    annual = annual_input(person, period, asset)
++    balance = np.where(
++        monthly == np.float32(MISSING_SC_OSS_BALANCE),
++        0 if annual is None else annual,
++        monthly,
++    )
++    return np.maximum(cents(balance), 0)
++
++
++def oss_spouse_index(person, year):
++    """Keep co-resident pairs with a reported spouse role on the same return."""
++    # SSI rules out parent links and ambiguous pairs. A two-person marital
++    # unit alone can also contain roommates. Neither role inferred just
++    # from age nor a shared address establishes a spouse for this test.
++    index = _ssi_spouse_index(person, year)
++    other = np.maximum(index, 0)
++    role = person("tax_unit_role_input", year)
++    roles = role.possible_values
++    head = (role == roles.HEAD) | person("is_tax_unit_head", year)
++    spouse = oss_annual_input(person, "is_tax_unit_spouse", year, role == roles.SPOUSE)
++    pair = (head & spouse[other]) | (spouse & head[other])
++    tax_unit = person.tax_unit.reference_entity.members_entity_id
++    apart = person.marital_unit("marital_unit_lived_apart", year)
++    separated = person("is_separated", year)
++    together = ~apart & ~separated & ~separated[other]
++    return np.where(pair & together & (tax_unit == tax_unit[other]), index, -1)
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_abd_supplied.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_abd_supplied.py
+new file mode 100644
+index 000000000000..543c02e53f00
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_abd_supplied.py
+@@ -0,0 +1,8 @@
++from policyengine_us.model_api import *
++
++
++class sc_ssi_abd_supplied(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = YEAR
++    label = "Entered SSI aged, blind or disabled status for South Carolina OSS"
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_quarters_supplied.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_quarters_supplied.py
+new file mode 100644
+index 000000000000..2fdd178d0603
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_quarters_supplied.py
+@@ -0,0 +1,8 @@
++from policyengine_us.model_api import *
++
++
++class sc_ssi_quarters_supplied(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = YEAR
++    label = "Entered SSI qualifying quarters for South Carolina OSS"
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_resources_supplied.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_resources_supplied.py
+new file mode 100644
+index 000000000000..e1a606d3b965
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_resources_supplied.py
+@@ -0,0 +1,8 @@
++from policyengine_us.model_api import *
++
++
++class sc_ssi_resources_supplied(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = YEAR
++    label = "Entered countable SSI resources for South Carolina OSS"
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_spouse_supplied.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_spouse_supplied.py
+new file mode 100644
+index 000000000000..d93e18583fd6
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_spouse_supplied.py
+@@ -0,0 +1,8 @@
++from policyengine_us.model_api import *
++
++
++class sc_ssi_spouse_supplied(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = YEAR
++    label = "Entered tax unit spouse role for South Carolina OSS"
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_applies.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_applies.py
+new file mode 100644
+index 000000000000..62c9e7888735
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_applies.py
+@@ -0,0 +1,14 @@
++from policyengine_us.model_api import *
++
++
++class sc_ssi_state_supplement_applies(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = MONTH
++    default_value = True
++    label = "Applies for or receives South Carolina OSS"
++    documentation = (
++        "Set to false for a resident who does not apply or receive OSS. "
++        "Facility residents are assumed to apply when this input is omitted."
++    )
++    reference = "https://www.scstatehouse.gov/coderegs/Chapter%20126.pdf#page=29"
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_bank_balance.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_bank_balance.py
+new file mode 100644
+index 000000000000..a336b2619e24
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_bank_balance.py
+@@ -0,0 +1,15 @@
++from policyengine_us.model_api import *
++from policyengine_us.tools.sc_oss_inputs import MISSING_SC_OSS_BALANCE
++
++
++class sc_ssi_state_supplement_bank_balance(Variable):
++    value_type = float
++    entity = Person
++    definition_period = MONTH
++    quantity_type = STOCK
++    unit = USD
++    default_value = MISSING_SC_OSS_BALANCE
++    label = "Bank balance at the start of the month for South Carolina OSS"
++
++    def formula(person, period, parameters):
++        return person.filled_array(MISSING_SC_OSS_BALANCE, dtype=np.float32)
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_bond_value.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_bond_value.py
+new file mode 100644
+index 000000000000..eadcc00bd2c1
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_bond_value.py
+@@ -0,0 +1,15 @@
++from policyengine_us.model_api import *
++from policyengine_us.tools.sc_oss_inputs import MISSING_SC_OSS_BALANCE
++
++
++class sc_ssi_state_supplement_bond_value(Variable):
++    value_type = float
++    entity = Person
++    definition_period = MONTH
++    quantity_type = STOCK
++    unit = USD
++    default_value = MISSING_SC_OSS_BALANCE
++    label = "Bond value at the start of the month for South Carolina OSS"
++
++    def formula(person, period, parameters):
++        return person.filled_array(MISSING_SC_OSS_BALANCE, dtype=np.float32)
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_countable_resources.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_countable_resources.py
+new file mode 100644
+index 000000000000..6d7c4d89e6bd
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_countable_resources.py
+@@ -0,0 +1,43 @@
++from policyengine_us.model_api import *
++from policyengine_us.tools.sc_oss_inputs import oss_annual_input
++from policyengine_us.variables.gov.states.sc.scdhhs.ssi_state_supplement._oss import (
++    cents,
++    countable_asset,
++)
++
++
++class sc_ssi_state_supplement_countable_resources(Variable):
++    value_type = float
++    entity = Person
++    definition_period = MONTH
++    quantity_type = STOCK
++    unit = USD
++    label = "South Carolina OSS countable resources at the start of the month"
++    documentation = (
++        "Supply the person's countable balance after access, ownership, equity, "
++        "and exclusion rules when those adjustments are known. Otherwise, "
++        "the estimate uses bank accounts, stocks, bonds, and second home equity."
++    )
++    reference = (
++        "https://img1.scdhhs.gov/mppm/SCMPPM/Chapter_402.docx",
++        "https://img1.scdhhs.gov/mppm/SCMPPM/Chapter_403.docx",
++    )
++
++    def formula_2015_01_01(person, period, parameters):
++        bank = countable_asset(person, period, "bank_account_assets")
++        stocks = countable_asset(person, period, "stock_assets")
++        bonds = countable_asset(person, period, "bond_assets")
++
++        # The tax unit reports one debt. Split its net equity in proportion
++        # to each owner's share. A loss cannot offset unrelated resources.
++        home = countable_asset(person, period, "second_residence_value")
++        total = person.tax_unit.sum(home)
++        debt = cents(person.tax_unit("second_home_mortgage_balance", period.this_year))
++        equity = max_(total - max_(debt, 0), 0)
++        share = home / where(total > 0, total, 1)
++        estimate = (bank + stocks + bonds + np.rint(equity * share)) / 100
++
++        resources = oss_annual_input(
++            person, "ssi_countable_resources", period.this_year, estimate
++        )
++        return max_(resources, 0)
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_credited_quarters.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_credited_quarters.py
+new file mode 100644
+index 000000000000..f93b55919310
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_credited_quarters.py
+@@ -0,0 +1,20 @@
++from policyengine_us.model_api import *
++from policyengine_us.tools.sc_oss_inputs import oss_annual_input
++
++
++class sc_ssi_state_supplement_credited_quarters(Variable):
++    value_type = int
++    entity = Person
++    definition_period = YEAR
++    label = "Credited SSI qualifying quarters for South Carolina OSS"
++    reference = "https://secure.ssa.gov/poms.nsf/lnx/0500502135"
++
++    def formula_2015_01_01(person, period, parameters):
++        # Federal SSI assumes 40 quarters. OSS uses only credited quarters
++        # reported for this person, even when a neighbor entered 40.
++        return oss_annual_input(
++            person,
++            "ssi_qualifying_quarters_earnings",
++            period,
++            person.filled_array(0, dtype=int),
++        )
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_eligible.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_eligible.py
+index 94a0e846e396..2c4f1d28a90f 100644
+--- a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_eligible.py
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_eligible.py
+@@ -1,4 +1,9 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.sc_oss_inputs import oss_annual_input
++from policyengine_us.variables.gov.states.sc.scdhhs.ssi_state_supplement._oss import (
++    cents,
++    oss_spouse_index,
++)
+ 
+ 
+ class sc_ssi_state_supplement_eligible(Variable):
+@@ -7,22 +12,61 @@ class sc_ssi_state_supplement_eligible(Variable):
+     definition_period = MONTH
+     label = "South Carolina SSI State Supplement eligible"
+     reference = (
++        # S.C. Code Regs. 126-920(A)(3), (5), (6) and (B).
+         "https://www.law.cornell.edu/regulations/south-carolina/R-126-920",
++        "https://www.scstatehouse.gov/coderegs/Chapter%20126.pdf#page=28",
+         "https://www.scstatehouse.gov/coderegs/Chapter%20126.pdf#page=29",
++        # SCDHHS MPPM 403.03, 403.05 and 403.06.
+         "https://img1.scdhhs.gov/mppm/SCMPPM/Chapter_403.docx",
++        "https://www.ecfr.gov/current/title-20/section-416.1202",
++        "https://www.ecfr.gov/current/title-20/section-416.1205",
+         "https://www.scdhhs.gov/communications/social-security-and-supplemental-security-income-cost-living-adjustment-increases-0",
+     )
+     defined_for = StateCode.SC
+ 
+-    def formula(person, period, parameters):
+-        # Per S.C. Code Regs. 126-920: aged/blind/disabled + CRCF + income < NIL
+-        is_aged_blind_disabled = person("is_ssi_aged_blind_disabled", period.this_year)
++    # The state's net income limit series begins in 2015.
++    def formula_2015_01_01(person, period, parameters):
++        year = period.this_year
++        gov = parameters(period).gov
++        eligibility = gov.ssa.ssi.eligibility
++        aged = person("age_in_month", period) >= eligibility.aged_threshold
++        aged_blind_disabled = oss_annual_input(
++            person,
++            "is_ssi_aged_blind_disabled",
++            year,
++            aged | person("is_blind", year) | person("is_ssi_disabled", year),
++        )
+         in_facility = person("is_in_residential_care_facility", period)
+-        p = parameters(period).gov.states.sc.scdhhs.ssi_state_supplement
+-        nil = p.net_income_limit
+-        countable_income = person("sc_ssi_state_supplement_countable_income", period)
+-        ssi = person("ssi", period)
+-        income_eligible = (countable_income + ssi) < nil
+-        # 126-920(A)(6): the home has a participation agreement with the state.
++        applies = in_facility & person("sc_ssi_state_supplement_applies", period)
++        # 126-920(A)(6) requires a facility participation agreement.
+         has_agreement = person("sc_ssi_state_supplement_facility_has_agreement", period)
+-        return is_aged_blind_disabled & in_facility & has_agreement & income_eligible
++        nil = gov.states.sc.scdhhs.ssi_state_supplement.net_income_limit
++        income = person("sc_ssi_state_supplement_countable_income", period)
++        income_eligible = cents(income) + cents(person("ssi", period)) < cents(nil)
++
++        # 126-920(B) tests two resident applicants individually. Only a
++        # non-applicant spouse contributes resources to the couple test.
++        index = oss_spouse_index(person, year)
++        spouse = np.maximum(index, 0)
++        deem_spouse = (
++            (index >= 0)
++            & ~applies[spouse]
++            & ~person("sc_ssi_state_supplement_spousal_deeming_exempt", period)
++        )
++        own = cents(person("sc_ssi_state_supplement_countable_resources", period))
++        excluded = cents(
++            person("ssi_resource_deeming_excluded_military_resources", period)
++        )
++        deemed = max_(own[spouse] - max_(excluded[spouse], 0), 0)
++        resources = own + where(deem_spouse, deemed, 0)
++        limits = eligibility.resources.limit
++        limit = where(deem_spouse, limits.couple, limits.individual)
++
++        return (
++            aged_blind_disabled
++            & applies
++            & has_agreement
++            & income_eligible
++            & (resources <= cents(limit))
++            & person("sc_ssi_state_supplement_immigration_eligible", period)
++        )
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_immigration_eligible.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_immigration_eligible.py
+new file mode 100644
+index 000000000000..981470a0ed1d
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_immigration_eligible.py
+@@ -0,0 +1,52 @@
++from policyengine_us.model_api import *
++from policyengine_us.tools.sc_oss_inputs import oss_annual_input
++
++
++class sc_ssi_state_supplement_immigration_eligible(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = MONTH
++    label = "Meets South Carolina OSS citizenship or immigration requirements"
++    documentation = (
++        "For the earnings pathway, years_since_us_entry measures time in "
++        "qualified status. For a seven-year category, it measures time since "
++        "the relevant status was granted. Explicit is_veteran must indicate "
++        "service and discharge that qualify under SSI rules. Supply the "
++        "adjudicated eligibility for exceptions or status history the model "
++        "does not represent."
++    )
++    reference = (
++        "https://www.scstatehouse.gov/coderegs/Chapter%20126.pdf#page=29",
++        "https://secure.ssa.gov/poms.nsf/lnx/0500502100",
++        "https://secure.ssa.gov/poms.nsf/lnx/0500502106",
++        "https://secure.ssa.gov/poms.nsf/lnx/0500502135",
++        "https://secure.ssa.gov/poms.nsf/lnx/0500502140",
++    )
++
++    def formula_2015_01_01(person, period, parameters):
++        year = period.this_year
++        ssi = parameters(period).gov.ssa.ssi
++        status = oss_annual_input(
++            person,
++            "immigration_status",
++            year,
++            person("immigration_status_str", year).decode_to_str(),
++        )
++        qualified = np.isin(status, ssi.eligibility.status.qualified_noncitizen_status)
++        years = person("years_since_us_entry", year)
++        quarters = person("sc_ssi_state_supplement_credited_quarters", year)
++        earned_eligibility = (
++            (status == "LEGAL_PERMANENT_RESIDENT")
++            & (years >= 5)
++            & (quarters >= ssi.income.sources.qualifying_quarters_threshold)
++        )
++        time_limited = np.isin(
++            status,
++            ["REFUGEE", "ASYLEE", "DEPORTATION_WITHHELD", "CUBAN_HAITIAN_ENTRANT"],
++        ) & (years <= 7)
++
++        # Veterans benefits alone do not establish qualifying service.
++        veteran = oss_annual_input(person, "is_veteran", year, False)
++        return (status == "CITIZEN") | (
++            qualified & (earned_eligibility | time_limited | veteran)
++        )
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_second_home_value.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_second_home_value.py
+new file mode 100644
+index 000000000000..08aaaf9e3457
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_second_home_value.py
+@@ -0,0 +1,15 @@
++from policyengine_us.model_api import *
++from policyengine_us.tools.sc_oss_inputs import MISSING_SC_OSS_BALANCE
++
++
++class sc_ssi_state_supplement_second_home_value(Variable):
++    value_type = float
++    entity = Person
++    definition_period = MONTH
++    quantity_type = STOCK
++    unit = USD
++    default_value = MISSING_SC_OSS_BALANCE
++    label = "Second home value at the start of the month for South Carolina OSS"
++
++    def formula(person, period, parameters):
++        return person.filled_array(MISSING_SC_OSS_BALANCE, dtype=np.float32)
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_spousal_deeming_exempt.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_spousal_deeming_exempt.py
+new file mode 100644
+index 000000000000..908661f9c723
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_spousal_deeming_exempt.py
+@@ -0,0 +1,12 @@
++from policyengine_us.model_api import *
++
++
++class sc_ssi_state_supplement_spousal_deeming_exempt(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = MONTH
++    label = "Exempt from South Carolina OSS spousal resource deeming"
++    documentation = (
++        "Supply whether the institutional spousal deeming exception applies."
++    )
++    reference = "https://img1.scdhhs.gov/mppm/SCMPPM/Chapter_402.docx"
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_stock_value.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_stock_value.py
+new file mode 100644
+index 000000000000..d6adc1048ab1
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_stock_value.py
+@@ -0,0 +1,15 @@
++from policyengine_us.model_api import *
++from policyengine_us.tools.sc_oss_inputs import MISSING_SC_OSS_BALANCE
++
++
++class sc_ssi_state_supplement_stock_value(Variable):
++    value_type = float
++    entity = Person
++    definition_period = MONTH
++    quantity_type = STOCK
++    unit = USD
++    default_value = MISSING_SC_OSS_BALANCE
++    label = "Stock value at the start of the month for South Carolina OSS"
++
++    def formula(person, period, parameters):
++        return person.filled_array(MISSING_SC_OSS_BALANCE, dtype=np.float32)
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_status_supplied.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_status_supplied.py
+new file mode 100644
+index 000000000000..34620ccaaceb
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_status_supplied.py
+@@ -0,0 +1,8 @@
++from policyengine_us.model_api import *
++
++
++class sc_ssi_status_supplied(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = YEAR
++    label = "Entered immigration status for South Carolina OSS"
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_veteran_supplied.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_veteran_supplied.py
+new file mode 100644
+index 000000000000..018bccccd94e
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_veteran_supplied.py
+@@ -0,0 +1,8 @@
++from policyengine_us.model_api import *
++
++
++class sc_ssi_veteran_supplied(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = YEAR
++    label = "Entered veteran status for South Carolina OSS"
