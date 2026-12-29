@@ -1,0 +1,334 @@
+diff --git a/changelog.d/10695-followup.fixed.md b/changelog.d/10695-followup.fixed.md
+new file mode 100644
+index 000000000000..345a912dafbe
+--- /dev/null
++++ b/changelog.d/10695-followup.fixed.md
+@@ -0,0 +1,3 @@
++Correct Massachusetts paid leave contributions for workers outside coverage, including employees of towns that have not opted in under chapter 175M §10. With full deductions, a covered worker pays the family rate plus 40% of the medical rate (0.13% and 0.62% from October 2019, 0.12% and 0.56% in 2022). Excluding a worker earning $60,000 in 2022 removes $206.40. Using 24 covered workers instead of 25 total employees removes the mandatory 60% medical share of $1,116 on $300,000 of covered 2019 payroll.
++
++For hypothetical rate changes, estimate missing covered wages using equal monthly pay before applying the wage cap. If both rates stop October 1, 2026, a covered worker earning $60,000 pays $207 and an employer with 25 covered workers pays $189 with full deductions.
+diff --git a/policyengine_us/tests/core/test_state_payroll_tax_history_invariants.py b/policyengine_us/tests/core/test_state_payroll_tax_history_invariants.py
+index 3f0beacb1e33..96e309b01a01 100644
+--- a/policyengine_us/tests/core/test_state_payroll_tax_history_invariants.py
++++ b/policyengine_us/tests/core/test_state_payroll_tax_history_invariants.py
+@@ -616,3 +616,118 @@ def test_vermont_child_care_monthly_coverage(stop, months, employee, employer):
+         8_000 * months,
+         atol=TOLERANCE,
+     )
++
++
++def _ma_simulation(year, records, reform=None):
++    people = {}
++    households = {}
++    for i, record in enumerate(records):
++        name = f"worker_{i}"
++        inputs = {
++            "employer_headcount": 25,
++            "employer_state_payroll_premium_deduction_share": 1,
++            **record,
++        }
++        people[name] = {key: {year: value} for key, value in inputs.items()}
++        households[name] = {"members": [name], "state_code": {year: "MA"}}
++    return Simulation(
++        situation={"people": people, "households": households}, reform=reform
++    )
++
++
++def test_ma_town_employees_have_independent_coverage():
++    town = dict(
++        age=40, employment_income=60_000, employer_ma_paid_leave_covered_workers=25
++    )
++    sim = _ma_simulation(
++        2022,
++        [
++            dict(
++                town,
++                ma_paid_leave_excluded=True,
++                employer_total_ma_paid_leave_taxable_wages=60_000,
++            ),
++            dict(town, ma_paid_leave_excluded=False),
++            town,
++        ],
++    )
++    # Full deductions: 0.12% family plus 40% of 0.56% medical.
++    assert sim.calculate("ma_paid_leave_taxable_wages", 2022) == pytest.approx(
++        [0, 60_000, 60_000]
++    )
++    assert sim.calculate("ma_employee_paid_leave_contribution", 2022) == pytest.approx(
++        [0, 206.40, 206.40]
++    )
++    assert sim.calculate("ma_employer_paid_leave_contribution", 2022) == pytest.approx(
++        [0, 201.60, 201.60]
++    )
++    assert sim.calculate("employer_total_additional_state_payroll_tax", 2022)[
++        0
++    ] == pytest.approx(201.60)
++
++
++def test_ma_covered_count_controls_only_mandatory_employer_share():
++    payroll = dict(
++        employment_income=48_000, employer_total_ma_paid_leave_taxable_wages=300_000
++    )
++    records = [
++        dict(payroll, employer_ma_paid_leave_covered_workers=n)
++        for n in (0, 24, 25, 26, -1)
++    ]
++    records.extend(
++        [
++            payroll,
++            dict(
++                payroll,
++                employer_ma_paid_leave_covered_workers=24,
++                employer_state_payroll_premium_deduction_share=0,
++            ),
++        ]
++    )
++    sim = _ma_simulation(2019, records)
++    # 60% of 0.62% on $300,000 or $12,000. The final employer
++    # pays the permitted 0.378% worker share voluntarily.
++    assert sim.calculate(
++        "employer_total_additional_state_payroll_tax", 2019
++    ) == pytest.approx([0, 0, 1116, 1116, 1116, 1116, 1134])
++    assert sim.calculate("ma_employer_paid_leave_contribution", 2019) == pytest.approx(
++        [0, 0, 44.64, 44.64, 44.64, 44.64, 45.36]
++    )
++
++
++@pytest.mark.parametrize(
++    ("year", "stop", "covered", "employee", "employer"),
++    [
++        (2018, None, None, 0, 0),
++        (2019, "2019-11", 4_000, 15.12, 14.88),
++        (2019, None, 12_000, 45.36, 44.64),
++        (2026, "2026-07", 30_000, 138, 126),
++        (2026, "2026-10", 45_000, 207, 189),
++        (2026, None, 60_000, 276, 252),
++    ],
++)
++def test_ma_active_months(year, stop, covered, employee, employer):
++    reform = None
++    if stop:
++        reform = tuple(
++            set_parameter(f"gov.states.ma.tax.payroll.paid_leave.{rate}", 0, start=stop)
++            for rate in ("family_rate", "medical_rate")
++        )
++    worker = dict(
++        age=35,
++        employment_income=60_000 if year == 2026 else 48_000,
++        employer_ma_paid_leave_covered_workers=25,
++    )
++    records = [worker]
++    if year == 2019:
++        records.append(dict(worker, ma_paid_leave_2019_q4_wages=0))
++    sim = _ma_simulation(year, records, reform)
++    if covered is not None:
++        assert sim.calculate("ma_paid_leave_taxable_wages", year)[0] == pytest.approx(
++            covered
++        )
++    for side, expected in (("employee", employee), ("employer", employer)):
++        amounts = sim.calculate(f"ma_{side}_paid_leave_contribution", year)
++        assert amounts[0] == pytest.approx(expected)
++        if year == 2019:
++            assert amounts[1] == 0
+diff --git a/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_employee_paid_leave_contribution_rate.py b/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_employee_paid_leave_contribution_rate.py
+index 0f4bc64a3020..995a742c4afe 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_employee_paid_leave_contribution_rate.py
++++ b/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_employee_paid_leave_contribution_rate.py
+@@ -1,7 +1,5 @@
+ from policyengine_us.model_api import *
+ 
+-MONTHS_IN_QUARTER = 3
+-
+ 
+ class ma_employee_paid_leave_contribution_rate(Variable):
+     value_type = float
+@@ -12,10 +10,8 @@ class ma_employee_paid_leave_contribution_rate(Variable):
+         "Leave contribution that the employer may withhold from wages: the "
+         "employee share of the family leave rate plus the employee share of "
+         "the medical leave rate (M.G.L. c. 175M s. 6(c)-(e)). Contributions "
+-        "began October 1, 2019, so the annual rate averages the rates in "
+-        "effect at the start of each calendar quarter, assuming wages accrue "
+-        "evenly over the year. Every rate change so far began a quarter, so "
+-        "this equals the average over all twelve months."
++        "began October 1, 2019. The annual rate averages all twelve monthly "
++        "rates, including inactive months, assuming evenly earned wages."
+     )
+     definition_period = YEAR
+     unit = "/1"
+@@ -27,12 +23,12 @@ class ma_employee_paid_leave_contribution_rate(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        quarter_starts = period.get_subperiods(MONTH)[::MONTHS_IN_QUARTER]
++        months = period.get_subperiods(MONTH)
+         total = 0
+-        for quarter_start in quarter_starts:
+-            p = parameters(quarter_start).gov.states.ma.tax.payroll.paid_leave
++        for month in months:
++            p = parameters(month).gov.states.ma.tax.payroll.paid_leave
+             total = total + (
+                 p.family_rate * p.family_employee_share
+                 + p.medical_rate * p.medical_employee_share
+             )
+-        return total / len(quarter_starts)
++        return total / len(months)
+diff --git a/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_employer_paid_leave_contribution_rate.py b/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_employer_paid_leave_contribution_rate.py
+index 5145da11e704..26f793086a6b 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_employer_paid_leave_contribution_rate.py
++++ b/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_employer_paid_leave_contribution_rate.py
+@@ -1,6 +1,19 @@
+ from policyengine_us.model_api import *
+ 
+-MONTHS_IN_QUARTER = 3
++
++class employer_ma_paid_leave_covered_workers(Variable):
++    value_type = int
++    entity = Person
++    label = "Employer count of Massachusetts PFML covered individuals"
++    documentation = (
++        "Number of covered individuals for the mandatory employer share. "
++        "Zero means none are covered. Use -1 when unknown to fall back to "
++        "total employer headcount."
++    )
++    definition_period = YEAR
++    default_value = -1
++    defined_for = StateCode.MA
++    reference = "https://malegislature.gov/Laws/GeneralLaws/PartI/TitleXXII/Chapter175M/Section6"
+ 
+ 
+ class ma_employer_paid_leave_contribution_rate(Variable):
+@@ -11,11 +24,9 @@ class ma_employer_paid_leave_contribution_rate(Variable):
+         "Annual effective rate of the employer's share of the Massachusetts "
+         "Paid Family and Medical Leave contribution: the parts of the family "
+         "and medical leave rates the employer may not deduct from wages, for "
+-        "employers with 25 or more covered individuals (employer headcount is "
+-        "the proxy). Contributions began October 1, 2019, so the annual rate "
+-        "averages the rates in effect at the start of each calendar quarter, "
+-        "assuming wages accrue evenly over the year. Every rate change so far "
+-        "began a quarter, so this equals the average over all twelve months."
++        "employers with at least 25 covered individuals. The annual rate "
++        "averages all twelve monthly rates and applies each monthly threshold. "
++        "It excludes any employee share paid voluntarily by the employer."
+     )
+     definition_period = YEAR
+     unit = "/1"
+@@ -27,14 +38,15 @@ class ma_employer_paid_leave_contribution_rate(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        headcount = person("employer_headcount", period)
+-        quarter_starts = period.get_subperiods(MONTH)[::MONTHS_IN_QUARTER]
++        reported = person("employer_ma_paid_leave_covered_workers", period)
++        covered = where(reported == -1, person("employer_headcount", period), reported)
++        months = period.get_subperiods(MONTH)
+         total = 0
+-        for quarter_start in quarter_starts:
+-            p = parameters(quarter_start).gov.states.ma.tax.payroll.paid_leave
++        for month in months:
++            p = parameters(month).gov.states.ma.tax.payroll.paid_leave
+             rate = p.family_rate * (1 - p.family_employee_share) + p.medical_rate * (
+                 1 - p.medical_employee_share
+             )
+-            liable = headcount >= p.employer_headcount_threshold
++            liable = covered >= p.employer_headcount_threshold
+             total = total + where(liable, rate, 0)
+-        return total / len(quarter_starts)
++        return total / len(months)
+diff --git a/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_paid_leave_taxable_wages.py b/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_paid_leave_taxable_wages.py
+index 75cf4f5271c4..23f73e0621f7 100644
+--- a/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_paid_leave_taxable_wages.py
++++ b/policyengine_us/variables/gov/states/ma/tax/payroll/paid_leave/ma_paid_leave_taxable_wages.py
+@@ -2,18 +2,15 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.input.employer_payroll import payroll_value
+ 
+ 
+-MONTHS_IN_QUARTER = 3
+-
+-
+ def ma_paid_leave_covered_year_fraction(period, parameters):
+-    quarters = period.get_subperiods(MONTH)[::MONTHS_IN_QUARTER]
++    months = period.get_subperiods(MONTH)
+     covered = 0
+-    for quarter in quarters:
+-        p = parameters(quarter).gov.states.ma.tax.payroll.paid_leave
++    for month in months:
++        p = parameters(month).gov.states.ma.tax.payroll.paid_leave
+         if p.family_rate > 0 or p.medical_rate > 0:
+             covered += 1
+     # A zero annual rate needs no adjustment to annual wages.
+-    return covered / len(quarters) if covered else 1
++    return covered / len(months) if covered else 1
+ 
+ 
+ class ma_paid_leave_2019_q4_wages(Variable):
+@@ -23,7 +20,7 @@ class ma_paid_leave_2019_q4_wages(Variable):
+     documentation = (
+         "Covered gross wages paid October through December 2019, before "
+         "the Social Security wage cap. If omitted, the contribution "
+-        "calculation estimates one quarter of annual wages."
++        "calculation assumes equal pay in each active month."
+     )
+     definition_period = YEAR
+     unit = USD
+@@ -39,6 +36,21 @@ class ma_paid_leave_2019_q4_wages(Variable):
+         return payroll_value(person, period, "ma_paid_leave_2019_q4_wages", estimate)
+ 
+ 
++class ma_paid_leave_excluded(Variable):
++    value_type = bool
++    entity = Person
++    label = "Employment outside Massachusetts PFML coverage"
++    documentation = (
++        "Set to true for employment outside PFML, including "
++        "employment by a municipality that has not opted in under chapter "
++        "175M section 10. Coverage is not inferred from occupation."
++    )
++    definition_period = YEAR
++    default_value = False
++    defined_for = StateCode.MA
++    reference = "https://malegislature.gov/Laws/GeneralLaws/PartI/TitleXXII/Chapter175M/Section10"
++
++
+ class ma_paid_leave_taxable_wages(Variable):
+     value_type = float
+     entity = Person
+@@ -46,16 +58,22 @@ class ma_paid_leave_taxable_wages(Variable):
+     documentation = (
+         "Wages subject to Massachusetts PFML contributions, including federal "
+         "pre-tax payroll deductions and capped at the Social Security "
+-        "contribution and benefit base."
++        "contribution and benefit base. Absent reported 2019 fourth-quarter "
++        "wages, assume equal monthly pay and count only active months in "
++        "partial years, including hypothetical rate repeals."
+     )
+     definition_period = YEAR
+     unit = USD
+     defined_for = StateCode.MA
+ 
+     def formula(person, period, parameters):
+-        wages = person("employment_income", period)
+-        if ma_paid_leave_covered_year_fraction(period, parameters) < 1:
++        if period.start.year == 2019:
+             wages = person("ma_paid_leave_2019_q4_wages", period)
++        else:
++            fraction = ma_paid_leave_covered_year_fraction(period, parameters)
++            wages = person("employment_income", period) * fraction
++        excluded = person("ma_paid_leave_excluded", period)
++        wages = where(excluded, 0, wages)
+         return min_(
+             max_(0, wages), parameters(period).gov.irs.payroll.social_security.cap
+         )
+@@ -87,10 +105,10 @@ class employer_ma_paid_leave_covered_wages(Variable):
+     entity = Person
+     label = "Massachusetts PFML covered wages used for employer totals"
+     documentation = (
+-        "Uses reported covered wages when available. In 2019, estimates "
+-        "covered wages from one quarter of gross annual payroll, limited by "
++        "Uses reported covered wages when available. In partial years, estimates "
++        "covered wages from equal monthly gross payroll, limited by "
+         "annual taxable Social Security payroll when available. If the only "
+-        "reported payroll is already capped, uses one quarter of that total. "
++        "reported payroll is already capped, prorates that total. "
+         "Supply covered wages for an exact total with individual wage caps."
+     )
+     definition_period = YEAR
