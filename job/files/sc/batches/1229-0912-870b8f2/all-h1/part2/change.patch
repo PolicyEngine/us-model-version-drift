@@ -1,0 +1,773 @@
+diff --git a/changelog.d/secondary-school-full-time-student.fixed.md b/changelog.d/secondary-school-full-time-student.fixed.md
+new file mode 100644
+index 000000000000..e604414cebcf
+--- /dev/null
++++ b/changelog.d/secondary-school-full-time-student.fixed.md
+@@ -0,0 +1 @@
++Count secondary school enrollment as full-time attendance by default, while keeping an explicit part-time status.
+diff --git a/policyengine_us/parameters/gov/hhs/medicaid/eligibility/categories/parent/dependent_child/student_option.yaml b/policyengine_us/parameters/gov/hhs/medicaid/eligibility/categories/parent/dependent_child/student_option.yaml
+index cc66392115bd..9bc46a12009e 100644
+--- a/policyengine_us/parameters/gov/hhs/medicaid/eligibility/categories/parent/dependent_child/student_option.yaml
++++ b/policyengine_us/parameters/gov/hhs/medicaid/eligibility/categories/parent/dependent_child/student_option.yaml
+@@ -153,7 +153,8 @@ metadata:
+ # so the formula requires is_full_time_student and excludes students who
+ # are only in college. The dataset marks only college enrollment at 18,
+ # so microsimulation applies the option only where a caller sets
+-# is_full_time_student for a student who is not in college.
++# is_in_secondary_school, or is_full_time_student for a student who is
++# not in college.
+ # Sourced: Alaska's S25 checks the student option (AK 14-004,
+ # effective 01/01/2014; unchanged from AK-13-0027-MM1).
+ AK:
+diff --git a/policyengine_us/tests/core/test_ssi_annual_income_inputs.py b/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
+index 52b3478274af..2053cdeb5539 100644
+--- a/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
++++ b/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
+@@ -53,6 +53,7 @@ def make_small_system(parameters):
+         "is_full_time_student",
+         "is_full_time_college_student",
+         "is_in_k12_school",
++        "is_in_secondary_school",
+         "is_ssi_eligible",
+         "person_id",
+         "is_tax_unit_head_or_spouse",
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..376f41186748
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,73 @@
++"""Main's two formula and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize("words", [("check-formulas",), ("rules", "guard")])
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/microsimulation/test_marital_unit_inputs.py b/policyengine_us/tests/microsimulation/test_marital_unit_inputs.py
+index 84e816c8993d..0fe31a95d4b7 100644
+--- a/policyengine_us/tests/microsimulation/test_marital_unit_inputs.py
++++ b/policyengine_us/tests/microsimulation/test_marital_unit_inputs.py
+@@ -266,6 +266,14 @@ def _fallback_pairs(people, **groups):
+             },
+             [],
+         ),
++        # in college or in secondary school,
++        (
++            {
++                "parent": {"age": 50},
++                "child": {"age": 21, "is_in_secondary_school": True},
++            },
++            [],
++        ),
+         # or permanently and totally disabled.
+         (
+             {
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/is_parent_for_medicaid.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/is_parent_for_medicaid.yaml
+index f7955100827c..3013b5539a99 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/is_parent_for_medicaid.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/is_parent_for_medicaid.yaml
+@@ -1185,3 +1185,29 @@
+       2026:
+       - false
+       - true
++
++# Secondary school attendance is taken as full time unless the caller sets
++# is_full_time_student to false, so the secondary-school input alone
++# reaches the 42 CFR 435.4 student option.
++- name: Case 33, an 18-year-old with only the secondary-school input qualifies the parent in Texas
++  period: 2025
++  input:
++    people:
++      head:
++        age: 45
++        is_tax_unit_head: true
++        medicaid_income_level: 0.1
++      student:
++        age: 18
++        is_tax_unit_dependent: true
++        is_in_secondary_school: true
++        medicaid_income_level: 0.1
++    tax_units:
++      tax_unit:
++        members: [head, student]
++    households:
++      household:
++        members: [head, student]
++        state_code: TX
++  output:
++    is_parent_for_medicaid: [true, false]
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/parent/is_medicaid_dependent_child.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/parent/is_medicaid_dependent_child.yaml
+index 9824bfd00fcf..33a6e4e9c219 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/parent/is_medicaid_dependent_child.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/parent/is_medicaid_dependent_child.yaml
+@@ -24,3 +24,31 @@
+   output:
+     # Georgia covers parents of children under 19, with no student rule.
+     is_medicaid_dependent_child: [false, false, true, false]
++
++- name: Case 2, in Texas an 18-year-old in secondary school is a dependent child and one in college is not.
++  period: 2026
++  input:
++    people:
++      person1:
++        age: 45
++        is_tax_unit_head: true
++      person2:
++        age: 18
++        is_tax_unit_dependent: true
++        is_in_secondary_school: true
++      person3:
++        age: 18
++        is_tax_unit_dependent: true
++        is_full_time_college_student: true
++    tax_units:
++      tax_unit:
++        members: [person1, person2, person3]
++    households:
++      household:
++        members: [person1, person2, person3]
++        state_code: TX
++  output:
++    # Texas elects the 42 CFR 435.4 student option. Secondary school
++    # attendance is taken as full time, so person2 needs no separate
++    # full-time input. College enrollment alone does not qualify.
++    is_medicaid_dependent_child: [false, true, false]
+diff --git a/policyengine_us/tests/policy/baseline/gov/irs/credits/earned_income/eitc_demographic_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/irs/credits/earned_income/eitc_demographic_eligible.yaml
+index 38aad27c4f56..bd8dd52210af 100644
+--- a/policyengine_us/tests/policy/baseline/gov/irs/credits/earned_income/eitc_demographic_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/irs/credits/earned_income/eitc_demographic_eligible.yaml
+@@ -596,3 +596,14 @@
+     # The first and second cases above in one run.
+     eitc_demographic_eligible: [false, true]
+     eitc: [0, 1_700]
++
++- name: Secondary school student in 2021 eligible at age 19.
++  period: 2021
++  input:
++    age: 19
++    is_in_secondary_school: true
++  output:
++    # IRC 32(n)(1)(C): the age-24 minimum applies to a specified student,
++    # an eligible student under section 25A(b)(3). 20 USC 1091(a)(1)
++    # excludes anyone enrolled in a secondary school.
++    eitc_demographic_eligible: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/irs/credits/earned_income/is_eitc_qualifying_child.yaml b/policyengine_us/tests/policy/baseline/gov/irs/credits/earned_income/is_eitc_qualifying_child.yaml
+index 3bdd49ebc3cb..db34398ae17e 100644
+--- a/policyengine_us/tests/policy/baseline/gov/irs/credits/earned_income/is_eitc_qualifying_child.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/irs/credits/earned_income/is_eitc_qualifying_child.yaml
+@@ -104,3 +104,17 @@
+         ssn_card_type: NONE
+   output:
+     is_eitc_qualifying_child: [false, true]
++
++- name: A 19-year-old dependent in full-time secondary school meets the EITC qualifying-child age test.
++  period: 2025
++  input:
++    people:
++      person1:
++        age: 43
++        is_tax_unit_head: true
++      person2:
++        age: 19
++        is_tax_unit_dependent: true
++        is_in_secondary_school: true
++  output:
++    is_eitc_qualifying_child: [false, true]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/co/tax/income/credits/eitc/co_eitc.yaml b/policyengine_us/tests/policy/baseline/gov/states/co/tax/income/credits/eitc/co_eitc.yaml
+index 5c04c4233d1e..fdc3a148a04f 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/co/tax/income/credits/eitc/co_eitc.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/co/tax/income/credits/eitc/co_eitc.yaml
+@@ -631,6 +631,36 @@
+     # line 4b, combines both spouses' amounts on a joint return).
+     co_eitc: 229.5
+ 
++- name: Colorado EITC covers a childless ITIN filer aged 19 in secondary school in 2021
++  period: 2021
++  absolute_error_margin: 0.01
++  input:
++    people:
++      head:
++        age: 19
++        employment_income: 8_000
++        is_in_secondary_school: true
++        is_tax_unit_head: true
++        has_tin: true
++        ssn_card_type: OTHER_NON_CITIZEN
++    tax_units:
++      tax_unit:
++        members: [head]
++        filing_status: SINGLE
++    spm_units:
++      spm_unit:
++        members: [head]
++    households:
++      household:
++        members: [head]
++        state_code: CO
++  output:
++    # A secondary school student is not a specified student (IRC
++    # 32(n)(1)(C)), so the 2021 federal minimum age of 19 applies.
++    # 8,000 x 15.3% phase-in = 1,224, below the 1,502 maximum and before
++    # the 11,610 phase-out start; Colorado's 2021 match is 10%.
++    co_eitc: 122.4
++
+ - name: 2025 Colorado qualifying relative with a qualifying child keeps the EITC
+   period: 2025
+   input:
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/il/dhs/tanf/income/unearned/il_tanf_countable_unearned_income_child.yaml b/policyengine_us/tests/policy/baseline/gov/states/il/dhs/tanf/income/unearned/il_tanf_countable_unearned_income_child.yaml
+index 55f2bbe8fff7..ea8b118059a2 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/il/dhs/tanf/income/unearned/il_tanf_countable_unearned_income_child.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/il/dhs/tanf/income/unearned/il_tanf_countable_unearned_income_child.yaml
+@@ -785,12 +785,11 @@
+   output:
+     il_tanf_countable_unearned_income: 0
+     # NOTE: The student shouldn't be in the unit either: the right grant is $631.
+-    # The model can't tell an entered false from no entry, so it keeps the
+-    # student in the unit's size.
++    # Known limit: the model keeps the student in the unit's size.
+     il_tanf_assistance_unit_size: 3
+     il_tanf: 797
+ 
+-- name: An 18-year-old in high school with no attendance entered has their interest left out
++- name: An 18-year-old in high school with no attendance entered has their interest counted
+   period: 2026-10
+   input:
+     <<: *teen_family
+@@ -803,8 +802,9 @@
+         is_in_secondary_school: {2026: true}
+         taxable_interest_income: {2026: 2_400}
+   output:
+-    il_tanf_countable_unearned_income: 0
+-    il_tanf: 797
++    # The model assumes full-time attendance: $797 - $2,400 / 12 = $597.
++    il_tanf_countable_unearned_income: 200
++    il_tanf: 597
+ 
+ # A child's income stays out if they are a parent themselves. PM 04-01-02: "When cash
+ # is requested or received for a minor parent's child and the minor parent's child has
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/me/tax/income/credits/eitc/me_childless_eitc_age_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/me/tax/income/credits/eitc/me_childless_eitc_age_eligible.yaml
+index 213d0801acf4..987fad238798 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/me/tax/income/credits/eitc/me_childless_eitc_age_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/me/tax/income/credits/eitc/me_childless_eitc_age_eligible.yaml
+@@ -384,3 +384,23 @@
+     me_childless_eitc_age_eligible: false
+     me_pro_forma_childless_eitc: 0
+     me_eitc: 0
++
++- name: 2021 childless secondary school student aged 22 is outside the cohort
++  period: 2021
++  input:
++    people:
++      head:
++        age: 22
++        is_in_secondary_school: true
++    tax_units:
++      tax_unit:
++        members: [head]
++    households:
++      household:
++        members: [head]
++        state_code: ME
++  output:
++    # A secondary school student is not a specified student (IRC
++    # 32(n)(1)(C)), so the 2021 federal minimum age is 19 and the federal
++    # credit already covers this filer.
++    me_childless_eitc_age_eligible: false
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.yaml
+index eca35698a998..a4aa3adf394c 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.yaml
+@@ -167,3 +167,14 @@
+     mt_tanf_eligible_child: [false, false, true]
+     mt_tanf_payment_eligible_parent: [true, true, false]
+     mt_tanf_gross_earned_income_person: [800, 0, 0]
++
++- name: Case 12, high school at age 18 counts as full time until part-time attendance is entered.
++  period: 2026-09
++  input:
++    state_code: {2026: MT}
++    age: {2026: 18.5}
++    is_tax_unit_dependent: {2026: true}
++    is_in_secondary_school: {2026: true}
++    mt_tanf_school_attendance: {2026-10: ATTENDING}
++  output:
++    mt_tanf_eligible_child: {2026-09: true, 2026-10: false}
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/sd/dss/tanf/integration.yaml b/policyengine_us/tests/policy/baseline/gov/states/sd/dss/tanf/integration.yaml
+index 1dae193a37b9..a50de5233efa 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/sd/dss/tanf/integration.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/sd/dss/tanf/integration.yaml
+@@ -814,7 +814,7 @@
+     sd_tanf: 672
+     sd_tanf_uses_earlier_rules: {2026: true}
+ 
+-- name: Secondary attendance intensity is unknown
++- name: Secondary attendance counts as full time when its intensity isn't entered
+   period: 2026-07
+   input:
+     people:
+@@ -829,7 +829,7 @@
+       home: {members: [adult, second, third], state_code: {2026: SD}}
+   output:
+     sd_tanf: 672
+-    sd_tanf_uses_earlier_rules: {2026: true}
++    sd_tanf_uses_earlier_rules: {2026: false}
+ 
+ - name: Nonstudent aged 18 is the child of the parent and not a spouse
+   period: 2026-07
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wa/dshs/sfa/eligibility/wa_sfa_student_pathway_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/wa/dshs/sfa/eligibility/wa_sfa_student_pathway_eligible.yaml
+index a83340fde97a..833b7b22bf9a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/wa/dshs/sfa/eligibility/wa_sfa_student_pathway_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/wa/dshs/sfa/eligibility/wa_sfa_student_pathway_eligible.yaml
+@@ -85,3 +85,21 @@
+     # WAC 388-404-0005(3): full-time secondary school or equivalent training,
+     # or special education because of a disability.
+     wa_sfa_student_pathway_eligible: [false, true, false, false]
++
++- name: Case 8, age 19 secondary students, one entered as attending part time.
++  period: 2026-01
++  input:
++    people:
++      full_time: &student
++        age: {2026: 19}
++        is_in_secondary_school: {2026: true}
++      part_time:
++        <<: *student
++        wa_tanf_attends_school_part_time: {2026: true}
++    households:
++      household:
++        members: [full_time, part_time]
++        state_code: {2026: WA}
++  output:
++    # WAC 388-404-0005(3) requires full-time attendance without a disability.
++    wa_sfa_student_pathway_eligible: [true, false]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wa/dshs/tanf/wa_tanf.yaml b/policyengine_us/tests/policy/baseline/gov/states/wa/dshs/tanf/wa_tanf.yaml
+index 318c1c2b1f81..3021a671e7a0 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/wa/dshs/tanf/wa_tanf.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/wa/dshs/tanf/wa_tanf.yaml
+@@ -876,9 +876,10 @@
+       home: {members: [parent, student, child], state_code: {2026: WA}}
+       other_home: {members: [other_parent, full_time_student, other_child], state_code: {2026: WA}}
+   output:
+-    # Without an entry for full-time attendance, the wages count: ($1,000 - $500)
+-    # / 2 = $250. The deduction of $706 - $570 = $136 comes off them, and $570 -
+-    # $114 = $456. With the entry they don't count (WAC 388-450-0070(2)(a)).
++    # The entry for the second student sets the first one to false, so these wages
++    # count: ($1,000 - $500) / 2 = $250. The deduction of $706 - $570 = $136 comes
++    # off them, and $570 - $114 = $456. The wages of the full-time student don't
++    # count (WAC 388-450-0070(2)(a)).
+     wa_tanf: [456, 570]
+ 
+ - name: SSI that the model works out doesn't take anybody out of the unit
+@@ -1744,13 +1745,12 @@
+       left_school: {members: [parent_2, out_of_school, child_2], state_code: {2026: WA}}
+       without_loss: {members: [parent_without_loss, student_3, child_3], state_code: {2026: WA}}
+   output:
+-    # By law full-time school leaves out the student's $1,000 (WAC 388-450-0070(2)(a)),
+-    # and the grant is $706 - ($1,000 - $500) / 2 = $456. Part time or out of school
+-    # the student isn't in the unit, and it is $570 - $250 = $320. The model counts
+-    # these wages until is_full_time_student is entered. The parent's loss of $1,000
+-    # makes up for that: $706 - ($1,000 - $500) / 2 = $456. Without a loss, a known
+-    # limit is left: ($2,000 - $500) / 2 is above $706.
+-    wa_tanf: [456, 456, 0]
++    # Full-time school, which the model assumes, leaves out the student's $1,000 (WAC
++    # 388-450-0070(2)(a)). With or without the parent's loss, the grant is $706 -
++    # ($1,000 - $500) / 2 = $456. Out of school the student isn't in the unit by law,
++    # and the grant would be $570 - $250 = $320. The model counts these wages, and the
++    # parent's loss of $1,000 makes up for that: $706 - ($1,000 - $500) / 2 = $456.
++    wa_tanf: [456, 456, 456]
+ 
+ - name: A business loss doesn't count next to a full-time student of 18
+   period: 2026-11
+diff --git a/policyengine_us/tests/policy/baseline/household/demographic/person/is_full_time_student.yaml b/policyengine_us/tests/policy/baseline/household/demographic/person/is_full_time_student.yaml
+new file mode 100644
+index 000000000000..6da637cfde8d
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/household/demographic/person/is_full_time_student.yaml
+@@ -0,0 +1,46 @@
++- name: Case 1, a 17-year-old is taken to be in school full time.
++  period: 2026
++  input:
++    age: 17
++  output:
++    is_full_time_student: true
++
++- name: Case 2, an 18-year-old with no school input is not a full-time student.
++  period: 2026
++  input:
++    age: 18
++  output:
++    is_full_time_student: false
++
++- name: Case 3, an 18-year-old in secondary school is a full-time student.
++  period: 2026
++  input:
++    age: 18
++    is_in_secondary_school: true
++  output:
++    is_full_time_student: true
++
++- name: Case 4, secondary school counts at any age.
++  period: 2026
++  input:
++    age: 20
++    is_in_secondary_school: true
++  output:
++    is_full_time_student: true
++
++- name: Case 5, an explicit part-time input overrides secondary school attendance.
++  period: 2026
++  input:
++    age: 18
++    is_in_secondary_school: true
++    is_full_time_student: false
++  output:
++    is_full_time_student: false
++
++- name: Case 6, a full-time college student is a full-time student.
++  period: 2026
++  input:
++    age: 19
++    is_full_time_college_student: true
++  output:
++    is_full_time_student: true
+diff --git a/policyengine_us/tests/policy/baseline/household/demographic/tax_unit/is_tax_unit_spouse.yaml b/policyengine_us/tests/policy/baseline/household/demographic/tax_unit/is_tax_unit_spouse.yaml
+index c79ef978d4fb..e63d96495bbb 100644
+--- a/policyengine_us/tests/policy/baseline/household/demographic/tax_unit/is_tax_unit_spouse.yaml
++++ b/policyengine_us/tests/policy/baseline/household/demographic/tax_unit/is_tax_unit_spouse.yaml
+@@ -596,3 +596,27 @@
+     is_tax_unit_head: [false, true, false]
+     is_tax_unit_spouse: [false, false, true]
+     tax_unit_married: true
++
++- name: A 20-year-old in secondary school meets the student age test and is not paired as the spouse.
++  period: 2024
++  input:
++    people:
++      parent:
++        age: 50
++      student:
++        age: 20
++        is_in_secondary_school: true
++    tax_units:
++      tax_unit:
++        members: [parent, student]
++    marital_units:
++      parent_marital_unit:
++        members: [parent]
++      student_marital_unit:
++        members: [student]
++  output:
++    # 26 USC 152(f)(2) counts a full-time student at a qualifying school in
++    # each of 5 calendar months of the year. Secondary school enrollment is
++    # taken to meet that, so the under-24 student limit applies.
++    is_tax_unit_spouse: [false, false]
++    is_tax_unit_dependent: [false, true]
+diff --git a/policyengine_us/tools/marital_units.py b/policyengine_us/tools/marital_units.py
+index b2e46ff831ae..d53c3a00b647 100644
+--- a/policyengine_us/tools/marital_units.py
++++ b/policyengine_us/tools/marital_units.py
+@@ -843,6 +843,7 @@ _FALLBACK_INPUTS = (
+     "is_full_time_student",
+     "is_full_time_college_student",
+     "is_in_k12_school",
++    "is_in_secondary_school",
+     "is_permanently_and_totally_disabled",
+ )
+ 
+@@ -1068,9 +1069,12 @@ def _fallback_pair_in_year(
+                 return False
+             student = value(name, "is_full_time_student", None)
+             if student is None:
+-                # is_full_time_student's formula: college or K-12 enrolment.
+-                student = _is_true(value(name, "is_full_time_college_student")) or (
+-                    _is_true(value(name, "is_in_k12_school"))
++                # is_full_time_student's formula: college, K-12 or secondary
++                # school enrolment.
++                student = (
++                    _is_true(value(name, "is_full_time_college_student"))
++                    or _is_true(value(name, "is_in_k12_school"))
++                    or _is_true(value(name, "is_in_secondary_school"))
+                 )
+             limit = limits.student if _is_true(student) else limits.non_student
+             return (
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_medicaid_dependent_child.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_medicaid_dependent_child.py
+index 174d6ef12e81..e90a6220f559 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_medicaid_dependent_child.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_medicaid_dependent_child.py
+@@ -35,11 +35,10 @@ class is_medicaid_dependent_child(Variable):
+         # so callers who set only the generic is_full_time_student (or
+         # is_in_k12_school) still reach the option. Enrollment under the
+         # age limit stands in for the expectation of finishing before 19.
+-        # NOTE: At 18, is_full_time_student is false unless the caller
+-        # sets it or is_in_k12_school, so is_in_secondary_school alone
+-        # does not reach the option. A formula cannot tell an unset
+-        # is_full_time_student from an explicit false, and an 18-year-old
+-        # who attends part time must not qualify.
++        # is_full_time_student defaults to true for a student in secondary
++        # school, so is_in_secondary_school alone reaches the option, and
++        # an explicit is_full_time_student of false (part-time attendance)
++        # does not.
+         age = person("age", period)
+         dc = p.dependent_child
+         in_secondary_school = person("is_in_secondary_school", period)
+diff --git a/policyengine_us/variables/gov/states/fl/dcf/tanf/eligibility/fl_tca_is_full_time_high_school_student.py b/policyengine_us/variables/gov/states/fl/dcf/tanf/eligibility/fl_tca_is_full_time_high_school_student.py
+index 22e87299d868..3ba4120e94b3 100644
+--- a/policyengine_us/variables/gov/states/fl/dcf/tanf/eligibility/fl_tca_is_full_time_high_school_student.py
++++ b/policyengine_us/variables/gov/states/fl/dcf/tanf/eligibility/fl_tca_is_full_time_high_school_student.py
+@@ -13,10 +13,10 @@ class fl_tca_is_full_time_high_school_student(Variable):
+     documentation = """
+     The school decides what full-time attendance is. By default, a person in
+     secondary school who is a full-time student counts. Set this input to false
+-    for a middle school student, whom the yearly inputs can't tell apart. From
+-    age 18, enter full-time attendance: the model assumes it only up to age 17.
+-    An entry for one person sets everybody without an entry to false, so enter
+-    it for each person in the run.
++    for a middle school student, whom the yearly inputs can't tell apart. The
++    model assumes that a person in secondary school attends full time unless
++    is_full_time_student is false. An entry for one person sets everybody
++    without an entry to false, so enter it for each person in the run.
+     """
+     defined_for = StateCode.FL
+ 
+diff --git a/policyengine_us/variables/gov/states/il/dhs/tanf/income/unearned/il_tanf_countable_unearned_income.py b/policyengine_us/variables/gov/states/il/dhs/tanf/income/unearned/il_tanf_countable_unearned_income.py
+index 824a6703d960..f0d8b834d6fb 100644
+--- a/policyengine_us/variables/gov/states/il/dhs/tanf/income/unearned/il_tanf_countable_unearned_income.py
++++ b/policyengine_us/variables/gov/states/il/dhs/tanf/income/unearned/il_tanf_countable_unearned_income.py
+@@ -22,9 +22,9 @@ class il_tanf_countable_unearned_income(Variable):
+         adult = person("il_tanf_adult_in_filing_unit", period)
+         # PM 10-02-02-c exempts only the earned income of a child on TANF.
+         eligible_child = person("il_tanf_payment_eligible_child", period)
+-        # PM 03-04-02 requires an 18-year-old to attend full time. A formula can't
+-        # tell an unset is_full_time_student from an explicit false, so either one
+-        # keeps the student in the unit but leaves their income out.
++        # PM 03-04-02 requires an 18-year-old to attend full time. An entered false
++        # for is_full_time_student keeps the student in the unit but leaves their
++        # income out.
+         p = parameters(period).gov.states.il.dhs.tanf.age_threshold
+         minor = person("age_in_month", period) < p.minor_child
+         full_time = person("is_full_time_student", period.this_year)
+diff --git a/policyengine_us/variables/gov/states/mi/mdhhs/fip/eligibility/mi_fip_meets_dependent_child_age_limit.py b/policyengine_us/variables/gov/states/mi/mdhhs/fip/eligibility/mi_fip_meets_dependent_child_age_limit.py
+index cf7739ebf5dd..62ff3a6be91b 100644
+--- a/policyengine_us/variables/gov/states/mi/mdhhs/fip/eligibility/mi_fip_meets_dependent_child_age_limit.py
++++ b/policyengine_us/variables/gov/states/mi/mdhhs/fip/eligibility/mi_fip_meets_dependent_child_age_limit.py
+@@ -7,9 +7,8 @@ class mi_fip_meets_dependent_child_age_limit(Variable):
+     label = "Meets the Michigan FIP dependent child age and school criteria"
+     documentation = (
+         "Under 18, or 18 and attending high school or an equivalent program "
+-        "full time. For an 18-year-old, enter both is_in_secondary_school and "
+-        "is_full_time_student: the model can't tell a full-time status left "
+-        "out from one entered as false."
++        "full time. For an 18-year-old, enter is_in_secondary_school. The model "
++        "assumes full-time attendance unless is_full_time_student is false."
+     )
+     definition_period = YEAR
+     reference = (
+diff --git a/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py b/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py
+index 23267802159e..4a7ebe9502b4 100644
+--- a/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py
++++ b/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py
+@@ -49,9 +49,12 @@ class mt_tanf_eligible_child(Variable):
+         full_time_secondary = person("is_in_secondary_school", year) & person(
+             "is_full_time_student", year
+         )
+-        # Monthly school attendance does not describe equivalent training.
++        # Monthly school attendance does not describe equivalent training, but
++        # someone who attends high school part time is not in that training.
+         in_k12 = person("is_in_k12_school", year)
+-        full_time_training = full_time_secondary & ~in_k12
++        full_time_training = (
++            full_time_secondary & ~in_k12 & (attendance != status.ATTENDING)
++        )
+         full_time_school = where(
+             attendance == status.USE_ANNUAL,
+             full_time_secondary & in_k12,
+diff --git a/policyengine_us/variables/gov/states/sd/dss/tanf/eligibility/sd_tanf_eligible.py b/policyengine_us/variables/gov/states/sd/dss/tanf/eligibility/sd_tanf_eligible.py
+index b5cd4bace754..bdb2489abaaa 100644
+--- a/policyengine_us/variables/gov/states/sd/dss/tanf/eligibility/sd_tanf_eligible.py
++++ b/policyengine_us/variables/gov/states/sd/dss/tanf/eligibility/sd_tanf_eligible.py
+@@ -9,10 +9,10 @@ class sd_tanf_eligible(Variable):
+     documentation = (
+         "South Dakota requires a dependent child. The model checks age and "
+         "full-time secondary enrollment, but does not test for lack of parental "
+-        "support or parental unemployment. A pupil of 18 needs two entries, "
+-        "is_in_secondary_school and is_full_time_student, because the model takes "
+-        "only ages 5 to 17 as full-time pupils. One entry of is_full_time_student "
+-        "sets everybody without an entry to false, so enter it for each person."
++        "support or parental unemployment. For a pupil of 18, enter "
++        "is_in_secondary_school. The model assumes full-time attendance unless "
++        "is_full_time_student is false. One entry of is_full_time_student sets "
++        "everybody without an entry to false, so enter it for each person."
+     )
+     reference = (
+         "https://sdlegislature.gov/api/Statutes/28-7A-2.html",
+diff --git a/policyengine_us/variables/gov/states/va/dss/tanf/eligibility/va_tanf_is_dependent_child.py b/policyengine_us/variables/gov/states/va/dss/tanf/eligibility/va_tanf_is_dependent_child.py
+index c406f6020723..9138e9ce7d8d 100644
+--- a/policyengine_us/variables/gov/states/va/dss/tanf/eligibility/va_tanf_is_dependent_child.py
++++ b/policyengine_us/variables/gov/states/va/dss/tanf/eligibility/va_tanf_is_dependent_child.py
+@@ -17,8 +17,8 @@ class va_tanf_is_dependent_child(Variable):
+         "related to each other regardless of what is_related_to_head_or_spouse "
+         "says about their relationship to the person claiming them. "
+         "Supply va_tanf_authorized_placement for other known arrangements. "
+-        "From age 18, enter is_full_time_student as well: the model assumes "
+-        "full-time attendance only up to age 17. "
++        "The model assumes that a secondary school student attends full time "
++        "unless is_full_time_student is false. "
+         "Supply dependent-child overrides for every person "
+         "in the simulation for the month."
+     )
+diff --git a/policyengine_us/variables/gov/states/wa/dshs/sfa/eligibility/wa_sfa_student_pathway_eligible.py b/policyengine_us/variables/gov/states/wa/dshs/sfa/eligibility/wa_sfa_student_pathway_eligible.py
+index b70f9c90e764..1905928af0b7 100644
+--- a/policyengine_us/variables/gov/states/wa/dshs/sfa/eligibility/wa_sfa_student_pathway_eligible.py
++++ b/policyengine_us/variables/gov/states/wa/dshs/sfa/eligibility/wa_sfa_student_pathway_eligible.py
+@@ -31,7 +31,7 @@ class wa_sfa_student_pathway_eligible(Variable):
+         # is_in_secondary_school includes it. Attending a technical institution
+         # doesn't show the level.
+         in_secondary = person("is_in_secondary_school", year)
+-        full_time_or_disabled = person("is_full_time_student", year) | person(
+-            "is_disabled", year
++        full_time = person("is_full_time_student", year) & ~person(
++            "wa_tanf_attends_school_part_time", year
+         )
+-        return in_age_range & in_secondary & full_time_or_disabled
++        return in_age_range & in_secondary & (full_time | person("is_disabled", year))
+diff --git a/policyengine_us/variables/gov/states/wa/dshs/tanf/eligibility/wa_tanf_attends_school_part_time.py b/policyengine_us/variables/gov/states/wa/dshs/tanf/eligibility/wa_tanf_attends_school_part_time.py
+index 4ed5c08a4612..980bcd70b754 100644
+--- a/policyengine_us/variables/gov/states/wa/dshs/tanf/eligibility/wa_tanf_attends_school_part_time.py
++++ b/policyengine_us/variables/gov/states/wa/dshs/tanf/eligibility/wa_tanf_attends_school_part_time.py
+@@ -6,8 +6,8 @@ class wa_tanf_attends_school_part_time(Variable):
+     entity = Person
+     label = "Attends secondary school less than full time for Washington TANF and SFA"
+     documentation = (
+-        "Enter true for an 18-year-old in secondary school, or in training at the "
+-        "same level, whom the school doesn't count as a full-time student. "
++        "Enter true for a student of 18 to 20 in secondary school, or in training at "
++        "the same level, whom the school doesn't count as a full-time student. "
+         "Without this entry, an 18-year-old in secondary school counts as a child. "
+         "With it, the student and the student's income no longer count next to a "
+         "younger child. "
+diff --git a/policyengine_us/variables/gov/states/wa/dshs/tanf/income/wa_tanf_student_earnings_exempt.py b/policyengine_us/variables/gov/states/wa/dshs/tanf/income/wa_tanf_student_earnings_exempt.py
+index 61f81be868d8..1465dd0db9be 100644
+--- a/policyengine_us/variables/gov/states/wa/dshs/tanf/income/wa_tanf_student_earnings_exempt.py
++++ b/policyengine_us/variables/gov/states/wa/dshs/tanf/income/wa_tanf_student_earnings_exempt.py
+@@ -65,9 +65,10 @@ def _is_unit_caretaker(person, period):
+ def get_wa_pupil_wages_left_out(person, period, parameters):
+     """Whether somebody's wages stay out because of school, up to the age of 18.
+ 
+-    Under 18 any entry for school is enough. At 18 it takes secondary school and
+-    is_full_time_student. The wages of a head, a spouse and a parent of 18 or older
+-    count.
++    Under 18 any entry for school is enough. At 18 it takes full-time secondary
++    school, which is assumed unless is_full_time_student is false or
++    wa_tanf_attends_school_part_time is true. The wages of a head, a spouse and a
++    parent of 18 or older count.
+     """
+     p = parameters(period).gov.states.wa.dshs.tanf.income
+     year = period.this_year
+@@ -104,6 +105,7 @@ def get_wa_pupil_wages_left_out(person, period, parameters):
+         (age < p.student_secondary_max_age)
+         & person("is_in_secondary_school", year)
+         & full_time_student
++        & ~person("wa_tanf_attends_school_part_time", year)
+     )
+     return (enrolled_minor | secondary_student_under_max_age) & ~_is_unit_caretaker(
+         person, period
+diff --git a/policyengine_us/variables/household/demographic/person/is_full_time_student.py b/policyengine_us/variables/household/demographic/person/is_full_time_student.py
+index c18101298cee..0aac8296c428 100644
+--- a/policyengine_us/variables/household/demographic/person/is_full_time_student.py
++++ b/policyengine_us/variables/household/demographic/person/is_full_time_student.py
+@@ -19,4 +19,10 @@ class is_full_time_student(Variable):
+     def formula(person, period, parameters):
+         in_college = person("is_full_time_college_student", period)
+         in_k12 = person("is_in_k12_school", period)
+-        return in_college | in_k12
++        # is_in_k12_school is imputed only through age 17, so a secondary
++        # school student aged 18 or older is captured through
++        # is_in_secondary_school. Attendance is taken as full time, as it is
++        # for K-12; a caller records part-time attendance by setting
++        # is_full_time_student to false.
++        in_secondary_school = person("is_in_secondary_school", period)
++        return in_college | in_k12 | in_secondary_school
+diff --git a/policyengine_us/variables/household/demographic/person/is_in_secondary_school.py b/policyengine_us/variables/household/demographic/person/is_in_secondary_school.py
+index f780cb5f00ba..e3c33d6175b9 100644
+--- a/policyengine_us/variables/household/demographic/person/is_in_secondary_school.py
++++ b/policyengine_us/variables/household/demographic/person/is_in_secondary_school.py
+@@ -7,9 +7,8 @@ class is_in_secondary_school(Variable):
+     label = "Is in secondary school (or in an equivalent level of training)"
+     documentation = (
+         "Whether the person attends secondary school. Some programs also ask for "
+-        "full-time attendance. The model takes only ages 5 to 17 as full-time "
+-        "pupils, so for a pupil of 18 enter is_full_time_student too. An entry "
+-        "of is_full_time_student for one person sets everybody without an entry "
+-        "to false, so enter it for each person."
++        "full-time attendance. The model assumes it unless is_full_time_student "
++        "is false. An entry of is_full_time_student for one person sets everybody "
++        "without an entry to false, so enter it for each person."
+     )
+     definition_period = YEAR
