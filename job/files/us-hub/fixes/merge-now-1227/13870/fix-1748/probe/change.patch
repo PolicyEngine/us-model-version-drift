@@ -1,0 +1,94 @@
+diff --git a/changelog.d/us-snap-unemployment-months.fixed.md b/changelog.d/us-snap-unemployment-months.fixed.md
+index 54c18a363c63..e590895e6f35 100644
+--- a/changelog.d/us-snap-unemployment-months.fixed.md
++++ b/changelog.d/us-snap-unemployment-months.fixed.md
+@@ -1 +1,3 @@
+-Federal SNAP now spreads positive unemployment compensation evenly over the stated months of receipt. For a Texas adult in 2026 with 13 weeks from January, annual SNAP falls from $1,770 to $1,194 on $2,600 of compensation and from $1,260 to $966 on $6,000. Supply unemployment_compensation_start_month and weeks_unemployed for that year, or enter unemployment_compensation_months directly when time looking for work exceeds time paid. The work exemption can use assigned dates. Income keeps the annual average for missing, zero, imputed or carried dates, unknown duration, inconsistent receipt, cross-year periods and full years.
++When somebody without wages or self-employment income enters the start month and the weeks or months of their unemployment compensation, federal SNAP now counts it in those months instead of as a yearly average. For a Texas adult in 2026 with 13 weeks from January, annual SNAP falls from $1,770 to $1,194 on $2,600 of compensation and from $1,260 to $966 on $6,000. Supply `unemployment_compensation_start_month` and `weeks_unemployed` for that year, or enter `unemployment_compensation_months` directly when time looking for work exceeds time paid. Income keeps the yearly average for a claimant with wages, because wages entered for the year don't say when they stopped, for a home with somebody aged 65 or older, blind or disabled, and for missing, zero, imputed or carried dates, unknown duration, inconsistent receipt, cross-year periods and full years.
++
++When one person enters their months of unemployment compensation, other people in the same calculation now keep the months that their own entries give, and the SNAP work exemption that goes with them. For a Texas couple in 2026, one aged 30 with $2,600 over 13 weeks from January and one aged 32 with $2,400 over three entered months from April, annual SNAP goes from $2,253 to $2,148.
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/snap/income/unemployment_dates_beside_own_wages.yaml b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/unemployment_dates_beside_own_wages.yaml
+new file mode 100644
+index 000000000000..b707b8eecd9c
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/unemployment_dates_beside_own_wages.yaml
+@@ -0,0 +1,48 @@
++# 7 CFR 273.10(c): income counts in the months in which it's expected. Wages entered for
++# the year don't say when they stopped, so a claimant with wages keeps the yearly average
++# for both, and so does a home where the model works out SSI for the year.
++- name: A parent laid off for 13 weeks beside a claimant without wages
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      # $3,000 a month in nine months, $1,560 a month from July through September.
++      worker: {age: 35, employment_income: 27_000, unemployment_compensation: 4_680, unemployment_compensation_start_month: 7, weeks_unemployed: 13}
++      child1: {age: 8}
++      child2: {age: 6}
++      claimant: {age: 42, unemployment_compensation: 4_680, unemployment_compensation_start_month: 7, weeks_unemployed: 13}
++    tax_units:
++      home1: {members: [worker, child1, child2]}
++      home2: {members: [claimant]}
++    spm_units:
++      home1: {members: [worker, child1, child2]}
++      home2: {members: [claimant]}
++    families:
++      home1: {members: [worker, child1, child2]}
++      home2: {members: [claimant]}
++    households:
++      home1: {members: [worker, child1, child2], state_code: TX}
++      home2: {members: [claimant], state_code: TX}
++  output:
++    is_receiving_unemployment_compensation:
++      2026-06: [false, false, false, false]
++      2026-07: [true, false, false, true]
++    snap_unearned_income_person:
++      # $4,680 / 12 = $390, $4,680 / 3 = $1,560.
++      2026-01: [390, 0, 0, 0]
++      2026-07: [390, 0, 0, 1_560]
++
++- name: A senior whose SSI the model works out for the year
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      senior: {age: 70, social_security_retirement: 7_200, unemployment_compensation: 1_200, unemployment_compensation_start_month: 1, weeks_unemployed: 13}
++    households:
++      home: {members: [senior], state_code: TX}
++  output:
++    # $600 of Social Security, $100 of unemployment pay and $994 - ($700 - $20) = $314
++    # of SSI in every month.
++    snap_unearned_income_person:
++      2026-01: 1_014
++      2026-07: 1_014
+diff --git a/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income_person.py b/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income_person.py
+index aa23153e7065..1ab05ec17a5c 100644
+--- a/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income_person.py
++++ b/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income_person.py
+@@ -38,6 +38,15 @@ def monthly_unemployment(person, period):
+     known &= entered | (person("weeks_unemployed", year) > 0)
+     # A complete monthly record says when the pay came, so it isn't dated again.
+     known &= ~entered_pay(person, year, "monthly_unemployment_compensation")
++    if not known.any():
++        return average
++    # Somebody who was laid off has wages in the other months. Wages entered for
++    # the year count a twelfth in every month, so dating only the benefits would
++    # add both together in the months of the claim.
++    pay = add(person, year, ["employment_income", "self_employment_income"])
++    known &= pay == 0
++    # Calculated SSI is a yearly average too (see snap_counts_pay_by_month).
++    known &= ~person.spm_unit.any(person("is_ssi_aged_blind_disabled", year))
+     # Check every month so conflicting receipt flags keep the annual
+     # average throughout the year.
+     for month in year.get_subperiods(MONTH):
+@@ -89,7 +98,9 @@ class snap_unearned_income_person(Variable):
+     documentation = (
+         "Supply unemployment_compensation_start_month and weeks_unemployed "
+         "for the year. Weeks looking for work can exceed weeks paid, so enter "
+-        "unemployment_compensation_months directly when the paid span differs."
++        "unemployment_compensation_months directly when the paid span differs. "
++        "The dates move the income only for a person without wages or "
++        "self-employment income in that year."
+     )
+     reference = (
+         "https://www.ecfr.gov/current/title-7/section-273.10#p-273.10(c)(2)(i)",
