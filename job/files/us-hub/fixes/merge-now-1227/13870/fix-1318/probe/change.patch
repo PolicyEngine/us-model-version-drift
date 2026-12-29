@@ -1,0 +1,202 @@
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/snap/income/unemployment_dates_beside_other_people.yaml b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/unemployment_dates_beside_other_people.yaml
+new file mode 100644
+index 000000000000..a925871b7789
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/unemployment_dates_beside_other_people.yaml
+@@ -0,0 +1,61 @@
++# 7 CFR 273.10(c): income counts in the months in which it's expected. Another
++# person's entries never change when somebody's own benefits come.
++- name: A claim from March with 26 weeks, alone
++  period: 2026
++  input:
++    people:
++      first: {age: 42, unemployment_compensation: 7_800, unemployment_compensation_start_month: 3, weeks_unemployed: 26}
++    households:
++      first: {members: [first], state_code: TX}
++  output:
++    # $7,800 over six months from March.
++    snap_unearned_income_person:
++      2026-01: 0
++      2026-03: 1_300
++      2026-08: 1_300
++      2026-09: 0
++
++- name: The same claim beside somebody who enters the number of months
++  period: 2026
++  input:
++    people:
++      first: {age: 42, unemployment_compensation: 7_800, unemployment_compensation_start_month: 3, weeks_unemployed: 26}
++      second: {age: 42, unemployment_compensation: 6_000, unemployment_compensation_start_month: 1, unemployment_compensation_months: 6}
++    tax_units:
++      first: {members: [first]}
++      second: {members: [second]}
++    families:
++      first: {members: [first]}
++      second: {members: [second]}
++    spm_units:
++      first: {members: [first]}
++      second: {members: [second]}
++    households:
++      first: {members: [first], state_code: TX}
++      second: {members: [second], state_code: TX}
++  output:
++    snap_unearned_income_person:
++      2026-01: [0, 1_000]
++      2026-03: [1_300, 1_000]
++      2026-08: [1_300, 0]
++      2026-09: [0, 0]
++
++- name: A complete monthly record beside a start month that contradicts it
++  period: 2026
++  input:
++    people:
++      first:
++        age: 42
++        unemployment_compensation: 6_000
++        unemployment_compensation_start_month: 3
++        weeks_unemployed: 26
++        monthly_unemployment_compensation: {2026-01: 1_000, 2026-02: 1_000, 2026-03: 1_000, 2026-04: 1_000, 2026-05: 1_000, 2026-06: 1_000, 2026-07: 0, 2026-08: 0, 2026-09: 0, 2026-10: 0, 2026-11: 0, 2026-12: 0}
++    households:
++      first: {members: [first], state_code: TX}
++  output:
++    # The record isn't moved to March through August. Without pay in every month
++    # the year's average stands.
++    snap_unearned_income_person:
++      2026-01: 500
++      2026-03: 500
++      2026-07: 500
+diff --git a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_receiving_unemployment_compensation.py b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_receiving_unemployment_compensation.py
+index d2b4583a5539..3f78114237ee 100644
+--- a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_receiving_unemployment_compensation.py
++++ b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_receiving_unemployment_compensation.py
+@@ -3,6 +3,9 @@ from policyengine_us.tools.unemployment_compensation_inputs import (
+     START_MONTH as STORED_START_MONTH,
+     validate_start_month,
+ )
++from policyengine_us.variables.gov.usda.snap.eligibility.work_requirements.unemployment_compensation_months import (
++    months_of_receipt,
++)
+ 
+ # Start months (0 = January) for household positions 0 to 11 when a household
+ # situation supplies no unemployment_compensation_start_month. They are the
+@@ -119,7 +122,7 @@ class is_receiving_unemployment_compensation(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        months = person("unemployment_compensation_months", period.this_year)
++        months = months_of_receipt(person, period.this_year)
+         # Core stores some months without the input check: a restored dump, or
+         # a reform that gives the start month a formula.
+         stored = validate_start_month(person(STORED_START_MONTH, period.this_year))
+diff --git a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/unemployment_compensation_months.py b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/unemployment_compensation_months.py
+index 39f574d74547..926ce7cf5a3f 100644
+--- a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/unemployment_compensation_months.py
++++ b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/unemployment_compensation_months.py
+@@ -1,4 +1,36 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.general import has_input_for_period
++from policyengine_us.variables.gov.states.de.dss.poc.de_poc_countable_income import (
++    reported,
++)
++
++
++def _calculated_months(person, year):
++    # Reported unemployment compensation, or modeled state unemployment
++    # insurance when none is reported.
++    receives = person("total_unemployment_compensation", year) > 0
++    weeks = person("weeks_unemployed", year)
++    # NOTE: multiplying before dividing keeps whole weeks exact, so 13
++    # weeks gives exactly 3 months before rounding up.
++    months_from_weeks = np.ceil(
++        clip(weeks, 0, WEEKS_IN_YEAR) * MONTHS_IN_YEAR / WEEKS_IN_YEAR
++    )
++    months = where(weeks > 0, months_from_weeks, MONTHS_IN_YEAR)
++    return where(receives, months, 0).astype(int)
++
++
++def months_of_receipt(person, year):
++    """Each person's months, whoever else in the calculation enters theirs.
++
++    Once one person has an entry, Core gives everybody else 0 months
++    (PolicyEngine/policyengine-core#810). They keep the calculated months.
++    """
++    name = "unemployment_compensation_months"
++    months = person(name, year)
++    if not has_input_for_period(person.simulation, name, year):
++        return months
++    entered = reported(person, name, year)
++    return where(entered, months, _calculated_months(person, year))
+ 
+ 
+ class unemployment_compensation_months(Variable):
+@@ -25,14 +57,4 @@ class unemployment_compensation_months(Variable):
+     reference = "https://www.ecfr.gov/current/title-7/section-273.7#p-273.7(b)(1)(v)"
+ 
+     def formula(person, period, parameters):
+-        # Reported unemployment compensation, or modeled state unemployment
+-        # insurance when none is reported.
+-        receives = person("total_unemployment_compensation", period) > 0
+-        weeks = person("weeks_unemployed", period)
+-        # NOTE: multiplying before dividing keeps whole weeks exact, so 13
+-        # weeks gives exactly 3 months before rounding up.
+-        months_from_weeks = np.ceil(
+-            clip(weeks, 0, WEEKS_IN_YEAR) * MONTHS_IN_YEAR / WEEKS_IN_YEAR
+-        )
+-        months = where(weeks > 0, months_from_weeks, MONTHS_IN_YEAR)
+-        return where(receives, months, 0).astype(int)
++        return _calculated_months(person, period)
+diff --git a/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income_person.py b/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income_person.py
+index 6ea8011737a7..678599fdd924 100644
+--- a/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income_person.py
++++ b/policyengine_us/variables/gov/usda/snap/income/snap_unearned_income_person.py
+@@ -1,7 +1,14 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.tools.general import has_input_for_period
++from policyengine_us.variables.gov.states.de.dss.poc.de_poc_countable_income import (
++    reported,
++)
++from policyengine_us.variables.gov.usda.snap.eligibility.work_requirements.unemployment_compensation_months import (
++    months_of_receipt,
++)
+ from policyengine_us.variables.gov.usda.snap.income.snap_counts_pay_by_month import (
+     counted_pay,
++    entered_pay,
+ )
+ 
+ 
+@@ -21,7 +28,7 @@ def monthly_unemployment(person, period):
+     ):
+         return average
+     start = person(start_name, year)
+-    months = person("unemployment_compensation_months", year)
++    months = months_of_receipt(person, year)
+     known = (
+         (total > 0)
+         & (start > 0)
+@@ -29,10 +36,10 @@ def monthly_unemployment(person, period):
+         & (months < MONTHS_IN_YEAR)
+         & (start + months <= MONTHS_IN_YEAR + 1)
+     )
+-    if not has_input_for_period(simulation, "unemployment_compensation_months", year):
+-        if not has_input_for_period(simulation, "weeks_unemployed", year):
+-            return average
+-        known &= person("weeks_unemployed", year) > 0
++    entered = reported(person, "unemployment_compensation_months", year)
++    known &= entered | (person("weeks_unemployed", year) > 0)
++    # A complete monthly record says when the pay came, so it isn't dated again.
++    known &= ~entered_pay(person, year, "monthly_unemployment_compensation")
+     # Check every month so conflicting receipt flags keep the annual
+     # average throughout the year.
+     for month in year.get_subperiods(MONTH):
+@@ -57,8 +64,9 @@ def excludes_account_interest(person, period, parameters):
+ def unearned_source(person, period, source):
+     if source != "total_unemployment_compensation":
+         return add(person, period, [source])
+-    # Amounts entered for every month count first, then a dated claim, then
+-    # the year's average.
++    # A complete monthly record counts in its months where
++    # snap_counts_pay_by_month allows it, and as the year's average elsewhere.
++    # Without one, a dated claim counts in its months, then the average.
+     amount = monthly_unemployment(person, period)
+     return counted_pay(person, period, "monthly_unemployment_compensation", amount)
+ 
