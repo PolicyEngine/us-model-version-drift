@@ -1,0 +1,1850 @@
+diff --git a/changelog.d/ssi-month-of-65.fixed.md b/changelog.d/ssi-month-of-65.fixed.md
+new file mode 100644
+index 000000000000..056827453eff
+--- /dev/null
++++ b/changelog.d/ssi-month-of-65.fixed.md
+@@ -0,0 +1 @@
++Use the supplied birth month and optional day to time individual age-based SSI claims and selected state benefits. For a person turning 65 on February 15, 2026 with no other income, annual SSI falls from $11,928 to $9,940 because payments begin in March. Illinois excludes the waiting month from AABD cash assistance unless the person receives SSI or income rules it out, and earlier months can qualify for adult Medicaid.
+diff --git a/policyengine_us/parameters/gov/ssa/ssi/payment_starts_month_after_eligibility.yaml b/policyengine_us/parameters/gov/ssa/ssi/payment_starts_month_after_eligibility.yaml
+new file mode 100644
+index 000000000000..54f0677081f5
+--- /dev/null
++++ b/policyengine_us/parameters/gov/ssa/ssi/payment_starts_month_after_eligibility.yaml
+@@ -0,0 +1,21 @@
++description: The Social Security Administration starts Supplemental Security Income payments in the month after initial eligibility.
++values:
++  # Earlier initial payments are modeled at the full monthly rate.
++  # Former 42 USC 1382(c) prorated the first month (18/31 for July 15, 1995).
++  1975-01-01: false
++  # First full month for applications filed on or after August 22, 1996.
++  1996-09-01: true
++metadata:
++  unit: bool
++  label: SSI payment starts the month after initial eligibility
++  reference:
++    - title: 42 U.S.C. 1382(c)(7) and effective date of 1996 amendment, Pub. L. 104-193 § 204(a), (d), 110 Stat. 2188
++      href: https://www.law.cornell.edu/uscode/text/42/1382#c_7
++    - title: Public Law 104-193 § 204(d)(2), federally administered supplements
++      href: https://www.govinfo.gov/content/pkg/PLAW-104publ193/pdf/PLAW-104publ193.pdf
++    - title: 20 CFR § 416.2015(c)
++      href: https://www.ecfr.gov/current/title-20/section-416.2015
++    - title: POMS SI 01415.058 A, federally administered supplements
++      href: https://secure.ssa.gov/poms.nsf/lnx/0501415058
++    - title: 20 CFR § 416.501
++      href: https://www.ecfr.gov/current/title-20/section-416.501
+diff --git a/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py b/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py
+index 5159fd71f6d4..0b542aa0365b 100644
+--- a/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py
++++ b/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py
+@@ -562,11 +562,20 @@ def test_couple_food_pmv_uses_payment_rate_and_splits_countable_income(month):
+         "ssi_income_deemed_from_ineligible_spouse_monthly": zero,
+         "is_ssi_aged_blind_disabled": np.ones(3, dtype=bool),
+         "is_child": zero.astype(bool),
++        # All three qualify by disability, so no payment waits for a birthday.
++        "age": np.full(3, 50.0),
++        "social_security_birth_month": zero,
++        "social_security_birth_day": zero,
++        "is_blind": zero.astype(bool),
++        "is_ssi_disabled": np.ones(3, dtype=bool),
++        "ssi_claim_is_joint": zero.astype(bool),
+     }
+ 
+     def person(name, period):
+         return values[name]
+ 
++    person.count = 3
++
+     # No one here has a student exclusion, so a couple's total is each row's zero.
+     person.marital_unit = SimpleNamespace(sum=lambda values: values)
+     # Direct formula calls supply monthly values and no annual overrides.
+@@ -579,6 +588,7 @@ def test_couple_food_pmv_uses_payment_rate_and_splits_countable_income(month):
+         ),
+         tax_benefit_system=system,
+         _get_visible_branch_names=lambda: ("default",),
++        _get_recorded_input_array=lambda name, period: None,
+     )
+ 
+     def parameters(period):
+diff --git a/policyengine_us/tests/core/test_ssi_status_before_1975.py b/policyengine_us/tests/core/test_ssi_status_before_1975.py
+new file mode 100644
+index 000000000000..76551a985c50
+--- /dev/null
++++ b/policyengine_us/tests/core/test_ssi_status_before_1975.py
+@@ -0,0 +1,30 @@
++"""SSI status entered for years before the model's age limit starts in 1975."""
++
++from policyengine_us import Simulation
++
++
++def _calculate(people):
++    situation = {
++        "people": {
++            name: {
++                "is_ssi_aged_blind_disabled": {"1974": True},
++                "meets_ssi_resource_test": {"1974-01": True},
++                "is_ssi_qualified_noncitizen": {"1974-01": False},
++                "immigration_status": {"1974": "CITIZEN"},
++                "ssi_in_public_institution_full_month": {"1974-01": False},
++            }
++            if entered
++            else {}
++            for name, entered in people.items()
++        },
++        "households": {name: {"members": [name]} for name in people},
++    }
++    return Simulation(situation=situation).calculate("is_ssi_eligible", "1974-01")
++
++
++def test_entered_status_needs_no_age_limit():
++    assert _calculate({"one": True}).tolist() == [True]
++
++
++def test_person_without_an_entry_keeps_false_beside_another():
++    assert _calculate({"one": True, "other": False}).tolist() == [True, False]
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..b48cb1cdc126
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi.yaml
+index 5364ed519a6e..a1ea05b5e486 100644
+--- a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi.yaml
+@@ -107,3 +107,575 @@
+     ssi_countable_income: 0
+     # 994 x 12 = 11,928. Counting the interest would give 9,768.
+     ssi: 11_928
++
++- name: December 15 birthday leaves no payable months in 2026.
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 12
++    social_security_birth_day: 15
++    takes_up_ssi_if_eligible: true
++  output:
++    # Attains 65 on December 14. First payment is due in January 2027.
++    is_ssi_eligible:
++      2026-01: false
++      2026-02: false
++      2026-03: false
++      2026-04: false
++      2026-05: false
++      2026-06: false
++      2026-07: false
++      2026-08: false
++      2026-09: false
++      2026-10: false
++      2026-11: false
++      2026-12: true
++    ssi:
++      2026: 0
++      2026-12: 0
++
++- name: Birth month timing for March 15.
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 3
++    social_security_birth_day: 15
++  output:
++    # Eligible March 14, paid April through December at 9 x 994.
++    ssi:
++      2026: 8946
++      2026-01: 0
++      2026-02: 0
++      2026-03: 0
++      2026-04: 994
++    is_ssi_eligible:
++      2026-02: false
++      2026-03: true
++    uncapped_ssi:
++      2026-03: 994
++
++- name: Birth month timing for an unknown month.
++  period: 2026
++  input:
++    age: 65
++  output:
++    # 12 payable months x 994. The annual age test applies.
++    ssi:
++      2026: 11928
++      2026-01: 994
++      2026-02: 994
++      2026-03: 994
++    is_ssi_eligible:
++      2026-01: true
++      2026-02: true
++
++- name: Birth month timing for February 1.
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 2
++    social_security_birth_day: 1
++  output:
++    # 11 payable months x 994. A first-day birthday moves attainment back a month.
++    ssi:
++      2026: 10934
++      2026-01: 0
++      2026-02: 994
++      2026-03: 994
++    is_ssi_eligible:
++      2026-01: true
++      2026-02: true
++
++- name: Birth month timing for February 2.
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 2
++    social_security_birth_day: 2
++  output:
++    # 10 payable months x 994. A first-day birthday moves attainment back a month.
++    ssi:
++      2026: 9940
++      2026-01: 0
++      2026-02: 0
++      2026-03: 994
++    is_ssi_eligible:
++      2026-01: false
++      2026-02: true
++
++- name: Birth month timing for February without a day.
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 2
++  output:
++    # 10 payable months x 994. A missing day leaves attainment in February.
++    ssi:
++      2026: 9940
++      2026-01: 0
++      2026-02: 0
++      2026-03: 994
++    is_ssi_eligible:
++      2026-01: false
++      2026-02: true
++
++- name: Birth month timing for January 1.
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 1
++    social_security_birth_day: 1
++  output:
++    # 12 payable months x 994. Attained 65 on December 31 of the previous year.
++    ssi:
++      2026: 11928
++      2026-01: 994
++      2026-02: 994
++      2026-03: 994
++    is_ssi_eligible:
++      2026-01: true
++      2026-02: true
++
++- name: Birth month timing for January 2.
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 1
++    social_security_birth_day: 2
++  output:
++    # 11 payable months x 994. A first-day birthday moves attainment back a month.
++    ssi:
++      2026: 10934
++      2026-01: 0
++      2026-02: 994
++      2026-03: 994
++    is_ssi_eligible:
++      2026-01: true
++      2026-02: true
++
++- name: Birth month timing for age 64.
++  period: 2026
++  input:
++    age: 64
++    social_security_birth_month: 3
++    social_security_birth_day: 15
++  output:
++    # 0 payable months x 994.
++    ssi:
++      2026: 0
++      2026-01: 0
++      2026-02: 0
++      2026-03: 0
++    is_ssi_eligible:
++      2026-01: false
++      2026-02: false
++
++- name: Birth month timing for age 66.
++  period: 2026
++  input:
++    age: 66
++    social_security_birth_month: 12
++    social_security_birth_day: 15
++  output:
++    # 12 payable months x 994.
++    ssi:
++      2026: 11928
++      2026-01: 994
++      2026-02: 994
++      2026-03: 994
++    is_ssi_eligible:
++      2026-01: true
++      2026-02: true
++
++- name: Birth month timing for blindness.
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 12
++    is_blind: true
++  output:
++    # 12 payable months x 994.
++    ssi:
++      2026: 11928
++      2026-01: 994
++      2026-02: 994
++      2026-03: 994
++    is_ssi_eligible:
++      2026-01: true
++      2026-02: true
++
++- name: Birth month timing for SSI disability.
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 12
++    is_ssi_disabled: true
++  output:
++    # 12 payable months x 994.
++    ssi:
++      2026: 11928
++      2026-01: 994
++      2026-02: 994
++      2026-03: 994
++    is_ssi_eligible:
++      2026-01: true
++      2026-02: true
++
++- name: Birth month timing for an entered annual status.
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 12
++    is_ssi_aged_blind_disabled: true
++  output:
++    # 12 payable months x 994.
++    ssi:
++      2026: 11928
++      2026-01: 994
++      2026-02: 994
++      2026-03: 994
++    is_ssi_eligible:
++      2026-01: true
++      2026-02: true
++
++- name: Birth month timing for yearly Social Security of 12_167.88.
++  # Three float32 steps near $994 cover the annual-to-monthly conversion.
++  absolute_error_margin: 0.00018310546875
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 3
++    social_security_birth_day: 15
++    social_security_retirement: 12_167.88
++  output:
++    # April pays max(0, 994 - (1,013.99 - 20)) = 0.01.
++    ssi:
++      2026-01: 0
++      2026-02: 0
++      2026-03: 0
++      2026-04: 0.01
++
++- name: Birth month timing for yearly Social Security of 12_168.
++  # Three float32 steps near $994 cover the annual-to-monthly conversion.
++  absolute_error_margin: 0.00018310546875
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 3
++    social_security_birth_day: 15
++    social_security_retirement: 12_168
++  output:
++    # April pays max(0, 994 - (1,014 - 20)) = 0.
++    ssi:
++      2026-01: 0
++      2026-02: 0
++      2026-03: 0
++      2026-04: 0
++
++- name: Birth month timing for yearly Social Security of 12_168.12.
++  # Three float32 steps near $994 cover the annual-to-monthly conversion.
++  absolute_error_margin: 0.00018310546875
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 3
++    social_security_birth_day: 15
++    social_security_retirement: 12_168.12
++  output:
++    # April pays max(0, 994 - (1,014.01 - 20)) = 0.
++    ssi:
++      2026-01: 0
++      2026-02: 0
++      2026-03: 0
++      2026-04: 0
++
++- name: Birth month timing for a nonparticipant.
++  period: 2026
++  input:
++    age: 65
++    social_security_birth_month: 3
++    social_security_birth_day: 15
++    takes_up_ssi_if_eligible: false
++  output:
++    # Nine months x 994 available, none received.
++    ssi_if_takes_up: 8946
++    ssi: 0
++
++- name: Birth month timing for attainment in 1995-07.
++  period: 1995
++  input:
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++  output:
++    # Before September 1996 pay the individual rate immediately, afterwards wait one month.
++    is_ssi_eligible:
++      1995-07: true
++    ssi:
++      1995-07: 458
++
++- name: Birth month timing for attainment in 1996-08.
++  period: 1996
++  input:
++    age: 65
++    social_security_birth_month: 8
++    social_security_birth_day: 15
++  output:
++    # Before September 1996 pay the individual rate immediately, afterwards wait one month.
++    is_ssi_eligible:
++      1996-08: true
++    ssi:
++      1996-08: 470
++
++- name: September 1996 attainment defers the first payment to October.
++  period: 1996
++  input:
++    age: 65
++    social_security_birth_month: 9
++    social_security_birth_day: 15
++  output:
++    # Before September 1996 pay the individual rate immediately, afterwards wait one month.
++    is_ssi_eligible:
++      1996-09: true
++    ssi:
++      1996-09: 0
++      1996-10: 470
++
++- name: Birth month timing for attainment in 1997-07.
++  period: 1997
++  input:
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++  output:
++    # Before September 1996 pay the individual rate immediately, afterwards wait one month.
++    is_ssi_eligible:
++      1997-07: true
++    ssi:
++      1997-07: 0
++      1997-08: 484
++
++- name: Birth month timing differs across two separate households.
++  period: 2026
++  input:
++    people:
++      march:
++        age: 65
++        social_security_birth_month: 3
++        social_security_birth_day: 15
++      unknown:
++        age: 65
++    households:
++      first:
++        members: [march]
++      second:
++        members: [unknown]
++    marital_units:
++      first:
++        members: [march]
++      second:
++        members: [unknown]
++  output:
++    # 9 x 994 and 12 x 994.
++    ssi: [8_946, 11_928]
++
++- name: Birth month timing with a spouse aged 70.
++  period: 2026
++  input:
++    people:
++      claimant:
++        age: 65
++        social_security_birth_month: 7
++        social_security_birth_day: 15
++      spouse:
++        age: 70
++    marital_units:
++      couple:
++        members: [claimant, spouse]
++    households:
++      home:
++        members: [claimant, spouse]
++  output:
++    # Each gets 1,491 / 2 per month for all 12 months.
++    ssi:
++      2026: [8_946, 8_946]
++      2026-06: [745.50, 745.50]
++      2026-07: [745.50, 745.50]
++      2026-08: [745.50, 745.50]
++
++- name: Birth month timing with a spouse aged 50.
++  period: 2026
++  input:
++    people:
++      claimant:
++        age: 65
++        social_security_birth_month: 7
++        social_security_birth_day: 15
++      spouse:
++        age: 50
++    marital_units:
++      couple:
++        members: [claimant, spouse]
++    households:
++      home:
++        members: [claimant, spouse]
++  output:
++    # Only the claimant receives SSI, 5 x 994 from August.
++    ssi:
++      2026: [4_970, 0]
++      2026-06: [0, 0]
++      2026-07: [0, 0]
++      2026-08: [994, 0]
++
++- name: SSI and the federally administered CA supplement start together in April.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    state_code: CA
++    age: 65
++    social_security_birth_month: 3
++    social_security_birth_day: 15
++  output:
++    ssi:
++      2026-03: 0
++      2026-04: 994
++    ca_state_supplement_person:
++      2026-03: 0
++      2026-04: 239.94
++
++- name: SSI and the federally administered NJ supplement start together in April.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    state_code: NJ
++    age: 65
++    social_security_birth_month: 3
++    social_security_birth_day: 15
++  output:
++    ssi:
++      2026-03: 0
++      2026-04: 994
++    nj_ssp:
++      2026-03: 0
++      2026-04: 31.25
++
++- name: SSI and the federally administered IA supplement start together in April.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    state_code: IA
++    age: 65
++    social_security_birth_month: 3
++    social_security_birth_day: 15
++    ia_ssa_category: FAMILY_LIFE_HOME
++  output:
++    ssi:
++      2026-03: 0
++      2026-04: 994
++    ia_ssa_federal:
++      2026-03: 0
++      2026-04: 142
++
++- name: SSI and the federally administered VT supplement start together in April.
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    state_code: VT
++    age: 65
++    social_security_birth_month: 3
++    social_security_birth_day: 15
++  output:
++    ssi:
++      2026-03: 0
++      2026-04: 994
++    vt_aabd_federal:
++      2026-03: 0
++      2026-04: 55.68
++
++- name: An annual status override applies only to the household that entered it.
++  period: 2026
++  input:
++    people:
++      override:
++        age: 65
++        social_security_birth_month: 12
++        is_ssi_aged_blind_disabled: true
++      february:
++        age: 65
++        social_security_birth_month: 2
++        social_security_birth_day: 15
++    households:
++      first:
++        members: [override]
++      second:
++        members: [february]
++    marital_units:
++      first:
++        members: [override]
++      second:
++        members: [february]
++  output:
++    # The first claim keeps 12 x $994. The second receives March-December, 10 x $994.
++    ssi:
++      2026: [11_928, 9_940]
++      2026-02: [994, 0]
++      2026-03: [994, 994]
++
++- name: Illinois excludes a February 2025 SSI waiting month from AABD cash.
++  period: 2025
++  input:
++    state_code: IL
++    age: 65
++    social_security_birth_month: 2
++    social_security_birth_day: 15
++  output:
++    # No SSI receipt or income denial, so no $788.90 + $62.43 grant.
++    # March through December pay 10 x $967. SNAP is 2 x $292 + 7 x $63 + 3 x $70.
++    il_aabd:
++      2025-02: 0
++    ssi: 9_670
++    snap: 1_235
++
++- name: Illinois does not count an AABD grant as income while waiting for SSI.
++  period: 2026
++  input:
++    state_code: IL
++    age: 65
++    social_security_birth_month: 2
++    social_security_birth_day: 15
++  output:
++    # 10 x $994 SSI. SNAP is 2 x $298 + 7 x ($298 - ceil(.30 x (994 - 209)))
++    # + 3 x ($306 - ceil(.30 x (994 - 217))) = $1,246.
++    il_aabd:
++      2026-02: 0
++    ssi: 9_940
++    snap: 1_246
++
++- name: Illinois retains the income denial route in the month of attainment.
++  period: 2026
++  input:
++    state_code: IL
++    age: 65
++    social_security_birth_month: 2
++    social_security_retirement: 12_180
++  output:
++    # $994 - ($12,180 / 12 - $20) = -$1 before the payment floor.
++    uncapped_ssi:
++      2026-02: -1
++    il_aabd_non_financial_eligible_person:
++      2026-02: true
++
++- name: South Dakota adult Medicaid precedes December Medicare and January SSI.
++  period: 2026
++  input:
++    state_code: SD
++    age: 65
++    social_security_birth_month: 12
++    social_security_birth_day: 15
++  output:
++    # Eleven adult months (January-November), one Medicare month, zero SSI months.
++    ssi: 0
++    is_ssi_recipient_for_medicaid: false
++    is_adult_for_medicaid_nfc: true
++    is_medicare_eligible: true
++    medicaid_enrolled_for_any_month: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_before_1975.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_before_1975.yaml
+new file mode 100644
+index 000000000000..fc5a28d0d254
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_before_1975.yaml
+@@ -0,0 +1,8 @@
++# SSI began in January 1974, before the model's age limit and its rule on the first
++# month of payment. The entered entitlement is paid from the first month.
++- name: An entered entitlement is paid in 1974 and 1975
++  period: 1974-01
++  input:
++    uncapped_ssi: {"1974-01": 140, "1974-12": 146, "1975-01": 146}
++  output:
++    ssi_if_takes_up: {"1974-01": 140, "1974-12": 146, "1975-01": 146}
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ia/hhs/ssa/ia_ssa_nonfinancial_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/ia/hhs/ssa/ia_ssa_nonfinancial_eligible.yaml
+index 7fa2ff3314be..a0fc486048dd 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ia/hhs/ssa/ia_ssa_nonfinancial_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ia/hhs/ssa/ia_ssa_nonfinancial_eligible.yaml
+@@ -73,3 +73,32 @@
+   output:
+     # With no income, uncapped SSI is 994, so the applicant must apply for SSI.
+     ia_ssa_nonfinancial_eligible: false
++
++- name: Age attainment in July with a supplied birth month.
++  period: 2026
++  input:
++    state_code: IA
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++  output:
++    # Attains 65 on July 14, one month before the first SSI payment.
++    ia_ssa_nonfinancial_eligible:
++      2026-06: false
++      2026-07: true
++      2026-08: true
++
++- name: Age attainment in July for SMME with a supplied birth month.
++  period: 2026
++  input:
++    state_code: IA
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++    ia_ssa_category: SMME
++  output:
++    # Attains 65 on July 14, one month before the first SSI payment.
++    ia_ssa_nonfinancial_eligible:
++      2026-06: false
++      2026-07: true
++      2026-08: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.yaml
+index 0ef1fea05282..3b3c55516e0d 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.yaml
+@@ -562,3 +562,19 @@
+     # In June $4,000 exceeds $2,000 and $18,648 / 12 - $52 exceeds $1,501.06.
+     in_ssp_rcap: {2014-05: [1501.06, 0], 2014-06: [0, 0]}
+     in_ssp_rcap_eligible: {2014-05: [true, true], 2014-06: [false, false]}
++
++- name: Age attainment in July with a supplied birth month.
++  period: 2026
++  input:
++    state_code: IN
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++    in_resides_in_licensed_residential_facility: true
++    medicaid_enrolled_for_ssi_state_supplement: true
++  output:
++    # Attains 65 on July 14, one month before the first SSI payment.
++    in_ssp_rcap_eligible:
++      2026-06: false
++      2026-07: true
++      2026-08: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ma/dta/tcap/eaedc/eligibility/non_financial/ma_eaedc_eligible_elderly_present.yaml b/policyengine_us/tests/policy/baseline/gov/states/ma/dta/tcap/eaedc/eligibility/non_financial/ma_eaedc_eligible_elderly_present.yaml
+index 97aba1ef850c..bc107f84a82b 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ma/dta/tcap/eaedc/eligibility/non_financial/ma_eaedc_eligible_elderly_present.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ma/dta/tcap/eaedc/eligibility/non_financial/ma_eaedc_eligible_elderly_present.yaml
+@@ -24,3 +24,20 @@
+     state_code: MA
+   output:
+     ma_eaedc_eligible_elderly_present: false
++
++- name: Age attainment in March with a supplied birth month.
++  period: 2026
++  input:
++    state_code: MA
++    age: 65
++    social_security_birth_month: 3
++    social_security_birth_day: 15
++  output:
++    # Too young through February, then SSI eligible from March.
++    is_ssi_eligible:
++      2026-02: false
++      2026-03: true
++    ma_eaedc_eligible_elderly_present:
++      2026-01: false
++      2026-02: false
++      2026-03: false
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/eligibility/mn_msa_eligible_person.yaml b/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/eligibility/mn_msa_eligible_person.yaml
+index 79af22f24fdc..2c8e69375365 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/eligibility/mn_msa_eligible_person.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/eligibility/mn_msa_eligible_person.yaml
+@@ -342,3 +342,17 @@
+     ssi: [0, 994]
+     # 256D.425 subd. 1: only excess income leaves a person without SSI eligible.
+     mn_msa_eligible_person: [false, true]
++
++- name: Age attainment in July with a supplied birth month.
++  period: 2026
++  input:
++    state_code: MN
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++  output:
++    # Attains 65 on July 14, one month before the first SSI payment.
++    mn_msa_eligible_person:
++      2026-06: false
++      2026-07: true
++      2026-08: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mo/dss/ssp/mo_ssp_category_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/mo/dss/ssp/mo_ssp_category_eligible.yaml
+index a9c81b76827c..2f3ef79af22d 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mo/dss/ssp/mo_ssp_category_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mo/dss/ssp/mo_ssp_category_eligible.yaml
+@@ -131,3 +131,18 @@
+         state_code: MO
+   output:
+     mo_ssp_category_eligible: false
++
++- name: Age attainment in July with a supplied birth month.
++  period: 2026
++  input:
++    state_code: MO
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++    mo_ssp_living_arrangement: RCF_LEVEL_I
++  output:
++    # Attains 65 on July 14, one month before the first SSI payment.
++    mo_ssp_category_eligible:
++      2026-06: false
++      2026-07: true
++      2026-08: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/nh/dhhs/ssp/nh_ssp.yaml b/policyengine_us/tests/policy/baseline/gov/states/nh/dhhs/ssp/nh_ssp.yaml
+index f183b555ea5f..a2c65314c32a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/nh/dhhs/ssp/nh_ssp.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/nh/dhhs/ssp/nh_ssp.yaml
+@@ -1129,3 +1129,17 @@
+     nh_ssp_countable_income: [1_933, 1_933]
+     # $1,934 - $1,933 = $1, below the He-W 670.03(a)(4) minimum of $2.
+     nh_ssp: [0, 0]
++
++- name: Age attainment in July with a supplied birth month.
++  period: 2026
++  input:
++    state_code: NH
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++  output:
++    # Attains 65 on July 14, one month before the first SSI payment.
++    nh_ssp_eligible:
++      2026-06: false
++      2026-07: true
++      2026-08: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/oh/dbh/rss/oh_rss.yaml b/policyengine_us/tests/policy/baseline/gov/states/oh/dbh/rss/oh_rss.yaml
+index 27e69aa32638..20cd0fd8a2c0 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/oh/dbh/rss/oh_rss.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/oh/dbh/rss/oh_rss.yaml
+@@ -721,3 +721,22 @@
+   output:
+     # $1,500 + $1,500.01 exceeds $3,000 by $0.01, so neither spouse is paid.
+     oh_rss: [0, 0]
++
++- name: Age attainment in July with a supplied birth month.
++  period: 2026
++  input:
++    state_code: OH
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++    oh_rss_certified: true
++    oh_rss_medicaid_eligible:
++      2026-06: true
++      2026-07: true
++      2026-08: true
++  output:
++    # Attains 65 on July 14, one month before the first SSI payment.
++    oh_rss_eligible:
++      2026-06: false
++      2026-07: true
++      2026-08: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement.yaml b/policyengine_us/tests/policy/baseline/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement.yaml
+index 670fdb9a5b9d..40a1587ed395 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement.yaml
+@@ -296,3 +296,33 @@
+   output:
+     sc_ssi_state_supplement_eligible: false
+     sc_ssi_state_supplement: 0
++
++- name: Age attainment in July with a supplied birth month.
++  period: 2026
++  input:
++    state_code: SC
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++    sc_ssi_state_supplement_ssi_application_month:
++      2026-07: true
++    is_in_residential_care_facility: true
++  output:
++    # 1,804 less no SSI in July, then 1,804 - 994 = 810.
++    sc_ssi_state_supplement:
++      2026-06: 0
++      2026-07: 1804
++      2026-08: 810
++
++- name: No supplied birth month keeps the full year of residential care payments.
++  period: 2026
++  input:
++    state_code: SC
++    age: 65
++    is_in_residential_care_facility: true
++  output:
++    # 12 x (1,804 - 994) = 9,720.
++    sc_ssi_state_supplement:
++      2026-01: 810
++      2026-12: 810
++      2026: 9_720
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/sd/dss/ssp/sd_ssp.yaml b/policyengine_us/tests/policy/baseline/gov/states/sd/dss/ssp/sd_ssp.yaml
+index 54e4ce831b99..f69d2b21ad74 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/sd/dss/ssp/sd_ssp.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/sd/dss/ssp/sd_ssp.yaml
+@@ -816,3 +816,19 @@
+     sd_ssp:
+       2025-01: 1_359.55
+       2025-07: 1_359.55
++
++- name: Age attainment in July with a supplied birth month.
++  period: 2026
++  input:
++    state_code: SD
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++    sd_ssp_care_certified: true
++    sd_ssp_approved_care_cost: 26_400
++  output:
++    # 26,400 / 12 = 2,200 care cost, then 2,200 - 994 = 1,206.
++    sd_ssp_care:
++      2026-06: 0
++      2026-07: 2200
++      2026-08: 1206
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/va/dars/ag/va_ag.yaml b/policyengine_us/tests/policy/baseline/gov/states/va/dars/ag/va_ag.yaml
+index 3480a7ed29bb..6a252db63449 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/va/dars/ag/va_ag.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/va/dars/ag/va_ag.yaml
+@@ -621,3 +621,18 @@
+     # https://www.dss.virginia.gov/media/vdss/licensing/documents/assisted-living-facilities/additional-resources/ARC2026_ag_rate_letter.pdf
+     # Grants: 2,217 - 990 = 1,227 each; third adult 2,217 - 1,980 = 237.
+     va_ag: [1_227, 1_227, 237]
++
++- name: Age attainment in July with a supplied birth month.
++  period: 2026
++  input:
++    state_code: VA
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++    va_ag_certified: true
++  output:
++    # Attains 65 on July 14, one month before the first SSI payment.
++    va_ag_eligible:
++      2026-06: false
++      2026-07: true
++      2026-08: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/vt/dcf/aabd/vt_aabd_ep.yaml b/policyengine_us/tests/policy/baseline/gov/states/vt/dcf/aabd/vt_aabd_ep.yaml
+index 42107587ec20..a8f1672a9549 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/vt/dcf/aabd/vt_aabd_ep.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/vt/dcf/aabd/vt_aabd_ep.yaml
+@@ -634,6 +634,28 @@
+     vt_aabd_ep_is_spouse: [false, false, false]
+     vt_aabd_ep: [91.5, 91.5, 0]
+ 
++- name: Age attainment in July with a supplied birth month.
++  period: 2026
++  input:
++    state_code: VT
++    age: 65
++    social_security_birth_month: 7
++    social_security_birth_day: 15
++    vt_aabd_ep_level:
++      2026-06: FULL
++      2026-07: FULL
++      2026-08: FULL
++    vt_aabd_federal: 0
++    # Rule 2785 requires a separate resource finding before SSI starts.
++    vt_aabd_ep_passes_state_resource_test: true
++  output:
++    # Rule 2780(B) uses the take-up proxy in July. Under Rules 2784 and
++    # 2786, floor 1,491 + 105.80 less SSI received (0 then 994).
++    vt_aabd_ep:
++      2026-06: 0
++      2026-07: 1596
++      2026-08: 602
++
+ - name: State Essential Person grant without SSI take-up above the SSI/AABD level
+   period: 2026-01
+   absolute_error_margin: 0.01
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/adult/is_adult_for_medicaid_nfc.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/adult/is_adult_for_medicaid_nfc.py
+index df6f6748ea33..911a1a8bcb62 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/adult/is_adult_for_medicaid_nfc.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/adult/is_adult_for_medicaid_nfc.py
+@@ -1,4 +1,10 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.hhs.medicare.eligibility.is_medicare_eligible import (
++    medicare_before_age,
++)
++from policyengine_us.variables.gov.hhs.medicaid.eligibility.categories.is_ssi_recipient_for_medicaid import (
++    receives_ssi_in_month,
++)
+ 
+ 
+ class is_adult_for_medicaid_nfc(Variable):
+@@ -16,10 +22,7 @@ class is_adult_for_medicaid_nfc(Variable):
+         ma = parameters(period).gov.hhs.medicaid.eligibility.categories.adult
+         age = person("age", period)
+         age_eligible = ma.age_range.calc(age)
+-        # 42 CFR 435.119(b)(3) limits the adult group to people not entitled
+-        # to or enrolled in Medicare Part A or B. The Medicare proxy models
+-        # the age-65 and 24-month SSDI routes only; the immediate ALS and
+-        # ESRD entitlement routes are not modeled.
++        # 42 CFR 435.119(b)(3) excludes Medicare entitlement or enrollment.
+         medicare_eligible = person("is_medicare_eligible", period)
+         # 42 CFR 435.119(b)(4) excludes people otherwise eligible for and
+         # enrolled in mandatory coverage. For SSI recipients the
+@@ -45,4 +48,35 @@ class is_adult_for_medicaid_nfc(Variable):
+         meets_child_coverage = person(
+             "meets_medicaid_adult_group_child_coverage_requirement", period
+         )
+-        return age_eligible & ~medicare_eligible & ~ssi_excluded & meets_child_coverage
++        eligible = (
++            age_eligible & ~medicare_eligible & ~ssi_excluded & meets_child_coverage
++        )
++
++        # 42 CFR 435.119(b) and 406.10(b)(1). A first-day birthday
++        # moves attainment into the preceding month. Missing dates retain
++        # the annual test. Disability and ESRD can bar earlier months too.
++        birth = person("social_security_birth_month", period)
++        first = person("social_security_birth_day", period) == 1
++        attainment = birth - first
++        min_age = parameters(period).gov.hhs.medicare.eligibility.min_age
++        earlier = (
++            (np.floor(age) == min_age)
++            & (birth <= MONTHS_IN_YEAR)
++            & (attainment > 1)
++            & ma.age_range.calc(age - 1)
++            & meets_child_coverage
++        )
++        if not earlier.any():
++            return eligible
++        earlier &= ~(
++            medicare_eligible & medicare_before_age(person, period, parameters)
++        )
++        # A later SSI award cannot exclude the preceding adult months.
++        covered = np.logical_or.reduce(
++            [
++                (month.start.month < attainment)
++                & ~(ssi_excluded & receives_ssi_in_month(person, month))
++                for month in period.get_subperiods(MONTH)
++            ]
++        )
++        return eligible | (earlier & covered)
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/is_ssi_recipient_for_medicaid.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/is_ssi_recipient_for_medicaid.py
+index 243bc7b34fce..100e201ee873 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/is_ssi_recipient_for_medicaid.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/is_ssi_recipient_for_medicaid.py
+@@ -1,6 +1,10 @@
+ from policyengine_us.model_api import *
+ 
+ 
++def receives_ssi_in_month(person, month):
++    return (person("ssi", month) > 0) | person("receives_ssi", month)
++
++
+ class is_ssi_recipient_for_medicaid(Variable):
+     value_type = bool
+     entity = Person
+@@ -26,9 +30,13 @@ class is_ssi_recipient_for_medicaid(Variable):
+         covered_classification = (classified == classifications.SECTION_1634) | (
+             classified == classifications.SSI_CRITERIA
+         )
+-        receives_ssi = (person("ssi", period) > 0) | (
+-            add(person, period, ["receives_ssi"]) > 0
++        # Preserve the annual count of reported months. A positive payment
++        # in any month independently establishes modeled receipt.
++        reported = add(person, period, ["receives_ssi"]) > 0
++        paid = np.logical_or.reduce(
++            [person("ssi", month) > 0 for month in period.get_subperiods(MONTH)]
+         )
++        receives_ssi = reported | paid
+         return (receives_ssi & is_covered & covered_classification) | person(
+             "is_209b_ssi_recipient_for_medicaid", period
+         )
+diff --git a/policyengine_us/variables/gov/hhs/medicare/eligibility/is_medicare_eligible.py b/policyengine_us/variables/gov/hhs/medicare/eligibility/is_medicare_eligible.py
+index c6761ab1ea47..c4b23d2b271d 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/eligibility/is_medicare_eligible.py
++++ b/policyengine_us/variables/gov/hhs/medicare/eligibility/is_medicare_eligible.py
+@@ -10,12 +10,33 @@ def medicare_status_allowed(person, period, status, allowed_statuses):
+     )
+ 
+ 
++def medicare_before_age(person, period, parameters):
++    """Check the independent routes before the age-based start month."""
++    p = parameters(period).gov.hhs.medicare.eligibility
++    gets_ssdi = person("social_security_disability", period) > 0
++    months = person("months_receiving_social_security_disability", period)
++    # 42 U.S.C. 426(h) waives the 24-month waiting period for a person with
++    # ALS who is entitled to disability benefits.
++    is_disability_eligible = gets_ssdi & (
++        (months >= p.min_months_receiving_social_security_disability)
++        | person("has_als", period)
++    )
++    # 42 U.S.C. 426-1: end-stage renal disease is a route of its own.
++    is_esrd_eligible = person("meets_medicare_esrd_entitlement", period)
++    return is_disability_eligible | is_esrd_eligible
++
++
+ class is_medicare_eligible(Variable):
+     value_type = bool
+     entity = Person
+     label = "Person is eligible for Medicare"
+     definition_period = YEAR
+     documentation = (
++        "Annual eligibility means eligible in at least one month. Monthly "
++        "Medicaid exclusions apply the independent Medicare routes before "
++        "age entitlement begins. Under 42 CFR 406.10(b)(1), "
++        "age-based Part A entitlement starts in the month the person attains "
++        "65 if otherwise qualified.\n"
+         "CMS, Original Medicare (Part A and B) Eligibility and Enrollment\n"
+         "https://www.cms.gov/medicare/enrollment-renewal/health-plans/original-part-a-b\n"
+         "Above link includes the following text:\n"
+@@ -44,16 +65,6 @@ class is_medicare_eligible(Variable):
+     def formula(person, period, parameters):
+         p = parameters(period).gov.hhs.medicare.eligibility
+         is_age_eligible = person("age", period) >= p.min_age
+-        gets_ssdi = person("social_security_disability", period) > 0
+-        months = person("months_receiving_social_security_disability", period)
+-        # 42 U.S.C. 426(h) waives the 24-month waiting period for a person with
+-        # ALS who is entitled to disability benefits.
+-        is_disability_eligible = gets_ssdi & (
+-            (months >= p.min_months_receiving_social_security_disability)
+-            | person("has_als", period)
+-        )
+-        # 42 U.S.C. 426-1: end-stage renal disease is a route of its own.
+-        is_esrd_eligible = person("meets_medicare_esrd_entitlement", period)
+         status = person("immigration_status", period)
+         statuses = status.possible_values
+         # 42 U.S.C. 1395mmm(a) limits Medicare to the statuses listed from 2027, with
+@@ -83,5 +94,5 @@ class is_medicare_eligible(Variable):
+             | (allowed & has_part_a_work_history)
+         )
+         return (is_age_eligible & can_enroll_at_age) | (
+-            (is_disability_eligible | is_esrd_eligible) & allowed
++            medicare_before_age(person, period, parameters) & allowed
+         )
+diff --git a/policyengine_us/variables/gov/ssa/ss/social_security_birth_day.py b/policyengine_us/variables/gov/ssa/ss/social_security_birth_day.py
+index 35d657ab8f59..2b8ef98e1ebd 100644
+--- a/policyengine_us/variables/gov/ssa/ss/social_security_birth_day.py
++++ b/policyengine_us/variables/gov/ssa/ss/social_security_birth_day.py
+@@ -7,4 +7,4 @@ class social_security_birth_day(Variable):
+     entity = Person
+     definition_period = YEAR
+     label = "Social Security birth day"
+-    documentation = "Optional supplied day of birth for the entitlement_dates population claiming scenario. Zero means unavailable; with a known birth month, day 2 is the explicit approximation and raises the proxy flag. No formula or uprating. Exact dates preserve SSA age attainment on the day before a birthday, including January 1 births."
++    documentation = "Optional supplied day of birth for the entitlement_dates population claiming scenario. Zero means unavailable; with a known birth month, day 2 is the explicit approximation and raises the proxy flag. No formula or uprating. Exact dates preserve SSA age attainment on the day before a birthday, including January 1 births. SSI also uses this input to determine the month of age attainment."
+diff --git a/policyengine_us/variables/gov/ssa/ss/social_security_birth_month.py b/policyengine_us/variables/gov/ssa/ss/social_security_birth_month.py
+index a5e5a10314ce..30f6a1fc2b23 100644
+--- a/policyengine_us/variables/gov/ssa/ss/social_security_birth_month.py
++++ b/policyengine_us/variables/gov/ssa/ss/social_security_birth_month.py
+@@ -7,4 +7,4 @@ class social_security_birth_month(Variable):
+     entity = Person
+     definition_period = YEAR
+     label = "Social Security birth month"
+-    documentation = "Supplied birth month, 1 through 12, for the entitlement_dates population claiming scenario. Zero means unavailable. No formula or uprating. Used with the birth year; a missing birth day uses the explicit day-2 convention and raises the proxy flag. An exact ss_calculator_birth_date can supply the complete date instead."
++    documentation = "Supplied birth month, 1 through 12, for the entitlement_dates population claiming scenario. Zero means unavailable. No formula or uprating. Used with the birth year; a missing birth day uses the explicit day-2 convention and raises the proxy flag. An exact ss_calculator_birth_date can supply the complete date instead. SSI also uses this input to determine the month of age attainment."
+diff --git a/policyengine_us/variables/gov/ssa/ssi/_ssi_state_supplement.py b/policyengine_us/variables/gov/ssa/ssi/_ssi_state_supplement.py
+index 4b9d936a103e..928307bc8de9 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/_ssi_state_supplement.py
++++ b/policyengine_us/variables/gov/ssa/ssi/_ssi_state_supplement.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_payment_deferred,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_total,
+ )
+@@ -44,6 +47,7 @@ def ssi_state_supplement(
+     couple_rate,
+     federal_payment_rules=True,
+     joint=None,
++    federal_payment_timing=None,
+ ):
+     """Apply SSI-based supplement income, couple and spouse-deeming rules.
+ 
+@@ -55,6 +59,7 @@ def ssi_state_supplement(
+     Sources: 20 CFR 416.2025; POMS SI 01320.430 D, SI 02005.030 G,
+     SI 02001.005 and SI 02001.010. Callers apply state-specific eligibility.
+     Pass joint only where a state's couple test differs from SSI's.
++    Federal payment timing is independent of rounding and the minimum.
+     """
+     if joint is None:
+         joint = person("ssi_couple_computation_applies", period)
+@@ -84,5 +89,13 @@ def ssi_state_supplement(
+     eligible = person("is_ssi_eligible", period) & person(
+         "takes_up_ssi_if_eligible", period.this_year
+     )
++    # POMS SI 01415.058 A and 20 CFR 416.2015(c). These states use SSA
++    # for all arrangements handled here. Other callers can opt in by category.
++    if federal_payment_timing is None:
++        state = person.household("state_code_str", period.this_year)
++        federal_payment_timing = np.isin(state, ["CA", "MT", "NV", "NJ"])
++    eligible &= np.logical_not(
++        federal_payment_timing & ssi_payment_deferred(person, period, parameters)
++    )
+     federal_payment = federal_supplement_payment(payment, parameters, period)
+     return eligible * where(federal_payment_rules, federal_payment, payment)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/_ssi_age_attainment.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/_ssi_age_attainment.py
+new file mode 100644
+index 000000000000..321ff28e553e
+--- /dev/null
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/_ssi_age_attainment.py
+@@ -0,0 +1,95 @@
++import numpy as np
++
++from policyengine_core.data_storage.store_history import next_sequence_number
++from policyengine_us.model_api import where
++
++# The first year of the model's SSI age limit.
++FIRST_AGE_LIMIT_YEAR = 1975
++
++
++def _entered_status(person, year):
++    """Core fills omitted people with false when a household supplies status."""
++    simulation = person.simulation
++    # Record the same dependency as annual_input so a later override
++    # invalidates cached monthly payments. Core's input record distinguishes
++    # supplied status from a cached annual calculation across branches.
++    holder = simulation.get_holder("is_ssi_aged_blind_disabled")
++    holder._record_store(year, next_sequence_number())
++    if simulation._get_recorded_input_array("is_ssi_aged_blind_disabled", year) is None:
++        return False
++    # The YAML builder retains the original rows and their default period
++    # separately. Direct simulations normally have explicit period keys.
++    situation = getattr(simulation, "_ltss_builder_input", None) or getattr(
++        simulation, "situation_input", None
++    )
++    people = (situation or {}).get("people", {})
++    if not people:
++        return True  # A directly supplied vector covers the population.
++    default = getattr(simulation, "_ltss_builder_default_period", None)
++    entered = []
++    for row in people.values():
++        value = row.get("is_ssi_aged_blind_disabled")
++        if isinstance(value, dict):
++            entered.append(
++                any(str(k) == str(year) and v is not None for k, v in value.items())
++            )
++        else:
++            entered.append(value is not None and str(default) == str(year))
++    if not any(entered):
++        return True
++    # Axes repeat the original population in situation order.
++    return np.tile(entered, person.count // len(entered))
++
++
++def ssi_abd_status(person, year):
++    status = person("is_ssi_aged_blind_disabled", year)
++    entered = _entered_status(person, year)
++    # Before the age limit's first year nobody's age can be tested.
++    if np.isscalar(entered) or year.start.year < FIRST_AGE_LIMIT_YEAR:
++        return status
++    calculated = (
++        person("is_ssi_aged", year)
++        | person("is_blind", year)
++        | person("is_ssi_disabled", year)
++    )
++    return where(entered, status, calculated)
++
++
++def ssi_age_attainment_month(person, period, parameters):
++    """Return the attainment month, 0 for last December, or -1 if exempt."""
++    year = period.this_year
++    # Before the age limit's first year the entered annual status holds, so the
++    # model doesn't know the month in which somebody turned 65 in 1974.
++    if year.start.year < FIRST_AGE_LIMIT_YEAR:
++        return np.full(person.count, -1)
++
++    threshold = parameters(year).gov.ssa.ssi.eligibility.aged_threshold
++    age = np.floor(person("age", year))
++    birth_month = person("social_security_birth_month", year)
++    # Under 20 CFR 416.120(c)(4), age is attained the day before the
++    # birthday. Only a known first-day birthday changes the month.
++    first = person("social_security_birth_day", year) == 1
++    tested = (
++        (age == threshold)
++        & (birth_month > 0)
++        & (birth_month <= 12)
++        & np.logical_not(_entered_status(person, year))
++        & ~person("is_blind", year)
++        & ~person("is_ssi_disabled", year)
++        & ~person("ssi_claim_is_joint", year)
++    )
++    return where(tested, birth_month - first, -1)
++
++
++def ssi_age_reached(person, period, parameters):
++    """Leave the annual test in force where no monthly adjustment applies."""
++    return period.start.month >= ssi_age_attainment_month(person, period, parameters)
++
++
++def ssi_payment_deferred(person, period, parameters):
++    """Section 204(d) covers both SSI and federally administered supplements."""
++    if period.start.year < FIRST_AGE_LIMIT_YEAR:
++        return False
++    if not parameters(period).gov.ssa.ssi.payment_starts_month_after_eligibility:
++        return False
++    return period.start.month == ssi_age_attainment_month(person, period, parameters)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_aged.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_aged.py
+index c22a5c597f3b..1b776c5db6b0 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_aged.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_aged.py
+@@ -6,6 +6,11 @@ class is_ssi_aged(Variable):
+     entity = Person
+     label = "Is aged for SSI"
+     definition_period = YEAR
++    documentation = (
++        "True for the entire year the person turns 65 and subsequent years. "
++        "When social_security_birth_month is supplied, is_ssi_eligible applies "
++        "the age test by month for individual age-based claims."
++    )
+ 
+     def formula(person, period, parameters):
+         aged_threshold = parameters(period).gov.ssa.ssi.eligibility.aged_threshold
+diff --git a/policyengine_us/variables/gov/ssa/ssi/is_ssi_eligible.py b/policyengine_us/variables/gov/ssa/ssi/is_ssi_eligible.py
+index 18ed588c7bbb..6960ce71f897 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/is_ssi_eligible.py
++++ b/policyengine_us/variables/gov/ssa/ssi/is_ssi_eligible.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_abd_status,
++    ssi_age_reached,
++)
+ 
+ 
+ class is_ssi_eligible(Variable):
+@@ -6,10 +10,16 @@ class is_ssi_eligible(Variable):
+     entity = Person
+     label = "Is SSI eligible person"  # without income test
+     definition_period = MONTH
+-    reference = "https://www.ecfr.gov/current/title-20/section-416.211"
++    reference = (
++        "https://www.law.cornell.edu/uscode/text/42/1382#c_1",
++        "https://www.ecfr.gov/current/title-20/section-416.120#p-416.120(c)(4)",
++        "https://www.ecfr.gov/current/title-20/section-416.211",
++    )
+ 
+     def formula(person, period, parameters):
+-        abd_person = person("is_ssi_aged_blind_disabled", period)
++        abd_person = ssi_abd_status(person, period.this_year) & ssi_age_reached(
++            person, period, parameters
++        )
+         meets_resource_test = person("meets_ssi_resource_test", period)
+         is_qualified_noncitizen = person("is_ssi_qualified_noncitizen", period)
+         immigration_status = person("immigration_status", period)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/ssi_if_takes_up.py b/policyengine_us/variables/gov/ssa/ssi/ssi_if_takes_up.py
+index 7a51025bf3b4..4f1f3bbaab42 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/ssi_if_takes_up.py
++++ b/policyengine_us/variables/gov/ssa/ssi/ssi_if_takes_up.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_payment_deferred,
++)
+ 
+ 
+ class ssi_if_takes_up(Variable):
+@@ -11,13 +14,19 @@ class ssi_if_takes_up(Variable):
+     )
+     unit = USD
+     definition_period = MONTH
+-    reference = "https://www.law.cornell.edu/uscode/text/42/1382"
++    reference = (
++        "https://www.law.cornell.edu/uscode/text/42/1382#c_7",
++        "https://www.ecfr.gov/current/title-20/section-416.501",
++    )
+ 
+     def formula(person, period, parameters):
+-        if parameters(period).gov.ssa.ssi.abolish_ssi:
++        p = parameters(period).gov.ssa.ssi
++        if p.abolish_ssi:
+             return 0
+ 
+         # Apply floor: SSI cannot be negative. Under spousal deeming,
+         # uncapped_ssi already applies 20 CFR 416.1163(e)(2), which also keeps
+         # the benefit at or below the individual Federal benefit rate.
+-        return max_(0, person("uncapped_ssi", period))
++        amount = max_(0, person("uncapped_ssi", period))
++        # Keep uncapped_ssi available for programs that test income.
++        return where(ssi_payment_deferred(person, period, parameters), 0, amount)
+diff --git a/policyengine_us/variables/gov/states/ia/hhs/ssa/ia_ssa_federal.py b/policyengine_us/variables/gov/states/ia/hhs/ssa/ia_ssa_federal.py
+index 5dd96e2e3a04..ee8d7fada52e 100644
+--- a/policyengine_us/variables/gov/states/ia/hhs/ssa/ia_ssa_federal.py
++++ b/policyengine_us/variables/gov/states/ia/hhs/ssa/ia_ssa_federal.py
+@@ -132,6 +132,7 @@ class ia_ssa_federal(Variable):
+             individual_rate,
+             couple_rate,
+             federal_payment_rules=False,
++            federal_payment_timing=True,
+         )
+         # Only the blind member receives the ordinary categorical allowance.
+         # DP/FLH couples share the combined payment without duplication.
+diff --git a/policyengine_us/variables/gov/states/ia/hhs/ssa/ia_ssa_nonfinancial_eligible.py b/policyengine_us/variables/gov/states/ia/hhs/ssa/ia_ssa_nonfinancial_eligible.py
+index 6f605e0025f8..611f9426fc02 100644
+--- a/policyengine_us/variables/gov/states/ia/hhs/ssa/ia_ssa_nonfinancial_eligible.py
++++ b/policyengine_us/variables/gov/states/ia/hhs/ssa/ia_ssa_nonfinancial_eligible.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_abd_status,
++    ssi_age_reached,
++)
+ 
+ 
+ class ia_ssa_nonfinancial_eligible(Variable):
+@@ -43,8 +47,9 @@ class ia_ssa_nonfinancial_eligible(Variable):
+         # model follows the statute (the statute-first rule in CONTRIBUTING.md), so a
+         # blind person under 65 who is not disabled gets no SMME, while one who
+         # is disabled does (ia_ssa.yaml Cases 72 and 76).
+-        aged_blind_disabled = person("is_ssi_aged_blind_disabled", period.this_year)
+-        aged_or_disabled = person("is_ssi_aged", period.this_year) | person(
++        reached = ssi_age_reached(person, period, parameters)
++        aged_blind_disabled = ssi_abd_status(person, period.this_year) & reached
++        aged_or_disabled = (person("is_ssi_aged", period.this_year) & reached) | person(
+             "meets_ssi_disability_criteria", period.this_year
+         )
+         smme = category == category.possible_values.SMME
+diff --git a/policyengine_us/variables/gov/states/il/dhs/aabd/eligibility/il_aabd_non_financial_eligible_person.py b/policyengine_us/variables/gov/states/il/dhs/aabd/eligibility/il_aabd_non_financial_eligible_person.py
+index 785ed99fd57c..55dda6f93463 100644
+--- a/policyengine_us/variables/gov/states/il/dhs/aabd/eligibility/il_aabd_non_financial_eligible_person.py
++++ b/policyengine_us/variables/gov/states/il/dhs/aabd/eligibility/il_aabd_non_financial_eligible_person.py
+@@ -1,7 +1,10 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_payment_deferred,
++)
+ 
+ 
+-def _eligible_before_custody(person, period):
++def _eligible_before_custody(person, period, parameters):
+     # Per IDHS Policy Manual PM 11-01-00, a person must either:
+     # 1. Receive SSI, OR
+     # 2. Be ineligible for SSI due to income (but meet all other SSI requirements)
+@@ -17,6 +20,15 @@ def _eligible_before_custody(person, period):
+     # the person receives SSI or income rules it out.
+     ssi_status_eligible = person("is_ssi_eligible", period)
+ 
++    # PM 11-01-00: waiting for the first payment is not an income denial.
++    waiting = ssi_payment_deferred(person, period, parameters)
++    if np.any(waiting):
++        receives = (person("ssi", period) > 0) | person("receives_ssi", period)
++        denied_for_income = person("uncapped_ssi", period) <= 0
++        ssi_status_eligible = ssi_status_eligible & (
++            ~waiting | receives | denied_for_income
++        )
++
+     # IL AABD has additional qualified noncitizen categories beyond SSI
+     # (e.g., abuse victims, trafficking victims, military families per
+     # 89 Ill. Admin. Code 113.10), so we check IL-specific immigration.
+@@ -42,9 +54,9 @@ class il_aabd_non_financial_eligible_person(Variable):
+     defined_for = StateCode.IL
+ 
+     def formula(person, period, parameters):
+-        return _eligible_before_custody(person, period)
++        return _eligible_before_custody(person, period, parameters)
+ 
+     def formula_1988_05_13(person, period, parameters):
+-        return _eligible_before_custody(person, period) & ~person(
++        return _eligible_before_custody(person, period, parameters) & ~person(
+             "il_aabd_incarcerated_full_month", period
+         )
+diff --git a/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.py b/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.py
+index c68e68186f27..aa6cb4aa634a 100644
+--- a/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.py
++++ b/policyengine_us/variables/gov/states/in/fssa/ssp/in_ssp_rcap_eligible.py
+@@ -2,6 +2,10 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_spouse_index,
+ )
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_abd_status,
++    ssi_age_reached,
++)
+ from policyengine_us.variables.gov.ssa.ssi._ssi_state_supplement import (
+     supplement_medicaid_enrolled,
+ )
+@@ -26,7 +30,9 @@ class in_ssp_rcap_eligible(Variable):
+         # age, blindness, or disability, are unable to reside in their
+         # own home and need care in a residential facility."
+         # Indiana RCAP page: "at least 65 years of age, or blind or disabled."
+-        is_abd = person("is_ssi_aged_blind_disabled", period.this_year)
++        is_abd = ssi_abd_status(person, period.this_year) & ssi_age_reached(
++            person, period, parameters
++        )
+         receives_ssi = (person("ssi", period) > 0) | person("receives_ssi", period)
+         age = person("age", period.this_year)
+         p = parameters(period).gov.states["in"].fssa.ssp
+diff --git a/policyengine_us/variables/gov/states/ma/dta/tcap/eaedc/eligibility/non_financial/ma_eaedc_eligible_elderly_present.py b/policyengine_us/variables/gov/states/ma/dta/tcap/eaedc/eligibility/non_financial/ma_eaedc_eligible_elderly_present.py
+index 1665d0c0b8d4..bdbe5c545b77 100644
+--- a/policyengine_us/variables/gov/states/ma/dta/tcap/eaedc/eligibility/non_financial/ma_eaedc_eligible_elderly_present.py
++++ b/policyengine_us/variables/gov/states/ma/dta/tcap/eaedc/eligibility/non_financial/ma_eaedc_eligible_elderly_present.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_age_reached,
++)
+ 
+ 
+ class ma_eaedc_eligible_elderly_present(Variable):
+@@ -19,7 +22,7 @@ class ma_eaedc_eligible_elderly_present(Variable):
+         age = person("age_in_month", period)
+         is_ssi_eligible = person("is_ssi_eligible", period)
+         is_head_or_spouse = person("is_tax_unit_head_or_spouse", period)
+-        elderly = age >= p.elderly
++        elderly = (age >= p.elderly) & ssi_age_reached(person, period, parameters)
+ 
+         incarcerated = person("is_incarcerated", period)
+         return spm_unit.any(
+diff --git a/policyengine_us/variables/gov/states/mn/dhs/msa/eligibility/mn_msa_eligible_person.py b/policyengine_us/variables/gov/states/mn/dhs/msa/eligibility/mn_msa_eligible_person.py
+index 5c0dd7f827f6..159a059ea15b 100644
+--- a/policyengine_us/variables/gov/states/mn/dhs/msa/eligibility/mn_msa_eligible_person.py
++++ b/policyengine_us/variables/gov/states/mn/dhs/msa/eligibility/mn_msa_eligible_person.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_age_reached,
++)
+ 
+ 
+ class mn_msa_eligible_person(Variable):
+@@ -18,7 +21,9 @@ class mn_msa_eligible_person(Variable):
+         # disability; resource/gross/net income tests; MN resident; citizen
+         # or qualified noncitizen; in a qualifying living arrangement.
+         age = person("age", period.this_year)
+-        aged = person("is_ssi_aged", period.this_year)
++        aged = person("is_ssi_aged", period.this_year) & ssi_age_reached(
++            person, period, parameters
++        )
+         blind = person("is_blind", period.this_year)
+         disabled_adult = (age >= 18) & person("is_ssi_disabled", period.this_year)
+         arrangement = person("mn_msa_payment_category", period)
+diff --git a/policyengine_us/variables/gov/states/mo/dss/ssp/eligibility/mo_ssp_category_eligible.py b/policyengine_us/variables/gov/states/mo/dss/ssp/eligibility/mo_ssp_category_eligible.py
+index 2766bf4efb34..504e15c5051c 100644
+--- a/policyengine_us/variables/gov/states/mo/dss/ssp/eligibility/mo_ssp_category_eligible.py
++++ b/policyengine_us/variables/gov/states/mo/dss/ssp/eligibility/mo_ssp_category_eligible.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_abd_status,
++    ssi_age_reached,
++)
+ from policyengine_us.variables.gov.states.mo.dss.ssp.mo_ssp_living_arrangement import (
+     MOSSPLivingArrangement,
+ )
+@@ -25,7 +29,11 @@ class mo_ssp_category_eligible(Variable):
+             | (living_arrangement == categories.SNF_OR_ICF_NON_MEDICAID)
+         )
+         is_blind = person("is_blind", period.this_year)
+-        is_aged_blind_disabled = person("is_ssi_aged_blind_disabled", period.this_year)
++        is_aged_blind_disabled = ssi_abd_status(person, period.this_year)
+         sab_pathway = (living_arrangement == categories.SAB) & is_blind
+-        snc_pathway = in_snc_facility & is_aged_blind_disabled
++        snc_pathway = (
++            in_snc_facility
++            & is_aged_blind_disabled
++            & ssi_age_reached(person, period, parameters)
++        )
+         return snc_pathway | sab_pathway
+diff --git a/policyengine_us/variables/gov/states/nh/dhhs/ssp/nh_ssp_eligible.py b/policyengine_us/variables/gov/states/nh/dhhs/ssp/nh_ssp_eligible.py
+index 4ba8532fe3f4..820ce28a8476 100644
+--- a/policyengine_us/variables/gov/states/nh/dhhs/ssp/nh_ssp_eligible.py
++++ b/policyengine_us/variables/gov/states/nh/dhhs/ssp/nh_ssp_eligible.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_age_reached,
++)
+ from policyengine_us.variables.gov.states.nh.dhhs.ssp._nh_ssp_couple import (
+     nh_ssp_spouse,
+     spouse_value,
+@@ -22,7 +25,9 @@ class nh_ssp_eligible(Variable):
+     def formula(person, period, parameters):
+         p = parameters(period).gov.states.nh.dhhs.ssp
+         age = person("age", period.this_year)
+-        aged = age >= parameters(period).gov.ssa.ssi.eligibility.aged_threshold
++        aged = (
++            age >= parameters(period).gov.ssa.ssi.eligibility.aged_threshold
++        ) & ssi_age_reached(person, period, parameters)
+         blind = person("is_blind", period.this_year)
+         disabled = (age >= p.disabled_minimum_age) & person(
+             "nh_ssp_disability_eligible", period.this_year
+diff --git a/policyengine_us/variables/gov/states/oh/dbh/rss/oh_rss_eligible.py b/policyengine_us/variables/gov/states/oh/dbh/rss/oh_rss_eligible.py
+index 8a4c163c9aed..6e2130b01097 100644
+--- a/policyengine_us/variables/gov/states/oh/dbh/rss/oh_rss_eligible.py
++++ b/policyengine_us/variables/gov/states/oh/dbh/rss/oh_rss_eligible.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_abd_status,
++    ssi_age_reached,
++)
+ from policyengine_us.variables.gov.ssa.ssi._ssi_state_supplement import (
+     supplement_medicaid_enrolled,
+ )
+@@ -62,7 +66,8 @@ def _meets_rss_requirements(person, period, parameters, use_enrollment):
+     candidate = (
+         person("oh_rss_certified", period)
+         & (person("age", period.this_year) >= p.minimum_age)
+-        & person("is_ssi_aged_blind_disabled", period.this_year)
++        & ssi_abd_status(person, period.this_year)
++        & ssi_age_reached(person, period, parameters)
+     )
+     needs_medicaid = candidate & ~state_supplement_only
+     if not np.any(needs_medicaid):
+diff --git a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_eligible.py b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_eligible.py
+index 94a0e846e396..022cfced596f 100644
+--- a/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_eligible.py
++++ b/policyengine_us/variables/gov/states/sc/scdhhs/ssi_state_supplement/sc_ssi_state_supplement_eligible.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_abd_status,
++    ssi_age_reached,
++)
+ 
+ 
+ class sc_ssi_state_supplement_eligible(Variable):
+@@ -16,7 +20,9 @@ class sc_ssi_state_supplement_eligible(Variable):
+ 
+     def formula(person, period, parameters):
+         # Per S.C. Code Regs. 126-920: aged/blind/disabled + CRCF + income < NIL
+-        is_aged_blind_disabled = person("is_ssi_aged_blind_disabled", period.this_year)
++        is_aged_blind_disabled = ssi_abd_status(
++            person, period.this_year
++        ) & ssi_age_reached(person, period, parameters)
+         in_facility = person("is_in_residential_care_facility", period)
+         p = parameters(period).gov.states.sc.scdhhs.ssi_state_supplement
+         nil = p.net_income_limit
+diff --git a/policyengine_us/variables/gov/states/sd/dss/ssp/sd_ssp_care.py b/policyengine_us/variables/gov/states/sd/dss/ssp/sd_ssp_care.py
+index ec41a7bd9889..ac17efda0a2b 100644
+--- a/policyengine_us/variables/gov/states/sd/dss/ssp/sd_ssp_care.py
++++ b/policyengine_us/variables/gov/states/sd/dss/ssp/sd_ssp_care.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_abd_status,
++    ssi_age_reached,
++)
+ from policyengine_us.variables.gov.states._spouses import state_couple_total
+ 
+ 
+@@ -55,7 +59,8 @@ class sd_ssp_care(Variable):
+         )
+         eligible = (
+             person("sd_ssp_care_certified", period)
+-            & person("is_ssi_aged_blind_disabled", period.this_year)
++            & ssi_abd_status(person, period.this_year)
++            & ssi_age_reached(person, period, parameters)
+             & citizenship
+             & (
+                 np.round(np.asarray(resources, dtype=np.float64) * 100)
+diff --git a/policyengine_us/variables/gov/states/va/dars/ag/va_ag_eligible.py b/policyengine_us/variables/gov/states/va/dars/ag/va_ag_eligible.py
+index 878cb7898ff5..59b6f8324eb5 100644
+--- a/policyengine_us/variables/gov/states/va/dars/ag/va_ag_eligible.py
++++ b/policyengine_us/variables/gov/states/va/dars/ag/va_ag_eligible.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_abd_status,
++    ssi_age_reached,
++)
+ from policyengine_us.variables.gov.states._spouses import state_couple_total
+ 
+ 
+@@ -42,7 +46,8 @@ class va_ag_eligible(Variable):
+         )
+         return (
+             person("va_ag_certified", period)
+-            & person("is_ssi_aged_blind_disabled", period.this_year)
++            & ssi_abd_status(person, period.this_year)
++            & ssi_age_reached(person, period, parameters)
+             & (citizen | immigrant)
+             & resource_eligible
+             & ~person("is_incarcerated", period)
+diff --git a/policyengine_us/variables/gov/states/vt/dcf/aabd/vt_aabd_ep.py b/policyengine_us/variables/gov/states/vt/dcf/aabd/vt_aabd_ep.py
+index 61987f9a7f9c..73ed8c3f78f2 100644
+--- a/policyengine_us/variables/gov/states/vt/dcf/aabd/vt_aabd_ep.py
++++ b/policyengine_us/variables/gov/states/vt/dcf/aabd/vt_aabd_ep.py
+@@ -1,4 +1,8 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
++    ssi_abd_status,
++    ssi_age_reached,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_total,
+     _ssi_spouse_index,
+@@ -40,7 +44,8 @@ class vt_aabd_ep(Variable):
+         # vt_aabd_ep_resources_eligible already tests the marital unit's
+         # household members.
+         abd_eligible = (
+-            person("is_ssi_aged_blind_disabled", period.this_year)
++            ssi_abd_status(person, period.this_year)
++            & ssi_age_reached(person, period, parameters)
+             & (independent | (other & spouse))
+             & person("vt_aabd_ep_resources_eligible", period)
+             & ~person("is_incarcerated", period)
+diff --git a/policyengine_us/variables/gov/states/vt/dcf/aabd/vt_aabd_federal.py b/policyengine_us/variables/gov/states/vt/dcf/aabd/vt_aabd_federal.py
+index 7d450b5f1df0..26555758e800 100644
+--- a/policyengine_us/variables/gov/states/vt/dcf/aabd/vt_aabd_federal.py
++++ b/policyengine_us/variables/gov/states/vt/dcf/aabd/vt_aabd_federal.py
+@@ -18,5 +18,10 @@ class vt_aabd_federal(Variable):
+         arrangement = person("vt_aabd_living_arrangement", period)
+         # NOTE: A spouse who declines SSI still makes a joint claim (issue 10243).
+         return ssi_state_supplement(
+-            person, period, parameters, p.individual[arrangement], p.couple[arrangement]
++            person,
++            period,
++            parameters,
++            p.individual[arrangement],
++            p.couple[arrangement],
++            federal_payment_timing=True,
+         )
+diff --git a/policyengine_us/variables/household/demographic/age/age.py b/policyengine_us/variables/household/demographic/age/age.py
+index f5befdf00be4..60ac709f61f1 100644
+--- a/policyengine_us/variables/household/demographic/age/age.py
++++ b/policyengine_us/variables/household/demographic/age/age.py
+@@ -5,5 +5,6 @@ class age(Variable):
+     value_type = float
+     entity = Person
+     label = "age"
++    documentation = "The age the person reaches by the end of the year: birth_year is the year minus this."
+     definition_period = YEAR
+     default_value = 40
+diff --git a/rules/registry.toml b/rules/registry.toml
+index 6191d2cfb3af..9f3120f80a15 100644
+--- a/rules/registry.toml
++++ b/rules/registry.toml
+@@ -2151,6 +2151,22 @@ finding = "Simulation.calculate"
+ reason = "It first calculates income tax under the rules before 1993, and income tax without Social Security benefits, one after the other. It frees each one's memory before the revenue from taxing benefits is calculated from them."
+ until = "Core has an operation for a calculation on a short-lived copy (https://github.com/PolicyEngine/policyengine-us/issues/13396)."
+ 
++[[include.exception]]
++rule = "core.usage.private-names"
++path = "policyengine_us/variables/gov/ssa/ssi/eligibility/status/_ssi_age_attainment.py"
++function = "_entered_status"
++finding = "holder._record_store"
++reason = "The formula depends on whether the status was entered. Recording that read lets a later entry clear the stored monthly payments."
++until = "Core records for which people or groups a value was supplied and calculates the others, and formulas read that record (https://github.com/PolicyEngine/policyengine-us/issues/13884)."
++
++[[include.exception]]
++rule = "core.usage.private-names"
++path = "policyengine_us/variables/gov/ssa/ssi/eligibility/status/_ssi_age_attainment.py"
++function = "_entered_status"
++finding = "simulation._get_recorded_input_array"
++reason = "It tells an entered status from one that was calculated for the year."
++until = "Core records for which people or groups a value was supplied and calculates the others, and formulas read that record (https://github.com/PolicyEngine/policyengine-us/issues/13884)."
++
+ [[include.exception]]
+ rule = "core.usage.replaced-methods"
+ path = "policyengine_us/tools/calculate_chunked.py"
