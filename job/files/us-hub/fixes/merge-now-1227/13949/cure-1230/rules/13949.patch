@@ -1,0 +1,582 @@
+diff --git a/changelog.d/ut-ccap-work-and-free-care.fixed.md b/changelog.d/ut-ccap-work-and-free-care.fixed.md
+new file mode 100644
+index 0000000000000..49781e160eb71
+--- /dev/null
++++ b/changelog.d/ut-ccap-work-and-free-care.fixed.md
+@@ -0,0 +1,5 @@
++Utah child care assistance now protects participation between reviews from April 1, 2026. Report enrollment for each covered month or the full year and mark the review month. For a family earning one cent below the wage test with a $900 monthly benefit, April through July add $3,600. October through December pay $2,700 if all three months are covered and $900 if only October is reported.
++
++Enter actual monthly wages and each of the three preceding months of business profits, including zeros. Yearly zeros can be saved defaults, so incomplete records still use annual earnings. In the October examples, recording zero pay removes $857 and recording zero August profit removes $900. With complete qualifying records for one source, reporting a change from 14 to 40 hours in ut_ccap_current_weekly_hours adds $900. Leave it at -1 for an unchanged schedule.
++
++Enter hours for every child in paid care and a zero charge for each child in free care. Recording a teenager's free club leaves the family bill for a seven-year-old, allowing $7,920 in 2026, as before.
+diff --git a/policyengine_us/system.py b/policyengine_us/system.py
+index 50f97e022bd84..e00296ed27d4f 100644
+--- a/policyengine_us/system.py
++++ b/policyengine_us/system.py
+@@ -330,6 +330,21 @@ def _install_ltci_multidim_hook():
+                 _CSRA_SENTINEL_PERIOD.set(None)
+             if sim is not None:
+                 sim._ltss_init_done = True
++                # Core notes the original person rows, including axis targets,
++                # before filling missing pay with zero in every chart cell.
++                for name in (
++                    "ut_ccap_employment_pay",
++                    "ut_ccap_self_employment_profit",
++                ):
++                    entries = getattr(self, "input_rows", {}).get(name)
++                    if entries:
++                        sim.get_holder(name)._ut_ccap_rows = {
++                            (sim.branch_name, key): (
++                                self.entity_counts["people"],
++                                frozenset(rows),
++                            )
++                            for key, (_, rows) in entries.items()
++                        }
+                 if isinstance(raw_input, dict):
+                     try:
+                         import copy
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/eligibility/test_ut_ccap_work_entries.py b/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/eligibility/test_ut_ccap_work_entries.py
+new file mode 100644
+index 0000000000000..6702e67b9b3f6
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/eligibility/test_ut_ccap_work_entries.py
+@@ -0,0 +1,90 @@
++"""Monthly pay provenance across Core chart expansion and later writes."""
++
++import numpy as np
++import pytest
++
++from policyengine_us import Simulation
++
++
++PAY = "ut_ccap_employment_pay"
++PROFIT = "ut_ccap_self_employment_profit"
++MONTH = "2026-10"
++
++
++def _families(source, names):
++    situation = {"people": {}, "spm_units": {}, "households": {}}
++    for name in names:
++        members = [name, name + "_child"]
++        worker = {
++            "age": {2026: 30},
++            "own_children_in_household": {2026: 1},
++            "weekly_hours_worked_before_lsr": {2026: 40 if source == PAY else 21},
++        }
++        if source == PAY:
++            worker.update(
++                employment_income={2026: 30_000}, ut_ccap_employment_hours={MONTH: 173}
++            )
++        else:
++            worker.update(
++                self_employment_income={2026: 10_000},
++                ut_ccap_self_employment_hours={
++                    "2026-07": 93,
++                    "2026-08": 93,
++                    "2026-09": 90,
++                },
++                ut_ccap_self_employment_profit={"2026-07": 700, "2026-09": 700},
++            )
++        situation["people"][name] = worker
++        situation["people"][members[1]] = {
++            "age": {2026: 3},
++            "childcare_days_per_week": {2026: 5},
++            "childcare_hours_per_day": {2026: 8},
++            "ut_ccap_provider_type": {MONTH: "LICENSED_CENTER"},
++        }
++        situation["spm_units"][name] = {
++            "members": members,
++            "spm_unit_pre_subsidy_childcare_expenses": {2026: 12_000},
++            "meets_ccdf_activity_test": {2026: False},
++        }
++        situation["households"][name] = {"members": members, "state_code": {2026: "UT"}}
++    return situation
++
++
++@pytest.mark.parametrize(
++    "source,month,award,minimum",
++    [(PAY, MONTH, 857, 1254.25), (PROFIT, "2026-08", 900, 601)],
++)
++@pytest.mark.parametrize(
++    "names", [("worker",), ("worker", "neighbor"), ("neighbor", "worker")]
++)
++def test_monthly_axis(source, month, award, minimum, names):
++    # 173 * 7.25 = 1254.25. For the owner, 276 * 7.25 - 2 * 700 = 601.
++    situation = _families(source, names)
++    situation["axes"] = [
++        [
++            dict(
++                name=source,
++                period=month,
++                index=2 * names.index("worker"),
++                min=0,
++                max=minimum,
++                count=2,
++            )
++        ]
++    ]
++    sim = Simulation(situation=situation)
++    expected = [0 if name == "worker" else award for name in names]
++    np.testing.assert_array_equal(
++        sim.calculate("ut_ccap", MONTH), expected + [award] * len(names)
++    )
++
++
++@pytest.mark.parametrize(
++    "source,month,award", [(PAY, MONTH, 857), (PROFIT, "2026-08", 900)]
++)
++def test_later_monthly_array(source, month, award):
++    sim = Simulation(situation=_families(source, ("worker", "neighbor")))
++    branch = sim.get_branch("unpaid")
++    branch.set_input(source, month, np.zeros(4))
++    np.testing.assert_array_equal(branch.calculate("ut_ccap", MONTH), [0, 0])
++    np.testing.assert_array_equal(sim.calculate("ut_ccap", MONTH), [award, award])
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/eligibility/ut_ccap_activity_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/eligibility/ut_ccap_activity_eligible.yaml
+index f81e960e839dc..c47cadc2f9bce 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/eligibility/ut_ccap_activity_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/eligibility/ut_ccap_activity_eligible.yaml
+@@ -944,7 +944,7 @@
+   output:
+     ut_ccap_activity_eligible: [false, true, true]
+ 
+-- name: Protection begins in August 2026 and applies only to the unit between reviews.
++- name: Protection begins in April 2026 and applies only to the unit between reviews.
+   period: 2026-08
+   input:
+     people:
+@@ -971,7 +971,8 @@
+       home: {members: [parent, child], state_code: {2026: UT}}
+       other_home: {members: [other, second_child], state_code: {2026: UT}}
+   output:
+-    # Both earn one cent less than 65 x $7.25.
++    # Both earn $471.24, one cent below 65 x $7.25. Under manual 330-2
++    # both are protected from April until the second family's August review.
+     ut_ccap_activity_eligible:
+-      2026-07: [false, false]
++      2026-07: [true, true]
+       2026-08: [true, false]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/ut_ccap.yaml b/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/ut_ccap.yaml
+index 949e7bafd5a5c..d294cf55642e6 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/ut_ccap.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/ut_ccap.yaml
+@@ -1101,3 +1101,174 @@
+   output:
+     # After the loss, $2,000.99 falls a cent short for the second owner.
+     ut_ccap: [900, 0]
++
++- name: A high monthly total alone leaves the usual 14-hour week unchanged
++  period: 2026-10
++  input: &current_job
++    people:
++      parent: &long_month
++        <<: *annual_worker
++        employment_income: {2026: 7_280}
++        weekly_hours_worked_before_lsr: {2026: 14}
++        ut_ccap_employment_hours: {2026-10: 173}
++        ut_ccap_employment_pay: {2026-10: 1_730}
++      child: *center_child
++    spm_units: {family: *care_family}
++    households: {home: *utah_home}
++  output:
++    ut_ccap: 0
++
++- name: A yearly unstated schedule also keeps the usual week
++  period: 2026-10
++  input:
++    <<: *current_job
++    people:
++      parent: {<<: *long_month, ut_ccap_current_weekly_hours: {2026: -1}}
++      child: *center_child
++  output:
++    ut_ccap: 0
++
++- name: A reported change to 40 hours qualifies but zero hours do not
++  period: 2026-10
++  input:
++    <<: *current_job
++    axes:
++      - - {name: ut_ccap_current_weekly_hours, period: "2026-10", count: 2, min: 0, max: 40}
++  output:
++    # $1,730 covers 173 hours. The $1,000 monthly bill is capped at $900.
++    ut_ccap: [0, 900]
++
++- name: A current week must reach 15 hours even with 173 paid hours
++  period: 2026-10
++  input:
++    <<: *current_job
++    axes:
++      - - {name: ut_ccap_current_weekly_hours, period: "2026-10", count: 3, min: 14, max: 16}
++  output:
++    ut_ccap: [0, 900, 900]
++
++- name: March fails the wage test and April through July are protected
++  period: 2026-04
++  input:
++    <<: *current_job
++    people:
++      parent:
++        <<: *annual_worker
++        employment_income: {2026: 7_800}
++        weekly_hours_worked_before_lsr: {2026: 15}
++        ut_ccap_employment_hours: {2026-03: 65, 2026-04: 65, 2026-05: 65, 2026-06: 65, 2026-07: 65}
++        ut_ccap_employment_pay: {2026-03: 471.24, 2026-04: 471.24, 2026-05: 471.24, 2026-06: 471.24, 2026-07: 471.24}
++      child: {<<: *center_child, ut_ccap_provider_type: {2026: LICENSED_CENTER}}
++    spm_units:
++      family:
++        <<: *care_family
++        ut_ccap_enrolled: {2026-03: true, 2026-04: true, 2026-05: true, 2026-06: true, 2026-07: true}
++  output:
++    # 65 x $7.25 = $471.25. Manual 330-2 protects four months at $900.
++    ut_ccap:
++      2026-03: 0
++      2026-04: 900
++      2026-05: 900
++      2026-06: 900
++      2026-07: 900
++
++- name: October enrollment alone protects only October
++  period: 2026-10
++  input: &quarter
++    <<: *ongoing_work
++    people:
++      parent: &short_quarter
++        <<: *annual_worker
++        employment_income: {2026: 7_800}
++        weekly_hours_worked_before_lsr: {2026: 15}
++        ut_ccap_employment_hours: {2026-10: 65, 2026-11: 65, 2026-12: 65}
++        ut_ccap_employment_pay: {2026-10: 471.24, 2026-11: 471.24, 2026-12: 471.24}
++      child: *center_child
++  output:
++    ut_ccap: {2026-10: 900, 2026-11: 0, 2026-12: 0}
++
++- name: Enrollment in all three months protects three payments
++  period: 2026-10
++  input:
++    <<: *quarter
++    spm_units:
++      family: &continuing
++        <<: *care_family
++        ut_ccap_enrolled: {2026-10: true, 2026-11: true, 2026-12: true}
++  output:
++    ut_ccap: {2026-10: 900, 2026-11: 900, 2026-12: 900}
++
++- name: An October review with no further enrollment protects no payment
++  period: 2026-10
++  input:
++    <<: *quarter
++    spm_units:
++      family: &reviewed {<<: *enrolled_family, ut_ccap_at_redetermination: {2026-10: true}}
++  output:
++    ut_ccap: {2026-10: 0, 2026-11: 0, 2026-12: 0}
++
++- name: October alone, a review, saved false, and continuing enrollment are independent
++  period: 2026-10
++  input:
++    people:
++      parent: *short_quarter
++      child: *center_child
++      b: *short_quarter
++      bc: *center_child
++      c: *short_quarter
++      cc: *center_child
++      d: *short_quarter
++      dc: *center_child
++      e: *short_quarter
++      ec: *center_child
++    spm_units:
++      first: *enrolled_family
++      second: {<<: *reviewed, members: [b, bc]}
++      third: {<<: *care_family, members: [c, cc], ut_ccap_enrolled: {2026: false}}
++      fourth: {<<: *continuing, members: [d, dc]}
++      fifth:
++        <<: *care_family
++        members: [e, ec]
++        ut_ccap_enrolled: {2026: true}
++        ut_ccap_at_redetermination: {2026-10: true}
++    households:
++      first: *utah_home
++      second: {<<: *utah_home, members: [b, bc]}
++      third: {<<: *utah_home, members: [c, cc]}
++      fourth: {<<: *utah_home, members: [d, dc]}
++      fifth: {<<: *utah_home, members: [e, ec]}
++  output:
++    # Yearly enrollment covers each month, but the review is October only.
++    ut_ccap:
++      2026-10: [900, 0, 0, 900, 0]
++      2026-11: [0, 0, 0, 900, 900]
++      2026-12: [0, 0, 0, 900, 900]
++
++- name: A current zero replaces a qualifying job week and 15 replaces a short business week
++  period: 2026-10
++  input:
++    <<: *missing_records
++    people:
++      parent:
++        <<: *job_hours
++        ut_ccap_employment_pay: {2026-10: 1_254.25}
++        ut_ccap_current_weekly_hours: {2026-10: 0}
++      child: *center_child
++      owner:
++        <<: *owner_hours
++        weekly_hours_worked_before_lsr: {2026: 14}
++        ut_ccap_self_employment_profit: {2026-07: 700, 2026-08: 601, 2026-09: 700}
++        ut_ccap_current_weekly_hours: {2026-10: 15}
++      second_child: *center_child
++  output:
++    # Both meet the wage floor exactly. Only the owner now works 15 hours.
++    ut_ccap: [0, 900]
++
++- name: Saved false enrollment alone provides no protection
++  period: 2026-10
++  input:
++    <<: *quarter
++    spm_units:
++      family: {<<: *care_family, ut_ccap_enrolled: {2026: false}}
++  output:
++    ut_ccap: {2026-10: 0, 2026-11: 0, 2026-12: 0}
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/ut_ccap_child_charge_uncovered_hours.yaml b/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/ut_ccap_child_charge_uncovered_hours.yaml
+index 406fed3e96fa2..797f333d5819c 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/ut_ccap_child_charge_uncovered_hours.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/ut_ccap_child_charge_uncovered_hours.yaml
+@@ -157,3 +157,40 @@
+       home_0: {members: [parent, child_1, child_8, child_14], state_code: UT}
+   output:
+     ut_ccap: 5_700
++
++- name: Only the uncovered teenager has hours and no charge is reported for the club
++  period: 2026
++  input: &club
++    people: &club_people
++      parent: {age: 32, own_children_in_household: 3, weekly_hours_worked_before_lsr: 40, employment_income: 18_000}
++      youngest: {age: 2, ut_ccap_provider_type: LICENSED_CENTER, pre_subsidy_childcare_expenses: 0}
++      pupil: &pupil {age: 7, ut_ccap_provider_type: LICENSED_CENTER}
++      teen: &teen {age: 15, ut_ccap_provider_type: LICENSED_CENTER, childcare_hours_per_week: 10}
++    spm_units:
++      family: {members: [parent, youngest, pupil, teen], spm_unit_pre_subsidy_childcare_expenses: 10_800}
++    households:
++      home: {members: [parent, youngest, pupil, teen], state_code: UT}
++  output:
++    ut_ccap: 0
++
++- name: A zero charge for the teenager's free club leaves the bill to the pupil
++  period: 2026
++  input:
++    <<: *club
++    people:
++      <<: *club_people
++      teen: {<<: *teen, pre_subsidy_childcare_expenses: 0}
++  output:
++    # Table 3 caps the pupil's $900 monthly charge at $660 for 12 months.
++    ut_ccap: 7_920
++
++- name: Hours for both older children split the bill between them
++  period: 2026
++  input:
++    <<: *club
++    people:
++      <<: *club_people
++      pupil: {<<: *pupil, childcare_hours_per_week: 40}
++  output:
++    # Only the pupil's half of $10,800 is covered.
++    ut_ccap: 5_400
+diff --git a/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_activity_eligible.py b/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_activity_eligible.py
+index 6c845e00a06af..e2891a531104d 100644
+--- a/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_activity_eligible.py
++++ b/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_activity_eligible.py
+@@ -12,27 +12,17 @@ def _annual_pay(person, period, variable):
+ def _monthly_entry(person, period, variable):
+     """Identify explicit monthly zeros before Core fills other people's rows."""
+     simulation = person.simulation
+-    situation = getattr(simulation, "situation_input", None) or getattr(
+-        simulation, "_ltss_builder_input", None
+-    )
+-    rows = (situation or {}).get(person.entity.plural)
+-    if not rows or person.count % len(rows):
++    holder = simulation.get_holder(variable)
++    branch = holder._branch_storing(period, simulation.branch_name)
++    # The shared Holder hook records full set_input writes under their
++    # original period, and removes the marker when a branch drops its input.
++    if (branch, period) in getattr(holder, "_ltss_set_inputs", ()):
++        return True
++    entry = getattr(holder, "_ut_ccap_rows", {}).get((branch, str(period)))
++    if entry is None:
+         return False
+-    default = getattr(simulation, "_ltss_builder_default_period", None) or getattr(
+-        simulation, "default_input_period", None
+-    )
+-
+-    def entered(value):
+-        if isinstance(value, dict):
+-            return value.get(str(period)) is not None
+-        return (
+-            value is not None and default is not None and to_period(default) == period
+-        )
+-
+-    # Axes repeat the base population. Nonzero axis values stand on their own.
+-    return np.tile(
+-        [entered(row.get(variable)) for row in rows.values()], person.count // len(rows)
+-    )
++    stride, rows = entry
++    return np.isin(np.arange(person.count) % stride, list(rows))
+ 
+ 
+ def _reported_work(person, period, hours_variable, pay_variable):
+@@ -110,6 +100,7 @@ def _annual_work_hours(
+     employee_hours = hours - business_hours
+     return (
+         combined,
++        has_employee_work & has_business_work,
+         employee_hours,
+         business_hours,
+         where(
+@@ -160,6 +151,7 @@ def _qualifying_work_hours(person, period, parameters):
+ 
+     (
+         combined,
++        mixed_work,
+         usual_employee_hours,
+         usual_business_hours,
+         annual_employee_hours,
+@@ -179,13 +171,21 @@ def _qualifying_work_hours(person, period, parameters):
+     ).gov.states.ut.dwf.ccap.rates.participation_hours.weeks_per_month
+     employee_hours = _hours(employee_hours)
+     employee_pay = _cents(employee_pay) / 100
++    # A current week replaces the usual week only inside a complete,
++    # minimum-wage-qualified record. A mixed job still needs its annual split.
++    current = -1
++    if has_input_for_period(person.simulation, "ut_ccap_current_weekly_hours", period):
++        current = person("ut_ccap_current_weekly_hours", period)
++    use_current = (current >= 0) & ~mixed_work
+     employee_qualifying_hours = where(
+         ~combined & (employee_hours >= 0),
+         where(
+             (employee_hours > 0)
+             & _pays_the_minimum(employee_pay, employee_hours * minimum_wage),
+-            where(
+-                usual_employee_hours > 0, usual_employee_hours, employee_hours / weeks
++            select(
++                [use_current, usual_employee_hours > 0],
++                [current, usual_employee_hours],
++                default=employee_hours / weeks,
+             ),
+             0,
+         ),
+@@ -197,10 +197,10 @@ def _qualifying_work_hours(person, period, parameters):
+         where(
+             (business_hours > 0)
+             & _pays_the_minimum(business_cents / 100, required_pay),
+-            where(
+-                usual_business_hours > 0,
+-                usual_business_hours,
+-                business_hours / (3 * weeks),
++            select(
++                [use_current, usual_business_hours > 0],
++                [current, usual_business_hours],
++                default=business_hours / (3 * weeks),
+             ),
+             0,
+         ),
+@@ -221,9 +221,11 @@ class ut_ccap_activity_eligible(Variable):
+         "three prior months of business hours and net profits for the wage test. "
+         "Incomplete records use annual earnings, combined for mixed work without "
+         "a usable split. Enter unpaid months explicitly because yearly zero pay "
+-        "can be a default. Qualifying work counts at usual pre-response weekly "
+-        "hours where known. From August 2026, enrolled families retain activity "
+-        "eligibility between reviews."
++        "can be a default. For a single source, report a changed average week "
++        "in ut_ccap_current_weekly_hours. Otherwise report usual weekly hours. "
++        "From April 2026, report enrollment for each covered month (or the "
++        "whole year if applicable) and mark the review month. Participation "
++        "is protected between reviews."
+     )
+     definition_period = MONTH
+     defined_for = StateCode.UT
+@@ -232,6 +234,7 @@ class ut_ccap_activity_eligible(Variable):
+         "https://jobs.utah.gov/Infosource/eligibilitymanual/600_Issuances_and_Payments/620-1_Needs_Test_-_ESCC.htm",
+         "https://jobs.utah.gov/customereducation/services/childcare/occsubsidyfact.pdf#page=1",
+         "https://jobs.utah.gov/customereducation/services/childcare/employmentsupport.html",
++        "https://jobs.utah.gov/Infosource/eligibilitymanual/Obsolete_Policy/Obsolete_300/O330/Obsolete_330-2_%284_1_26_to_7_31_26%29__ESCC_Participation.htm",
+         "https://jobs.utah.gov/Infosource/eligibilitymanual/300_Participation_Requirements/330-2_ESCC_Participation.htm",
+         "https://rules.utah.gov/wp-content/uploads/uac20_01.pdf#page=280",
+     )
+@@ -290,8 +293,13 @@ class ut_ccap_activity_eligible(Variable):
+         eligible = hours_eligible | meets_ccdf
+         # Manual 330-2 protects the determination for 365 days. Use reported
+         # status rather than inferring a review from a change in earnings.
+-        if period.start >= (2026, 8, 1):
++        if period.start >= (2026, 4, 1) and has_input_for_period(
++            spm_unit.simulation, "ut_ccap_enrolled", period
++        ):
+             enrolled = spm_unit("ut_ccap_enrolled", period)
+-            review = spm_unit("ut_ccap_at_redetermination", period)
+-            return eligible | (enrolled & ~review)
++            if has_input_for_period(
++                spm_unit.simulation, "ut_ccap_at_redetermination", period
++            ):
++                enrolled = enrolled & ~spm_unit("ut_ccap_at_redetermination", period)
++            return eligible | enrolled
+         return eligible
+diff --git a/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_current_weekly_hours.py b/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_current_weekly_hours.py
+new file mode 100644
+index 0000000000000..06e3d1a879ecc
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_current_weekly_hours.py
+@@ -0,0 +1,21 @@
++from policyengine_us.model_api import *
++
++
++class ut_ccap_current_weekly_hours(Variable):
++    value_type = float
++    entity = Person
++    label = "Utah CCAP current average weekly work hours"
++    definition_period = MONTH
++    quantity_type = STOCK
++    unit = "hour"
++    default_value = -1
++    defined_for = StateCode.UT
++    documentation = (
++        "At application or review, enter the current average week for a changed "
++        "schedule with one source of work. Zero means no hours and -1 means "
++        "unstated. Supply job hours and gross pay for that month or business "
++        "hours and net profits for each of the three preceding months. For an "
++        "unchanged week use weekly_hours_worked_before_lsr. For mixed work "
++        "also enter ut_ccap_weekly_self_employment_hours."
++    )
++    reference = "https://rules.utah.gov/wp-content/uploads/b20251101.pdf#page=65"
+diff --git a/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_weekly_care_hours.py b/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_weekly_care_hours.py
+index 0d8af63629b63..12d36f6f62207 100644
+--- a/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_weekly_care_hours.py
++++ b/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_weekly_care_hours.py
+@@ -12,9 +12,10 @@ class ut_ccap_weekly_care_hours(Variable):
+         "The child's entered weekly hours of care, or else days a week times hours "
+         "a day. Once hours are entered for one covered child, a brother or sister "
+         "without hours counts as not in care, unless a positive charge is entered "
+-        "for that child. So enter the hours of every child in care. With a family "
+-        "bill, a covered child's hours in free care (entered charge of 0) don't "
+-        "have this effect, but an uncovered sibling's hours in paid care do."
++        "for that child. Enter hours for every child in paid care. With a family "
++        "bill, enter a zero charge (pre_subsidy_childcare_expenses) for each "
++        "child in free care, including an uncovered teenager in a free club. "
++        "Otherwise the teenager's hours can assign the bill to that child."
+     )
+     reference = "https://jobs.utah.gov/Infosource/eligibilitymanual/600_Issuances_and_Payments/620-1_Needs_Test_-_ESCC.htm"
+ 
+diff --git a/rules/registry.toml b/rules/registry.toml
+index 5b17a3accc8e8..5e2a1f09ec2c5 100644
+--- a/rules/registry.toml
++++ b/rules/registry.toml
+@@ -2211,6 +2211,14 @@ finding = "simulation._get_visible_branch_names"
+ reason = "It finds the months for which somebody entered whether unemployment compensation was paid, also after an input was replaced on a branch, so that a blank month doesn't read as a month without pay."
+ until = "Core records for which people or groups a value was supplied and calculates the others, and formulas read that record (https://github.com/PolicyEngine/policyengine-us/issues/13884)."
+ 
++[[include.exception]]
++rule = "core.usage.private-names"
++path = "policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_activity_eligible.py"
++function = "_monthly_entry"
++finding = "holder._branch_storing"
++reason = "It finds the branch that holds a month's pay, also after an input was replaced on a branch, to see for which people that month was entered. So an entered zero counts as a month without pay, and a blank month doesn't."
++until = "Core records for which people or groups a value was supplied and calculates the others, and formulas read that record (https://github.com/PolicyEngine/policyengine-us/issues/13884)."
++
+ # Earnings entered for the child and dependent care credit.
+ [[include.exception]]
+ rule = "core.usage.swapped-functions"
