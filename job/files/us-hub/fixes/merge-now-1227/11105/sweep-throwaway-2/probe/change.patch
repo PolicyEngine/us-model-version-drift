@@ -1,0 +1,1463 @@
+diff --git a/changelog.d/history-ky-ccap-2022-income.fixed.md b/changelog.d/history-ky-ccap-2022-income.fixed.md
+index 8da44900c7a42..525b971c4e04b 100644
+--- a/changelog.d/history-ky-ccap-2022-income.fixed.md
++++ b/changelog.d/history-ky-ccap-2022-income.fixed.md
+@@ -1,6 +1,6 @@
+ Correct Kentucky Child Care Assistance Program income limits from January 2022 through September 2023, use applicant and responsible adult roles, including a parent at home who files a separate return, for both income and work hours, and recognize verified, funded child care employment from October 24, 2022.
+ An 18-year-old dependent at home still counts toward family size.
+ A filer with an eligible child of their own remains a caregiver, and a grown child on the same return who has a child too counts as a caregiver only if they report that role.
+-A claimed adult of about the filer's age counts as the second parent if both report children and the filer's count covers everybody at home who is young enough to be that adult's child.
++If only child counts show whether a filer and an adult whom they claim share the child, both adults' income and places in the family count, and the filers' work hours decide where the answer matters.
+ A filer who leaves their role and child count blank can still count as a caregiver when the child names only the other parent.
+ An 18-year-old at home who names a caregiver as a parent counts toward family size even when filing separately.
+diff --git a/policyengine_us/tests/code_health/ky_probe/__init__.py b/policyengine_us/tests/code_health/ky_probe/__init__.py
+new file mode 100644
+index 0000000000000..bc5888f27d1c3
+--- /dev/null
++++ b/policyengine_us/tests/code_health/ky_probe/__init__.py
+@@ -0,0 +1 @@
++# throwaway
+diff --git a/policyengine_us/tests/code_health/ky_probe/live_classes.py b/policyengine_us/tests/code_health/ky_probe/live_classes.py
+new file mode 100644
+index 0000000000000..3366e817ccfa9
+--- /dev/null
++++ b/policyengine_us/tests/code_health/ky_probe/live_classes.py
+@@ -0,0 +1,158 @@
++from policyengine_us.model_api import *
++from policyengine_us.tests.code_health.ky_probe.live_family import (
++    family_total,
++)
++
++
++class ky_ccap_activity_eligible(Variable):
++    value_type = bool
++    entity = SPMUnit
++    label = "Eligible for Kentucky CCAP based on activity requirements"
++    definition_period = MONTH
++    defined_for = StateCode.KY
++    reference = (
++        # PDF pages 5-6
++        "https://apps.legislature.ky.gov/law/kar/downloads/docs/13685/document.engrossed.pdf#page=5",
++        # PDF pages 5-6
++        "https://apps.legislature.ky.gov/law/kar/downloads/docs/15544/document.engrossed.pdf#page=5",
++    )
++
++    # Preserve the earlier model for months before June 2019.
++    def formula(spm_unit, period, parameters):
++        p = parameters(period).gov.states.ky.dcbs.ccap.eligibility
++        person = spm_unit.members
++        is_caretaker = person("is_tax_unit_head_or_spouse", period.this_year)
++        hours = person("weekly_hours_worked_before_lsr", period.this_year)
++        num_caretakers = spm_unit.sum(is_caretaker)
++        caretaker_hours = hours * is_caretaker
++        total_hours = spm_unit.sum(caretaker_hours)
++
++        single_parent_eligible = total_hours >= p.single_parent_activity_hours
++        min_caretaker_hours = spm_unit.min(where(is_caretaker, hours, np.inf))
++        couple_eligible = (total_hours >= p.couple_activity_hours) & (
++            min_caretaker_hours >= p.min_secondary_worker_hours
++        )
++        work_eligible = where(
++            num_caretakers >= 2, couple_eligible, single_parent_eligible
++        )
++        is_tanf = spm_unit("is_tanf_enrolled", period)
++        is_protection_permanency = spm_unit.any(
++            person("is_in_foster_care", period)
++            | person("receives_or_needs_protective_services", period.this_year)
++        )
++        fallback = spm_unit("meets_ccdf_activity_test", period.this_year)
++        return is_tanf | work_eligible | is_protection_permanency | fallback
++
++    def formula_2019_05_31(spm_unit, period, parameters):
++        # 922 KAR 2:160 Section 4(1): a single parent must work an average of at
++        # least 20 hours per week; a couple must work an average of at least 40
++        # combined hours per week with the lesser-working adult averaging at least
++        # 5 hours. Section 6: families enrolled in Kentucky Works (K-TAP) are
++        # categorically eligible, which also breaks the CCAP <-> TANF cycle.
++        # Section 5: a child receiving child protective or preventive services
++        # (Protection and Permanency) is eligible without a work pathway; P&P
++        # status covers a child in foster care or one receiving or needing
++        # child protective or preventive services. The bypass applies unit-wide
++        # because Section 5(1)(a) keys on residing with an applicant who
++        # receives or needs the services, covering all co-residing children.
++        # We don't model the remaining pathways individually — the
++        # incapacitated-parent branch (Section 4(1)(c)), teen-parent education
++        # status (Section 4(1)(e)), relative-caregiver status (Section 4(1)(d)),
++        # the SNAP E&T pathway (Section 6), the education/job-training pathway
++        # (Section 7), and the transitional job-search, homeless, and
++        # medical-leave pathways (Section 4(2)) — set the
++        # meets_ccdf_activity_test input to represent them.
++        p = parameters(period).gov.states.ky.dcbs.ccap.eligibility
++        person = spm_unit.members
++        is_caretaker = person("ky_ccap_is_caretaker", period)
++        hours = person("weekly_hours_worked_before_lsr", period.this_year)
++        num_caretakers = family_total(spm_unit, period, is_caretaker)
++        caretaker_hours = hours * is_caretaker
++        total_hours = family_total(spm_unit, period, caretaker_hours)
++
++        # Single-parent path: the sole caretaker meets the weekly-hours floor.
++        single_parent_eligible = total_hours >= p.single_parent_activity_hours
++        # Couple path: combined hours meet the floor and the lesser-working
++        # caretaker meets the secondary-worker minimum.
++        below_minimum = is_caretaker & (hours < p.min_secondary_worker_hours)
++        all_meet_minimum = family_total(spm_unit, period, below_minimum) == 0
++        couple_eligible = (total_hours >= p.couple_activity_hours) & all_meet_minimum
++        work_eligible = where(
++            num_caretakers >= 2, couple_eligible, single_parent_eligible
++        )
++        is_tanf = spm_unit("is_tanf_enrolled", period)
++        is_protection_permanency = spm_unit.any(
++            person("is_in_foster_care", period)
++            | person("receives_or_needs_protective_services", period.this_year)
++        )
++        fallback = spm_unit("meets_ccdf_activity_test", period.this_year)
++        # The funded worker input already certifies Section 4(1) compliance.
++        verified_activity = spm_unit(
++            "ky_ccap_child_care_worker_exclusion_applies", period
++        )
++        return (
++            is_tanf
++            | work_eligible
++            | is_protection_permanency
++            | fallback
++            | verified_activity
++        )
++
++
++from policyengine_us.model_api import *
++from policyengine_us.tests.code_health.ky_probe.live_family import (
++    caregivers,
++)
++
++
++class ky_ccap_is_caretaker(Variable):
++    value_type = bool
++    entity = Person
++    label = "Kentucky CCAP caretaker for the income and activity tests"
++    definition_period = MONTH
++    defined_for = StateCode.KY
++    reference = (
++        # PDF pages 1-3, 5, 7
++        "https://apps.legislature.ky.gov/law/kar/downloads/docs/13685/document.engrossed.pdf#page=1",
++        # PDF pages 1-3, 5, 7
++        "https://apps.legislature.ky.gov/law/kar/downloads/docs/15544/document.engrossed.pdf#page=1",
++    )
++
++    def formula(person, period, parameters):
++        # Sections 1(1), (11), (28) and 4(1).
++        return caregivers(person, period)
++
++
++from policyengine_us.model_api import *
++from policyengine_us.tests.code_health.ky_probe.live_family import (
++    care_role,
++    family_count,
++    parents,
++)
++
++
++class ky_ccap_may_be_caretaker(Variable):
++    value_type = bool
++    entity = Person
++    label = "Adult dependent who may be a Kentucky CCAP caretaker"
++    definition_period = MONTH
++    defined_for = StateCode.KY
++    reference = (
++        # PDF pages 1-3, 7
++        "https://apps.legislature.ky.gov/law/kar/downloads/docs/13685/document.engrossed.pdf#page=1",
++        # PDF pages 1-3, 7
++        "https://apps.legislature.ky.gov/law/kar/downloads/docs/15544/document.engrossed.pdf#page=1",
++    )
++
++    def formula(person, period, parameters):
++        # Preserve the income of ambiguous adult dependents without
++        # requiring work hours of a sibling or retired relative.
++        role = care_role(person, period)
++        child = person("ky_ccap_eligible_child", period)
++        known, other = parents(person, period, role, child)
++        return (
++            (role == 0)
++            & (person("age_in_month", period) >= 18)
++            & ~person("is_tax_unit_head_or_spouse", period.this_year)
++            & (family_count(person, period, known | other) == 0)
++        )
+diff --git a/policyengine_us/tests/code_health/ky_probe/live_family.py b/policyengine_us/tests/code_health/ky_probe/live_family.py
+new file mode 100644
+index 0000000000000..09d8fd38d65b9
+--- /dev/null
++++ b/policyengine_us/tests/code_health/ky_probe/live_family.py
+@@ -0,0 +1,297 @@
++"""Kentucky CCAP family relationships and reports for the determination month."""
++
++import numpy as np
++
++from policyengine_us.variables.gov.states.de.dss.poc.de_poc_countable_income import (
++    entered_values,
++    reported,
++)
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    PARENT_AGE_GAP,
++    co_resident_parent_indices,
++    has_parent_ids,
++    household_has_parent_ids,
++    household_member_indices,
++    linked_child_count,
++    possible_parent,
++)
++
++
++def monthly_report(person, name, period, stored):
++    """Read a person's month first, then that person's year, else the default.
++
++    Core dispatches a year's array to months together. In a mixed situation
++    that can propagate another row's monthly value or erase an annual one.
++    Use the original rows when available, as for itemized child care bills.
++    Direct arrays already give a value for every person.
++    """
++    values = entered_values(person, name, period)
++    if values is None:
++        return stored
++    return np.asarray([0 if x is None else x for x in values], dtype=np.int32)
++
++
++def care_role(person, period):
++    name = "ky_ccap_is_applicant_or_responsible_adult"
++    stored = person("ky_ccap_is_applicant_or_responsible_adult", period)
++    return monthly_report(person, name, period, stored)
++
++
++def spouse_of(person, year, selected):
++    """A resident joint filer, or a separately filing cohabiting spouse.
++
++    A shared marital unit alone cannot establish a spouse. Parent IDs also
++    veto a head/spouse pairing inferred from age on the same return.
++    """
++    head = person("is_tax_unit_head", year)
++    spouse = person("is_tax_unit_spouse", year)
++    home = person.household.reference_entity.members_entity_id
++    first, second = co_resident_parent_indices(person, year)
++    row = np.arange(person.count)
++    tax = person.tax_unit
++    joint_partner = np.where(
++        head, tax.max(np.where(spouse, row, -1)), tax.max(np.where(head, row, -1))
++    )
++    # The tax-unit flag confirms marriage for a pair filing separately.
++    separate = head & tax("cohabitating_spouses", year)
++    pair = person.marital_unit
++    other = pair.max(np.where(separate & selected, row, -1))
++    split = separate & (pair.nb_persons() == 2) & (pair.sum(separate) == 2)
++    partner = np.where(split, other, joint_partner).astype(int)
++    return (
++        (head | spouse)
++        & (partner >= 0)
++        & (partner != row)
++        & (home[partner] == home)
++        & (first != partner)
++        & (second != partner)
++        & (first[partner] != row)
++        & (second[partner] != row)
++        & selected[partner]
++    )
++
++
++def family_index(person, period):
++    """Use the child's SPM unit for a linked caregiver in a split home.
++
++    When children live in different units, combine them only if they all
++    name the same parent. If they all name the same two parents, who live in
++    different units, one of the two units takes the whole family. A parent who
++    joins another unit brings their other children until their 19th birthday.
++    """
++    year = period.this_year
++    own = person.spm_unit.reference_entity.members_entity_id
++    child = person("ky_ccap_eligible_child", period)
++    home = person.household
++    target = home.max(np.where(child, own, -1))
++    unique = target == home.min(np.where(child, own, np.inf))
++    links = linked_child_count(person, year, child)
++    linked = links > 0
++    role = care_role(person, period)
++    local = person.spm_unit.any(child)
++    applicant = (role == 1) | (linked & (role != 2))
++    filer = person("is_tax_unit_head_or_spouse", year)
++    partner = spouse_of(person, year, applicant | (local & filer & (role != 2)))
++    joins = applicant | (partner & (role != 2))
++    first, second = co_resident_parent_indices(person, year)
++    joins |= (person("age_in_month", period) < 19) & (
++        ((first >= 0) & joins[first]) | ((second >= 0) & joins[second])
++    )
++    index = np.where(unique & ~local & joins, target, own)
++    shared = local & applicant & (links == home.sum(child))
++    anchor = home.max(np.where(shared, own, -1))
++    clear = anchor >= 0
++    return np.where(~unique & clear & (child | joins), anchor, index).astype(int)
++
++
++def family_rows(person, period):
++    # Outside Kentucky the structural index is undefined. Keep those
++    # people in their own units instead of projecting them onto row zero.
++    index = person("ky_ccap_family_index", period)
++    own = person.spm_unit.reference_entity.members_entity_id
++    return np.where(index >= 0, index, own)
++
++
++def family_total(spm_unit, period, values):
++    """Reduce person values once, including a parent in a separate SPM unit."""
++    index = family_rows(spm_unit.members, period)
++    return np.bincount(index, weights=values, minlength=spm_unit.count)
++
++
++def family_care_days(spm_unit, period, days):
++    """Charge for overlapping days only once across all siblings."""
++    index = family_rows(spm_unit.members, period)
++    maximum = np.zeros(spm_unit.count)
++    np.maximum.at(maximum, index, days)
++    return maximum
++
++
++def family_count(person, period, flag):
++    """Project a family condition back to its members."""
++    index = family_rows(person, period)
++    return np.bincount(index, weights=flag)[index]
++
++
++def shares_child_with_filer(person, year, child, filer):
++    """Whether an eligible child names both this person and a filer as parents."""
++    first, second = co_resident_parent_indices(person, year)
++    both = child & (first >= 0) & (second >= 0)
++    rows = np.arange(person.count)
++    return np.isin(rows, first[both & filer[second]]) | np.isin(
++        rows, second[both & filer[first]]
++    )
++
++
++def parents(person, period, role, child):
++    """Identify parents before estimating the applicant from filing roles."""
++    year = period.this_year
++    links = linked_child_count(person, year, child)
++    linked = links > 0
++    available = (person("parent_1_id", year) == 0) | (person("parent_2_id", year) == 0)
++    candidate = possible_parent(person, year) & (role != 2)
++    tax = person.tax_unit
++    filer = person("is_tax_unit_head_or_spouse", year)
++
++    # A claiming grandparent's count can describe the dependent parent, who is
++    # then younger than a filer. A claimed grandparent's own count describes
++    # the filer. Count a further child only if the dependent parents cannot
++    # explain all eligible children.
++    age_years = person("age", year)
++    oldest_filer = tax.max(np.where(filer, age_years, 0))
++    younger = age_years + PARENT_AGE_GAP <= oldest_filer
++    dependent_parent = ~filer & ((candidate & younger) | linked | (role == 1))
++    claims_parent = filer & tax.any(dependent_parent)
++    counts = person("own_children_in_household", year)
++    explained = tax.sum(dependent_parent * np.maximum(counts, np.maximum(links, 1)))
++    own_child = tax.sum(child) > explained
++    # An unmarried filer can claim the other parent. If both are about the same
++    # age and the filer's count covers every minor on the return, they share a
++    # child as soon as their two counts exceed the people who are young enough to
++    # be a child of either: those in their SPM units, and those who name the
++    # claimed adult. A housemate in a unit of their own isn't one of them, nor is
++    # anybody whose two parent IDs name others. If as many children name the filer
++    # as the filer reports, nobody else at home is the filer's child.
++    minors = tax.sum((age_years < 18) & ~candidate)
++    row = np.arange(person.count)
++    first, second = co_resident_parent_indices(person, year)
++    unit_id = person.spm_unit.reference_entity.members_entity_id
++    filer_unit = tax.max(np.where(filer, unit_id, -1))
++    filer_row = tax.max(np.where(filer, row, -1))
++    filer_count = tax.max(np.where(filer, counts, 0))
++    filer_links = tax.max(np.where(filer, linked_child_count(person, year), 0))
++    all_named = (filer_links > 0) & (filer_links >= filer_count)
++    two_ids = (person("parent_1_id", year) != 0) & (person("parent_2_id", year) != 0)
++    young_enough = np.zeros(person.count)
++    for member in household_member_indices(person):
++        names_adult = (first[member] == row) | (second[member] == row)
++        names_filer = (first[member] == filer_row) | (second[member] == filer_row)
++        near = (unit_id[member] == unit_id) | (unit_id[member] == filer_unit)
++        near |= names_adult
++        own = age_years - age_years[member] >= PARENT_AGE_GAP
++        of_filer = np.where(
++            all_named,
++            names_filer,
++            oldest_filer - age_years[member] >= PARENT_AGE_GAP,
++        )
++        young = np.where(filer, own, own | of_filer)
++        others_child = two_ids[member] & ~names_adult & ~names_filer
++        young_enough += (member >= 0) & near & young & ~others_child
++    second_parent = (
++        ~filer
++        & candidate
++        & (counts > 0)
++        & (np.abs(age_years - oldest_filer) < PARENT_AGE_GAP)
++        & (tax.sum(filer) == 1)
++        & (minors > 0)
++        & (filer_count >= minors)
++        & (counts + filer_count > young_enough)
++    )
++    local_child = tax.any(child & available & ~candidate)
++    # A filer whose count covers all of these people is a parent too, also if the child names only the adult whom they claim.
++    covers_all = filer & (young_enough > 0) & (counts >= young_enough)
++    local = (
++        candidate
++        & local_child
++        & (~claims_parent | own_child | covers_all)
++        & (filer | younger)
++    )
++    local |= second_parent & local_child
++    # Sections 1(28) and 4(1)(a): a filer's grown child does not share
++    # responsibility for the filer's own child unless they report role 1.
++    # A claimed second parent does, also one whom the child names beside the filer.
++    claiming_caregiver = claims_parent & (role != 2) & (linked | local)
++    names_both = shares_child_with_filer(person, year, child, filer)
++    excluded = dependent_parent & younger & ~names_both & tax.any(claiming_caregiver)
++    known = (role == 1) | ((role != 2) & (linked | local) & ~excluded)
++
++    # An unmarried co-parent may file separately. Only use an unexplained
++    # own-child count for a single possible return with a parent slot open.
++    unit = person.spm_unit
++    tax_id = tax.reference_entity.members_entity_id
++    one_return = unit.min(np.where(child, tax_id, np.inf)) == unit.max(
++        np.where(child, tax_id, -np.inf)
++    )
++    open_child = child & available
++    room = unit.any(open_child) & (family_count(person, period, known) < 2)
++    other = candidate & ~tax.any(child) & ~claims_parent & one_return & room
++    # A separate filer's blank report leaves a possible co-parent. An
++    # entered zero, or a link explaining a grandparent's role, does not.
++    age = person("age_in_month", period)
++    youngest = unit.min(np.where(open_child, age, np.inf))
++    identified = known | other
++    identified |= (role == 0) & spouse_of(person, year, identified)
++    # A calculator may fill every count with zero in an unreported home.
++    positive = counts > 0
++    evidence = person.household.any(positive) | household_has_parent_ids(person, year)
++    answered = reported(person, "own_children_in_household", year) & evidence
++    blank = ~answered & ~reported(person, "is_parent", year)
++    # A child may name only the other parent. Keep the claiming filer
++    # possible even when two caregivers are known on other returns. With both
++    # IDs blank, the estimate from filing roles below stays.
++    names_one = open_child & has_parent_ids(person, year)
++    claimant = tax.any(names_one) & ~tax.any(identified)
++    separate = ~tax.any(child) & (family_count(person, period, identified) < 2)
++    possible = (
++        (role == 0)
++        & filer
++        & (claimant | separate)
++        & ~claims_parent
++        & blank
++        # A blank filer cannot rely on a spouse who declined this month.
++        & ~tax.any(filer & (role == 2))
++        & (linked_child_count(person, year) == 0)
++        & (age >= 18)
++        & (age >= youngest + PARENT_AGE_GAP)
++    )
++    return known, other | possible
++
++
++def caregivers(person, period):
++    year = period.this_year
++    role = care_role(person, period)
++    child = person("ky_ccap_eligible_child", period)
++    known, other = parents(person, period, role, child)
++    adult = person("age_in_month", period) >= 18
++    filer = person("is_tax_unit_head_or_spouse", year)
++    unknown = role == 0
++
++    # With no evidence use the ordinary tax filers for work. If all filers
++    # opt out, the only remaining adult can be a dependent applicant.
++    available = unknown & adult & ~child
++    only_adult = available & (person.tax_unit.sum(available) == 1)
++    fallback = unknown & (filer | only_adult)
++    # Another child's unrelated tax return keeps its own fallback. A
++    # separate co-parent adds to the applicant instead of displacing them.
++    unlinked_child = (
++        child & (person("parent_1_id", year) == 0) & (person("parent_2_id", year) == 0)
++    )
++    other_return = person.tax_unit.any(unlinked_child) & ~person.tax_unit.any(known)
++    use_filers = (family_count(person, period, known) == 0) | other_return
++    # A separate return without a child must pass the parent checks above.
++    estimated = (
++        fallback
++        & use_filers
++        & (person.tax_unit.any(child) | ~person.spm_unit.any(child))
++    )
++    primary = known | other | estimated
++    return primary | (unknown & spouse_of(person, year, primary))
+diff --git a/policyengine_us/tests/code_health/ky_probe/main_classes.py b/policyengine_us/tests/code_health/ky_probe/main_classes.py
+new file mode 100644
+index 0000000000000..1334349cd82c9
+--- /dev/null
++++ b/policyengine_us/tests/code_health/ky_probe/main_classes.py
+@@ -0,0 +1,368 @@
++from policyengine_us.model_api import *
++
++
++class ky_ccap_activity_eligible(Variable):
++    value_type = bool
++    entity = SPMUnit
++    label = "Eligible for Kentucky CCAP based on activity requirements"
++    definition_period = MONTH
++    defined_for = StateCode.KY
++    reference = "https://apps.legislature.ky.gov/services/karmaservice/documents/10239/ToPDF?markup=false#page=5"
++
++    def formula(spm_unit, period, parameters):
++        # 922 KAR 2:160 Section 4(1): a single parent must work an average of at
++        # least 20 hours per week; a couple must work an average of at least 40
++        # combined hours per week with the lesser-working adult averaging at least
++        # 5 hours. Section 6: families enrolled in Kentucky Works (K-TAP) are
++        # categorically eligible, which also breaks the CCAP <-> TANF cycle.
++        # Section 5: a child receiving child protective or preventive services
++        # (Protection and Permanency) is eligible without a work pathway; P&P
++        # status covers a child in foster care or one receiving or needing
++        # child protective or preventive services. The bypass applies unit-wide
++        # because Section 5(1)(a) keys on residing with an applicant who
++        # receives or needs the services, covering all co-residing children.
++        # We don't model the remaining pathways individually — the
++        # incapacitated-parent branch (Section 4(1)(c)), teen-parent education
++        # status (Section 4(1)(e)), relative-caregiver status (Section 4(1)(d)),
++        # the SNAP E&T pathway (Section 6), the education/job-training pathway
++        # (Section 7), and the transitional job-search, homeless, and
++        # medical-leave pathways (Section 4(2)) — set the
++        # meets_ccdf_activity_test input to represent them.
++        p = parameters(period).gov.states.ky.dcbs.ccap.eligibility
++        person = spm_unit.members
++        is_caretaker = person("is_tax_unit_head_or_spouse", period.this_year)
++        hours = person("weekly_hours_worked_before_lsr", period.this_year)
++        num_caretakers = spm_unit.sum(is_caretaker)
++        caretaker_hours = hours * is_caretaker
++        total_hours = spm_unit.sum(caretaker_hours)
++
++        # Single-parent path: the sole caretaker meets the weekly-hours floor.
++        single_parent_eligible = total_hours >= p.single_parent_activity_hours
++        # Couple path: combined hours meet the floor and the lesser-working
++        # caretaker meets the secondary-worker minimum.
++        min_caretaker_hours = spm_unit.min(where(is_caretaker, hours, np.inf))
++        couple_eligible = (total_hours >= p.couple_activity_hours) & (
++            min_caretaker_hours >= p.min_secondary_worker_hours
++        )
++        work_eligible = where(
++            num_caretakers >= 2, couple_eligible, single_parent_eligible
++        )
++        is_tanf = spm_unit("is_tanf_enrolled", period)
++        is_protection_permanency = spm_unit.any(
++            person("is_in_foster_care", period)
++            | person("receives_or_needs_protective_services", period.this_year)
++        )
++        fallback = spm_unit("meets_ccdf_activity_test", period.this_year)
++        return is_tanf | work_eligible | is_protection_permanency | fallback
++
++
++from policyengine_us.model_api import *
++
++
++class ky_ccap_eligible(Variable):
++    value_type = bool
++    entity = SPMUnit
++    label = "Eligible for Kentucky CCAP"
++    definition_period = MONTH
++    defined_for = StateCode.KY
++    reference = (
++        "https://apps.legislature.ky.gov/law/kar/downloads/docs/15544/document.engrossed.pdf#page=6",
++        "https://www.govinfo.gov/content/pkg/CFR-2025-title45-vol1/pdf/CFR-2025-title45-vol1-sec98-20.pdf",
++        "https://www.chfs.ky.gov/agencies/dcbs/dfs/Documents/OMVOLVIII.pdf#page=85",
++    )
++
++    def formula(spm_unit, period, parameters):
++        has_eligible_child = add(spm_unit, period, ["ky_ccap_eligible_child"]) > 0
++        income_eligible = spm_unit("ky_ccap_income_eligible", period)
++        activity_eligible = spm_unit("ky_ccap_activity_eligible", period)
++        # Kentucky CCAP Manual MS 3580 requires family resources to remain
++        # strictly less than the $1 million federal CCDF asset limit,
++        # including for K-TAP families. Preserve the shared federal flag's
++        # inclusive comparison by checking Kentucky's strict bound directly.
++        assets = spm_unit("spm_unit_assets", period.this_year)
++        asset_limit = parameters(period.this_year).gov.hhs.ccdf.asset_limit
++        asset_eligible = assets < asset_limit
++        # Per Kentucky CCAP Manual MS 1535, MS 2000, and MS 3580 (and DCBS
++        # procedure C3.4), only explicit Protection and Permanency CCBP/CCRP
++        # child-care referral cases waive the asset limit — general foster or
++        # protective-services status without a child-care referral does not.
++        has_ccbp_ccrp_referral = spm_unit(
++            "ky_ccap_has_protection_permanency_referral", period
++        )
++        return (
++            has_eligible_child
++            & income_eligible
++            & activity_eligible
++            & (asset_eligible | has_ccbp_ccrp_referral)
++        )
++
++
++from policyengine_us.model_api import *
++
++
++class ky_ccap_eligible_child(Variable):
++    value_type = bool
++    entity = Person
++    label = "Eligible child for Kentucky CCAP"
++    definition_period = MONTH
++    defined_for = StateCode.KY
++    reference = "https://apps.legislature.ky.gov/law/kar/downloads/docs/10239/document.engrossed.pdf#page=4"
++
++    def formula(person, period, parameters):
++        # 922 KAR 2:160 Section 3(1)(b): under 13, or under 19 if incapable
++        # of self-care or under court supervision. Federal-priority status,
++        # immunization verification, and provider-relationship restrictions
++        # remain unmodeled.
++        p = parameters(period).gov.states.ky.dcbs.ccap.eligibility
++        age = person("age", period.this_year)
++        has_special_need = person("is_disabled", period.this_year) | person(
++            "has_developmental_delay", period.this_year
++        )
++        can_care_for_self = person("ky_ccap_child_can_care_for_self", period.this_year)
++        incapable = person("is_incapable_of_self_care", period.this_year)
++        under_court_supervision = person("is_under_court_supervision", period.this_year)
++        age_eligible = where(
++            (has_special_need & ~can_care_for_self)
++            | incapable
++            | under_court_supervision,
++            age < p.special_needs_child_age_limit,
++            age < p.child_age_limit,
++        )
++        # Section 3(1)(a)2: child must be a U.S. citizen or qualified alien.
++        immigration_eligible = person(
++            "is_ccdf_immigration_eligible_child", period.this_year
++        )
++        return age_eligible & immigration_eligible
++
++
++from policyengine_us.model_api import *
++
++
++class ky_ccap_income_eligible(Variable):
++    value_type = bool
++    entity = SPMUnit
++    label = "Eligible for Kentucky CCAP based on income"
++    definition_period = MONTH
++    defined_for = StateCode.KY
++    reference = (
++        "https://apps.legislature.ky.gov/services/karmaservice/documents/10239/ToPDF?markup=false#page=10",
++        "https://www.chfs.ky.gov/agencies/dcbs/dcc/Documents/dcc11319.pdf#page=2",
++        "https://www.chfs.ky.gov/agencies/dcbs/dcc/Documents/Volume%208%20Child%20Care%20Assistance%20Program.pdf#page=33",
++    )
++
++    def formula(spm_unit, period, parameters):
++        # 922 KAR 2:160 Section 9(5) (citing 42 U.S.C. 9858c(c)(2)(N)) and the
++        # DCC-113 / Operations Manual Vol. 8 MS 2505 schedules: gross monthly
++        # income must be at or below 85% of Kentucky state median income by
++        # family size. Section 8(3): a child eligible under the Protection and
++        # Permanency pathway (Section 5) is eligible without regard to income.
++        # P&P status covers a child in foster care or one receiving or needing
++        # child protective or preventive services. The waiver applies unit-wide
++        # because Section 5(1)(a) keys on residing with an applicant who
++        # receives or needs the services — every child co-residing with that
++        # applicant qualifies, not only the flagged child.
++        # We don't track employment in a licensed child-care center or
++        # certified family child-care home at the moment, so the Section 4(4)
++        # child-care-worker full income exclusion (eff. 11-18-2024) is not
++        # applied. The Section 4(5) working-foster-parent income exclusion is
++        # effectively covered by the P&P bypass above. We also don't track
++        # months since an income change, so the Section 9(6) six-month
++        # transitional period after exceeding the income limit is not modeled.
++        p = parameters(period).gov.states.ky.dcbs.ccap.income.smi_limit
++        countable_income = spm_unit("ky_ccap_countable_income", period)
++        family_size = spm_unit("spm_unit_size", period.this_year)
++        # DCC-113 lists family sizes 2-8 through September 2026; Operations
++        # Manual Vol. 8 MS 2505(1)(A) (OMTL-688) lists sizes 2-15 starting
++        # October 1, 2026, with the per-additional-person increment above that.
++        max_table_size = int(p.max_table_size)
++        capped_size = np.clip(family_size, 2, max_table_size).astype(int)
++        base_limit = p.main[capped_size]
++        extra_members = max_(family_size - max_table_size, 0)
++        income_limit = base_limit + extra_members * p.additional
++        is_tanf = spm_unit("is_tanf_enrolled", period)
++        person = spm_unit.members
++        is_protection_permanency = spm_unit.any(
++            person("is_in_foster_care", period)
++            | person("receives_or_needs_protective_services", period.this_year)
++        )
++        return is_tanf | is_protection_permanency | (countable_income <= income_limit)
++
++
++from policyengine_us.model_api import *
++
++
++class ky_ccap(Variable):
++    value_type = float
++    entity = SPMUnit
++    unit = USD
++    label = "Kentucky CCAP benefit amount"
++    definition_period = MONTH
++    defined_for = "ky_ccap_eligible"
++    reference = (
++        "https://apps.legislature.ky.gov/services/karmaservice/documents/10239/ToPDF?markup=false#page=10",
++        "https://apps.legislature.ky.gov/services/karmaservice/documents/10239/ToPDF?markup=false#page=11",
++    )
++
++    def formula(spm_unit, period, parameters):
++        # 922 KAR 2:160 Section 10-11: the net subsidy is, per child, the daily
++        # maximum payment (capped at the provider's charge) summed over the days
++        # of care, totaled across eligible children, minus the family copayment,
++        # floored at zero.
++        # We pay every attended day at the per-day rate; the 12-month copay freeze
++        # (Section 11(3)(c)) and best-estimate income averaging (Section 8(6)) are
++        # not modeled at the moment.
++        person = spm_unit.members
++        daily_benefit = person("ky_ccap_daily_benefit", period)
++        monthly_care_days = person(
++            "childcare_attending_days_per_month", period.this_year
++        )
++        per_child_reimbursement = daily_benefit * monthly_care_days
++        total_reimbursement = spm_unit.sum(per_child_reimbursement)
++        copay = spm_unit("ky_ccap_copay", period)
++        return max_(total_reimbursement - copay, 0)
++
++
++from policyengine_us.model_api import *
++
++
++class ky_ccap_copay(Variable):
++    value_type = float
++    entity = SPMUnit
++    unit = USD
++    label = "Kentucky CCAP family copayment"
++    definition_period = MONTH
++    defined_for = StateCode.KY
++    reference = (
++        "https://apps.legislature.ky.gov/services/karmaservice/documents/10239/ToPDF?markup=false#page=11",
++        "https://apps.legislature.ky.gov/law/kar/downloads/docs/15544/document.engrossed.pdf#page=12",
++    )
++
++    def formula(spm_unit, period, parameters):
++        # 922 KAR 2:160 Section 11(3)(a): the "Family Co-Payment Per Day" table
++        # sets a single per-family daily fee, looked up by monthly countable
++        # income, family size (2/3/4/5+), and the number of children needing care
++        # (one child vs two or more). The one-vs-two-or-more column already encodes
++        # the child count, so the fee is the whole-family rate for a day of care --
++        # not a per-child fee.
++        # We don't track the 12-month copay freeze (Section 11(3)(c)) at the
++        # moment, so the copay is recomputed each period from current income.
++        # We don't track the discretionary Protection and Permanency copay waiver
++        # (Section 5(3)) or court-ordered child-care payments substituting for the
++        # copay (Section 11(2)) at the moment.
++        p = parameters(period).gov.states.ky.dcbs.ccap.copay
++        countable_income = spm_unit("ky_ccap_countable_income", period)
++        family_size = spm_unit("spm_unit_size", period.this_year)
++
++        person = spm_unit.members
++        is_eligible_child = person("ky_ccap_eligible_child", period)
++        monthly_care_days = person(
++            "childcare_attending_days_per_month", period.this_year
++        )
++        in_care = is_eligible_child & (monthly_care_days > 0)
++        num_in_care = spm_unit.sum(in_care)
++        one_child = num_in_care <= 1
++
++        # Section 11(3)(a): family size 2 has only a one-child column.
++        scale_family_fee = select(
++            [
++                family_size <= 2,
++                (family_size == 3) & one_child,
++                family_size == 3,
++                (family_size == 4) & one_child,
++                family_size == 4,
++                one_child,
++            ],
++            [
++                p.size_2.calc(countable_income),
++                p.size_3_one_child.calc(countable_income),
++                p.size_3_two_or_more.calc(countable_income),
++                p.size_4_one_child.calc(countable_income),
++                p.size_4_two_or_more.calc(countable_income),
++                p.size_5_plus_one_child.calc(countable_income),
++            ],
++            default=p.size_5_plus_two_or_more.calc(countable_income),
++        )
++        # Section 11(3)(b): the family's per-day copayment is capped at the maximum
++        # daily copayment for a family with more than five members.
++        daily_family_fee = min_(scale_family_fee, p.max_daily)
++        # The fee is a per-family per-day charge, so it is assessed once per day of
++        # care for the family -- not once per child-day. Families generally send
++        # all children the same days; where children differ, the maximum care-day
++        # count across children approximates the family's days with any child in
++        # care without double-charging shared days.
++        family_care_days = spm_unit.max(monthly_care_days * in_care)
++        return daily_family_fee * family_care_days
++
++    def formula_2024_11_18(spm_unit, period, parameters):
++        # 922 KAR 2:160 (eff. 11-18-2024) Section 11(3)(a): the CCAP Daily
++        # Co-Payment Chart sets a single per-family daily fee by gross monthly
++        # income and household size. The chart lists the household-of-two fee;
++        # each additional member reduces the fee by the per-member amount with
++        # zero as the floor, and each full $300 of income above the chart's
++        # highest band adds $1 to the household-size amount.
++        # The chart's extension column reads "Deduct $1 for each additional
++        # household member over age 6, with 0 being the lowest", but the column
++        # itself prints the household-of-seven value as an unconditional $1
++        # step below the household-of-six column, so we apply the deduction by
++        # household size alone and don't track the ages of additional members.
++        # We don't track the 12-month copay freeze (Section 11(3)(c)) or
++        # court-ordered child-care payments substituting for the copay
++        # (Section 11(2)) at the moment.
++        p = parameters(period).gov.states.ky.dcbs.ccap.copay
++        countable_income = spm_unit("ky_ccap_countable_income", period)
++        family_size = spm_unit("spm_unit_size", period.this_year)
++        base = p.base.calc(countable_income)
++        escalation = (
++            np.floor(max_(countable_income - p.escalation.start, 0) / p.escalation.band)
++            * p.escalation.amount
++        )
++        reduction = (
++            max_(family_size - p.base_household_size, 0) * p.household_size_reduction
++        )
++        # Section 11(3)(b): capped at the maximum daily copayment. The cap only
++        # binds for households whose income stays eligible under the 85% SMI
++        # limits, i.e. families with more than five members.
++        daily_family_fee = min_(max_(base + escalation - reduction, 0), p.max_daily)
++        # Section 5(3) (eff. 11-18-2024): the cabinet shall waive the family
++        # copayment for a child participating in CCAP through a child
++        # protective services authorization (Protection and Permanency).
++        person = spm_unit.members
++        is_protection_permanency = spm_unit.any(
++            person("is_in_foster_care", period)
++            | person("receives_or_needs_protective_services", period.this_year)
++        )
++        is_eligible_child = person("ky_ccap_eligible_child", period)
++        monthly_care_days = person(
++            "childcare_attending_days_per_month", period.this_year
++        )
++        in_care = is_eligible_child & (monthly_care_days > 0)
++        # The fee is a per-family per-day charge, assessed once per day of care
++        # for the family; the maximum care-day count across children
++        # approximates the family's days with any child in care.
++        family_care_days = spm_unit.max(monthly_care_days * in_care)
++        return where(is_protection_permanency, 0, daily_family_fee * family_care_days)
++
++
++from policyengine_us.model_api import *
++
++
++class ky_ccap_countable_income(Variable):
++    value_type = float
++    entity = SPMUnit
++    label = "Kentucky CCAP countable income"
++    definition_period = MONTH
++    unit = USD
++    defined_for = StateCode.KY
++    reference = "https://apps.legislature.ky.gov/services/karmaservice/documents/10239/ToPDF?markup=false#page=7"
++
++    def formula(spm_unit, period, parameters):
++        # Section 8(2): gross income received or anticipated by the applicant
++        # and responsible adult, from the counted sources (Section 8(2), (4)).
++        p = parameters(period).gov.states.ky.dcbs.ccap.income.countable_income
++        gross = add(spm_unit, period, p.sources)
++        # Section 8(5)(a): deduct actual, legally obligated child support paid
++        # to a party not living in the family's residence. Section 8(5)(b)'s
++        # self-employment operating-cost deduction is inherent in
++        # self_employment_income, which is already net of expenses.
++        child_support = add(spm_unit, period, ["child_support_expense"])
++        return max_(0, gross - child_support)
+diff --git a/policyengine_us/tests/code_health/ky_probe/test_ky_sweep.py b/policyengine_us/tests/code_health/ky_probe/test_ky_sweep.py
+new file mode 100644
+index 0000000000000..4ffce457c2572
+--- /dev/null
++++ b/policyengine_us/tests/code_health/ky_probe/test_ky_sweep.py
+@@ -0,0 +1,229 @@
++"""Throwaway: compare a candidate for Kentucky's child care aid with main and the live head."""
++
++import inspect
++import itertools
++import random
++import subprocess
++import sys
++from collections import Counter, defaultdict
++
++import numpy as np
++
++from policyengine_us import Simulation
++from policyengine_us.model_api import Reform, Variable
++from policyengine_us.tests.code_health.ky_probe import live_classes, main_classes
++
++YEAR = 2025
++
++
++def reform_of(module):
++    found = [
++        c
++        for _, c in inspect.getmembers(module, inspect.isclass)
++        if issubclass(c, Variable) and c is not Variable and c.__name__.startswith("ky_")
++    ]
++
++    class swap(Reform):
++        def apply(self):
++            for c in found:
++                self.update_variable(c)
++
++    return swap, [c.__name__ for c in found]
++
++
++def amounts(homes, reform=None):
++    s = {k: {} for k in ("people", "tax_units", "spm_units", "households", "marital_units", "families")}
++    for i, h in enumerate(homes):
++        ids = {k: 10 * i + j + 1 for j, k in enumerate(h["people"])}
++        ids["away"] = 10 * i + 9
++        for k, p in h["people"].items():
++            q = {a: {str(YEAR): b} for a, b in p.items() if a != "names" and b is not None}
++            q["person_id"] = {str(YEAR): ids[k]}
++            for slot, name in zip(("parent_1_id", "parent_2_id"), p.get("names", ())):
++                q[slot] = {str(YEAR): ids[name]}
++            s["people"][f"{k}{i}"] = q
++            s["marital_units"][f"m{k}{i}"] = {"members": [f"{k}{i}"]}
++        for j, t in enumerate(h["returns"]):
++            s["tax_units"][f"t{j}x{i}"] = {"members": [f"{k}{i}" for k in t]}
++        everyone = [f"{k}{i}" for k in h["people"]]
++        s["spm_units"][f"s{i}"] = {"members": everyone}
++        s["families"][f"f{i}"] = {"members": everyone}
++        s["households"][f"h{i}"] = {
++            "members": everyone,
++            "state_code": {str(YEAR): "KY"},
++            "county_str": {str(YEAR): "JEFFERSON_COUNTY_KY"},
++        }
++    sim = Simulation(situation=s, reform=reform)
++    out = np.asarray(sim.calculate("ky_ccap", YEAR), dtype=float)
++    assert len(out) == len(homes)
++    return out
++
++
++CHILD = dict(
++    age=4,
++    tax_unit_role_input="DEPENDENT",
++    immigration_status="CITIZEN",
++    ky_ccap_provider_type="LICENSED_TYPE_I",
++    childcare_hours_per_day=8,
++    childcare_attending_days_per_month=20,
++    pre_subsidy_childcare_expenses=20_000,
++)
++
++
++def adult(age, role, count, hours, wages, support=0, benefit=0):
++    return dict(
++        age=age,
++        tax_unit_role_input=role,
++        own_children_in_household=count,
++        weekly_hours_worked_before_lsr=hours,
++        employment_income=wages,
++        child_support_expense=support or None,
++        social_security_retirement=benefit or None,
++    )
++
++
++def home(filer, claimed, names=(), teen=False, other=None):
++    people = {"filer": filer, "claimed": claimed, "child": dict(CHILD, names=names)}
++    returns = [["filer", "claimed", "child"]]
++    if teen:
++        people["teen"] = dict(age=14, tax_unit_role_input="DEPENDENT")
++        returns[0].append("teen")
++    if other:
++        people["other"] = other
++        returns.append(["other"])
++    return dict(people=people, returns=returns)
++
++
++def renamed(h, names):
++    people = dict(h["people"])
++    people["child"] = dict(people["child"], names=names)
++    return dict(h, people=people)
++
++
++def draw(rng):
++    filer_age = rng.randint(24, 50)
++    gap = rng.choice([-20, -14, -12, -11, -8, -5, -3, -1, 0, 2, 5, 9, 11, 12, 13, 16, 25])
++    claimed_age = filer_age + gap
++    if claimed_age < 18:
++        return None
++    hours = [0, 0, 4, 5, 10, 15, 19, 20, 25, 30, 40]
++    fh, ch = rng.choice(hours), rng.choice(hours)
++    fw = fh * 52 * rng.choice([12, 20, 30]) if fh else rng.choice([0, 0, 9_600])
++    cw = ch * 52 * rng.choice([8, 12]) if ch else 0
++    filer = adult(filer_age, "HEAD", rng.choice([1, 1, 1, 1, 2, 0]), fh, fw, rng.choice([0, 0, 0, 6_000]))
++    claimed = adult(claimed_age, "DEPENDENT", rng.choice([1, 1, 1, 2]), ch, cw,
++                    rng.choice([0, 0, 0, 6_000]), rng.choice([0, 0, 0, 9_600]))
++    other = None
++    if rng.random() < 0.3:
++        oh = rng.choice([0, 0, 10, 30, 40])
++        other = adult(rng.choice([18, 21, 30, 45]), "HEAD", rng.choice([None, 0, 0, 1]), oh, oh * 52 * 12)
++    names = rng.choice([(), (), ("filer",), ("claimed",)])
++    h = home(filer, claimed, names, rng.random() < 0.35, other)
++    if not names and rng.random() < 0.15:
++        sh = rng.choice(hours)
++        h["people"]["spouse"] = adult(filer_age - 1, "SPOUSE", filer["own_children_in_household"], sh, sh * 52 * 12)
++        h["returns"][0].append("spouse")
++    return h
++
++
++def lawful(h):
++    """Each reading of the family that the entries allow, with both parent ids."""
++    p = h["people"]
++    named = p["child"]["names"]
++    if "spouse" in p:
++        return [("filer", "spouse"), ("claimed", "away")]
++    pairs = [("filer", "claimed"), ("filer", "away"), ("claimed", "away")]
++    other = p.get("other")
++    if other and other["own_children_in_household"] != 0 and other["age"] >= 18:
++        pairs += [("filer", "other"), ("claimed", "other")]
++    return [x for x in pairs if not named or named[0] in x]
++
++
++def fits(h, pair):
++    """Whether everybody's child count can be true under this reading."""
++    p = h["people"]
++    for name, q in p.items():
++        count = q.get("own_children_in_household")
++        if count is None:
++            continue
++        rest = count - (name in pair)
++        young = sum(q["age"] - p[k]["age"] >= 12 for k in p if k not in (name, "child"))
++        if rest < 0 or rest > young:
++            return False
++    return True
++
++
++def kind(h):
++    p = h["people"]
++    gap = p["claimed"]["age"] - p["filer"]["age"]
++    age = "12+ younger" if gap <= -12 else "12+ older" if gap >= 12 else "same age"
++    if "spouse" in p:
++        age += ", joint"
++    elif not p["filer"]["own_children_in_household"]:
++        age += ", filer enters 0"
++    return age + (", another return" if "other" in p else "")
++
++
++def test_sweep(capsys):
++    with capsys.disabled():
++        run()
++
++
++def run():
++    global YEAR
++    for YEAR in (2025, 2023):
++        sweep(1_900 if YEAR == 2025 else 900)
++    checks()
++
++
++def sweep(size):
++    say = lambda *a: print(*a, flush=True)
++    main, _ = reform_of(main_classes)
++    live, _ = reform_of(live_classes)
++    rng = random.Random(YEAR)
++    homes = [h for h in (draw(rng) for _ in range(size)) if h]
++    new, now, old = amounts(homes), amounts(homes, live), amounts(homes, main)
++    readings = [lawful(h) for h in homes]
++    flat = [renamed(h, pair) for h, pairs in zip(homes, readings) for pair in pairs]
++    law_flat = iter(amounts(flat))
++    law = [{pair: next(law_flat) for pair in pairs} for pairs in readings]
++    say(f"\nSWEEP {YEAR}: homes", len(homes), "readings", len(flat))
++    table, dollars, examples = defaultdict(Counter), defaultdict(Counter), defaultdict(list)
++    for i, h in enumerate(homes):
++        same = abs(new[i] - old[i]) < 0.5
++        for pair, by_law in law[i].items():
++            if not fits(h, pair):
++                table["(counts contradict the reading)", ""]["n"] += 1
++                continue
++            for key in ((kind(h), "+".join(pair)),):
++                t, d = table[key], dollars[key]
++                t["n"] += 1
++                t["new=main"] += same
++                for label, amount in (("new", new[i]), ("live", now[i])):
++                    more = abs(amount - by_law) - abs(old[i] - by_law)
++                    t[label + " further"] += more > 0.5
++                    t[label + " nearer"] += more < -0.5
++                    d[label + " further"] += max(more, 0)
++                    d[label + " nearer"] += max(-more, 0)
++                    if label == "new" and more > 0.5 and "12+ younger" not in key[0]:
++                        examples[key].append((round(more), i, "+".join(pair)))
++    say("kind | parents | n | new=main | new further than main, dollars | new nearer, dollars | live further, dollars | live nearer, dollars")
++    for key in sorted(table):
++        t, d = table[key], dollars[key]
++        say("  ", *key, "|", t["n"], "|", t["new=main"], "|", " | ".join(
++            f"{t[a]}, {d[a]:.0f}" for a in ("new further", "new nearer", "live further", "live nearer")))
++    for key in sorted(examples):
++        for more, i, pair in sorted(examples[key], reverse=True)[:3]:
++            say("   ex", key, "further by", more, f"main {old[i]:.0f} live {now[i]:.0f} new {new[i]:.0f} law",
++                {"+".join(a): int(b) for a, b in law[i].items()},
++                {n: [q.get(a) for a in ("age", "own_children_in_household", "weekly_hours_worked_before_lsr", "employment_income",
++                     "child_support_expense", "social_security_retirement")] for n, q in homes[i]["people"].items()},
++                "child names", homes[i]["people"]["child"]["names"])
++
++
++def checks():
++    say = lambda *a: print(*a, flush=True)
++    r = subprocess.run(
++        [sys.executable, "-m", "policyengine_core.scripts.policyengine_command", "check-formulas", "--base-ref", "HEAD"],
++        capture_output=True, text=True)
++    say("check-formulas exit", r.returncode, (r.stdout + r.stderr)[-1500:])
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/claimed_grandmother_and_second_parent.yaml b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/claimed_grandmother_and_second_parent.yaml
+index 13760600654cb..091cc61aea5fe 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/claimed_grandmother_and_second_parent.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/claimed_grandmother_and_second_parent.yaml
+@@ -32,9 +32,11 @@
+   output:
+     # $22,800 / 12 = $1,900 a month for three people has a $4 fee: $37 x 240 = $8,880.
+     # $57,600 / 12 = $4,800 has a $13 fee: $28 x 240 = $6,720.
+-    # The mother without work fails section 4(1)'s five hours: $0.
++    # Section 4(1) asks for five hours from each parent: $0 if the claimed adult
++    # without work is the mother. The counts fit a claimed relative too, so the
++    # father's 40 hours decide: $41 x 240 = $9,840. Both parent IDs settle it.
+     # The mother of 26 whom the child names counts: $1,900 a month again, $8,880.
+-    ky_ccap: [8_880, 6_720, 0, 8_880]
++    ky_ccap: [8_880, 6_720, 9_840, 8_880]
+ 
+ - name: Parents who claim a grandmother, the second parent, a sister or a grown daughter.
+   period: 2025
+@@ -106,6 +108,71 @@
+       h2: {members: [mother2, child2, sister2, nephew2], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
+   output:
+     # The sister's count describes her own child of 18. The mother works enough by
+-    # herself, and $18,000 / 12 = $1,500 a month has no fee: $41 x 240 = $9,840. The
+-    # child with an own return enters no children: a blank could be a parent.
+-    ky_ccap: [9_840, 9_840]
++    # herself, and $18,000 / 12 = $1,500 a month has no fee: $41 x 240 = $9,840.
++    # Section 4(1) asks no more in the second home. There the counts fit a second
++    # parent too, so all filers' hours decide. The child of 18 files and doesn't
++    # work: $0. Both parent IDs settle it.
++    ky_ccap: [9_840, 0]
++
++- name: The same kinds of homes with both parent IDs, which settle who the parents are.
++  period: 2025
++  input:
++    people:
++      # A claimed mother without work.
++      father1: {age: 35, person_id: 11, tax_unit_role_input: HEAD, own_children_in_household: 1, employment_income: 18_000, weekly_hours_worked_before_lsr: 40}
++      mother1: {age: 33, person_id: 12, tax_unit_role_input: DEPENDENT, own_children_in_household: 1}
++      child1: &named {age: 4, person_id: 13, parent_1_id: 11, parent_2_id: 12, tax_unit_role_input: DEPENDENT, immigration_status: CITIZEN, ky_ccap_provider_type: LICENSED_TYPE_I, childcare_hours_per_day: 8, childcare_attending_days_per_month: 20, pre_subsidy_childcare_expenses: 20_000}
++      # A claimed sister. The child's father, 29, lives elsewhere.
++      mother2: {age: 35, person_id: 21, tax_unit_role_input: HEAD, own_children_in_household: 1, employment_income: 18_000, weekly_hours_worked_before_lsr: 30}
++      child2: {<<: *named, person_id: 23, parent_1_id: 21, parent_2_id: 29}
++      sister2: {age: 38, person_id: 22, tax_unit_role_input: DEPENDENT, own_children_in_household: 1}
++      nephew2: {age: 18, person_id: 24, tax_unit_role_input: HEAD, own_children_in_household: 0}
++      # A sister who claims the mother. The child's father, 39, lives elsewhere.
++      filer3: {age: 35, person_id: 31, tax_unit_role_input: HEAD, own_children_in_household: 1, employment_income: 48_000, weekly_hours_worked_before_lsr: 30}
++      mother3: {age: 33, person_id: 32, tax_unit_role_input: DEPENDENT, own_children_in_household: 1, employment_income: 4_800, weekly_hours_worked_before_lsr: 10}
++      child3: {<<: *named, person_id: 33, parent_1_id: 32, parent_2_id: 39}
++      cousin3: {age: 14, person_id: 34, tax_unit_role_input: DEPENDENT}
++      # A claimed mother with a grown child of her own.
++      father4: {age: 40, person_id: 41, tax_unit_role_input: HEAD, own_children_in_household: 1, employment_income: 18_000, weekly_hours_worked_before_lsr: 30}
++      mother4: {age: 38, person_id: 42, tax_unit_role_input: DEPENDENT, own_children_in_household: 2, employment_income: 4_800, weekly_hours_worked_before_lsr: 10}
++      child4: {<<: *named, person_id: 43, parent_1_id: 41, parent_2_id: 42}
++      grown4: {age: 18, person_id: 44, parent_1_id: 42, tax_unit_role_input: HEAD}
++    marital_units:
++      m11: {members: [father1]}
++      m12: {members: [mother1]}
++      m13: {members: [child1]}
++      m21: {members: [mother2]}
++      m22: {members: [sister2]}
++      m23: {members: [child2]}
++      m24: {members: [nephew2]}
++      m31: {members: [filer3]}
++      m32: {members: [mother3]}
++      m33: {members: [child3]}
++      m34: {members: [cousin3]}
++      m41: {members: [father4]}
++      m42: {members: [mother4]}
++      m43: {members: [child4]}
++      m44: {members: [grown4]}
++    tax_units:
++      t1: {members: [father1, mother1, child1]}
++      t2: {members: [mother2, child2, sister2]}
++      t2n: {members: [nephew2]}
++      t3: {members: [filer3, mother3, child3, cousin3]}
++      t4: {members: [father4, mother4, child4]}
++      t4g: {members: [grown4]}
++    spm_units:
++      h1: {members: [father1, mother1, child1]}
++      h2: {members: [mother2, child2, sister2, nephew2]}
++      h3: {members: [filer3, mother3, child3, cousin3]}
++      h4: {members: [father4, mother4, child4, grown4]}
++    households:
++      h1: {members: [father1, mother1, child1], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
++      h2: {members: [mother2, child2, sister2, nephew2], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
++      h3: {members: [filer3, mother3, child3, cousin3], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
++      h4: {members: [father4, mother4, child4, grown4], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
++  output:
++    # The mother without work misses the five hours: $0. The mother beside her sister
++    # works 30 hours alone, no fee: $9,840. The mother whom her sister claims works
++    # 10 hours, less than 20: $0. $22,800 / 12 = $1,900 a month for four people, the
++    # child of 18 included, has a $3 fee: ($41 - $3) x 240 = $9,120.
++    ky_ccap: [0, 9_840, 0, 9_120]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/parents_beside_a_named_parent.yaml b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/parents_beside_a_named_parent.yaml
+index 93c1e1c42b59a..4df38d799e682 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/parents_beside_a_named_parent.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/parents_beside_a_named_parent.yaml
+@@ -52,8 +52,11 @@
+     # Both parents are responsible (922 KAR 2:160 section 1(28)): 40 hours together,
+     # at least five each. $52,800 / 12 = $4,400 for three people has a $12 fee:
+     # ($41 - $12) x 240 = $6,960. In the other homes the named parent alone is
+-    # responsible and works 10 hours, less than the 20 of section 4(1): $0.
+-    ky_ccap: [6_960, 0, 0, 0]
++    # responsible and works 10 hours, less than the 20 of section 4(1): $0. But the
++    # counts in the second home fit two parents as in the first, so the filer's 30
++    # hours decide. $4,400 for four people has an $11 fee:
++    # ($41 - $11) x 240 = $7,200. The child's second parent ID settles it.
++    ky_ccap: [6_960, 7_200, 0, 0]
+ 
+ - name: Both children name both parents, who live in different SPM units with one child each.
+   period: 2023
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/siblings_and_housemates_of_a_claimed_parent.yaml b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/siblings_and_housemates_of_a_claimed_parent.yaml
+index 0bd51ab591595..a339788bc5338 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/siblings_and_housemates_of_a_claimed_parent.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/siblings_and_housemates_of_a_claimed_parent.yaml
+@@ -31,13 +31,15 @@
+       h1: {members: [father1, mother1, child1, grown1], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
+       h2: {members: [father2, mother2, child2, grown2], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
+   output:
+-    # The counts, one and two, exceed the two people young enough, so the parents
+-    # share the child of 4. Without work the mother misses the five hours of 922 KAR
+-    # 2:160 section 4(1). With 10 hours, $22,800 / 12 = $1,900 a month for four people,
+-    # the child of 18 included (MS 3570), has a $3 fee: ($41 - $3) x 240 = $9,120.
+-    ky_ccap: [0, 9_120]
++    # The parents share the child of 4. Without work the mother misses the five hours
++    # of 922 KAR 2:160 section 4(1): $0. With 10 hours, $22,800 / 12 = $1,900 a month
++    # for four people, the child of 18 included (MS 3570), has a $3 fee:
++    # ($41 - $3) x 240 = $9,120. But with one parent ID the child of 18, who files and
++    # doesn't work, can be the second parent, so the home gets $0. Both parent IDs
++    # settle it.
++    ky_ccap: [0, 0]
+ 
+-- name: A housemate of 20 in a unit of their own leaves a claimed mother a parent.
++- name: A housemate of 20 in a unit of their own doesn't change the result beside a claimed mother.
+   period: 2025
+   input:
+     people:
+@@ -72,9 +74,11 @@
+       h1: {members: [father1, mother1, child1, mate1], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
+       h2: {members: [father2, mother2, child2, mate2], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
+   output:
+-    # The counts, one and one, exceed the one person young enough in their unit.
++    # Section 4(1) asks for five hours from each parent: $0 for the first home. But the
++    # counts fit a claimed relative too, so the father's 30 hours decide: $1,500 a
++    # month has no fee, $41 x 240 = $9,840. Both parent IDs settle it.
+     # $1,900 a month for three people has a $4 fee: ($41 - $4) x 240 = $8,880.
+-    ky_ccap: [0, 0, 8_880, 0]
++    ky_ccap: [9_840, 0, 8_880, 0]
+ 
+ - name: A sibling of 14 moves with the parent into the unit that takes the family, whichever unit comes first.
+   period: 2025
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/younger_relative_beside_claimed_parent.yaml b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/younger_relative_beside_claimed_parent.yaml
+index bb39d72e83a13..89f8ac5f616fc 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/younger_relative_beside_claimed_parent.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ccap/younger_relative_beside_claimed_parent.yaml
+@@ -31,11 +31,11 @@
+       h1: {members: [father1, mother1, child1, uncle1], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
+       h2: {members: [father2, mother2, child2, uncle2], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
+   output:
+-    # The child names the father, so his count of one is that child. The brother of
+-    # 21 is nine years younger than the mother and can't be hers either, so her count
+-    # is the child of 4 too. Without work she misses the five hours of 922 KAR 2:160
+-    # section 4(1). With 10 hours, $22,800 / 12 = $1,900 a month for three people has a
+-    # $4 fee: ($41 - $4) x 240 = $8,880.
++    # Without work the mother misses the five hours of 922 KAR 2:160 section 4(1). Her
++    # count fits a claimed relative too, so all filers' hours decide. Her brother files
++    # and doesn't work: $0. With her 10 hours the parents pass, and so would the father
++    # alone. $22,800 / 12 = $1,900 a month for three people has a $4 fee:
++    # ($41 - $4) x 240 = $8,880.
+     ky_ccap: [0, 8_880]
+ 
+ - name: A younger relative who names two other parents isn't a child of the claimed adult.
+@@ -71,6 +71,6 @@
+       h1: {members: [father1, mother1, child1, uncle1], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
+       h2: {members: [father2, mother2, child2, uncle2], state_code: KY, county_str: JEFFERSON_COUNTY_KY}
+   output:
+-    # The mother is 13 years older than her brother, but his two parent IDs name other
+-    # people. The two counts then describe one child, whom the parents share.
++    # The same holds if the child names nobody and the brother's two parent IDs name
++    # other people.
+     ky_ccap: [0, 8_880]
+diff --git a/policyengine_us/variables/gov/states/ky/dcbs/ccap/_family.py b/policyengine_us/variables/gov/states/ky/dcbs/ccap/_family.py
+index 09d8fd38d65b9..ae29f9a2b68af 100644
+--- a/policyengine_us/variables/gov/states/ky/dcbs/ccap/_family.py
++++ b/policyengine_us/variables/gov/states/ky/dcbs/ccap/_family.py
+@@ -11,7 +11,6 @@ from policyengine_us.variables.household.demographic.person._parent_links import
+     co_resident_parent_indices,
+     has_parent_ids,
+     household_has_parent_ids,
+-    household_member_indices,
+     linked_child_count,
+     possible_parent,
+ )
+@@ -164,65 +163,27 @@ def parents(person, period, role, child):
+     counts = person("own_children_in_household", year)
+     explained = tax.sum(dependent_parent * np.maximum(counts, np.maximum(links, 1)))
+     own_child = tax.sum(child) > explained
+-    # An unmarried filer can claim the other parent. If both are about the same
+-    # age and the filer's count covers every minor on the return, they share a
+-    # child as soon as their two counts exceed the people who are young enough to
+-    # be a child of either: those in their SPM units, and those who name the
+-    # claimed adult. A housemate in a unit of their own isn't one of them, nor is
+-    # anybody whose two parent IDs name others. If as many children name the filer
+-    # as the filer reports, nobody else at home is the filer's child.
+-    minors = tax.sum((age_years < 18) & ~candidate)
+-    row = np.arange(person.count)
+-    first, second = co_resident_parent_indices(person, year)
+-    unit_id = person.spm_unit.reference_entity.members_entity_id
+-    filer_unit = tax.max(np.where(filer, unit_id, -1))
+-    filer_row = tax.max(np.where(filer, row, -1))
+-    filer_count = tax.max(np.where(filer, counts, 0))
+-    filer_links = tax.max(np.where(filer, linked_child_count(person, year), 0))
+-    all_named = (filer_links > 0) & (filer_links >= filer_count)
+-    two_ids = (person("parent_1_id", year) != 0) & (person("parent_2_id", year) != 0)
+-    young_enough = np.zeros(person.count)
+-    for member in household_member_indices(person):
+-        names_adult = (first[member] == row) | (second[member] == row)
+-        names_filer = (first[member] == filer_row) | (second[member] == filer_row)
+-        near = (unit_id[member] == unit_id) | (unit_id[member] == filer_unit)
+-        near |= names_adult
+-        own = age_years - age_years[member] >= PARENT_AGE_GAP
+-        of_filer = np.where(
+-            all_named,
+-            names_filer,
+-            oldest_filer - age_years[member] >= PARENT_AGE_GAP,
+-        )
+-        young = np.where(filer, own, own | of_filer)
+-        others_child = two_ids[member] & ~names_adult & ~names_filer
+-        young_enough += (member >= 0) & near & young & ~others_child
+-    second_parent = (
+-        ~filer
+-        & candidate
+-        & (counts > 0)
+-        & (np.abs(age_years - oldest_filer) < PARENT_AGE_GAP)
+-        & (tax.sum(filer) == 1)
+-        & (minors > 0)
+-        & (filer_count >= minors)
+-        & (counts + filer_count > young_enough)
+-    )
+     local_child = tax.any(child & available & ~candidate)
+-    # A filer whose count covers all of these people is a parent too, also if the child names only the adult whom they claim.
+-    covers_all = filer & (young_enough > 0) & (counts >= young_enough)
+-    local = (
+-        candidate
+-        & local_child
+-        & (~claims_parent | own_child | covers_all)
+-        & (filer | younger)
+-    )
+-    local |= second_parent & local_child
++    local = candidate & local_child & (~claims_parent | own_child) & (filer | younger)
+     # Sections 1(28) and 4(1)(a): a filer's grown child does not share
+     # responsibility for the filer's own child unless they report role 1.
+-    # A claimed second parent does, also one whom the child names beside the filer.
++    # A claimed parent whom the child names beside the filer does.
+     claiming_caregiver = claims_parent & (role != 2) & (linked | local)
+     names_both = shares_child_with_filer(person, year, child, filer)
+     excluded = dependent_parent & younger & ~names_both & tax.any(claiming_caregiver)
+     known = (role == 1) | ((role != 2) & (linked | local) & ~excluded)
++    # An unmarried filer can claim the child's other parent or, say, a sister.
++    # If one of the two is known and only a child count describes the other,
++    # that adult is unsettled. Their income and place in the family count. The
++    # work test looks at whether their hours matter.
++    unsettled = (
++        candidate
++        & local_child
++        & ~known
++        & ~younger
++        & (tax.sum(filer) == 1)
++        & tax.any(known & ~younger)
++    )
+ 
+     # An unmarried co-parent may file separately. Only use an unexplained
+     # own-child count for a single possible return with a parent slot open.
+@@ -263,14 +224,20 @@ def parents(person, period, role, child):
+         & (age >= 18)
+         & (age >= youngest + PARENT_AGE_GAP)
+     )
+-    return known, other | possible
++    return known, other | possible, unsettled
++
++
++def unsettled_adult(person, period):
++    """Whether only a child count describes a filer or an adult they claim."""
++    child = person("ky_ccap_eligible_child", period)
++    return parents(person, period, care_role(person, period), child)[2]
+ 
+ 
+ def caregivers(person, period):
+     year = period.this_year
+     role = care_role(person, period)
+     child = person("ky_ccap_eligible_child", period)
+-    known, other = parents(person, period, role, child)
++    known, other, unsettled = parents(person, period, role, child)
+     adult = person("age_in_month", period) >= 18
+     filer = person("is_tax_unit_head_or_spouse", year)
+     unknown = role == 0
+@@ -294,4 +261,4 @@ def caregivers(person, period):
+         & (person.tax_unit.any(child) | ~person.spm_unit.any(child))
+     )
+     primary = known | other | estimated
+-    return primary | (unknown & spouse_of(person, year, primary))
++    return primary | unsettled | (unknown & spouse_of(person, year, primary))
+diff --git a/policyengine_us/variables/gov/states/ky/dcbs/ccap/eligibility/ky_ccap_activity_eligible.py b/policyengine_us/variables/gov/states/ky/dcbs/ccap/eligibility/ky_ccap_activity_eligible.py
+index 288a6068c18d0..0dc11fb308dfd 100644
+--- a/policyengine_us/variables/gov/states/ky/dcbs/ccap/eligibility/ky_ccap_activity_eligible.py
++++ b/policyengine_us/variables/gov/states/ky/dcbs/ccap/eligibility/ky_ccap_activity_eligible.py
+@@ -1,6 +1,7 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states.ky.dcbs.ccap._family import (
+     family_total,
++    unsettled_adult,
+ )
+ 
+ 
+@@ -66,20 +67,27 @@ class ky_ccap_activity_eligible(Variable):
+         person = spm_unit.members
+         is_caretaker = person("ky_ccap_is_caretaker", period)
+         hours = person("weekly_hours_worked_before_lsr", period.this_year)
+-        num_caretakers = family_total(spm_unit, period, is_caretaker)
+-        caretaker_hours = hours * is_caretaker
+-        total_hours = family_total(spm_unit, period, caretaker_hours)
+ 
+-        # Single-parent path: the sole caretaker meets the weekly-hours floor.
+-        single_parent_eligible = total_hours >= p.single_parent_activity_hours
+-        # Couple path: combined hours meet the floor and the lesser-working
+-        # caretaker meets the secondary-worker minimum.
+-        below_minimum = is_caretaker & (hours < p.min_secondary_worker_hours)
+-        all_meet_minimum = family_total(spm_unit, period, below_minimum) == 0
+-        couple_eligible = (total_hours >= p.couple_activity_hours) & all_meet_minimum
+-        work_eligible = where(
+-            num_caretakers >= 2, couple_eligible, single_parent_eligible
+-        )
++        def works_enough(adults):
++            total_hours = family_total(spm_unit, period, hours * adults)
++            # Single-parent path: the sole caretaker meets the weekly-hours floor.
++            single_parent_eligible = total_hours >= p.single_parent_activity_hours
++            # Couple path: combined hours meet the floor and the lesser-working
++            # caretaker meets the secondary-worker minimum.
++            below_minimum = adults & (hours < p.min_secondary_worker_hours)
++            all_meet_minimum = family_total(spm_unit, period, below_minimum) == 0
++            couple_eligible = (
++                total_hours >= p.couple_activity_hours
++            ) & all_meet_minimum
++            num_caretakers = family_total(spm_unit, period, adults)
++            return where(num_caretakers >= 2, couple_eligible, single_parent_eligible)
++
++        # Child counts alone can't tell a claimed second parent from a claimed
++        # relative. If the result depends on it, the tax filers' hours decide.
++        with_all = works_enough(is_caretaker)
++        without = works_enough(is_caretaker & ~unsettled_adult(person, period))
++        filer = person("is_tax_unit_head_or_spouse", period.this_year)
++        work_eligible = where(with_all == without, with_all, works_enough(filer))
+         is_tanf = spm_unit("is_tanf_enrolled", period)
+         is_protection_permanency = spm_unit.any(
+             person("is_in_foster_care", period)
+diff --git a/policyengine_us/variables/gov/states/ky/dcbs/ccap/ky_ccap_may_be_caretaker.py b/policyengine_us/variables/gov/states/ky/dcbs/ccap/ky_ccap_may_be_caretaker.py
+index 19af48b2dff5f..6d754574123d1 100644
+--- a/policyengine_us/variables/gov/states/ky/dcbs/ccap/ky_ccap_may_be_caretaker.py
++++ b/policyengine_us/variables/gov/states/ky/dcbs/ccap/ky_ccap_may_be_caretaker.py
+@@ -24,7 +24,7 @@ class ky_ccap_may_be_caretaker(Variable):
+         # requiring work hours of a sibling or retired relative.
+         role = care_role(person, period)
+         child = person("ky_ccap_eligible_child", period)
+-        known, other = parents(person, period, role, child)
++        known, other, _ = parents(person, period, role, child)
+         return (
+             (role == 0)
+             & (person("age_in_month", period) >= 18)
