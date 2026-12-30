@@ -1,0 +1,157 @@
+diff --git a/changelog.d/ca-wdp-january-pay.fixed.md b/changelog.d/ca-wdp-january-pay.fixed.md
+index 834e40f22cd79..369fc8575d974 100644
+--- a/changelog.d/ca-wdp-january-pay.fixed.md
++++ b/changelog.d/ca-wdp-january-pay.fixed.md
+@@ -1 +1 @@
+-California's Working Disabled Program counts reported January pay beside another household's yearly SSI earnings if at most one later month is missing or no more than $0.50 of wages remains. When January was unpaid or the yearly entry erased its payment, the one missing month gets any balance above $0.50, unless January was set in Python code after the household was built. Several missing months with more than $0.50 left over and a range over monthly SSI earnings keep the earlier January estimate. This can restore 12 modeled months when a payment starts coverage or remove 12 when an unpaid January had counted as work.
++California's Working Disabled Program counts reported January pay beside another household's yearly SSI earnings if at most one later month is missing or no more than $0.50 of wages remains. When January was unpaid or the yearly entry erased its payment, the one missing month gets any balance above $0.50. Several missing months with more than $0.50 left over, a range over monthly SSI earnings and January pay set in Python code after the household was built keep the earlier January estimate. This can restore 12 modeled months when a payment starts coverage or remove 12 when an unpaid January had counted as work.
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/chhs/wdp/eligibility/test_ca_wdp_january_entries.py b/policyengine_us/tests/policy/baseline/gov/states/ca/chhs/wdp/eligibility/test_ca_wdp_january_entries.py
+index d3f72b1473556..4c6f94525251f 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/chhs/wdp/eligibility/test_ca_wdp_january_entries.py
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/chhs/wdp/eligibility/test_ca_wdp_january_entries.py
+@@ -5,14 +5,16 @@ import pytest
+ from policyengine_us import Simulation
+ 
+ 
+-def _eligible(january, wages, later, *, teen=False, zero=None, axes=None):
++def _eligible(january, wages, later, *, teen=False, zero=None, axes=None, reset=None):
+     worker = {
+         "age": {"2026": 17 if teen else 35},
+         "is_full_time_student": {"2026": False},
+         "meets_ssi_disability_criteria": {"2026": True},
+         "employment_income": {"2026": wages},
+         "ssi_earned_income": {
+-            f"2026-{month:02}": pay for month, pay in enumerate([january, *later], 1)
++            f"2026-{month:02}": pay
++            for month, pay in enumerate([january, *later], 1)
++            if pay is not None
+         },
+     }
+     people = {"worker": worker}
+@@ -36,7 +38,11 @@ def _eligible(january, wages, later, *, teen=False, zero=None, axes=None):
+     }
+     if axes:
+         situation["axes"] = [axes]
+-    result = Simulation(situation=situation).calculate("ca_wdp_eligible", 2026)
++    simulation = Simulation(situation=situation)
++    if reset is not None:
++        pay = [reset if name == "worker" else 0 for name in people]
++        simulation.set_input("ssi_earned_income", "2026-01", pay)
++    result = simulation.calculate("ca_wdp_eligible", 2026)
+     return result[list(people).index("worker") :: len(people)].tolist()
+ 
+ 
+@@ -78,3 +84,25 @@ def test_january_expression(entry, zero):
+     # January's 15 cents and six months at $1,850 make seven.
+     later = [1850] * 6 + [12200] * 5
+     assert _eligible(entry, 72100.15, later, zero=zero) == [True]
++
++
++@pytest.mark.parametrize("zero", [None, "first", "last"])
++@pytest.mark.parametrize(
++    "reset,wages,june,expected",
++    [
++        # $12,600 - 6 x $1,800 = $1,800 of June pay is left out. By law the
++        # seven months from June on pass, at ($1,800 - $85) / 2 = $857.50.
++        (0, 12600, None, True),
++        # Every month is entered and $0.50 is a rounded total. Only the six
++        # months from July on pass.
++        (0, 10800.50, 0, False),
++        # $0.51 is above it, so the model still estimates January pay and
++        # all twelve months pass. By law six do.
++        (0, 10800.51, 0, True),
++        # The new payment of $0.25 starts the count, and twelve months pass.
++        (0.25, 10800.25, 0, True),
++    ],
++)
++def test_january_replaced_after_the_build(reset, wages, june, expected, zero):
++    later = [0] * 4 + [june] + [1800] * 6
++    assert _eligible(500, wages, later, zero=zero, reset=reset) == [expected]
+diff --git a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/_ca_wdp_annual_spousal_deeming.py b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/_ca_wdp_annual_spousal_deeming.py
+index 28ac0955b7790..e86b76717ed9d 100644
+--- a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/_ca_wdp_annual_spousal_deeming.py
++++ b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/_ca_wdp_annual_spousal_deeming.py
+@@ -783,16 +783,17 @@ def _january_pay(person, period, months, stored, estimate):
+     sim = person.simulation
+     name = "ssi_earned_income"
+     holder = sim.get_holder(name)
+-    # A direct replacement supersedes the original rows, including for zero.
++    fallback = where((stored == 0) & (estimate > 0.5), estimate, stored)
++    # A direct replacement supersedes the original rows, so they no longer
++    # tell which month is missing.
+     replacements = getattr(holder, "_ltss_set_inputs", ())
+     if any(
+         (branch, date) in replacements
+         for branch in sim._get_visible_branch_names()
+         for date in (period.first_month, period)
+     ):
+-        return stored, None
++        return fallback, None
+ 
+-    fallback = where((stored == 0) & (estimate > 0.5), estimate, stored)
+     situation = getattr(sim, "situation_input", None) or getattr(
+         sim, "_ltss_builder_input", None
+     )
+diff --git a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_eligible.py b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_eligible.py
+index 18accd2697c6d..2f1e8f50b20ed 100644
+--- a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_eligible.py
++++ b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_eligible.py
+@@ -8,10 +8,12 @@ class ca_wdp_eligible(Variable):
+     definition_period = YEAR
+     documentation = (
+         "Both income tests must pass together in more than six months. "
+-        "Counting starts with the first payment. If January is stored as zero "
+-        "and monthly entries leave more than $0.50 of annual wages unaccounted "
+-        "for, the rest goes to the one missing month or to January if January "
+-        "itself or several months are missing. Enter every month to settle this. "
++        "Counting starts with the first payment. If a later month has pay, "
++        "January is stored as zero and monthly entries leave more than $0.50 "
++        "of annual wages unaccounted for, the rest goes to the one missing "
++        "month. It goes to January if January itself or several months are "
++        "missing or January was set in Python code after the household was "
++        "built. Enter every month to settle this. "
+         "Under 19, passing both tests carries through the rest of the year "
+         "or through the month of the 19th birthday. "
+         "Eligibility for California's 250% Working Disabled Program. The model "
+diff --git a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_income_eligible.py b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_income_eligible.py
+index 9ede351db0335..c98de8acd0738 100644
+--- a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_income_eligible.py
++++ b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_income_eligible.py
+@@ -11,10 +11,12 @@ class ca_wdp_income_eligible(Variable):
+     definition_period = YEAR
+     documentation = (
+         "Both income tests must pass together in more than six months. "
+-        "Counting starts with the first payment. If January is stored as zero "
+-        "and monthly entries leave more than $0.50 of annual wages unaccounted "
+-        "for, the rest goes to the one missing month or to January if January "
+-        "itself or several months are missing. Enter every month to settle this. "
++        "Counting starts with the first payment. If a later month has pay, "
++        "January is stored as zero and monthly entries leave more than $0.50 "
++        "of annual wages unaccounted for, the rest goes to the one missing "
++        "month. It goes to January if January itself or several months are "
++        "missing or January was set in Python code after the household was "
++        "built. Enter every month to settle this. "
+         "Under 19, passing both tests carries through the rest of the year "
+         "or through the month of the 19th birthday. "
+         "Whether this person passes the California 250% Working Disabled "
+diff --git a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_ssi_ssp_income_eligible.py b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_ssi_ssp_income_eligible.py
+index b297d602d7846..977201848255b 100644
+--- a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_ssi_ssp_income_eligible.py
++++ b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_ssi_ssp_income_eligible.py
+@@ -11,10 +11,12 @@ class ca_wdp_ssi_ssp_income_eligible(Variable):
+     definition_period = YEAR
+     documentation = (
+         "Both income tests must pass together in more than six months. "
+-        "Counting starts with the first payment. If January is stored as zero "
+-        "and monthly entries leave more than $0.50 of annual wages unaccounted "
+-        "for, the rest goes to the one missing month or to January if January "
+-        "itself or several months are missing. Enter every month to settle this. "
++        "Counting starts with the first payment. If a later month has pay, "
++        "January is stored as zero and monthly entries leave more than $0.50 "
++        "of annual wages unaccounted for, the rest goes to the one missing "
++        "month. It goes to January if January itself or several months are "
++        "missing or January was set in Python code after the household was "
++        "built. Enter every month to settle this. "
+         "Under 19, passing both tests carries through the rest of the year "
+         "or through the month of the 19th birthday. "
+         "Whether this person passes a first-pass SSI/SSP income screen for "
