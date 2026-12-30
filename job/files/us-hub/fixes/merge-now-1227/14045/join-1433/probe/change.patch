@@ -1,0 +1,416 @@
+diff --git a/changelog.d/hi-tanf-income-and-withholding.fixed.md b/changelog.d/hi-tanf-income-and-withholding.fixed.md
+new file mode 100644
+index 0000000000000..094202ff3be3c
+--- /dev/null
++++ b/changelog.d/hi-tanf-income-and-withholding.fixed.md
+@@ -0,0 +1,5 @@
++Hawaii TANF now rounds matching itemized income by source under HAR 17-676-50(1). A $7,413 pension plus $3 interest restores $120 a year in 2026. An undivided $7,416 cannot identify those sources and still leaves $9 a month withheld. The family counts as a recipient despite receiving no cash under HAR 17-680-7(e). In the test of receipt, payment overrides apply only to the family and periods entered.
++
++Report the part of child support already included in income and paid directly to the department or turned over after the first authorization month in the monthly person entry `hi_tanf_child_support_transferred`. Under HAR 17-676-32(b)–(e), family receipts through authorization and support kept afterward still count. Documenting $127 transferred each month adds $1,524 in the 2024 example. Missing transfers default to zero. Periods before July 2010 still use totals alone.
++
++A different family's zero entry no longer extends a January SSI payment or hides eligible adult care expenses. The 2026 examples restore $495 and $2,100 a year respectively under HAR 17-656.1-17(a) and 17-676-54.1.
+diff --git a/policyengine_us/tests/core/test_hi_tanf_entries.py b/policyengine_us/tests/core/test_hi_tanf_entries.py
+index cdc31d8bf22c1..65b9a8098955d 100644
+--- a/policyengine_us/tests/core/test_hi_tanf_entries.py
++++ b/policyengine_us/tests/core/test_hi_tanf_entries.py
+@@ -106,3 +106,206 @@ def test_missing_full_time_answer_beside_explicit_answers():
+ 
+ def test_two_person_grant_without_other_entries():
+     assert grants([{"age": 35}, {"age": 8}]) == [7_524]
++
++
++def household_simulation(*homes, year=2026):
++    situation = {"people": {}}
++    for index, (people, payments) in enumerate(homes):
++        names = [f"p{index}_{i}" for i in range(len(people))]
++        people = [
++            {k: v if isinstance(v, dict) else {year: v} for k, v in p.items()}
++            for p in people
++        ]
++        situation["people"].update(zip(names, people))
++        key = f"home_{index}"
++        for group in ("families", "tax_units", "spm_units", "households"):
++            situation.setdefault(group, {})[key] = {"members": names}
++        situation["households"][key]["state_code"] = {year: "HI"}
++        situation["spm_units"][key].update(payments)
++        adults = [
++            name for name, person in zip(names, people) if person["age"][year] >= 18
++        ]
++        for members in [adults] + [[name] for name in names if name not in adults]:
++            situation.setdefault("marital_units", {})[members[0]] = {"members": members}
++    return Simulation(situation=situation)
++
++
++def single_parent(**entries):
++    return [{"age": 35, **entries}, {"age": 8}]
++
++
++def worker_home(**entries):
++    return [
++        {"age": 35, "employment_income": 18_000, "weekly_hours_worked_before_lsr": 32},
++        {
++            "age": 34,
++            "is_disabled": True,
++            "takes_up_ssi_if_eligible": False,
++            "pre_subsidy_care_expenses": 2_100,
++            **entries,
++        },
++        {"age": 8},
++    ]
++
++
++def support_home(**entries):
++    return [
++        {
++            "age": 35,
++            "employment_income": {2024: 7_596},
++            "child_support_received": {2024: 1_524},
++            **entries,
++        },
++        {"age": 34, "employment_income": {2024: 7_416}},
++        {"age": 8},
++        {"age": 6},
++        {"age": 4},
++    ]
++
++
++def check_entries(cases, period, variable="hi_tanf"):
++    # A missing row, a stored zero and a dated input are distinct in raw Core
++    # situations. Check each home alone and in both population orders.
++    year = int(str(period)[:4])
++    for rows in (cases, cases[::-1], *([case] for case in cases)):
++        homes, expected = zip(*rows)
++        simulation = household_simulation(*homes, year=year)
++        assert simulation.calculate(variable, period).tolist() == list(expected)
++
++
++def test_itemized_and_undivided_totals():
++    parts = dict(pension_income=7_413, interest_income=3)
++    # $617 + $0 leaves $10. Undivided $618 and conflicting $619
++    # leave $9 and $8 withheld under HAR 17-680-7(e).
++    check_entries(
++        [
++            ((single_parent(**parts, tanf_gross_unearned_income=7_416), {}), 120),
++            ((single_parent(tanf_gross_unearned_income=7_416), {}), 0),
++            ((single_parent(**parts, tanf_gross_unearned_income=7_428), {}), 0),
++            ((single_parent(**parts, tanf_gross_unearned_income=0), {}), 7_524),
++        ],
++        2026,
++    )
++
++
++def test_monthly_total_at_minimum():
++    check_entries(
++        [
++            (
++                (single_parent(tanf_gross_unearned_income={"2026-01": amount}), {}),
++                expected,
++            )
++            for amount, expected in [(617.99, 10), (618, 0), (618.01, 0)]
++        ],
++        "2026-01",
++    )
++
++
++def test_withheld_payment_entries():
++    # A January override still leaves eleven months with $9 withheld.
++    check_entries(
++        [
++            ((single_parent(pension_income=7_416), payments), expected)
++            for payments, expected in [
++                ({}, True),
++                ({"hi_tanf": {"2026-01": 0}}, True),
++                ({"tanf": {2026: 0}}, False),
++                ({"tanf_if_takes_up": {2026: 0}}, False),
++                ({"hi_tanf": {2026: 0}}, False),
++            ]
++        ],
++        2026,
++        "is_tanf_recipient_paid_or_withheld",
++    )
++
++
++def test_dated_ssi_beside_annual_zero():
++    # $582 in January plus eleven months at $627.
++    check_entries(
++        [
++            ((single_parent(ssi={"2026-01": 100}), {}), 7_479),
++            ((single_parent(ssi={2026: 0}), {}), 7_524),
++        ],
++        2026,
++    )
++
++
++def test_care_fallback_beside_explicit_zero():
++    # $788 - ($1,500 - $300 - $200 - $550), plus $175 with care.
++    check_entries(
++        [
++            ((worker_home(), {}), 6_156),
++            ((worker_home(care_expenses=0), {}), 4_056),
++        ],
++        2026,
++    )
++
++
++def test_transfers_beside_retained_support():
++    # $860 - $139 - $133 = $588, or $461 when the family keeps $127.
++    enrolled = {"is_tanf_enrolled": {2024: True}}
++    later = {f"2024-{month:02}": 127 for month in range(2, 13)}
++    check_entries(
++        [
++            ((support_home(**entries), enrolled), expected)
++            for entries, expected in [
++                ({}, 5_532),
++                ({"hi_tanf_child_support_transferred": {2024: 0}}, 5_532),
++                ({"hi_tanf_child_support_transferred": {2024: 1_524}}, 7_056),
++                (
++                    {
++                        "hi_tanf_child_support_transferred": later,
++                        "tanf_gross_unearned_income": {2024: 1_524},
++                    },
++                    6_929,
++                ),
++            ]
++        ],
++        2024,
++    )
++
++
++def test_transfer_default_and_cap():
++    simulation = household_simulation(
++        (support_home(hi_tanf_child_support_transferred={"2024-01": 150}), {}),
++        (support_home(hi_tanf_child_support_transferred={"2024-01": -1}), {}),
++        (
++            support_home(
++                hi_tanf_child_support_transferred={"2024-01": 127},
++                tanf_gross_unearned_income={2024: 1_536},
++            ),
++            {},
++        ),
++        year=2024,
++    )
++    assert (
++        simulation.calculate("hi_tanf_child_support_transferred", "2024-02").tolist()
++        == [0] * 15
++    )
++    # The unrelated $128 total remains authoritative.
++    assert simulation.calculate(
++        "hi_tanf_gross_unearned_income_person", "2024-01"
++    ).tolist()[::5] == [0, 127, 128]
++
++
++def test_source_list_start_and_matching_earned_total():
++    # Before the lists begin only the total is available. From July the
++    # two intact sources each lose their monthly fraction (HAR 17-676-50).
++    simulation = household_simulation(
++        (
++            single_parent(
++                pension_income=7_413,
++                interest_income=3,
++                tanf_gross_unearned_income=7_416,
++                employment_income_before_lsr=7_413,
++                self_employment_income_before_lsr=3,
++                tanf_gross_earned_income=7_416,
++            ),
++            {},
++        ),
++        year=2010,
++    )
++    for kind in ("earned", "unearned"):
++        name = f"hi_tanf_gross_{kind}_income_person"
++        assert simulation.calculate(name, "2010-06").tolist() == [618, 0]
++        assert simulation.calculate(name, "2010-07").tolist() == [617, 0]
+diff --git a/policyengine_us/variables/gov/hhs/tanf/cash/is_tanf_recipient_paid_or_withheld.py b/policyengine_us/variables/gov/hhs/tanf/cash/is_tanf_recipient_paid_or_withheld.py
+index 8bfea79809f57..666874a56a3df 100644
+--- a/policyengine_us/variables/gov/hhs/tanf/cash/is_tanf_recipient_paid_or_withheld.py
++++ b/policyengine_us/variables/gov/hhs/tanf/cash/is_tanf_recipient_paid_or_withheld.py
+@@ -1,5 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.tools.general import has_input_for_period
++from policyengine_us.variables.gov.states.hi.dhs.tanf._entries import has_entry
+ from policyengine_us.variables.gov.hhs.tanf.cash._payment_decides import (
+     _payment_decides,
+ )
+@@ -57,12 +58,27 @@ class is_tanf_recipient_paid_or_withheld(Variable):
+             )
+ 
+         hawaii = state == StateCode.HI
+-        if hawaii.any() and not _payment_decides(
+-            spm_unit, period, {"tanf", "tanf_if_takes_up", "hi_tanf"}, parameters
++        if (
++            hawaii.any()
++            and not parameters(period).gov.hhs.tanf.abolish_tanf
++            and not _payment_decides(
++                spm_unit,
++                period,
++                (),
++                parameters,
++                {"tanf", "tanf_if_takes_up", "hi_tanf"},
++            )
+         ):
++            modeled = (
++                hawaii
++                & ~has_entry(spm_unit, "tanf", period, "spm_units")
++                & ~has_entry(spm_unit, "tanf_if_takes_up", period, "spm_units")
++            )
+             for month in period.get_subperiods(MONTH):
+                 recipient = recipient | (
+-                    hawaii & spm_unit("hi_tanf_payment_withheld", month)
++                    modeled
++                    & ~has_entry(spm_unit, "hi_tanf", month, "spm_units")
++                    & spm_unit("hi_tanf_payment_withheld", month)
+                 )
+ 
+         ohio = state == StateCode.OH
+diff --git a/policyengine_us/variables/gov/states/hi/dhs/tanf/_income.py b/policyengine_us/variables/gov/states/hi/dhs/tanf/_income.py
+index 48f18338e58b1..89ef81d004023 100644
+--- a/policyengine_us/variables/gov/states/hi/dhs/tanf/_income.py
++++ b/policyengine_us/variables/gov/states/hi/dhs/tanf/_income.py
+@@ -1,4 +1,4 @@
+-from policyengine_us.model_api import add, max_, min_, np
++from policyengine_us.model_api import max_, min_, np
+ from policyengine_us.variables.gov.states.hi.dhs.tanf._entries import has_entry
+ 
+ 
+@@ -7,7 +7,7 @@ def _whole_monthly_dollars(amount):
+     return np.floor(np.round(amount * 1_200) / 1_200)
+ 
+ 
+-def whole_dollar_income(person, period, parameters, kind):
++def whole_dollar_income(person, period, parameters, kind, transferred=0):
+     """A person's monthly TANF income with each source rounded down."""
+     name = f"tanf_gross_{kind}_income"
+     total = person(name, period).astype(np.float64)
+@@ -15,17 +15,37 @@ def whole_dollar_income(person, period, parameters, kind):
+     # Before July 2010 only the total is available.
+     if not getattr(sources, kind, None):
+         return _whole_monthly_dollars(total)
++
+     entered = has_entry(person, name, period)
+-    if np.all(entered):
+-        return _whole_monthly_dollars(total)
++    # Core divides annual totals across months, including fractions of a cent.
++    # Only a dated monthly entry is in monthly cents before annualization.
++    total_cents = np.rint(total * 1_200)
++    if entered.any():
++        situation = getattr(person.simulation, "situation_input", None) or {}
++        monthly = [
++            isinstance(row.get(name), dict) and row[name].get(str(period)) is not None
++            for row in situation.get("people", {}).values()
++        ]
++        if any(monthly) and person.count % len(monthly) == 0:
++            total_cents = np.where(
++                np.tile(monthly, person.count // len(monthly)),
++                np.rint(total * 100) * 12,
++                total_cents,
++            )
++    source_cents = np.zeros_like(total)
+     whole_sources = np.zeros_like(total)
+     for source in getattr(sources, kind):
+-        amount = add(person, period, [source]).astype(np.float64)
+-        whole_sources += _whole_monthly_dollars(amount)
+-    # A separately entered total supersedes its components.
++        annual = person(source, period.this_year).astype(np.float64)
++        cents = np.rint(annual * 100)
++        # Compare the intact sources before excluding assigned support.
++        source_cents += cents
++        if source == "child_support_received":
++            monthly_cents = np.rint(transferred * 100)
++            cents -= np.clip(monthly_cents * 12, 0, max_(cents, 0))
++        whole_sources += np.floor(cents / 1_200)
+     return np.where(
+-        entered,
+-        _whole_monthly_dollars(total),
++        entered & (total_cents != source_cents),
++        np.floor(total_cents / 1_200),
+         whole_sources,
+     )
+ 
+diff --git a/policyengine_us/variables/gov/states/hi/dhs/tanf/_ssi.py b/policyengine_us/variables/gov/states/hi/dhs/tanf/_ssi.py
+index 3b0c2f2117aa9..cee752270949a 100644
+--- a/policyengine_us/variables/gov/states/hi/dhs/tanf/_ssi.py
++++ b/policyengine_us/variables/gov/states/hi/dhs/tanf/_ssi.py
+@@ -4,9 +4,12 @@ from policyengine_us.variables.gov.states.hi.dhs.tanf._entries import has_entry
+ def receives_ssi(person, period):
+     """HAR 17-656.1-17(a) excludes reported and calculated SSI recipients."""
+     # An entered payment can leave zeroes for other households (Core #810).
+-    calculated = (
+-        ~has_entry(person, "ssi", period)
+-        & person("takes_up_ssi_if_eligible", period.this_year)
+-        & (person("ssi_if_takes_up", period) > 0)
++    own = has_entry(person, "ssi", period)
++    calculated = person("takes_up_ssi_if_eligible", period.this_year) & (
++        person("ssi_if_takes_up", period) > 0
++    )
++    return (
++        person("receives_ssi", period)
++        | (own & (person("ssi", period) > 0))
++        | (~own & calculated)
+     )
+-    return person("receives_ssi", period) | (person("ssi", period) > 0) | calculated
+diff --git a/policyengine_us/variables/gov/states/hi/dhs/tanf/income/hi_tanf_child_support_transferred.py b/policyengine_us/variables/gov/states/hi/dhs/tanf/income/hi_tanf_child_support_transferred.py
+new file mode 100644
+index 0000000000000..c7bd9f8652be8
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/hi/dhs/tanf/income/hi_tanf_child_support_transferred.py
+@@ -0,0 +1,21 @@
++from policyengine_us.model_api import *
++
++
++class hi_tanf_child_support_transferred(Variable):
++    value_type = float
++    entity = Person
++    definition_period = MONTH
++    unit = USD
++    label = "Child support transferred to Hawaii DHS for TANF"
++    defined_for = StateCode.HI
++    # HAR 17-676-32(b)-(e)
++    reference = "https://humanservices.hawaii.gov/wp-content/uploads/2019/03/HAR-17-676-INCOME.pdf"
++    documentation = (
++        "Part of child_support_received paid directly to the department or "
++        "turned over after the first authorization month. Leave out support "
++        "kept by the family and amounts already omitted from reported income."
++    )
++
++    def formula(person, period, parameters):
++        # A transfer in a previous month does not establish a later one.
++        return 0
+diff --git a/policyengine_us/variables/gov/states/hi/dhs/tanf/income/hi_tanf_dependent_care_deduction.py b/policyengine_us/variables/gov/states/hi/dhs/tanf/income/hi_tanf_dependent_care_deduction.py
+index c86ed9f7e642d..a68ec489b256c 100644
+--- a/policyengine_us/variables/gov/states/hi/dhs/tanf/income/hi_tanf_dependent_care_deduction.py
++++ b/policyengine_us/variables/gov/states/hi/dhs/tanf/income/hi_tanf_dependent_care_deduction.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.hi.dhs.tanf._entries import has_entry
+ from policyengine_us.variables.gov.states.hi.dhs.tanf._ssi import receives_ssi
+ 
+ 
+@@ -28,7 +29,11 @@ class hi_tanf_dependent_care_deduction(Variable):
+         is_disabled_adult = is_adult & person("is_disabled", period.this_year)
+         # An SSI recipient's care doesn't count: that adult isn't assisted here.
+         eligible_care = is_disabled_adult & ~receives_ssi(person, period)
+-        annual = person("care_expenses", period.this_year).astype(np.float64)
++        annual = where(
++            has_entry(person, "care_expenses", period),
++            person("care_expenses", period.this_year),
++            person("pre_subsidy_care_expenses", period.this_year),
++        ).astype(np.float64)
+         adult_care_expenses = np.floor(np.rint(annual * 100) / 1_200) * eligible_care
+ 
+         # Determine rate based on MAX of adult hours
+diff --git a/policyengine_us/variables/gov/states/hi/dhs/tanf/income/hi_tanf_gross_unearned_income_person.py b/policyengine_us/variables/gov/states/hi/dhs/tanf/income/hi_tanf_gross_unearned_income_person.py
+index 49cf36cb3dcb0..9bc0a1d22b16e 100644
+--- a/policyengine_us/variables/gov/states/hi/dhs/tanf/income/hi_tanf_gross_unearned_income_person.py
++++ b/policyengine_us/variables/gov/states/hi/dhs/tanf/income/hi_tanf_gross_unearned_income_person.py
+@@ -18,5 +18,10 @@ class hi_tanf_gross_unearned_income_person(Variable):
+         counted = person("hi_tanf_unit_member", period) | person(
+             "hi_tanf_deeming_spouse", period
+         )
+-        unearned = whole_dollar_income(person, period, parameters, "unearned")
++        transferred = person("hi_tanf_child_support_transferred", period).astype(
++            np.float64
++        )
++        unearned = whole_dollar_income(
++            person, period, parameters, "unearned", transferred
++        )
+         return where(counted, unearned, 0)
