@@ -1,0 +1,337 @@
+diff --git a/changelog.d/mt-tanf-training-beside-school.fixed.md b/changelog.d/mt-tanf-training-beside-school.fixed.md
+index 975016d3793c3..618da41f2a8aa 100644
+--- a/changelog.d/mt-tanf-training-beside-school.fixed.md
++++ b/changelog.d/mt-tanf-training-beside-school.fixed.md
+@@ -1 +1 @@
+-Montana TANF now counts an 18-year-old dependent in full-time equivalent training even while attending high school part time. With secondary enrollment set to true and K–12 set to false, the model takes an explicit full-time student entry as training, but not an inferred value. Beside part-time high school, a full-time college student counts only in months confirmed as training. Use `mt_tanf_full_time_equivalent_training` to confirm individual months. In 2026 a parent and qualifying student with $75 in monthly countable income receive $6,000 for the year. Training alone still leaves wages countable because the earnings exclusion requires school attendance.
++Montana TANF now counts an 18-year-old dependent in full-time equivalent training even while attending high school part time. With secondary enrollment set to true and K–12 set to false, the model takes an explicit full-time student entry as training, but not an inferred value. If K–12 is blank, the full-time entry shows no training in months of part-time high school. Beside part-time high school, a full-time college student counts only in months confirmed as training. Use `mt_tanf_full_time_equivalent_training` to confirm individual months. In 2026 a parent and qualifying student with $75 in monthly countable income receive $6,000 for the year. Training alone still leaves wages countable because the earnings exclusion requires school attendance.
+diff --git a/policyengine_us/tests/core/test_mt_tanf_college_entries.py b/policyengine_us/tests/core/test_mt_tanf_college_entries.py
+index 986e91e7d3641..78a8df6a8a28b 100644
+--- a/policyengine_us/tests/core/test_mt_tanf_college_entries.py
++++ b/policyengine_us/tests/core/test_mt_tanf_college_entries.py
+@@ -1,4 +1,8 @@
+-"""A college entry that a program writes after the household's own counts."""
++"""A college entry that a program writes after the household's own counts.
++
++The students enter false for K-12 school, so full-time study that isn't college
++is training: 12 x $575 = $6,900 for a parent and a student in 2026.
++"""
+ 
+ import numpy as np
+ import pytest
+@@ -6,7 +10,8 @@ import pytest
+ from policyengine_us import Simulation
+ 
+ 
+-def simulation(college_in_2025):
++def simulation(college, k12=False, other=None):
++    """A parent and a student, and a second home first or last with college in 2026."""
+     people = {
+         "parent": {"person_id": 1, "age": 41},
+         "student": {
+@@ -19,16 +24,24 @@ def simulation(college_in_2025):
+             "is_full_time_student": True,
+             "mt_tanf_school_attendance": "ATTENDING",
+         },
++        "other": {"person_id": 3, "age": 30, "is_full_time_college_student": True},
+     }
++    if k12 is not None:
++        people["student"]["is_in_k12_school"] = k12
+     people = {
+         name: {variable: {2026: value} for variable, value in entries.items()}
+         for name, entries in people.items()
+     }
+-    people["student"]["is_full_time_college_student"] = {2025: college_in_2025}
+-    situation = {"people": people}
++    if college:
++        people["student"]["is_full_time_college_student"] = college
++    homes = {"home": ["parent", "student"], "second": ["other"]}
++    order = {None: ["home"], "first": ["second", "home"], "last": ["home", "second"]}
++    order = order[other]
++    situation = {"people": {name: people[name] for h in order for name in homes[h]}}
+     for group in ("families", "spm_units", "tax_units", "households"):
+-        situation[group] = {"home": {"members": list(people)}}
+-    situation["households"]["home"]["state_code"] = {2026: "MT"}
++        situation[group] = {home: {"members": [*homes[home]]} for home in order}
++    for home in order:
++        situation["households"][home]["state_code"] = {2026: "MT"}
+     return Simulation(situation=situation)
+ 
+ 
+@@ -42,13 +55,35 @@ def simulation(college_in_2025):
+     ],
+ )
+ def test_the_household_entry_holds_without_a_later_one(college_in_2025, grant):
+-    result = simulation(college_in_2025).calculate("mt_tanf", 2026)
++    result = simulation({2025: college_in_2025}).calculate("mt_tanf", 2026)
+     np.testing.assert_allclose(result, [grant])
+ 
+ 
+ @pytest.mark.parametrize("college_in_2025", [True, False])
+ def test_college_that_a_program_enters_later_is_not_training(college_in_2025):
+-    later = simulation(college_in_2025)
++    later = simulation({2025: college_in_2025})
+     later.set_input("is_full_time_college_student", 2026, np.array([False, True]))
+     # Part-time high school and full-time college at 18: $0 of 12 x $575.
+     np.testing.assert_allclose(later.calculate("mt_tanf", 2026), [0])
++
++
++@pytest.mark.parametrize("other", [None, "first", "last"])
++@pytest.mark.parametrize(
++    "k12, college, grant",
++    [
++        # College from 2025 on, as the program entered it: $0 of 12 x $575.
++        (False, {}, 0),
++        # With K-12 blank, part-time high school alone shows no training: $0.
++        (None, {}, 0),
++        # The student's own false for 2026 ends college: 12 x $575 = $6,900.
++        (False, {2026: False}, 6_900),
++    ],
++)
++def test_a_program_entry_for_2025_beside_another_family(k12, college, grant, other):
++    earlier = simulation(college, k12, other)
++    homes = {None: [True], "first": [False, True], "last": [True, False]}[other]
++    people = [[False, True] if student else [False] for student in homes]
++    earlier.set_input("is_full_time_college_student", 2025, np.concatenate(people))
++    # The second home has an adult and no child: $0.
++    expected = [grant if student else 0 for student in homes]
++    np.testing.assert_allclose(earlier.calculate("mt_tanf", 2026), expected)
+diff --git a/policyengine_us/tests/core/test_mt_tanf_training_beside_school.py b/policyengine_us/tests/core/test_mt_tanf_training_beside_school.py
+new file mode 100644
+index 0000000000000..5a76db7e06bb9
+--- /dev/null
++++ b/policyengine_us/tests/core/test_mt_tanf_training_beside_school.py
+@@ -0,0 +1,100 @@
++"""Full-time study beside recorded months of high school in Montana TANF.
++
++At 18 only full-time high school or equivalent training makes a student a child
++(ARM 37.78.103(35)). Where months of part-time high school are recorded, the
++yearly full-time entry can stand for any study. It shows training only if the
++student's own K-12 entry is false. A parent and a student get $575 a month in
++2026, less other income.
++"""
++
++import numpy as np
++import pytest
++
++from policyengine_us import Simulation
++
++SCHOOL = "mt_tanf_school_attendance"
++TRAINING = "mt_tanf_full_time_equivalent_training"
++STUDENT = {
++    "age": 18,
++    "is_related_to_head_or_spouse": True,
++    "is_tax_unit_dependent": True,
++    "is_in_secondary_school": True,
++    "is_full_time_student": True,
++    SCHOOL: "ATTENDING",
++}
++
++
++def by_month(before, after, change):
++    """One value for each month of 2026 before the change and another from then on."""
++    return {f"2026-{m:02}": before if m < change else after for m in range(1, 13)}
++
++
++# Full-time high school until August, part-time high school from September.
++CUTS_BACK = {SCHOOL: by_month("FULL_TIME_HIGH_SCHOOL", "ATTENDING", 9)}
++JULY = {"age": 17.5, "monthly_age": by_month(17, 18, 7), **CUTS_BACK}
++SEPTEMBER = {"age": 17.01, "monthly_age": by_month(17, 18, 9), **CUTS_BACK}
++OCTOBER = {"2026-10": True}
++
++# Each home: the student's entries, the parent's alimony for the year, the grant.
++# K-12 is blank in all but one.
++HOMES = {
++    # Part-time high school and full-time study that isn't training: $0.
++    "no month of training": ({TRAINING: by_month(False, False, 1)}, 0, 0),
++    # The same entries stand for college and for any other course: $0.
++    "college or another course, not entered": ({}, 0, 0),
++    # Training in October alone: $575 - $900 / 12 = $500.
++    "October, the rest false": (
++        {TRAINING: by_month(False, False, 1) | OCTOBER},
++        900,
++        500,
++    ),
++    "October, the rest blank": ({TRAINING: OCTOBER}, 900, 500),
++    # Under 18 until August: 8 x $575 = $4,600.
++    "18 in September": (SEPTEMBER, 0, 4_600),
++    # Under 18 until June, full-time high school in July and August: 8 x $575.
++    "18 in July": (JULY, 0, 4_600),
++    # Full-time high school until August: 8 x $575.
++    "18 all year": (CUTS_BACK, 0, 4_600),
++    # The student's own false for K-12, or every month entered: 12 x $575.
++    "18 in July, K-12 false": ({**JULY, "is_in_k12_school": False}, 0, 6_900),
++    "every month of training": ({TRAINING: by_month(True, True, 1)}, 0, 6_900),
++    # No month of high school recorded: training as before, 12 x $575.
++    "no high school": ({SCHOOL: "NONE"}, 0, 6_900),
++}
++# A pupil of 10, with a K-12 entry: 12 x $575.
++PUPIL = (
++    {"age": 10, "is_in_secondary_school": False, "is_in_k12_school": True},
++    0,
++    6_900,
++)
++
++
++def check(homes):
++    people, members = {}, {}
++    for n, (entries, alimony, _) in enumerate(homes):
++        parent = {"person_id": 2 * n + 1, "age": 41, "alimony_income": alimony}
++        student = {"person_id": 2 * n + 2, "parent_1_id": 2 * n + 1}
++        members[f"home{n}"] = [f"parent{n}", f"student{n}"]
++        people[f"parent{n}"] = parent
++        people[f"student{n}"] = student | STUDENT | entries
++    people = {
++        name: {k: v if isinstance(v, dict) else {2026: v} for k, v in entries.items()}
++        for name, entries in people.items()
++    }
++    situation = {"people": people}
++    for group in ("families", "spm_units", "tax_units", "households"):
++        situation[group] = {name: {"members": [*who]} for name, who in members.items()}
++    for household in situation["households"].values():
++        household["state_code"] = {2026: "MT"}
++    grants = Simulation(situation=situation).calculate("mt_tanf", 2026)
++    np.testing.assert_allclose(grants, [grant for _, _, grant in homes])
++
++
++@pytest.mark.parametrize("home", HOMES)
++def test_a_home_alone(home):
++    check([HOMES[home]])
++
++
++@pytest.mark.parametrize("order", [1, -1])
++def test_all_homes_beside_a_family_with_a_k12_entry(order):
++    check([PUPIL, *HOMES.values()][::order])
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.yaml
+index 025e6d4030d9d..175e3fa3ac564 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.yaml
+@@ -284,12 +284,14 @@
+       parent1: {person_id: 11, age: 41, alimony_income: 0}
+       student1: &college
+         <<: &trainee
+-          age: 18
+-          is_related_to_head_or_spouse: true
+-          is_tax_unit_dependent: true
+-          is_in_secondary_school: true
+-          is_full_time_student: true
+-          mt_tanf_school_attendance: ATTENDING
++          <<: &k12_blank
++            age: 18
++            is_related_to_head_or_spouse: true
++            is_tax_unit_dependent: true
++            is_in_secondary_school: true
++            is_full_time_student: true
++            mt_tanf_school_attendance: ATTENDING
++          is_in_k12_school: false
+         is_full_time_college_student: true
+         person_id: 12
+         parent_1_id: 11
+@@ -411,7 +413,7 @@
+     people:
+       parent: {<<: *no_income}
+       student: &turns_18
+-        <<: *trainee
++        <<: *k12_blank
+         person_id: 2
+         parent_1_id: 1
+         age: 17
+@@ -420,8 +422,8 @@
+     households:
+       household: {members: [parent, student], state_code: MT}
+   output:
+-    # is_in_k12_school is blank, so at a yearly age of 17 the model puts the
+-    # student in school. A child until June, in full-time high school at 18 in
++    # is_in_k12_school is blank, so the full-time entry shows no training beside
++    # part-time school. A child until June, in full-time high school at 18 in
+     # July and August, in part-time school from September: 8 x $575 = $4,600.
+     mt_tanf: 4_600
+ 
+@@ -434,7 +436,7 @@
+       parent2: {<<: *no_income}
+       student2: &no_k12 {<<: *turns_18, is_in_k12_school: false}
+       parent3: {<<: *no_income}
+-      student3: &is_18 {<<: *trainee, person_id: 2, parent_1_id: 1}
++      student3: &is_18 {<<: *k12_blank, person_id: 2, parent_1_id: 1}
+       parent4: {<<: *no_income}
+       pupil: &pupil {person_id: 2, parent_1_id: 1, age: 10, is_related_to_head_or_spouse: true, is_tax_unit_dependent: true, is_in_k12_school: true}
+     tax_units: &k12_homes
+@@ -450,9 +452,9 @@
+       fourth: {members: [parent4, pupil], state_code: MT}
+   output:
+     # 1: 8 x $575 = $4,600 as in Case 20. 2: the student's own false for K-12
+-    # leaves training as the full-time study, 12 x $575 = $6,900. 3: at 18 the
+-    # model doesn't assume K-12 school, $6,900. 4: a child of 10, $6,900.
+-    mt_tanf: [4_600, 6_900, 6_900, 6_900]
++    # leaves training as the full-time study, 12 x $575 = $6,900. 3: 18 and in
++    # part-time school all year, K-12 blank, $0. 4: a child of 10, $6,900.
++    mt_tanf: [4_600, 6_900, 0, 6_900]
+ 
+ - name: Case 22, the other family's K-12 entry comes first.
+   period: 2026
+@@ -479,4 +481,4 @@
+       fourth: {members: [parent1, student1], state_code: MT}
+   output:
+     # The homes of Case 21 in the opposite order.
+-    mt_tanf: [6_900, 6_900, 6_900, 4_600]
++    mt_tanf: [6_900, 0, 6_900, 4_600]
+diff --git a/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py b/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py
+index a3489bdbb3cd8..e83304c7715c0 100644
+--- a/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py
++++ b/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py
+@@ -13,8 +13,8 @@ def own_college_status(person, year):
+     """Each person's own latest entry of full-time college through this year.
+ 
+     An entry holds for later years too. But another family's entry for a later
+-    year leaves false there for everybody without one. A true for this year
+-    always counts, also if a program wrote it after the household's entries.
++    year leaves false there for everybody without one. A true always counts,
++    also if a program wrote it after the household's entries.
+     """
+     name = "is_full_time_college_student"
+     status = person(name, year)
+@@ -24,8 +24,8 @@ def own_college_status(person, year):
+     for entry in sorted(entered, key=lambda entry: entry.start):
+         if entry.start <= year.start:
+             value = holder.get_array(entry, simulation.branch_name)
+-            status = where(reported(person, name, entry), value, status)
+-    return status | person(name, year)
++            status = where(reported(person, name, entry) | value, value, status)
++    return status
+ 
+ 
+ class mt_tanf_full_time_equivalent_training(Variable):
+@@ -37,10 +37,11 @@ class mt_tanf_full_time_equivalent_training(Variable):
+     documentation = (
+         "Enter true for each month of full-time training equivalent to high "
+         "school. False supplies no extra evidence. ATTENDING describes school "
+-        "only. With is_in_secondary_school true and is_in_k12_school false, "
+-        "an explicit true for is_full_time_student also establishes training "
+-        "alongside part-time school, unless is_full_time_college_student is "
+-        "true. An inferred true does not. Training alone "
++        "only. With is_in_secondary_school true and is_in_k12_school entered "
++        "as false, an explicit true for is_full_time_student also establishes "
++        "training alongside part-time school, unless "
++        "is_full_time_college_student is true. An inferred true does not, and "
++        "neither does an explicit one if is_in_k12_school is blank. Training alone "
+         "does not exclude wages because that requires school attendance."
+         " In 2026 a qualifying parent and 18-year-old with $75 monthly "
+         "countable income receive $6,000 for twelve eligible months."
+@@ -101,14 +102,11 @@ class mt_tanf_eligible_child(Variable):
+         # Secondary enrollment can impute full-time study. In a supplied
+         # array, only pupils explicitly marked true have a true value.
+         # Full-time college study is not training equivalent to high school.
+-        # Without a K-12 entry the model puts everybody of up to 17 in school,
+-        # also when another family's entry leaves false for them.
+-        assumed_pupil = (person("age", year) <= 17) & ~reported(
+-            person, "is_in_k12_school", year
+-        )
++        # Beside recorded part-time school, full-time study can be anything.
++        # It is training only if the student's own K-12 entry is false.
+         supplied = (
+             has_input_for_period(person.simulation, "is_full_time_student", year)
+-            & ~assumed_pupil
++            & reported(person, "is_in_k12_school", year)
+             & ~own_college_status(person, year)
+         )
+         full_time_training = person("mt_tanf_full_time_equivalent_training", period) | (
