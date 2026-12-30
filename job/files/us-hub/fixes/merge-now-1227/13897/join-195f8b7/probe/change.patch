@@ -1,0 +1,2231 @@
+diff --git a/changelog.d/capital-loss-carryovers-own-and-trust.fixed.md b/changelog.d/capital-loss-carryovers-own-and-trust.fixed.md
+new file mode 100644
+index 0000000000000..b4a6b613993ca
+--- /dev/null
++++ b/changelog.d/capital-loss-carryovers-own-and-trust.fixed.md
+@@ -0,0 +1 @@
++For both short-term and long-term capital losses, you can enter your own carryover separately from losses transferred by a terminated estate or trust. A zero total clears each part you leave blank for that person and year. Arizona’s property tax credit now adds back short-term carryovers as it does long-term carryovers. In 2025, a single renter aged 70 with a net short-term gain of $1,200 after a $3,200 carryover gets $0 instead of $502 for the year. A net loss of $1,999 after a $500 short-term carryover counts as a $1,499 loss instead of $1,500.
+diff --git a/policyengine_us/data/economic_assumptions.py b/policyengine_us/data/economic_assumptions.py
+index c930f9523de75..fb55658ed6429 100644
+--- a/policyengine_us/data/economic_assumptions.py
++++ b/policyengine_us/data/economic_assumptions.py
+@@ -71,6 +71,10 @@ MICRODATA_UPRATING_OVERRIDES = {
+     "foreign_tax_credit": DEFAULT_MICRODATA_UPRATING,
+     "interest_deduction": DEFAULT_MICRODATA_UPRATING,
+     "long_term_capital_gains": "calibration.gov.irs.soi.long_term_capital_gains",
++    # long_term_capital_loss_carryover and short_term_capital_loss_carryover
++    # add their own and estate-or-trust leaves. A dataset that carries either
++    # sum keeps the series its leaves follow.
++    "long_term_capital_loss_carryover": "calibration.gov.irs.soi.long_term_capital_gains",
+     "misc_deduction": DEFAULT_MICRODATA_UPRATING,
+     "partnership_income": "calibration.gov.irs.soi.partnership_s_corp_income",
+     "partnership_s_corp_income": "calibration.gov.irs.soi.partnership_s_corp_income",
+@@ -82,6 +86,7 @@ MICRODATA_UPRATING_OVERRIDES = {
+     "self_employment_income": "calibration.gov.irs.soi.self_employment_income",
+     "self_employed_health_insurance_ald": DEFAULT_MICRODATA_UPRATING,
+     "self_employed_pension_contribution_ald": DEFAULT_MICRODATA_UPRATING,
++    "short_term_capital_loss_carryover": "calibration.gov.irs.soi.short_term_capital_gains",
+     "social_security": "calibration.gov.irs.soi.social_security",
+     # Dataset extension precedes constructor migration to the reported twins.
+     # Resolve these national totals through the existing per-capita uprater.
+diff --git a/policyengine_us/system.py b/policyengine_us/system.py
+index 316e7dd237d7a..7c918e796edb9 100644
+--- a/policyengine_us/system.py
++++ b/policyengine_us/system.py
+@@ -5,6 +5,9 @@ from dataclasses import dataclass
+ from functools import lru_cache, wraps
+ from inspect import signature
+ from pathlib import Path
++
++import numpy as np
++from policyengine_core.periods import period as parse_period
+ from policyengine_core.reforms import Reform as CoreReform
+ from policyengine_core.taxbenefitsystems import TaxBenefitSystem
+ from policyengine_us.entities import *
+@@ -55,6 +58,7 @@ from policyengine_core.parameters.operations.uprate_parameters import (
+     uprate_parameters,
+ )
+ from .tools.alaska_pfd_inputs import record_alaska_pfd_input_sources
++from .tools.capital_loss_carryover import UNENTERED_CAPITAL_LOSS_CARRYOVER
+ from .tools.default_uprating import add_default_uprating
+ from .tools.general import record_model_variable_classes
+ from .tools.marital_units import infer_missing_marital_units
+@@ -1487,6 +1491,7 @@ class CountryTaxBenefitSystem(TaxBenefitSystem):
+         import math
+         import numpy as np
+ 
++        _stage_capital_loss_carryover_sums(situation, self)
+         route_payroll_overrides(situation)
+         situation = name_msp_months(situation)
+         situation = put_everyone_in_only_household(situation)
+@@ -5556,9 +5561,206 @@ def _refuse_series_written_in_core_replay(policy, before) -> None:
+         raise DerivedSeriesWriteError(written)
+ 
+ 
++CAPITAL_LOSS_CARRYOVER_SUMS = {
++    "long_term_capital_loss_carryover": (
++        "own_long_term_capital_loss_carryover",
++        "estate_or_trust_long_term_capital_loss_carryover",
++    ),
++    "short_term_capital_loss_carryover": (
++        "own_short_term_capital_loss_carryover",
++        "estate_or_trust_short_term_capital_loss_carryover",
++    ),
++}
++
++
++def _stage_capital_loss_carryover_sums(situation, system):
++    """Keep Core's person-level omissions distinct from entered totals."""
++    people = situation.get("people")
++    if not isinstance(people, dict) or any(
++        not isinstance(person, dict) for person in people.values()
++    ):
++        return
++
++    axes = [axis for dimension in situation.get("axes") or () for axis in dimension]
++    for total in CAPITAL_LOSS_CARRYOVER_SUMS:
++        if system.get_variable(total).is_neutralized:
++            continue
++        override = f"{total}_override"
++        for person in people.values():
++            if total in person:
++                person[override] = person.pop(total)
++        for axis in axes:
++            if axis["name"] == total:
++                axis["name"] = override
++
++
++def _carryover_input_presence(simulation):
++    """Read which people supplied each carryover in the original situation."""
++    situation = simulation.situation_input or {}
++    if "person" in situation:
++        people = {"person": situation["person"]}
++    else:
++        people = situation.get("people")
++    if people is None:
++        # Datasets and flat situations supply full person arrays.
++        return None
++
++    carryovers = {
++        leaf for leaves in CAPITAL_LOSS_CARRYOVER_SUMS.values() for leaf in leaves
++    }
++    supplied = {}
++
++    def mark(name, period, index):
++        key = name, str(parse_period(period))
++        if key not in supplied:
++            supplied[key] = np.zeros(len(people), dtype=bool)
++        supplied[key][index] = True
++
++    for index, person in enumerate(people.values()):
++        for name in carryovers.intersection(person):
++            values = person[name]
++            if not isinstance(values, dict):
++                values = {simulation.default_input_period: values}
++            for period, value in values.items():
++                if value is not None:
++                    mark(name, period, index)
++
++    for dimension in situation.get("axes") or ():
++        for axis in dimension:
++            if axis["name"] in carryovers:
++                mark(
++                    axis["name"],
++                    axis.get("period", simulation.default_input_period),
++                    axis.get("index", 0),
++                )
++
++    copies = simulation.persons.count // len(people)
++    return {key: np.tile(mask, copies) for key, mask in supplied.items()}
++
++
++def _file_capital_loss_carryover_sums(simulation):
++    """File legacy carryover inputs in order so omitted amounts can uprate."""
++    supplied = _carryover_input_presence(simulation)
++    for branch in [simulation, *simulation.branches.values()]:
++        for total, leaves in CAPITAL_LOSS_CARRYOVER_SUMS.items():
++            override = f"{total}_override"
++            input_periods = {
++                name: set(branch.get_holder(name).get_input_periods(branch.branch_name))
++                for name in (total, override, *leaves)
++            }
++            total_periods = input_periods[total] | input_periods[override]
++            periods = total_periods
++            if supplied is not None:
++                periods = periods.union(*(input_periods[leaf] for leaf in leaves))
++
++            for period in sorted(periods, key=lambda period: period.start):
++                if supplied is not None:
++                    for leaf in leaves:
++                        if period in input_periods[leaf]:
++                            _restore_unentered_carryovers(
++                                branch,
++                                leaf,
++                                period,
++                                supplied.get((leaf, str(period)), False),
++                            )
++
++                if period not in total_periods:
++                    continue
++                if period in input_periods[total]:
++                    amount = branch.get_array(total, period)
++                    entered = True
++                else:
++                    amount = branch.get_array(override, period)
++                    entered = amount != UNENTERED_CAPITAL_LOSS_CARRYOVER
++                # A zero total clears projections only for parts left blank.
++                replace = {}
++                for leaf in leaves:
++                    part_entered = (
++                        period in input_periods[leaf]
++                        if supplied is None
++                        else supplied.get((leaf, str(period)), False)
++                    )
++                    replace[leaf] = entered & (
++                        (amount != 0) | np.logical_not(part_entered)
++                    )
++                _file_capital_loss_carryover(branch, total, period, amount, replace)
++                if period in input_periods[override]:
++                    branch.delete_arrays(override, period)
++            if total_periods:
++                _sync_carryover_inputs(branch, total)
++
++
++def _restore_unentered_carryovers(simulation, leaf, period, entered):
++    if not np.any(entered) or np.all(entered):
++        return
++    holder = simulation.get_holder(leaf)
++    has_earlier_input = any(
++        earlier.start < period.start
++        for earlier in holder.get_input_periods(simulation.branch_name)
++    )
++    if has_earlier_input or not holder.variable.is_input_variable():
++        # Remove the array so Core can project the omitted cells.
++        values = simulation.get_array(leaf, period)
++        simulation.delete_arrays(leaf, period)
++        projected = simulation.calculate(leaf, period)
++        simulation.set_input(leaf, period, np.where(entered, values, projected))
++
++
++def _file_capital_loss_carryover(simulation, total, period, amount, replace=None):
++    own, estate_or_trust = CAPITAL_LOSS_CARRYOVER_SUMS[total]
++    for leaf, value in ((own, amount), (estate_or_trust, np.zeros_like(amount))):
++        mask = True if replace is None else replace[leaf]
++        if np.any(mask):
++            holder = simulation.get_holder(leaf)
++            has_source = bool(holder.get_input_periods(simulation.branch_name)) or (
++                not holder.variable.is_input_variable()
++            )
++            if leaf == estate_or_trust and not has_source:
++                continue
++            if not np.all(mask):
++                current = (
++                    np.asarray(simulation.calculate(leaf, period)) if has_source else 0
++                )
++                value = np.where(mask, value, current)
++            simulation.set_input(leaf, period, value)
++    simulation.delete_arrays(total, period)
++
++
++def _sync_carryover_inputs(simulation, total):
++    names = [
++        name
++        for name in simulation.input_variables
++        if name not in (total, f"{total}_override")
++    ]
++    for leaf in CAPITAL_LOSS_CARRYOVER_SUMS[total]:
++        if leaf not in names and simulation.get_holder(leaf).get_input_periods(
++            simulation.branch_name
++        ):
++            names.append(leaf)
++    simulation.input_variables = names
++
++
++class _CapitalLossCarryoverInputMixin:
++    def set_input(self, variable_name, period, value):
++        result = super().set_input(variable_name, period, value)
++        # Core records the situation after loading all the constructor inputs.
++        if variable_name in CAPITAL_LOSS_CARRYOVER_SUMS and hasattr(
++            self, "situation_input"
++        ):
++            holder = self.get_holder(variable_name)
++            period = holder._storage_period(parse_period(period))
++            if period in holder.get_input_periods(self.branch_name):
++                amount = self.get_array(variable_name, period)
++                _file_capital_loss_carryover(self, variable_name, period, amount)
++                _sync_carryover_inputs(self, variable_name)
++                self.drop_computed_arrays()
++        return result
++
++
+ class Simulation(
+     ScoringOnlyUpratingCheck,
+     TobCalculationMixin,
++    _CapitalLossCarryoverInputMixin,
+     SPMSimulationMixin,
+     PerCapitaReformMixin,
+     CoreSimulation,
+@@ -5624,6 +5826,7 @@ class Simulation(
+ 
+         migrate_social_security_inputs(self)
+         _move_inputs_to_pre_response_variables(self)
++        _file_capital_loss_carryover_sums(self)
+         # Geography backfill: state_code_str-only input -> state_code enum.
+         _backfill_state_code_from_str(self)
+         _sync_input_variables(self)
+@@ -7596,6 +7799,7 @@ def _is_hdfstore_format(file_path):
+ class Microsimulation(
+     ScoringOnlyUpratingCheck,
+     TobCalculationMixin,
++    _CapitalLossCarryoverInputMixin,
+     SPMSimulationMixin,
+     PerCapitaReformMixin,
+     CoreMicrosimulation,
+@@ -7733,6 +7937,7 @@ class Microsimulation(
+ 
+         migrate_social_security_inputs(self)
+         _move_inputs_to_pre_response_variables(self)
++        _file_capital_loss_carryover_sums(self)
+         # Geography backfill for datasets or situations with state_code_str.
+         _backfill_state_code_from_str(self)
+         _sync_input_variables(self)
+diff --git a/policyengine_us/tests/core/test_capital_gains_rate_worksheet_properties.py b/policyengine_us/tests/core/test_capital_gains_rate_worksheet_properties.py
+index d683cb92d4c9e..7390d2566b837 100644
+--- a/policyengine_us/tests/core/test_capital_gains_rate_worksheet_properties.py
++++ b/policyengine_us/tests/core/test_capital_gains_rate_worksheet_properties.py
+@@ -7,7 +7,11 @@ taxpayer's return: https://www.irs.gov/pub/irs-prior/i1040sd--2025.pdf.
+ Port the specialty dependent cohorts from PR #9977's investment-interest
+ properties without its Form 4952 calculations. YAML covers policy examples
+ and regular tax; Hypothesis covers arbitrary vectorized populations, changes
+-to dependents' inputs, and redistribution between the head and spouse.
++to dependents' inputs, and redistribution between the head and spouse. A
++differential checks that entering long_term_capital_loss_carryover as its two
++leaves, the person's own carryover and one from a terminated estate or trust
++(Schedule K-1 (Form 1041), box 11, code D), gives the same worksheet lines as
++entering their sum, as older callers and datasets do.
+ 
+ Each example constructs a small Core system containing the production
+ worksheet classes and their inputs, without reconstructing the full US
+@@ -44,6 +48,9 @@ from policyengine_us.variables.household.demographic.tax_unit.is_tax_unit_head_o
+ from policyengine_us.variables.household.income.person.capital_gains.collectibles_gain_or_loss import (
+     collectibles_gain_or_loss,
+ )
++from policyengine_us.variables.household.income.person.capital_gains.estate_or_trust_long_term_capital_loss_carryover import (
++    estate_or_trust_long_term_capital_loss_carryover,
++)
+ from policyengine_us.variables.household.income.person.capital_gains.long_term_capital_gains_on_collectibles import (
+     long_term_capital_gains_on_collectibles,
+ )
+@@ -53,6 +60,12 @@ from policyengine_us.variables.household.income.person.capital_gains.long_term_c
+ from policyengine_us.variables.household.income.person.capital_gains.long_term_capital_loss_carryover import (
+     long_term_capital_loss_carryover,
+ )
++from policyengine_us.variables.household.income.person.capital_gains.long_term_capital_loss_carryover_override import (
++    long_term_capital_loss_carryover_override,
++)
++from policyengine_us.variables.household.income.person.capital_gains.own_long_term_capital_loss_carryover import (
++    own_long_term_capital_loss_carryover,
++)
+ from policyengine_us.variables.household.income.person.capital_gains.section_1202_gain import (
+     section_1202_gain,
+ )
+@@ -76,6 +89,11 @@ INPUT_CLASSES = (
+     long_term_capital_gains_on_small_business_stock,
+ )
+ INPUTS = tuple(variable.__name__ for variable in INPUT_CLASSES)
++# long_term_capital_loss_carryover adds these; an entered sum is used instead.
++CARRYOVER_LEAVES = (
++    own_long_term_capital_loss_carryover,
++    estate_or_trust_long_term_capital_loss_carryover,
++)
+ OUTPUTS = (
+     "rate_gains_less_losses",
+     "capital_gains_28_percent_rate_gain",
+@@ -89,6 +107,8 @@ def _simulate(units, *, reverse_members=False):
+     system = TaxBenefitSystem(entities=[Person, TaxUnit])
+     system.add_variables(
+         *INPUT_CLASSES,
++        *CARRYOVER_LEAVES,
++        long_term_capital_loss_carryover_override,
+         is_tax_unit_dependent,
+         is_related_to_head_or_spouse,
+         is_tax_unit_head_or_spouse,
+@@ -133,6 +153,10 @@ def _simulate(units, *, reverse_members=False):
+             for name in OUTPUTS
+             if name != "rate_gains_less_losses"
+         },
++        # Per person, in the order the units list them.
++        "long_term_capital_loss_carryover": simulation.calculate(
++            "long_term_capital_loss_carryover", PERIOD
++        ),
+     }
+ 
+ 
+@@ -271,3 +295,34 @@ def test_vectorized_worksheets_depend_only_on_non_dependents(units):
+         np.testing.assert_array_equal(
+             results[name][size : 2 * size], expected, err_msg=name
+         )
++
++
++@settings(max_examples=60, deadline=None)
++@given(units=UNITS, data=st.data())
++def test_carryover_leaves_give_the_same_worksheets_as_their_sum(units, data):
++    """Differential: each person's long-term carryover entered as its sum, or
++    split at random between the person's own carryover and one from a
++    terminated estate or trust, gives the same carryover and the same worksheet
++    lines. Dependents' carryovers are split too; the worksheets leave them out
++    either way. The two cohorts run in separate simulations: a sum entered for
++    anyone in a simulation is an input for everyone in it."""
++    as_leaves = deepcopy(units)
++    totals = []
++    for unit in as_leaves:
++        people = [unit["head"], *unit["dependents"]]
++        if unit["spouse"] is not None:
++            people.insert(1, unit["spouse"])
++        for person in people:
++            total = person.pop("long_term_capital_loss_carryover")
++            own = data.draw(st.integers(min_value=0, max_value=total))
++            person["own_long_term_capital_loss_carryover"] = own
++            person["estate_or_trust_long_term_capital_loss_carryover"] = total - own
++            totals.append(total)
++
++    summed, leaves = _simulate(units), _simulate(as_leaves)
++    for results in (summed, leaves):
++        np.testing.assert_array_equal(
++            results["long_term_capital_loss_carryover"], totals
++        )
++    for name in OUTPUTS:
++        np.testing.assert_array_equal(leaves[name], summed[name], err_msg=name)
+diff --git a/policyengine_us/tests/core/test_capital_loss_carryover_entered_sums.py b/policyengine_us/tests/core/test_capital_loss_carryover_entered_sums.py
+new file mode 100644
+index 0000000000000..a8e3050b4dd3e
+--- /dev/null
++++ b/policyengine_us/tests/core/test_capital_loss_carryover_entered_sums.py
+@@ -0,0 +1,494 @@
++"""A capital loss carryover sum entered as an input is filed as the person's
++own carryover at construction and on later writes. At construction,
++an explicit zero clears each part omitted for that person and year and
++keeps the amount of each part entered.
++YAML tests build Core simulations, so these API tests run through
++``policyengine_us.Simulation``.
++
++Invariants:
++
++1. Uprating: a sum entered for 2024 grows to later years by the series its
++   leaves follow, as it did when the sum was an uprated input, and gives the
++   same results as entering the person's own carryover for 2024.
++2. People: a sum entered for one person leaves another person's leaves for
++   the same year alone.
++3. Replacement: a nonzero sum entered for a person replaces the leaves entered
++   for that person for the same year. A zero sum keeps each entered part
++   and clears each omitted part, including any projected from an earlier year.
++4. Branches: every branch that exists when the simulation is built, as a
++   reform's baseline does, gets the same filing, so a reform that changes
++   nothing changes no result in a later year.
++"""
++
++import numpy as np
++import pytest
++from policyengine_core.parameters.operations.get_parameter import get_parameter
++
++from policyengine_core.simulations import SimulationBuilder
++
++from policyengine_us import Simulation
++from policyengine_us.system import _file_capital_loss_carryover_sums, system
++from policyengine_us.tools.per_capita_uprating import per_capita_path
++
++BASE_YEAR, LATER_YEARS = 2024, (2025, 2026, 2030)
++TERMS = {
++    "long": per_capita_path("calibration.gov.irs.soi.long_term_capital_gains"),
++    "short": per_capita_path("calibration.gov.irs.soi.short_term_capital_gains"),
++}
++
++
++def _growth(path, year):
++    parameter = get_parameter(system.parameters, path)
++    return parameter(f"{year}-01-01") / parameter(f"{BASE_YEAR}-01-01")
++
++
++def _renter(carryovers: dict, year=BASE_YEAR) -> dict:
++    """An Arizona renter aged 70 whose gains are net of the carryovers."""
++    person = {
++        "age": {year: 70},
++        "rent": {year: 5_000},
++        "long_term_capital_gains": {year: 1_000},
++        "short_term_capital_gains": {year: -500},
++    }
++    person.update({name: {year: amount} for name, amount in carryovers.items()})
++    return {
++        "people": {"head": person},
++        "tax_units": {"tax_unit": {"members": ["head"]}},
++        "households": {"household": {"members": ["head"], "state_code": {year: "AZ"}}},
++    }
++
++
++PROJECTION_CASES = [
++    {
++        "name": "One spouse's split input preserves the other's projected legacy carryovers",
++        "period": 2025,
++        "absolute_error_margin": 0.01,
++        "input": {
++            "people": {
++                "head": {
++                    "age": 45,
++                    "is_tax_unit_head": True,
++                    "collectibles_gain_or_loss": 5_000,
++                    "long_term_capital_gains": 2_000,
++                    "short_term_capital_gains": 1_000,
++                    "long_term_capital_loss_carryover": {2024: 3_000},
++                    "short_term_capital_loss_carryover": {2024: 300},
++                },
++                "spouse": {
++                    "age": 45,
++                    "is_tax_unit_spouse": True,
++                    "own_long_term_capital_loss_carryover": 500,
++                    "own_short_term_capital_loss_carryover": 50,
++                },
++            },
++            "tax_units": {
++                "tax_unit": {"members": ["head", "spouse"], "filing_status": "JOINT"}
++            },
++            "households": {
++                "household": {"members": ["head", "spouse"], "state_code": "AZ"}
++            },
++        },
++        "output": {
++            # 2024 amounts grow by 1.25836053. The spouse's 2025 amounts are entered.
++            "long_term_capital_loss_carryover": [3_775.08, 500],
++            "short_term_capital_loss_carryover": [377.51, 50],
++            # Worksheet line 7: 5000 - (3775.08 + 500).
++            "capital_gains_28_percent_rate_gain": 724.92,
++            # Arizona line D: 2000 + 1000 + 3775.08 + 377.51; 500 + 50.
++            "az_property_tax_credit_capital_gains": [7_152.59, 550],
++        },
++    }
++]
++
++
++@pytest.mark.parametrize("case", PROJECTION_CASES, ids=lambda case: case["name"])
++def test_split_inputs_preserve_other_people_projected_carryovers(case):
++    year = case["period"]
++    simulation = Simulation(situation=case["input"], default_input_period=year)
++    for name, expected in case["output"].items():
++        np.testing.assert_allclose(
++            simulation.calculate(name, year),
++            expected,
++            rtol=0,
++            atol=case["absolute_error_margin"],
++            err_msg=name,
++        )
++
++
++@pytest.mark.parametrize("term", TERMS)
++def test_entered_sum_uprates_as_its_own_leaf(term):
++    sum_entered = Simulation(
++        situation=_renter({f"{term}_term_capital_loss_carryover": 3_000})
++    )
++    own_entered = Simulation(
++        situation=_renter({f"own_{term}_term_capital_loss_carryover": 3_000})
++    )
++    for year in LATER_YEARS:
++        np.testing.assert_allclose(
++            sum_entered.calculate(f"{term}_term_capital_loss_carryover", year),
++            [3_000 * _growth(TERMS[term], year)],
++            rtol=1e-6,
++        )
++        for name in [
++            f"{term}_term_capital_loss_carryover",
++            "az_property_tax_credit_capital_gains",
++            "az_property_tax_credit",
++            "capital_gains_28_percent_rate_gain",
++            "income_tax",
++        ]:
++            np.testing.assert_array_equal(
++                sum_entered.calculate(name, year),
++                own_entered.calculate(name, year),
++                err_msg=f"{name} {year}",
++            )
++    # The sum is no longer an input; the own leaf holds it.
++    assert f"{term}_term_capital_loss_carryover" not in sum_entered.input_variables
++    assert f"own_{term}_term_capital_loss_carryover" in sum_entered.input_variables
++
++
++@pytest.mark.parametrize("term", TERMS)
++def test_entered_sum_leaves_other_peoples_leaves(term):
++    year = str(BASE_YEAR)
++    simulation = Simulation(
++        situation={
++            "people": {
++                "head": {
++                    "age": {year: 40},
++                    f"{term}_term_capital_loss_carryover": {year: 1_000},
++                },
++                "spouse": {
++                    "age": {year: 40},
++                    f"estate_or_trust_{term}_term_capital_loss_carryover": {
++                        year: 2_000
++                    },
++                },
++                "child": {
++                    "age": {year: 10},
++                    f"own_{term}_term_capital_loss_carryover": {year: 300},
++                },
++            }
++        }
++    )
++    np.testing.assert_array_equal(
++        simulation.calculate(f"{term}_term_capital_loss_carryover", year),
++        [1_000, 2_000, 300],
++    )
++
++
++@pytest.mark.parametrize("term", TERMS)
++def test_entered_sum_replaces_the_persons_leaves(term):
++    year = str(BASE_YEAR)
++    leaves = {
++        f"own_{term}_term_capital_loss_carryover": {year: 1_000},
++        f"estate_or_trust_{term}_term_capital_loss_carryover": {year: 500},
++    }
++    simulation = Simulation(
++        situation={
++            "people": {
++                "replaced": {
++                    "age": {year: 40},
++                    f"{term}_term_capital_loss_carryover": {year: 4_000},
++                    **leaves,
++                },
++                "kept": {
++                    "age": {year: 40},
++                    f"{term}_term_capital_loss_carryover": {year: 0},
++                    **leaves,
++                },
++            }
++        }
++    )
++    for name, expected in [
++        (f"{term}_term_capital_loss_carryover", [4_000, 1_500]),
++        (f"own_{term}_term_capital_loss_carryover", [4_000, 1_000]),
++        (f"estate_or_trust_{term}_term_capital_loss_carryover", [0, 500]),
++    ]:
++        np.testing.assert_array_equal(
++            simulation.calculate(name, year), expected, err_msg=name
++        )
++
++
++@pytest.mark.parametrize("term", TERMS)
++def test_entered_sum_replaces_an_uprated_estate_carryover(term):
++    simulation = Simulation(
++        situation={
++            "people": {
++                "head": {
++                    "age": {BASE_YEAR: 40},
++                    f"estate_or_trust_{term}_term_capital_loss_carryover": {
++                        BASE_YEAR: 500
++                    },
++                    f"{term}_term_capital_loss_carryover": {BASE_YEAR + 1: 3_000},
++                },
++            }
++        }
++    )
++    np.testing.assert_array_equal(
++        simulation.calculate(f"{term}_term_capital_loss_carryover", BASE_YEAR),
++        [500],
++    )
++    np.testing.assert_array_equal(
++        simulation.calculate(f"{term}_term_capital_loss_carryover", BASE_YEAR + 1),
++        [3_000],
++    )
++
++
++@pytest.mark.parametrize("term", TERMS)
++def test_entered_zero_sum_stays_zero_in_its_year(term):
++    simulation = Simulation(
++        situation={
++            "people": {
++                "head": {
++                    "age": {BASE_YEAR: 40},
++                    f"{term}_term_capital_loss_carryover": {
++                        BASE_YEAR: 3_000,
++                        BASE_YEAR + 1: 0,
++                    },
++                },
++            }
++        }
++    )
++    for year, expected in [(BASE_YEAR, 3_000), (BASE_YEAR + 1, 0), (2030, 0)]:
++        np.testing.assert_array_equal(
++            simulation.calculate(f"{term}_term_capital_loss_carryover", year),
++            [expected],
++            err_msg=str(year),
++        )
++
++
++@pytest.mark.parametrize("term", TERMS)
++def test_entered_sum_distinguishes_omitted_values_from_zeros(term):
++    total = f"{term}_term_capital_loss_carryover"
++    estate = f"estate_or_trust_{total}"
++    later = BASE_YEAR + 1
++    simulation = Simulation(
++        situation={
++            "people": {
++                "head": {total: {later: 0, BASE_YEAR: 3_000}},
++                "spouse": {total: {BASE_YEAR: 500}},
++                "beneficiary": {estate: {BASE_YEAR: 500}, total: {later: 0}},
++            }
++        }
++    )
++    np.testing.assert_array_equal(
++        simulation.calculate(total, BASE_YEAR), [3_000, 500, 500]
++    )
++    # Only the spouse's 500 uprates. Both explicit zeros reset earlier inputs.
++    np.testing.assert_allclose(
++        simulation.calculate(total, later),
++        [0, 500 * _growth(TERMS[term], later), 0],
++        rtol=1e-6,
++    )
++    np.testing.assert_array_equal(simulation.calculate(estate, later), [0, 0, 0])
++
++
++def test_carryover_axis_zero_counts_as_an_input():
++    total = "long_term_capital_loss_carryover"
++    later = BASE_YEAR + 1
++    simulation = Simulation(
++        situation={
++            "people": {
++                "head": {total: {BASE_YEAR: 3_000}},
++                "spouse": {total: {BASE_YEAR: 500}},
++            },
++            "axes": [
++                [{"name": total, "period": later, "count": 2, "min": 0, "max": 50}]
++            ],
++        }
++    )
++    projected = 500 * _growth(TERMS["long"], later)
++    np.testing.assert_allclose(
++        simulation.calculate(total, later), [0, projected, 50, projected], rtol=1e-6
++    )
++
++
++@pytest.mark.parametrize("term", TERMS)
++def test_set_input_refiles_carryover_and_clears_cached_results(term):
++    total = f"{term}_term_capital_loss_carryover"
++    own = f"own_{total}"
++    estate = f"estate_or_trust_{total}"
++    later = BASE_YEAR + 1
++    line_d = "az_property_tax_credit_capital_gains"
++    simulation = Simulation(situation=_renter({estate: 500}))
++    growth = _growth(TERMS[term], later)
++    np.testing.assert_allclose(simulation.calculate(total, later), [500 * growth])
++    np.testing.assert_array_equal(simulation.calculate(line_d, BASE_YEAR), [1_000])
++
++    for amount in (3_000, 2_000, 0):
++        simulation.set_input(total, BASE_YEAR, [amount])
++        np.testing.assert_allclose(
++            simulation.calculate(total, later), [amount * growth]
++        )
++        np.testing.assert_array_equal(simulation.calculate(own, BASE_YEAR), [amount])
++        np.testing.assert_array_equal(simulation.calculate(estate, later), [0])
++        # Schedule D net gains are 1,000 - 500. Line D adds the new memo.
++        np.testing.assert_array_equal(
++            simulation.calculate(line_d, BASE_YEAR), [500 + amount]
++        )
++
++    assert own in simulation.input_variables
++    assert total not in simulation.input_variables
++
++
++def test_filing_reaches_branches_that_exist_at_construction():
++    """Core clones a reform's baseline branch before policyengine_us files the
++    sums, so the step files every branch. Core's own builder does not file, so
++    a branch made from its simulation exists before the step runs, as a
++    reform's baseline does, without building a reformed system."""
++    year = BASE_YEAR
++    person = {
++        "age": {year: 70},
++        "employment_income_before_lsr": {year: 20_000},
++        "long_term_capital_gains_before_response": {year: 1_000},
++        "short_term_capital_gains": {year: -500},
++        "collectibles_gain_or_loss": {year: 4_000},
++        "long_term_capital_loss_carryover": {year: 3_000},
++        "short_term_capital_loss_carryover": {year: 1_000},
++    }
++    simulation = SimulationBuilder().build_from_entities(
++        system,
++        {
++            "people": {"head": person},
++            "tax_units": {"tax_unit": {"members": ["head"]}},
++            "households": {
++                "household": {"members": ["head"], "state_code": {year: "AZ"}}
++            },
++        },
++    )
++    baseline = simulation.get_branch("baseline")
++    _file_capital_loss_carryover_sums(simulation)
++    for term, amount in [("long", 3_000), ("short", 1_000)]:
++        for branch in [simulation, baseline]:
++            np.testing.assert_allclose(
++                branch.calculate(f"{term}_term_capital_loss_carryover", 2026),
++                [amount * _growth(TERMS[term], 2026)],
++                rtol=1e-6,
++            )
++    for name in [
++        "az_property_tax_credit_capital_gains",
++        "capital_gains_28_percent_rate_gain",
++        "income_tax",
++    ]:
++        np.testing.assert_array_equal(
++            baseline.calculate(name, 2026),
++            simulation.calculate(name, 2026),
++            err_msg=name,
++        )
++
++
++def _exhausted_loss(term, source, gain, neighbor=False):
++    total = f"{term}_term_capital_loss_carryover"
++    other = "own_" if source == "estate_or_trust_" else "estate_or_trust_"
++    # The 2024 gain absorbed the entire loss. Schedule D reports zero net.
++    head = {
++        "age": {2025: 70},
++        "rent": {2025: 6_000},
++        f"{term}_term_capital_gains": {2024: 0, 2025: gain},
++        source + total: {2024: 3_000},
++        other + total: {2025: 0},
++    }
++    head.setdefault(total, {})[2025] = 0
++    people = {"head": head}
++    if neighbor:
++        people["neighbor"] = {"age": {2025: 70}, "own_" + total: {2024: 500}}
++    return {
++        "people": people,
++        **{
++            group: {name: {"members": [name]} for name in people}
++            for group in ("tax_units", "families", "spm_units", "marital_units")
++        },
++        "households": {
++            name: {"members": [name], "state_code": {2025: "AZ"}} for name in people
++        },
++    }
++
++
++@pytest.mark.parametrize("term", TERMS)
++@pytest.mark.parametrize("source", ["own_", "estate_or_trust_", ""])
++@pytest.mark.parametrize("neighbor", [False, True])
++def test_zero_total_clears_omitted_part_for_renter(term, source, neighbor):
++    simulation = Simulation(situation=_exhausted_loss(term, source, 1_000, neighbor))
++    total = f"{term}_term_capital_loss_carryover"
++    # Only the neighbor's $500 grows by the 2025 factor of 1.25836053.
++    amounts = np.asarray(simulation.calculate(total, 2025), dtype=np.float64)
++    np.testing.assert_array_equal(
++        np.rint(amounts * 100), [0, 62_918] if neighbor else [0]
++    )
++    assert simulation.calculate(total, 2026)[0] == 0
++    # Form 140PTC line D adds back nothing. Rent caps the $502 credit
++    # at 15% of $6,000 ($900), so the full credit is payable.
++    for name, expected in [
++        ("az_property_tax_credit_capital_gains", 1_000),
++        ("az_property_tax_credit_income", 1_000),
++        ("az_property_tax_credit", 502),
++    ]:
++        assert simulation.calculate(name, 2025)[0] == expected, name
++
++
++@pytest.mark.parametrize(
++    "wages, collectibles, tax",
++    [
++        (300_000, 8_000, 74_034.75),
++        (300_000, 0, 72_994.75),
++        (100_000, 0, 15_913.00),
++        (100_000, 15_000, 16_683.00),
++    ],
++)
++def test_zero_total_clears_loss_on_schedule_d(wages, collectibles, tax):
++    source = "estate_or_trust_" if collectibles else "own_"
++    situation = _exhausted_loss("long", source, 20_000)
++    person = situation["people"]["head"]
++    person["employment_income"] = {2025: wages}
++    person["collectibles_gain_or_loss"] = {2025: collectibles}
++    situation["tax_units"]["head"]["unrecaptured_section_1250_gain_before_losses"] = {
++        2025: 9_000
++    }
++    simulation = Simulation(situation=situation)
++    # Schedule D worksheets subtract no loss on lines 5 and 16. At $300,000,
++    # ordinary tax plus NIIT is $68,334.75 + $760. The gains add $4,940
++    # (8,000 x 28% + 9,000 x 25% + 3,000 x 15%) or $3,900 without collectibles.
++    assert round(float(simulation.calculate("income_tax", 2025)[0]) * 100) == round(
++        tax * 100
++    )
++    if collectibles:
++        assert (
++            simulation.calculate("capital_gains_28_percent_rate_gain", 2025)[0]
++            == collectibles
++        )
++    else:
++        assert (
++            simulation.calculate("schedule_d_unrecaptured_section_1250_gain", 2025)[0]
++            == 9_000
++        )
++
++
++@pytest.mark.parametrize("term", TERMS)
++def test_total_with_explicit_parts_and_prior_loss(term):
++    total = f"{term}_term_capital_loss_carryover"
++    own, estate = "own_" + total, "estate_or_trust_" + total
++    simulation = Simulation(
++        situation={
++            "people": {
++                "cleared": {
++                    own: {2024: 3_000, 2025: 0},
++                    estate: {2025: 0},
++                    total: {2025: 0},
++                },
++                "filled": {own: {2025: 0}, estate: {2025: 0}, total: {2025: 3_000}},
++                "partial": {own: {2024: 3_000}, estate: {2025: 500}, total: {2025: 0}},
++            }
++        }
++    )
++    np.testing.assert_array_equal(simulation.calculate(total, 2025), [0, 3_000, 500])
++
++
++@pytest.mark.parametrize("term", TERMS)
++def test_total_axis_beside_zero_part(term):
++    total = f"{term}_term_capital_loss_carryover"
++    situation = _exhausted_loss(term, "own_", 1_000)
++    situation["people"]["head"].pop(total)
++    situation["axes"] = [
++        [{"name": total, "period": 2025, "count": 2, "min": 0, "max": 50}]
++    ]
++    simulation = Simulation(situation=situation)
++    np.testing.assert_array_equal(simulation.calculate(total, 2025), [0, 50])
+diff --git a/policyengine_us/tests/core/test_uprating_series.py b/policyengine_us/tests/core/test_uprating_series.py
+index a50e926cd3781..c9553968d149a 100644
+--- a/policyengine_us/tests/core/test_uprating_series.py
++++ b/policyengine_us/tests/core/test_uprating_series.py
+@@ -13,12 +13,15 @@ from policyengine_us.data.economic_assumptions import (
+     MICRODATA_UPRATING_OVERRIDES,
+     get_parameter_last_year,
+ )
+-from policyengine_us.system import system
++from policyengine_us.system import CAPITAL_LOSS_CARRYOVER_SUMS, system
+ from policyengine_us.tools.per_capita_uprating import DERIVED_FROM, per_capita_path
+ 
+ EMPLOYMENT = per_capita_path("calibration.gov.irs.soi.employment_income")
+ SELF_EMPLOYMENT = per_capita_path("calibration.gov.irs.soi.self_employment_income")
+ CAPITAL_GAINS = per_capita_path("calibration.gov.irs.soi.long_term_capital_gains")
++SHORT_TERM_CAPITAL_GAINS = per_capita_path(
++    "calibration.gov.irs.soi.short_term_capital_gains"
++)
+ ALIMONY = per_capita_path("calibration.gov.irs.soi.alimony_income")
+ UNEMPLOYMENT = per_capita_path("calibration.gov.irs.soi.unemployment_compensation")
+ DEFAULT = per_capita_path("calibration.gov.cbo.income_by_source.adjusted_gross_income")
+@@ -60,7 +63,10 @@ EXPECTED = {
+     "self_employment_income_without_material_participation": SELF_EMPLOYMENT,
+     # Components of capital gains.
+     "long_term_capital_gains_on_collectibles": CAPITAL_GAINS,
+-    "long_term_capital_loss_carryover": CAPITAL_GAINS,
++    "own_long_term_capital_loss_carryover": CAPITAL_GAINS,
++    "estate_or_trust_long_term_capital_loss_carryover": CAPITAL_GAINS,
++    "own_short_term_capital_loss_carryover": SHORT_TERM_CAPITAL_GAINS,
++    "estate_or_trust_short_term_capital_loss_carryover": SHORT_TERM_CAPITAL_GAINS,
+     "collectibles_gain_or_loss": CAPITAL_GAINS,
+     "section_1202_gain": CAPITAL_GAINS,
+     "unrecaptured_section_1250_gain_before_losses": CAPITAL_GAINS,
+@@ -208,6 +214,20 @@ def test_rent_override_matches_the_rent_input():
+     assert system.variables["pre_subsidy_rent"].uprating == CPI_U_LESS_FOOD_AND_ENERGY
+ 
+ 
++@pytest.mark.parametrize(
++    "total", ["long_term_capital_loss_carryover", "short_term_capital_loss_carryover"]
++)
++def test_carryover_sum_override_matches_its_leaves(total):
++    """A dataset column holding a carryover sum follows both leaves' series."""
++    leaves = CAPITAL_LOSS_CARRYOVER_SUMS[total]
++    assert leaves == (f"own_{total}", f"estate_or_trust_{total}")
++    assert system.variables[total].uprating is None
++    for leaf in leaves:
++        assert system.variables[leaf].uprating == per_capita_path(
++            MICRODATA_UPRATING_OVERRIDES[total]
++        )
++
++
+ METHODOLOGY_PAGE = (
+     Path(__file__).parents[3] / "docs-quarto" / "methodology" / "spm-poverty.qmd"
+ )
+diff --git a/policyengine_us/tests/microsimulation/data/test_capital_loss_carryover_dataset_inputs.py b/policyengine_us/tests/microsimulation/data/test_capital_loss_carryover_dataset_inputs.py
+new file mode 100644
+index 0000000000000..52e899f2ff1de
+--- /dev/null
++++ b/policyengine_us/tests/microsimulation/data/test_capital_loss_carryover_dataset_inputs.py
+@@ -0,0 +1,147 @@
++"""
++Datasets can carry ``long_term_capital_loss_carryover`` or
++``short_term_capital_loss_carryover`` as a person column. Each now adds two
++leaves: the person's own carryover and one from a terminated estate or trust
++(Schedule K-1 (Form 1041), box 11, codes D and C). Core does not uprate a
++variable that adds others, so ``MICRODATA_UPRATING_OVERRIDES`` gives the sums
++the series their leaves follow, and the simulation files each year's sums as
++the person's own carryover. A dataset carrying the sums must keep them in
++every extended year and give the same results as one carrying the leaves.
++"""
++
++import numpy as np
++import pandas as pd
++import pytest
++from policyengine_core.parameters.operations.get_parameter import get_parameter
++
++from policyengine_us import Microsimulation
++from policyengine_us.data.dataset_schema import USSingleYearDataset
++from policyengine_us.system import system
++from policyengine_us.tools.per_capita_uprating import per_capita_path
++
++BASE_YEAR, LATER_YEAR = 2024, 2026
++SERIES = {
++    "long": per_capita_path("calibration.gov.irs.soi.long_term_capital_gains"),
++    "short": per_capita_path("calibration.gov.irs.soi.short_term_capital_gains"),
++}
++# Per person: the carryover sums and the own part of each.
++CARRYOVERS = {
++    "long": ([3_000.0, 0.0, 1_200.0], [1_000.0, 0.0, 1_200.0]),
++    "short": ([1_000.0, 0.0, 400.0], [0.0, 0.0, 100.0]),
++}
++OUTPUTS = [
++    "az_property_tax_credit_capital_gains",
++    "az_property_tax_credit_income",
++    "az_property_tax_credit",
++    "adjusted_gross_income",
++    "income_tax",
++]
++
++
++def _dataset(carryover_columns: dict) -> USSingleYearDataset:
++    """Two Arizona households: a renter aged 70 whose gains are net of
++    carryovers, and a renter aged 68 with a dependent grandchild who has
++    carryovers."""
++    return USSingleYearDataset(
++        person=pd.DataFrame(
++            {
++                "person_id": [1, 2, 3],
++                "person_household_id": [1, 2, 2],
++                "person_tax_unit_id": [1, 2, 2],
++                "person_spm_unit_id": [1, 2, 2],
++                "person_family_id": [1, 2, 2],
++                "person_marital_unit_id": [1, 2, 3],
++                "age": [70.0, 68.0, 15.0],
++                "is_tax_unit_dependent": [False, False, True],
++                "rent": [5_000.0, 6_000.0, 0.0],
++                "employment_income": [0.0, 2_000.0, 0.0],
++                # Schedule D lines 15 and 7, net of the carryovers.
++                "long_term_capital_gains_before_response": [1_000.0, 0.0, -1_200.0],
++                "short_term_capital_gains": [-500.0, 0.0, -400.0],
++                **carryover_columns,
++            }
++        ),
++        household=pd.DataFrame(
++            {
++                "household_id": [1, 2],
++                "household_weight": [1.0, 1.0],
++                "state_fips": [4, 4],
++            }
++        ),
++        tax_unit=pd.DataFrame({"tax_unit_id": [1, 2]}),
++        spm_unit=pd.DataFrame({"spm_unit_id": [1, 2]}),
++        family=pd.DataFrame({"family_id": [1, 2]}),
++        marital_unit=pd.DataFrame({"marital_unit_id": [1, 2, 3]}),
++        time_period=BASE_YEAR,
++    )
++
++
++def _sums() -> dict:
++    return {
++        f"{term}_term_capital_loss_carryover": totals
++        for term, (totals, _) in CARRYOVERS.items()
++    }
++
++
++def _leaves() -> dict:
++    columns = {}
++    for term, (totals, own) in CARRYOVERS.items():
++        columns[f"own_{term}_term_capital_loss_carryover"] = own
++        columns[f"estate_or_trust_{term}_term_capital_loss_carryover"] = [
++            total - part for total, part in zip(totals, own)
++        ]
++    return columns
++
++
++def _growth(path: str, year: int) -> float:
++    parameter = get_parameter(system.parameters, path)
++    return parameter(f"{year}-01-01") / parameter(f"{BASE_YEAR}-01-01")
++
++
++@pytest.fixture(scope="module")
++def simulations():
++    return {
++        name: Microsimulation(dataset=_dataset(columns), dataset_end_year=LATER_YEAR)
++        for name, columns in [("sums", _sums()), ("leaves", _leaves())]
++    }
++
++
++@pytest.mark.parametrize("year", [BASE_YEAR, LATER_YEAR])
++def test_carryover_sums_from_a_dataset_uprate_as_their_leaves(simulations, year):
++    for term, (totals, _) in CARRYOVERS.items():
++        expected = np.array(totals) * _growth(SERIES[term], year)
++        for simulation in simulations.values():
++            np.testing.assert_allclose(
++                simulation.calculate(
++                    f"{term}_term_capital_loss_carryover", year
++                ).values,
++                expected,
++                rtol=1e-6,
++            )
++
++
++@pytest.mark.parametrize("year", [BASE_YEAR, LATER_YEAR])
++def test_dataset_sums_and_leaves_give_the_same_results(simulations, year):
++    for name in OUTPUTS:
++        np.testing.assert_allclose(
++            simulations["leaves"].calculate(name, year).values,
++            simulations["sums"].calculate(name, year).values,
++            atol=0.01,
++            err_msg=name,
++        )
++
++
++def test_line_d_adds_back_dataset_carryovers(simulations):
++    # ITR 12-1 item (7): the year's own result counts on line D. The first
++    # renter: 1,000 + 3,000 - 500 + 1,000. The grandchild:
++    # -1,200 + 1,200 - 400 + 400.
++    for simulation in simulations.values():
++        line_d = simulation.calculate("az_property_tax_credit_capital_gains", BASE_YEAR)
++        np.testing.assert_allclose(line_d.values, [4_500, 0, 0], atol=0.01)
++
++
++def test_dataset_sums_are_filed_as_own_carryovers(simulations):
++    inputs = simulations["sums"].input_variables
++    for term in CARRYOVERS:
++        assert f"{term}_term_capital_loss_carryover" not in inputs
++        assert f"own_{term}_term_capital_loss_carryover" in inputs
+diff --git a/policyengine_us/tests/policy/baseline/gov/irs/tax/federal_income/capital_gains/capital_gains_28_percent_rate_gain.yaml b/policyengine_us/tests/policy/baseline/gov/irs/tax/federal_income/capital_gains/capital_gains_28_percent_rate_gain.yaml
+index 9444db22c4ede..784ff6407aa59 100644
+--- a/policyengine_us/tests/policy/baseline/gov/irs/tax/federal_income/capital_gains/capital_gains_28_percent_rate_gain.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/irs/tax/federal_income/capital_gains/capital_gains_28_percent_rate_gain.yaml
+@@ -68,6 +68,75 @@
+     # 6,000.
+     capital_gains_28_percent_rate_gain: 6_000
+ 
++# Line 5 is "your long-term capital loss carryovers from Schedule D, line 14;
++# and Schedule K-1 (Form 1041), box 11, code D". A carryover from a terminated
++# estate or trust (26 U.S.C. 642(h)(1), Reg. 1.642(h)-1) reduces the gain as
++# the person's own carryover does.
++- name: A terminated estate or trust's long-term carryover reduces it
++  period: 2025
++  input:
++    long_term_capital_gains: 47_000
++    collectibles_gain_or_loss: 10_000
++    estate_or_trust_long_term_capital_loss_carryover: 3_000
++  output:
++    # Line 5 = (3,000), line 7 = 7,000, as with a 3,000 carryover of the
++    # person's own.
++    capital_gains_28_percent_rate_gain: 7_000
++
++- name: Own and estate or trust long-term carryovers combine on line 5
++  period: 2025
++  input:
++    long_term_capital_gains: 47_000
++    collectibles_gain_or_loss: 10_000
++    own_long_term_capital_loss_carryover: 1_000
++    estate_or_trust_long_term_capital_loss_carryover: 2_000
++  output:
++    # Line 5 = (1,000 + 2,000), line 7 = 7,000.
++    capital_gains_28_percent_rate_gain: 7_000
++
++- name: A short-term carryover memo does not reduce it again
++  period: 2025
++  input:
++    long_term_capital_gains: 50_000
++    collectibles_gain_or_loss: 10_000
++    # Schedule D line 7: the year's net short-term loss of 5,000 plus a 3,000
++    # carryover, 2,000 of it the person's own (line 6) and 1,000 from a
++    # terminated trust's Schedule K-1 (Form 1041), box 11, code C (line 5).
++    short_term_capital_gains: -8_000
++    own_short_term_capital_loss_carryover: 2_000
++    estate_or_trust_short_term_capital_loss_carryover: 1_000
++  output:
++    # Line 6 is the Schedule D line 7 loss, which already holds the
++    # carryovers: 10,000 - 8,000 = 2,000.
++    capital_gains_28_percent_rate_gain: 2_000
++
++- name: Each spouse's carryover leaves count on a joint return
++  period: 2025
++  input:
++    people:
++      head:
++        age: 45
++        is_tax_unit_head: true
++        collectibles_gain_or_loss: 10_000
++        own_long_term_capital_loss_carryover: 1_000
++      spouse:
++        age: 45
++        is_tax_unit_spouse: true
++        estate_or_trust_long_term_capital_loss_carryover: 2_000
++    tax_units:
++      tax_unit:
++        members: [head, spouse]
++        filing_status: JOINT
++    marital_units:
++      filers:
++        members: [head, spouse]
++    households:
++      household:
++        members: [head, spouse]
++  output:
++    # Line 5 = (1,000 + 2,000), line 7 = 10,000 - 3,000.
++    capital_gains_28_percent_rate_gain: 7_000
++
+ - name: A collectibles loss offsets section 1202 gain
+   period: 2025
+   input:
+diff --git a/policyengine_us/tests/policy/baseline/gov/irs/tax/federal_income/capital_gains/schedule_d_unrecaptured_section_1250_gain.yaml b/policyengine_us/tests/policy/baseline/gov/irs/tax/federal_income/capital_gains/schedule_d_unrecaptured_section_1250_gain.yaml
+index c84287acaeaf1..93a0ec1e53a43 100644
+--- a/policyengine_us/tests/policy/baseline/gov/irs/tax/federal_income/capital_gains/schedule_d_unrecaptured_section_1250_gain.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/irs/tax/federal_income/capital_gains/schedule_d_unrecaptured_section_1250_gain.yaml
+@@ -83,6 +83,19 @@
+     # Line 15 = (6,000), line 16 = (1,000), line 17 = 7,000, line 18 = 13,000.
+     schedule_d_unrecaptured_section_1250_gain: 13_000
+ 
++- name: An estate or trust carryover and a short-term loss together
++  period: 2025
++  input:
++    long_term_capital_gains: 49_000
++    unrecaptured_section_1250_gain_before_losses: 20_000
++    short_term_capital_gains: -6_000
++    # Schedule K-1 (Form 1041), box 11, code D, which line 16 takes with
++    # Schedule D line 14.
++    estate_or_trust_long_term_capital_loss_carryover: 1_000
++  output:
++    # Line 15 = (6,000), line 16 = (1,000), line 17 = 7,000, line 18 = 13,000.
++    schedule_d_unrecaptured_section_1250_gain: 13_000
++
+ - name: A collectibles loss reduces it
+   period: 2025
+   input:
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/credits/az_property_tax_credit_capital_gains.yaml b/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/credits/az_property_tax_credit_capital_gains.yaml
+index 43feab97aea77..97cb080e0ecf0 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/credits/az_property_tax_credit_capital_gains.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/credits/az_property_tax_credit_capital_gains.yaml
+@@ -55,3 +55,54 @@
+     long_term_capital_gains: -3_000
+   output:
+     az_property_tax_credit_capital_gains: 0
++
++- name: Arizona applies the loss limit after restoring short-term carryovers
++  period: 2025
++  input:
++    people:
++      below:
++        short_term_capital_gains: -2_001
++        own_short_term_capital_loss_carryover: 500
++      at:
++        short_term_capital_gains: -2_000
++        estate_or_trust_short_term_capital_loss_carryover: 500
++      above:
++        short_term_capital_gains: -1_999
++        own_short_term_capital_loss_carryover: 500
++    households:
++      household:
++        members: [below, at, above]
++        state_code: AZ
++  output:
++    # Adding 500 gives -1,501, -1,500 and -1,499. Line D floors each at -1,500.
++    az_property_tax_credit_capital_gains: [-1_500, -1_500, -1_499]
++
++- name: A legacy total in one Arizona family leaves another family's split losses intact
++  period: 2025
++  input:
++    people:
++      filer:
++        short_term_capital_gains: -2_001
++        short_term_capital_loss_carryover: 500
++        long_term_capital_loss_carryover: 0
++      beneficiary:
++        short_term_capital_gains: -2_199
++        own_short_term_capital_loss_carryover: 200
++        estate_or_trust_short_term_capital_loss_carryover: 300
++        own_long_term_capital_loss_carryover: 50
++        estate_or_trust_long_term_capital_loss_carryover: 150
++    families:
++      first: {members: [filer]}
++      second: {members: [beneficiary]}
++    tax_units:
++      first: {members: [filer]}
++      second: {members: [beneficiary]}
++    households:
++      first: {members: [filer], state_code: AZ}
++      second: {members: [beneficiary], state_code: AZ}
++  output:
++    short_term_capital_loss_carryover: [500, 500]
++    long_term_capital_loss_carryover: [0, 200]
++    # -2,001 + 500 = -1,501, capped at -1,500 for the first member.
++    # -2,199 + 200 + 300 + 50 + 150 = -1,499 for the second.
++    az_property_tax_credit_capital_gains: [-1_500, -1_499]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/credits/az_property_tax_credit_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/credits/az_property_tax_credit_income.yaml
+index 162dde0f179f8..a2b54a30f0fa6 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/credits/az_property_tax_credit_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/az/tax/income/credits/az_property_tax_credit_income.yaml
+@@ -1133,3 +1133,172 @@
+     az_property_tax_credit_income: 3_751
+     # Line 11a: Schedule 1, 3,751 and up -> 0.
+     az_property_tax_credit: 0
++
++# The carryover memos are sums of leaf inputs: the person's own carryover and
++# one from a terminated estate or trust. Entering the leaves gives the same
++# line D as entering their sum.
++- name: A terminating trust capital loss entered as its own input remains a carryover
++  period: 2025
++  input:
++    people:
++      head:
++        age: 70
++        # Own gains 4,000 less the trust's 3,000 loss transferred in 2025.
++        long_term_capital_gains: 1_000
++        # Under 26 CFR § 1.642(h)-1(a), the beneficiary takes the final
++        # Form 1041 K-1 box 11 code D loss as a carryover.
++        estate_or_trust_long_term_capital_loss_carryover: 3_000
++        rent: 5_000
++    tax_units:
++      tax_unit:
++        members: [head]
++    households:
++      household:
++        members: [head]
++        state_code: AZ
++  output:
++    adjusted_gross_income: 1_000
++    long_term_capital_loss_carryover: [3_000]
++    az_property_tax_credit_capital_gains: [4_000]
++    az_property_tax_credit_agi: 4_000
++    az_property_tax_credit_income: 4_000
++    az_property_tax_credit: 0
++
++- name: Own and terminating trust long-term carryovers are both added back
++  period: 2025
++  input:
++    people:
++      head:
++        age: 70
++        # The year's long-term gain 4,000, net of a 1,000 own carryover and a
++        # 2,000 carryover from a terminated trust.
++        long_term_capital_gains: 1_000
++        own_long_term_capital_loss_carryover: 1_000
++        estate_or_trust_long_term_capital_loss_carryover: 2_000
++        rent: 5_000
++    tax_units:
++      tax_unit:
++        members: [head]
++    households:
++      household:
++        members: [head]
++        state_code: AZ
++  output:
++    adjusted_gross_income: 1_000
++    # Line D: the year's gain 4,000. Line J: 4,000.
++    az_property_tax_credit_capital_gains: [4_000]
++    az_property_tax_credit_income: 4_000
++    az_property_tax_credit: 0
++
++# ITR 12-1 item (7) bars any prior-year carryover, short-term as well as
++# long-term. short_term_capital_gains is Schedule D line 7, net of the
++# short-term carryover on line 6 (own) or line 5 (Schedule K-1 (Form 1041),
++# box 11, code C), so line D adds the memo back.
++- name: A short-term capital loss carryover does not reduce line D
++  period: 2025
++  input:
++    people:
++      head:
++        age: 70
++        # The year's short-term gain is 4,000; a 3,000 carryover nets it to
++        # 1,000 on Schedule D line 7.
++        short_term_capital_gains: 1_000
++        own_short_term_capital_loss_carryover: 3_000
++        rent: 5_000
++    tax_units:
++      tax_unit:
++        members: [head]
++    households:
++      household:
++        members: [head]
++        state_code: AZ
++  output:
++    # Federal AGI uses the carryover: 1,000.
++    adjusted_gross_income: 1_000
++    # Line D: the year's gain 4,000. Line J: 4,000.
++    short_term_capital_loss_carryover: [3_000]
++    az_property_tax_credit_capital_gains: [4_000]
++    az_property_tax_credit_income: 4_000
++    # Line 11a: Schedule 1 pays nothing at 3,751 or more.
++    az_property_tax_credit: 0
++
++- name: A terminating trust short-term loss remains a carryover for line D
++  period: 2025
++  input:
++    people:
++      head:
++        age: 70
++        long_term_capital_gains: 4_000
++        # Final Form 1041 K-1 box 11 code C, on Schedule D line 5: the year's
++        # short-term result is that 3,000 loss alone. Under 26 CFR § 1.642(h)-1(a),
++        # the beneficiary takes the loss as a carryover.
++        short_term_capital_gains: -3_000
++        estate_or_trust_short_term_capital_loss_carryover: 3_000
++        rent: 5_000
++    tax_units:
++      tax_unit:
++        members: [head]
++    households:
++      household:
++        members: [head]
++        state_code: AZ
++  output:
++    # Federal AGI: 4,000 - 3,000 = 1,000.
++    adjusted_gross_income: 1_000
++    # Line D: 4,000 - 3,000 + 3,000 = 4,000. Line J: 4,000.
++    az_property_tax_credit_capital_gains: [4_000]
++    az_property_tax_credit_income: 4_000
++    az_property_tax_credit: 0
++
++- name: A dependent's short-term carryover is not a line D loss
++  period: 2025
++  input:
++    people:
++      head:
++        age: 70
++        long_term_capital_gains: 4_000
++        rent: 5_000
++      child:
++        age: 17
++        is_tax_unit_dependent: true
++        short_term_capital_gains: -3_000
++        own_short_term_capital_loss_carryover: 3_000
++    tax_units:
++      tax_unit:
++        members: [head, child]
++    households:
++      household:
++        members: [head, child]
++        state_code: AZ
++  output:
++    # Line D: column 1 gain 4,000; column 3 the year's net 0. Line J: 4,000.
++    az_property_tax_credit_capital_gains: [4_000, 0]
++    az_property_tax_credit_dependent_income: 0
++    az_property_tax_credit_income: 4_000
++    # Line 11b: Schedule 2, 3,851 - 4,000 -> 279.
++    # Line 13: 750. Line 15: smaller of 279 and 750.
++    az_property_tax_credit: 279
++
++- name: Both carryover terms are added back to Arizona line D
++  period: 2025
++  input:
++    people:
++      head:
++        age: 70
++        rent: 5_000
++        long_term_capital_gains: 1_000
++        short_term_capital_gains: 500
++        estate_or_trust_long_term_capital_loss_carryover: 1_000
++        own_short_term_capital_loss_carryover: 1_500
++    households:
++      household:
++        members: [head]
++        state_code: AZ
++  output:
++    # Federal AGI: 1,000 + 500 = 1,500.
++    adjusted_gross_income: 1_500
++    # Arizona line D and total household income: 1,500 + 1,000 + 1,500 = 4,000.
++    az_property_tax_credit_capital_gains: 4_000
++    az_property_tax_credit_income: 4_000
++    # 4,000 exceeds the 3,750 maximum for a claimant living alone.
++    az_property_tax_credit: 0
+diff --git a/policyengine_us/tests/policy/baseline/household/income/person/capital_gains/long_term_capital_loss_carryover.yaml b/policyengine_us/tests/policy/baseline/household/income/person/capital_gains/long_term_capital_loss_carryover.yaml
+new file mode 100644
+index 0000000000000..0c3704a03a3f9
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/household/income/person/capital_gains/long_term_capital_loss_carryover.yaml
+@@ -0,0 +1,103 @@
++# 26 U.S.C. 1212(b)(1)(B) and 642(h)(1): the long-term capital loss carried to
++# the year is the person's own carryover (Schedule D line 14) plus any
++# carryover from a terminated estate or trust (Schedule K-1 (Form 1041), box
++# 11, code D, part of Schedule D line 12).
++- name: No carryover unless entered
++  period: 2025
++  input:
++    age: 40
++  output:
++    long_term_capital_loss_carryover: 0
++
++- name: The person's own carryover
++  period: 2025
++  input:
++    own_long_term_capital_loss_carryover: 3_000
++  output:
++    long_term_capital_loss_carryover: 3_000
++
++- name: A carryover from a terminated estate or trust
++  period: 2025
++  input:
++    estate_or_trust_long_term_capital_loss_carryover: 2_000
++  output:
++    long_term_capital_loss_carryover: 2_000
++
++- name: Own and estate or trust carryovers add
++  period: 2025
++  input:
++    own_long_term_capital_loss_carryover: 3_000
++    estate_or_trust_long_term_capital_loss_carryover: 2_000
++  output:
++    long_term_capital_loss_carryover: 5_000
++
++- name: An amount entered as the sum is used for that year
++  period: 2025
++  input:
++    own_long_term_capital_loss_carryover: 1_000
++    long_term_capital_loss_carryover: 4_000
++  output:
++    # Callers and datasets that enter the sum keep their amount.
++    long_term_capital_loss_carryover: 4_000
++
++- name: Each person's leaves add separately
++  period: 2025
++  input:
++    people:
++      head:
++        own_long_term_capital_loss_carryover: 1_000
++        estate_or_trust_long_term_capital_loss_carryover: 500
++      spouse:
++        estate_or_trust_long_term_capital_loss_carryover: 2_000
++      child:
++        age: 10
++  output:
++    long_term_capital_loss_carryover: [1_500, 2_000, 0]
++
++- name: A Core aggregate override applies only in its entered year
++  period: 2025
++  input:
++    long_term_capital_loss_carryover:
++      2024: 3_000
++  output:
++    # 2024 uses the explicit 3,000. In 2025 the two empty split inputs add to 0.
++    long_term_capital_loss_carryover:
++      2024: 3_000
++      2025: 0
++
++- name: Core projects the separate own and estate or trust inputs
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      owner:
++        own_long_term_capital_loss_carryover:
++          2024: 3_000
++      beneficiary:
++        estate_or_trust_long_term_capital_loss_carryover:
++          2024: 500
++  output:
++    # Per-capita factor: (1,639.5 / 1,290.9) * (346.588 / 349.806) = 1.25836053.
++    # Apply it separately to 3,000 and 500, then add each person's two amounts.
++    long_term_capital_loss_carryover: [3_775.08, 629.18]
++
++- name: A Core aggregate for one person preserves another person's split input
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      filer:
++        long_term_capital_loss_carryover: 1_000
++      beneficiary:
++        estate_or_trust_long_term_capital_loss_carryover: 2_000
++      explicit_zero:
++        long_term_capital_loss_carryover: 0
++        own_long_term_capital_loss_carryover: 1_000
++  output:
++    long_term_capital_loss_carryover:
++      # The filer and explicit_zero use their entered totals. The beneficiary adds 0 + 2_000.
++      2025: [1_000, 2_000, 0]
++      # None of the 2025 inputs apply to 2024.
++      2024: [0, 0, 0]
++      # Core projects only the leaves, by (1,703.5 / 1,639.5) * (349.806 / 352.304).
++      2026: [0, 2063.34, 1031.67]
+diff --git a/policyengine_us/tests/policy/baseline/household/income/person/capital_gains/short_term_capital_loss_carryover.yaml b/policyengine_us/tests/policy/baseline/household/income/person/capital_gains/short_term_capital_loss_carryover.yaml
+new file mode 100644
+index 0000000000000..25f493cb61c87
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/household/income/person/capital_gains/short_term_capital_loss_carryover.yaml
+@@ -0,0 +1,102 @@
++# 26 U.S.C. 1212(b)(1)(A) and 642(h)(1): the short-term capital loss carried to
++# the year is the person's own carryover (Schedule D line 6) plus any
++# carryover from a terminated estate or trust (Schedule K-1 (Form 1041), box
++# 11, code C, part of Schedule D line 5).
++- name: No carryover unless entered
++  period: 2025
++  input:
++    age: 40
++  output:
++    short_term_capital_loss_carryover: 0
++
++- name: The person's own carryover
++  period: 2025
++  input:
++    own_short_term_capital_loss_carryover: 3_000
++  output:
++    short_term_capital_loss_carryover: 3_000
++
++- name: A carryover from a terminated estate or trust
++  period: 2025
++  input:
++    estate_or_trust_short_term_capital_loss_carryover: 2_000
++  output:
++    short_term_capital_loss_carryover: 2_000
++
++- name: Own and estate or trust carryovers add
++  period: 2025
++  input:
++    own_short_term_capital_loss_carryover: 3_000
++    estate_or_trust_short_term_capital_loss_carryover: 2_000
++  output:
++    short_term_capital_loss_carryover: 5_000
++
++- name: An amount entered as the sum is used for that year
++  period: 2025
++  input:
++    estate_or_trust_short_term_capital_loss_carryover: 1_000
++    short_term_capital_loss_carryover: 4_000
++  output:
++    short_term_capital_loss_carryover: 4_000
++
++- name: Each person's leaves add separately
++  period: 2025
++  input:
++    people:
++      head:
++        own_short_term_capital_loss_carryover: 1_000
++        estate_or_trust_short_term_capital_loss_carryover: 500
++      spouse:
++        estate_or_trust_short_term_capital_loss_carryover: 2_000
++      child:
++        age: 10
++  output:
++    short_term_capital_loss_carryover: [1_500, 2_000, 0]
++
++- name: A Core aggregate override applies only in its entered year
++  period: 2025
++  input:
++    short_term_capital_loss_carryover:
++      2024: 3_000
++  output:
++    # 2024 uses the explicit 3,000. In 2025 the two empty split inputs add to 0.
++    short_term_capital_loss_carryover:
++      2024: 3_000
++      2025: 0
++
++- name: Core projects the separate own and estate or trust inputs
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      owner:
++        own_short_term_capital_loss_carryover:
++          2024: 3_000
++      beneficiary:
++        estate_or_trust_short_term_capital_loss_carryover:
++          2024: 500
++  output:
++    # Per-capita factor: (1,639.5 / 1,290.9) * (346.588 / 349.806) = 1.25836053.
++    # Apply it separately to 3,000 and 500, then add each person's two amounts.
++    short_term_capital_loss_carryover: [3_775.08, 629.18]
++
++- name: A Core aggregate for one person preserves another person's split input
++  period: 2025
++  absolute_error_margin: 0.01
++  input:
++    people:
++      filer:
++        short_term_capital_loss_carryover: 100
++      beneficiary:
++        estate_or_trust_short_term_capital_loss_carryover: 200
++      explicit_zero:
++        short_term_capital_loss_carryover: 0
++        own_short_term_capital_loss_carryover: 100
++  output:
++    short_term_capital_loss_carryover:
++      # The filer and explicit_zero use their entered totals. The beneficiary adds 0 + 200.
++      2025: [100, 200, 0]
++      # None of the 2025 inputs apply to 2024.
++      2024: [0, 0, 0]
++      # Core projects only the leaves, by (1,703.5 / 1,639.5) * (349.806 / 352.304).
++      2026: [0, 206.33, 103.17]
+diff --git a/policyengine_us/tests/test_az_property_tax_credit_income.py b/policyengine_us/tests/test_az_property_tax_credit_income.py
+index b95ffe1b383ae..24b5fb3d4aef3 100644
+--- a/policyengine_us/tests/test_az_property_tax_credit_income.py
++++ b/policyengine_us/tests/test_az_property_tax_credit_income.py
+@@ -33,11 +33,19 @@ dependent who has income) whose members' net capital gains run from well below
+ 4. Schedule floor: the credit depends on line J only through max(line J, 0),
+    so a negative line J gets the zero-income schedule amount.
+ 5. The income does not depend on capital_gains_excluded_from_taxable_income.
++6. Carryover leaves: moving part of a member's short-term result into the
++   short-term carryover memo, which short_term_capital_gains then nets as
++   Schedule D line 7 does, leaves line J unchanged (ITR 12-1 item (7)).
++   Entering each carryover memo as its leaves, split at random between the
++   member's own carryover and one from a terminated estate or trust (Schedule
++   K-1 (Form 1041), box 11, codes C and D), gives the same Arizona and federal
++   results as entering the sum.
+ """
+ 
+ import numpy as np
+ 
+ from policyengine_us import Simulation
++from policyengine_us.system import system
+ 
+ YEAR = 2025
+ N = 80
+@@ -50,6 +58,14 @@ MEMBER_LOSS_LIMIT = 1_500
+ RENT_PROPERTY_TAX_RATE = 0.15
+ 
+ 
++def test_line_d_references_include_the_ruling_and_claim_instructions():
++    variable = system.get_variable("az_property_tax_credit_capital_gains")
++    assert {
++        "https://azdor.gov/sites/default/files/2023-03/RULINGS_INDV_2012_itr12-1.pdf#page=2",
++        "https://azdor.gov/sites/default/files/document/FORMS_INDIVIDUAL_2025_140PTCi.pdf#page=4",
++    }.issubset(variable.reference)
++
++
+ def _capital_gains(rng: np.random.Generator, can_be_large: bool) -> tuple:
+     """Long- and short-term gains for one member."""
+     draw = rng.random()
+@@ -492,3 +508,77 @@ def test_line_d_survives_a_loss_deduction_without_capital_losses():
+     np.testing.assert_allclose(
+         sim.calculate("az_property_tax_credit", YEAR), [502], atol=0.01
+     )
++
++
++def _with_short_term_carryovers(units: list, rng: np.random.Generator) -> list:
++    """The units with part of some members' short-term result entered as a
++    short-term capital loss carryover, which short_term_capital_gains nets, as
++    Schedule D line 7 does. Each member's year's own net gain is unchanged."""
++    changed = []
++    for unit in units:
++        members = []
++        for member in unit["members"]:
++            member = dict(member)
++            carryover = round(rng.uniform(0, 4_000), 2) if rng.random() < 0.3 else 0.0
++            member["short_term_capital_gains"] = round(
++                member["short_term_capital_gains"] - carryover, 2
++            )
++            member["short_term_capital_loss_carryover"] = carryover
++            members.append(member)
++        changed.append({**unit, "members": members})
++    return changed
++
++
++def _as_leaves(units: list, rng: np.random.Generator) -> list:
++    """The units with each carryover memo entered as its leaves: part the
++    member's own carryover, the rest from a terminated estate or trust."""
++    changed = []
++    for unit in units:
++        members = []
++        for member in unit["members"]:
++            member = dict(member)
++            for term in ["long", "short"]:
++                total = member.pop(f"{term}_term_capital_loss_carryover")
++                own = round(total * rng.random(), 2)
++                member[f"own_{term}_term_capital_loss_carryover"] = own
++                member[f"estate_or_trust_{term}_term_capital_loss_carryover"] = round(
++                    total - own, 2
++                )
++            members.append(member)
++        changed.append({**unit, "members": members})
++    return changed
++
++
++def test_carryover_leaves_match_their_sums():
++    rng = np.random.default_rng(SEED + 2)
++    summed_units = _with_short_term_carryovers(UNITS, rng)
++    leaf_units = _as_leaves(summed_units, rng)
++    members = [m for unit in summed_units for m in unit["members"]]
++    assert sum(m["short_term_capital_loss_carryover"] > 0 for m in members) >= 20
++    assert any(
++        m["short_term_capital_loss_carryover"] > 0 and m["role"] == "dependent"
++        for m in members
++    )
++    # Run the cohorts separately so each uses one form of entry.
++    summed = Simulation(situation=_situation(summed_units))
++    leaves = Simulation(situation=_situation(leaf_units))
++    # The short-term memo is added back, so line J is the year's own result.
++    np.testing.assert_allclose(
++        summed.calculate("az_property_tax_credit_income", YEAR), LINE_J, atol=0.01
++    )
++    for name in [
++        "long_term_capital_loss_carryover",
++        "short_term_capital_loss_carryover",
++        "az_property_tax_credit_capital_gains",
++        "az_property_tax_credit_income",
++        "az_property_tax_credit",
++        "adjusted_gross_income",
++        "capital_gains_28_percent_rate_gain",
++        "income_tax",
++    ]:
++        np.testing.assert_allclose(
++            leaves.calculate(name, YEAR),
++            summed.calculate(name, YEAR),
++            atol=0.01,
++            err_msg=name,
++        )
+diff --git a/policyengine_us/tools/capital_loss_carryover.py b/policyengine_us/tools/capital_loss_carryover.py
+new file mode 100644
+index 0000000000000..408fa9566a799
+--- /dev/null
++++ b/policyengine_us/tools/capital_loss_carryover.py
+@@ -0,0 +1,6 @@
++import numpy as np
++
++
++# Core fills omitted cells with a variable's default. Reserve a finite value
++# outside the range of dollar amounts so omitted cells differ from zeros.
++UNENTERED_CAPITAL_LOSS_CARRYOVER = float(np.finfo(np.float32).min)
+diff --git a/policyengine_us/variables/gov/states/az/tax/income/credits/property_tax_credit/az_property_tax_credit_capital_gains.py b/policyengine_us/variables/gov/states/az/tax/income/credits/property_tax_credit/az_property_tax_credit_capital_gains.py
+index f0d2ca0e313f0..6178e81d829cb 100644
+--- a/policyengine_us/variables/gov/states/az/tax/income/credits/property_tax_credit/az_property_tax_credit_capital_gains.py
++++ b/policyengine_us/variables/gov/states/az/tax/income/credits/property_tax_credit/az_property_tax_credit_capital_gains.py
+@@ -12,19 +12,16 @@ class az_property_tax_credit_capital_gains(Variable):
+         "property for the Arizona property tax credit (Form 140PTC Part 1 line D): "
+         "the year's gains and losses combined, including capital gain "
+         "distributions, with a net loss counted only up to the per-member limit. "
+-        "No prior-year capital loss carryover is used: the long-term carryover "
+-        "that long_term_capital_gains nets is added back, including unused "
+-        "losses transferred by a terminating estate or trust. Short-term inputs "
+-        "must contain only the current year's net gains and losses, without "
+-        "Schedule D line 6 carryovers; no short-term carryover memo is modeled."
++        "The model adds back the long-term and short-term carryovers already "
++        "netted in Schedule D gains and losses. It treats unused losses "
++        "transferred by a terminating estate or trust as carryovers."
+     )
+     reference = [
+-        "https://www.law.cornell.edu/regulations/arizona/Ariz-Admin-Code-SS-R15-2C-502",
++        "https://apps.azsos.gov/public_services/Title_15/15-02.pdf#page=13",
+         "https://azdor.gov/sites/default/files/2023-03/RULINGS_INDV_2012_itr12-1.pdf#page=2",
+         "https://azdor.gov/sites/default/files/document/FORMS_INDIVIDUAL_2025_140PTCi.pdf#page=4",
+-        "https://www.law.cornell.edu/uscode/text/26/852#b_3_B",
+-        "https://www.law.cornell.edu/uscode/text/26/1212#b_1_B",
+-        "https://www.law.cornell.edu/cfr/text/26/1.642(h)-1",
++        "https://www.irs.gov/pub/irs-prior/i1040sd--2025.pdf#page=10",
++        "https://www.ecfr.gov/current/title-26/section-1.642(h)-1",
+     ]
+     defined_for = StateCode.AZ
+ 
+@@ -37,14 +34,13 @@ class az_property_tax_credit_capital_gains(Variable):
+         # Capital gain distributions reported without Schedule D are long-term
+         # capital gains (26 U.S.C. 852(b)(3)(B)), so they are combined with the
+         # member's other gains and losses before the limit.
+-        # ITR 12-1 item (7): a prior-year capital loss carryover cannot reduce
+-        # the year's gains. long_term_capital_gains includes the long-term
+-        # carryover (26 U.S.C. 1212(b)(1)(B)) as a loss, as Schedule D line 15
+-        # does, so it is added back to give the year's own net gain or loss.
+-        # Reg. 1.642(h)-1(a) transfers a terminating estate/trust's unused
+-        # capital loss as a carryover. Max's d1107 ruling (2026-10-09) keeps
+-        # final Form 1041 K-1 box 11 code D losses in this addback.
+-        carryover = max_(0, person("long_term_capital_loss_carryover", period))
++        # ITR 12-1 item (7) excludes prior-year capital loss carryovers.
++        # Schedule D lines 15 and 7 net those losses against the year's
++        # gains. Add them back, including the loss a beneficiary receives
++        # as a carryover under Treas. Reg. 1.642(h)-1(a).
++        carryover = max_(0, person("long_term_capital_loss_carryover", period)) + max_(
++            0, person("short_term_capital_loss_carryover", period)
++        )
+         net_capital_gain = (
+             add(person, period, ["capital_gains", "non_sch_d_capital_gains"])
+             + carryover
+diff --git a/policyengine_us/variables/household/income/person/capital_gains/estate_or_trust_long_term_capital_loss_carryover.py b/policyengine_us/variables/household/income/person/capital_gains/estate_or_trust_long_term_capital_loss_carryover.py
+new file mode 100644
+index 0000000000000..d5d06716a77ae
+--- /dev/null
++++ b/policyengine_us/variables/household/income/person/capital_gains/estate_or_trust_long_term_capital_loss_carryover.py
+@@ -0,0 +1,39 @@
++from policyengine_us.model_api import *
++
++
++class estate_or_trust_long_term_capital_loss_carryover(Variable):
++    value_type = float
++    entity = Person
++    label = "Long-term capital loss carryover from a terminated estate or trust"
++    unit = USD
++    documentation = (
++        "Long-term capital loss carryover a beneficiary succeeds to when an "
++        "estate or trust terminates, as a positive amount: Schedule K-1 (Form "
++        "1041), box 11, code D, from the estate or trust's final year. Under "
++        "26 U.S.C. 642(h)(1) and Reg. 1.642(h)-1(a), a capital loss carryover "
++        "the estate or trust could have used after that year but for the "
++        "termination is allowed to the beneficiaries succeeding to its "
++        "property. Reg. 1.642(h)-1(b) keeps it long-term for a beneficiary "
++        "that is not a corporation. The beneficiary reports it on Schedule D "
++        "line 12, on line 5 of the 28% Rate Gain Worksheet and on line 16 of "
++        "the Unrecaptured Section 1250 Gain Worksheet. The person's own "
++        "carryover goes in own_long_term_capital_loss_carryover instead. Memo "
++        "item: long_term_capital_gains already includes it as a loss, as "
++        "Schedule D line 15 does. Zero unless entered."
++    )
++    definition_period = YEAR
++    uprating = "calibration.gov.irs.soi.long_term_capital_gains"
++    reference = [
++        dict(
++            title="26 U.S. Code § 642(h)(1)",
++            href="https://uscode.house.gov/view.xhtml?req=granuleid:USC-prelim-title26-section642&num=0&edition=prelim",
++        ),
++        dict(
++            title="26 CFR § 1.642(h)-1",
++            href="https://www.ecfr.gov/current/title-26/section-1.642(h)-1",
++        ),
++        dict(
++            title="2025 Instructions for Schedule K-1 (Form 1041) for a Beneficiary Filing Form 1040 or 1040-SR, Box 11, Codes C and D",
++            href="https://www.irs.gov/pub/irs-prior/i1041sk1--2025.pdf#page=3",
++        ),
++    ]
+diff --git a/policyengine_us/variables/household/income/person/capital_gains/estate_or_trust_short_term_capital_loss_carryover.py b/policyengine_us/variables/household/income/person/capital_gains/estate_or_trust_short_term_capital_loss_carryover.py
+new file mode 100644
+index 0000000000000..b72f2b6ec8332
+--- /dev/null
++++ b/policyengine_us/variables/household/income/person/capital_gains/estate_or_trust_short_term_capital_loss_carryover.py
+@@ -0,0 +1,37 @@
++from policyengine_us.model_api import *
++
++
++class estate_or_trust_short_term_capital_loss_carryover(Variable):
++    value_type = float
++    entity = Person
++    label = "Short-term capital loss carryover from a terminated estate or trust"
++    unit = USD
++    documentation = (
++        "Short-term capital loss carryover a beneficiary succeeds to when an "
++        "estate or trust terminates, as a positive amount: Schedule K-1 (Form "
++        "1041), box 11, code C, from the estate or trust's final year. Under "
++        "26 U.S.C. 642(h)(1) and Reg. 1.642(h)-1(a), a capital loss carryover "
++        "the estate or trust could have used after that year but for the "
++        "termination is allowed to the beneficiaries succeeding to its "
++        "property. Reg. 1.642(h)-1(b) keeps it short-term. The beneficiary "
++        "reports it on Schedule D line 5. The person's own carryover goes in "
++        "own_short_term_capital_loss_carryover instead. Memo item: "
++        "short_term_capital_gains already includes it as a loss, as Schedule "
++        "D line 7 does. Zero unless entered."
++    )
++    definition_period = YEAR
++    uprating = "calibration.gov.irs.soi.short_term_capital_gains"
++    reference = [
++        dict(
++            title="26 U.S. Code § 642(h)(1)",
++            href="https://uscode.house.gov/view.xhtml?req=granuleid:USC-prelim-title26-section642&num=0&edition=prelim",
++        ),
++        dict(
++            title="26 CFR § 1.642(h)-1",
++            href="https://www.ecfr.gov/current/title-26/section-1.642(h)-1",
++        ),
++        dict(
++            title="2025 Instructions for Schedule K-1 (Form 1041) for a Beneficiary Filing Form 1040 or 1040-SR, Box 11, Codes C and D",
++            href="https://www.irs.gov/pub/irs-prior/i1041sk1--2025.pdf#page=3",
++        ),
++    ]
+diff --git a/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_gains.py b/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_gains.py
+index 6d54656646cdb..ce2ad6fc0b0f0 100644
+--- a/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_gains.py
++++ b/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_gains.py
+@@ -8,7 +8,9 @@ class long_term_capital_gains(Variable):
+     unit = USD
+     documentation = (
+         "Net gains made from sales of assets held for more than one year "
+-        "(losses are expressed as negative gains). "
++        "(losses are expressed as negative gains): Schedule D line 15, net of "
++        "any long-term capital loss carryover, which "
++        "long_term_capital_loss_carryover records as a memo. "
+         "Leave out gain on the sale of a main home excluded from gross income "
+         "under IRC 121."
+     )
+diff --git a/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_loss_carryover.py b/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_loss_carryover.py
+index ae642e1df8428..97df6c0329e41 100644
+--- a/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_loss_carryover.py
++++ b/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_loss_carryover.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.capital_loss_carryover import (
++    UNENTERED_CAPITAL_LOSS_CARRYOVER,
++)
+ 
+ 
+ class long_term_capital_loss_carryover(Variable):
+@@ -7,31 +10,56 @@ class long_term_capital_loss_carryover(Variable):
+     label = "Long-term capital loss carryover"
+     unit = USD
+     documentation = (
+-        "Long-term capital loss carried to the year under 26 U.S.C. "
+-        "1212(b)(1)(B), as a positive amount: Schedule D line 14 plus any "
+-        "carryover on Schedule K-1 (Form 1041), box 11, code D, from the "
+-        "final year of an estate or trust (line 5 of the 28% Rate Gain "
+-        "Worksheet and line 16 of the Unrecaptured Section 1250 Gain "
+-        "Worksheet). Memo item: long_term_capital_gains already includes it "
+-        "as a loss, as Schedule D line 15 does, so it does not change gross "
+-        "income. It reduces collectibles_gain_or_loss and section_1202_gain "
+-        "in the 28-percent rate gain, and what they do not absorb reduces "
+-        "unrecaptured_section_1250_gain_before_losses. Zero, no carryover, "
+-        "unless entered."
++        "Long-term capital loss carried to the year, as a positive amount: the "
++        "person's own carryover under 26 U.S.C. 1212(b)(1)(B), on Schedule D "
++        "line 14, plus any carryover allowed under 26 U.S.C. 642(h)(1) from "
++        "the final year of an estate or trust, on Schedule K-1 (Form 1041), "
++        "box 11, code D, which is part of Schedule D line 12. Together they "
++        "are line 5 of the 28% Rate Gain Worksheet and line 16 of the "
++        "Unrecaptured Section 1250 Gain Worksheet. The sum of "
++        "own_long_term_capital_loss_carryover and "
++        "estate_or_trust_long_term_capital_loss_carryover. Simulation and "
++        "Microsimulation file an entered total as the person's own carryover, "
++        "so it uprates. A zero total clears each part omitted for the same "
++        "person and year. Each entered part keeps its amount. A later set_input call "
++        "replaces both parts for the year, including when it sets a zero. "
++        "Direct Core simulations use an entered total for that person and year. "
++        "Use the split inputs for Core projections. Memo item: "
++        "long_term_capital_gains already includes it as a loss, as Schedule D "
++        "line 15 does, so it does not "
++        "change gross income. It reduces collectibles_gain_or_loss and "
++        "section_1202_gain in the 28-percent rate gain, and what they do not "
++        "absorb reduces unrecaptured_section_1250_gain_before_losses."
+     )
+     definition_period = YEAR
+-    uprating = "calibration.gov.irs.soi.long_term_capital_gains"
+     reference = [
+         dict(
+             title="26 U.S. Code § 1(h)(4)(B)(iii)",
+-            href="https://www.law.cornell.edu/uscode/text/26/1#h_4_B_iii",
++            href="https://uscode.house.gov/view.xhtml?req=granuleid:USC-prelim-title26-section1&num=0&edition=prelim",
+         ),
+         dict(
+             title="26 U.S. Code § 1212(b)(1)(B)",
+-            href="https://www.law.cornell.edu/uscode/text/26/1212#b_1_B",
++            href="https://uscode.house.gov/view.xhtml?req=granuleid:USC-prelim-title26-section1212&num=0&edition=prelim",
+         ),
+         dict(
+-            title="2025 Instructions for Schedule D (Form 1040), 28% Rate Gain Worksheet—Line 18, line 5",
+-            href="https://www.irs.gov/pub/irs-prior/i1040sd--2025.pdf#page=11",
++            title="26 U.S. Code § 642(h)(1)",
++            href="https://uscode.house.gov/view.xhtml?req=granuleid:USC-prelim-title26-section642&num=0&edition=prelim",
++        ),
++        dict(
++            title="2025 Instructions for Schedule D (Form 1040), Capital Loss Carryover Worksheet, 28% Rate Gain Worksheet and Unrecaptured Section 1250 Gain Worksheet #page 10-11,13",
++            href="https://www.irs.gov/pub/irs-prior/i1040sd--2025.pdf#page=10",
++        ),
++        dict(
++            title="2025 Instructions for Schedule K-1 (Form 1041) for a Beneficiary Filing Form 1040 or 1040-SR, Box 11, Codes C and D",
++            href="https://www.irs.gov/pub/irs-prior/i1041sk1--2025.pdf#page=3",
+         ),
+     ]
++
++    def formula(person, period, parameters):
++        override = person("long_term_capital_loss_carryover_override", period)
++        return where(
++            override != UNENTERED_CAPITAL_LOSS_CARRYOVER,
++            override,
++            person("own_long_term_capital_loss_carryover", period)
++            + person("estate_or_trust_long_term_capital_loss_carryover", period),
++        )
+diff --git a/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_loss_carryover_override.py b/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_loss_carryover_override.py
+new file mode 100644
+index 0000000000000..473d4915c8a01
+--- /dev/null
++++ b/policyengine_us/variables/household/income/person/capital_gains/long_term_capital_loss_carryover_override.py
+@@ -0,0 +1,19 @@
++from policyengine_core.periods import YEAR
++
++from policyengine_us.entities import Person
++from policyengine_us.model_api import Variable
++from policyengine_us.tools.capital_loss_carryover import (
++    UNENTERED_CAPITAL_LOSS_CARRYOVER,
++)
++
++
++class long_term_capital_loss_carryover_override(Variable):
++    value_type = float
++    entity = Person
++    label = "Legacy long-term capital loss carryover entered for the year"
++    definition_period = YEAR
++    default_value = UNENTERED_CAPITAL_LOSS_CARRYOVER
++
++    def formula(person, period, parameters):
++        # Legacy aggregate overrides in Core are specific to their input year.
++        return UNENTERED_CAPITAL_LOSS_CARRYOVER
+diff --git a/policyengine_us/variables/household/income/person/capital_gains/own_long_term_capital_loss_carryover.py b/policyengine_us/variables/household/income/person/capital_gains/own_long_term_capital_loss_carryover.py
+new file mode 100644
+index 0000000000000..adc7b31b849c1
+--- /dev/null
++++ b/policyengine_us/variables/household/income/person/capital_gains/own_long_term_capital_loss_carryover.py
+@@ -0,0 +1,29 @@
++from policyengine_us.model_api import *
++
++
++class own_long_term_capital_loss_carryover(Variable):
++    value_type = float
++    entity = Person
++    label = "Own long-term capital loss carryover"
++    unit = USD
++    documentation = (
++        "Long-term capital loss carried to the year from the person's own "
++        "earlier years under 26 U.S.C. 1212(b)(1)(B), as a positive amount: "
++        "Schedule D line 14, from line 13 of the Capital Loss Carryover "
++        "Worksheet. A carryover from a terminated estate or trust goes in "
++        "estate_or_trust_long_term_capital_loss_carryover instead. Memo item: "
++        "long_term_capital_gains already includes it as a loss, as Schedule D "
++        "line 15 does. Zero, no carryover, unless entered."
++    )
++    definition_period = YEAR
++    uprating = "calibration.gov.irs.soi.long_term_capital_gains"
++    reference = [
++        dict(
++            title="26 U.S. Code § 1212(b)(1)(B)",
++            href="https://uscode.house.gov/view.xhtml?req=granuleid:USC-prelim-title26-section1212&num=0&edition=prelim",
++        ),
++        dict(
++            title="2025 Instructions for Schedule D (Form 1040), Capital Loss Carryover Worksheet—Lines 6 and 14",
++            href="https://www.irs.gov/pub/irs-prior/i1040sd--2025.pdf#page=10",
++        ),
++    ]
+diff --git a/policyengine_us/variables/household/income/person/capital_gains/own_short_term_capital_loss_carryover.py b/policyengine_us/variables/household/income/person/capital_gains/own_short_term_capital_loss_carryover.py
+new file mode 100644
+index 0000000000000..28d501a3f1aad
+--- /dev/null
++++ b/policyengine_us/variables/household/income/person/capital_gains/own_short_term_capital_loss_carryover.py
+@@ -0,0 +1,29 @@
++from policyengine_us.model_api import *
++
++
++class own_short_term_capital_loss_carryover(Variable):
++    value_type = float
++    entity = Person
++    label = "Own short-term capital loss carryover"
++    unit = USD
++    documentation = (
++        "Short-term capital loss carried to the year from the person's own "
++        "earlier years under 26 U.S.C. 1212(b)(1)(A), as a positive amount: "
++        "Schedule D line 6, from line 8 of the Capital Loss Carryover "
++        "Worksheet. A carryover from a terminated estate or trust goes in "
++        "estate_or_trust_short_term_capital_loss_carryover instead. Memo item: "
++        "short_term_capital_gains already includes it as a loss, as Schedule D "
++        "line 7 does. Zero, no carryover, unless entered."
++    )
++    definition_period = YEAR
++    uprating = "calibration.gov.irs.soi.short_term_capital_gains"
++    reference = [
++        dict(
++            title="26 U.S. Code § 1212(b)(1)(A)",
++            href="https://uscode.house.gov/view.xhtml?req=granuleid:USC-prelim-title26-section1212&num=0&edition=prelim",
++        ),
++        dict(
++            title="2025 Instructions for Schedule D (Form 1040), Capital Loss Carryover Worksheet—Lines 6 and 14",
++            href="https://www.irs.gov/pub/irs-prior/i1040sd--2025.pdf#page=10",
++        ),
++    ]
+diff --git a/policyengine_us/variables/household/income/person/capital_gains/short_term_capital_gains.py b/policyengine_us/variables/household/income/person/capital_gains/short_term_capital_gains.py
+index da85e8bf18d6d..65250eba5c585 100644
+--- a/policyengine_us/variables/household/income/person/capital_gains/short_term_capital_gains.py
++++ b/policyengine_us/variables/household/income/person/capital_gains/short_term_capital_gains.py
+@@ -8,7 +8,9 @@ class short_term_capital_gains(Variable):
+     unit = USD
+     documentation = (
+         "Net gains made from sales of assets held for one year or less "
+-        "(losses are expressed as negative gains). "
++        "(losses are expressed as negative gains): Schedule D line 7, net of "
++        "any short-term capital loss carryover, which "
++        "short_term_capital_loss_carryover records as a memo. "
+         "Leave out gain on the sale of a main home excluded from gross income "
+         "under IRC 121."
+     )
+diff --git a/policyengine_us/variables/household/income/person/capital_gains/short_term_capital_loss_carryover.py b/policyengine_us/variables/household/income/person/capital_gains/short_term_capital_loss_carryover.py
+new file mode 100644
+index 0000000000000..3e4aae7ce59cb
+--- /dev/null
++++ b/policyengine_us/variables/household/income/person/capital_gains/short_term_capital_loss_carryover.py
+@@ -0,0 +1,59 @@
++from policyengine_us.model_api import *
++from policyengine_us.tools.capital_loss_carryover import (
++    UNENTERED_CAPITAL_LOSS_CARRYOVER,
++)
++
++
++class short_term_capital_loss_carryover(Variable):
++    value_type = float
++    entity = Person
++    label = "Short-term capital loss carryover"
++    unit = USD
++    documentation = (
++        "Short-term capital loss carried to the year, as a positive amount: "
++        "the person's own carryover under 26 U.S.C. 1212(b)(1)(A), on "
++        "Schedule D line 6, plus any carryover allowed under 26 U.S.C. "
++        "642(h)(1) from the final year of an estate or trust, on Schedule K-1 "
++        "(Form 1041), box 11, code C, which is part of Schedule D line 5. The "
++        "sum of own_short_term_capital_loss_carryover and "
++        "estate_or_trust_short_term_capital_loss_carryover. Simulation and "
++        "Microsimulation file an entered total as the person's own carryover, "
++        "so it uprates. A zero total clears each part omitted for the same "
++        "person and year. Each entered part keeps its amount. A later set_input call "
++        "replaces both parts for the year, including when it sets a zero. "
++        "Direct Core simulations use an entered total for that person and year. "
++        "Use the split inputs for Core projections. Memo item: "
++        "short_term_capital_gains already includes it as a loss, as Schedule D "
++        "line 7 does, so it does not "
++        "change gross income or the net short-term capital loss on line 6 of "
++        "the 28% Rate Gain Worksheet. The Arizona property tax credit adds it "
++        "back."
++    )
++    definition_period = YEAR
++    reference = [
++        dict(
++            title="26 U.S. Code § 1212(b)(1)(A)",
++            href="https://uscode.house.gov/view.xhtml?req=granuleid:USC-prelim-title26-section1212&num=0&edition=prelim",
++        ),
++        dict(
++            title="26 U.S. Code § 642(h)(1)",
++            href="https://uscode.house.gov/view.xhtml?req=granuleid:USC-prelim-title26-section642&num=0&edition=prelim",
++        ),
++        dict(
++            title="2025 Instructions for Schedule D (Form 1040), Capital Loss Carryover Worksheet and 28% Rate Gain Worksheet #page 10-11",
++            href="https://www.irs.gov/pub/irs-prior/i1040sd--2025.pdf#page=10",
++        ),
++        dict(
++            title="2025 Instructions for Schedule K-1 (Form 1041) for a Beneficiary Filing Form 1040 or 1040-SR, Box 11, Codes C and D",
++            href="https://www.irs.gov/pub/irs-prior/i1041sk1--2025.pdf#page=3",
++        ),
++    ]
++
++    def formula(person, period, parameters):
++        override = person("short_term_capital_loss_carryover_override", period)
++        return where(
++            override != UNENTERED_CAPITAL_LOSS_CARRYOVER,
++            override,
++            person("own_short_term_capital_loss_carryover", period)
++            + person("estate_or_trust_short_term_capital_loss_carryover", period),
++        )
+diff --git a/policyengine_us/variables/household/income/person/capital_gains/short_term_capital_loss_carryover_override.py b/policyengine_us/variables/household/income/person/capital_gains/short_term_capital_loss_carryover_override.py
+new file mode 100644
+index 0000000000000..5a86dbd1d647a
+--- /dev/null
++++ b/policyengine_us/variables/household/income/person/capital_gains/short_term_capital_loss_carryover_override.py
+@@ -0,0 +1,19 @@
++from policyengine_core.periods import YEAR
++
++from policyengine_us.entities import Person
++from policyengine_us.model_api import Variable
++from policyengine_us.tools.capital_loss_carryover import (
++    UNENTERED_CAPITAL_LOSS_CARRYOVER,
++)
++
++
++class short_term_capital_loss_carryover_override(Variable):
++    value_type = float
++    entity = Person
++    label = "Legacy short-term capital loss carryover entered for the year"
++    definition_period = YEAR
++    default_value = UNENTERED_CAPITAL_LOSS_CARRYOVER
++
++    def formula(person, period, parameters):
++        # Legacy aggregate overrides in Core are specific to their input year.
++        return UNENTERED_CAPITAL_LOSS_CARRYOVER
