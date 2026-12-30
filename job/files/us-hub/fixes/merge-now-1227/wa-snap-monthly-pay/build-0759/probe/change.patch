@@ -1,0 +1,127 @@
+diff --git a/changelog.d/wa-snap-monthly-pay.fixed.md b/changelog.d/wa-snap-monthly-pay.fixed.md
+new file mode 100644
+index 0000000000000..efe6d720bb2a6
+--- /dev/null
++++ b/changelog.d/wa-snap-monthly-pay.fixed.md
+@@ -0,0 +1 @@
++SNAP for a Washington household whose pay is entered month by month no longer stops with a circular calculation.
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/snap/income/snap_counts_pay_by_month_washington.yaml b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/snap_counts_pay_by_month_washington.yaml
+new file mode 100644
+index 0000000000000..f066130856117
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/snap_counts_pay_by_month_washington.yaml
+@@ -0,0 +1,50 @@
++- name: A Washington parent whose pay falls in July 2023
++  period: 2023
++  input:
++    people:
++      adult:
++        age: 34
++        employment_income: 24600
++        monthly_employment_income: {2023-01: 2400, 2023-02: 2400, 2023-03: 2400, 2023-04: 2400, 2023-05: 2400, 2023-06: 2400, 2023-07: 1700, 2023-08: 1700, 2023-09: 1700, 2023-10: 1700, 2023-11: 1700, 2023-12: 1700}
++      second:
++        age: 8
++    tax_units:
++      unit1:
++        members: [adult, second]
++    spm_units:
++      unit1:
++        members: [adult, second]
++    households:
++      unit1:
++        members: [adult, second]
++        state_code: WA
++  output:
++    # June: 2,400 x 80% - 193 = 1,727, and 516 - 519 is below the minimum of 23.
++    # July: 1,700 x 80% - 193 = 1,167, and 516 - 351. October: 1,162, and 535 - 349.
++    snap_counts_pay_by_month: true
++    snap: {2023-06: 23, 2023-07: 165, 2023-10: 186}
++
++- name: A Washington parent whose pay falls in July 2026
++  period: 2026
++  input:
++    people:
++      adult:
++        age: 34
++        employment_income: 24600
++        monthly_employment_income: {2026-01: 2400, 2026-02: 2400, 2026-03: 2400, 2026-04: 2400, 2026-05: 2400, 2026-06: 2400, 2026-07: 1700, 2026-08: 1700, 2026-09: 1700, 2026-10: 1700, 2026-11: 1700, 2026-12: 1700}
++      second:
++        age: 8
++    tax_units:
++      unit1:
++        members: [adult, second]
++    spm_units:
++      unit1:
++        members: [adult, second]
++    households:
++      unit1:
++        members: [adult, second]
++        state_code: WA
++  output:
++    # June: 2,400 x 80% - 209 = 1,711, and 546 - 514. July: 1,151, and 546 - 346.
++    snap_counts_pay_by_month: true
++    snap: {2026-06: 32, 2026-07: 200}
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/snap/income/test_snap_monthly_pay_states.py b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/test_snap_monthly_pay_states.py
+new file mode 100644
+index 0000000000000..9803947549744
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/test_snap_monthly_pay_states.py
+@@ -0,0 +1,41 @@
++"""SNAP has an amount in every state when pay is entered month by month."""
++
++import numpy as np
++import pytest
++
++from policyengine_us import Simulation
++
++STATES = (
++    "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS "
++    "MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY"
++).split()
++
++
++@pytest.mark.parametrize("year", [2023, 2027])
++def test_monthly_pay_gives_an_amount_in_every_state(year):
++    wages = {
++        f"{year}-{month:02d}": 2_400 if month < 7 else 1_700 for month in range(1, 13)
++    }
++    people, units = {}, {}
++    for state in STATES:
++        people[f"{state} parent"] = {
++            "age": {year: 34},
++            "employment_income": {year: sum(wages.values())},
++            "monthly_employment_income": wages,
++        }
++        people[f"{state} child"] = {"age": {year: 8}}
++        units[state] = {"members": [f"{state} parent", f"{state} child"]}
++    simulation = Simulation(
++        situation={
++            "people": people,
++            "tax_units": units,
++            "spm_units": units,
++            "households": {
++                state: {**unit, "state_code": {year: state}}
++                for state, unit in units.items()
++            },
++        }
++    )
++    snap = simulation.calculate("snap", year)
++    assert len(snap) == len(STATES)
++    assert np.isfinite(snap).all()
+diff --git a/policyengine_us/variables/gov/usda/snap/income/snap_counts_pay_by_month.py b/policyengine_us/variables/gov/usda/snap/income/snap_counts_pay_by_month.py
+index 56b1319d1dbc0..8cd0da69aa99f 100644
+--- a/policyengine_us/variables/gov/usda/snap/income/snap_counts_pay_by_month.py
++++ b/policyengine_us/variables/gov/usda/snap/income/snap_counts_pay_by_month.py
+@@ -77,4 +77,11 @@ class snap_counts_pay_by_month(Variable):
+             adult = person("age_in_month", month) >= 18
+             eligible &= spm_unit.sum(adult * pay) > 0
+         sources = parameters(period).gov.usda.snap.income.sources.unearned_spm_unit
+-        return eligible & (add(spm_unit, period, sources) == 0)
++        # Whether a refugee grant is paid is all that matters here. The part
++        # that SNAP counts depends on who is in the SNAP household, which can
++        # depend on pay and so on this answer.
++        paid = [
++            "wa_rca" if source == "wa_rca_countable_for_snap" else source
++            for source in sources
++        ]
++        return eligible & (add(spm_unit, period, paid) == 0)
