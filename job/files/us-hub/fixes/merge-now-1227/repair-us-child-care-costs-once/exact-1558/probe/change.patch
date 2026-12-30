@@ -1,0 +1,138 @@
+diff --git a/changelog.d/child-care-costs-once.changed.md b/changelog.d/child-care-costs-once.changed.md
+new file mode 100644
+index 0000000000000..6e5879d7cda27
+--- /dev/null
++++ b/changelog.d/child-care-costs-once.changed.md
+@@ -0,0 +1 @@
++Calculate child care costs once instead of again for every month of Missouri TANF with a non-parent caretaker, and skip the child care programs when no one has a child care bill. No amount changes.
+diff --git a/policyengine_us/tests/policy/baseline/household/expense/childcare/childcare_expenses_without_a_bill.yaml b/policyengine_us/tests/policy/baseline/household/expense/childcare/childcare_expenses_without_a_bill.yaml
+new file mode 100644
+index 0000000000000..fa5bd35d5049f
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/household/expense/childcare/childcare_expenses_without_a_bill.yaml
+@@ -0,0 +1,55 @@
++# Without any child care charge, childcare_expenses skips the states' programs.
++# These households have charges that offset each other or entered payments, so
++# the skip must not apply to them.
++- name: Charges that offset each other keep the programs' result
++  period: 2026
++  input:
++    people:
++      parent: {age: 34, employment_income: 24_000, weekly_hours_worked: 35}
++      younger: {age: 4, pre_subsidy_childcare_expenses: -1_200}
++      older: {age: 15, pre_subsidy_childcare_expenses: 1_200}
++    households:
++      household: {members: [parent, younger, older], state_code: AR}
++  output:
++    # Arkansas pays for the younger child alone: 0 - (-1,200) = 1,200.
++    childcare_expenses: 1_200
++
++- name: An entered payment below zero counts without a bill
++  period: 2026
++  input:
++    people:
++      parent: {age: 34}
++      child: {age: 4}
++    spm_units:
++      spm_unit: {members: [parent, child], child_care_subsidies: -600}
++    households:
++      household: {members: [parent, child], state_code: TX}
++  output:
++    childcare_expenses: 600
++
++- name: An entered amount above the provider's bill counts without a bill
++  period: 2026
++  input:
++    people:
++      parent: {age: 34}
++      child: {age: 4}
++    spm_units:
++      spm_unit:
++        members: [parent, child]
++        child_care_subsidies: 0
++        child_care_subsidies_above_provider_bills: 1_200
++    households:
++      household: {members: [parent, child], state_code: MO}
++  output:
++    childcare_expenses: 1_200
++
++- name: No charge and no payment
++  period: 2026
++  input:
++    people:
++      parent: {age: 34, employment_income: 24_000, weekly_hours_worked: 35}
++      child: {age: 4}
++    households:
++      household: {members: [parent, child], state_code: AR}
++  output:
++    childcare_expenses: 0
+diff --git a/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_non_parent_caretaker_included.py b/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_non_parent_caretaker_included.py
+index 8b6643717d3b2..9e6bf0cc6527b 100644
+--- a/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_non_parent_caretaker_included.py
++++ b/policyengine_us/variables/gov/states/mo/dss/tanf/assistance_unit/non_parent_caretaker/mo_tanf_non_parent_caretaker_included.py
+@@ -1,4 +1,10 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.general import has_input_for_period
++
++BUDGETS = (
++    "mo_tanf_if_non_parent_caretaker_included",
++    "mo_tanf_if_non_parent_caretaker_excluded",
++)
+ 
+ 
+ class mo_tanf_non_parent_caretaker_included(Variable):
+@@ -28,6 +34,14 @@ class mo_tanf_non_parent_caretaker_included(Variable):
+         may_be_included = needy & ~spm_unit.any(npcr & opts_out)
+         if not may_be_included.any():
+             return may_be_included
++        # Both budgets below deduct child care costs, which don't depend on
++        # the choice. Calculate the year's costs once here, so that the two
++        # branches of each month don't repeat every state's child care aid.
++        # Entered budgets need no costs.
++        if not all(
++            has_input_for_period(spm_unit.simulation, name, period) for name in BUDGETS
++        ):
++            spm_unit("childcare_expenses", period.this_year)
+         # Optional members are limited by DSS Manual 0210.005.15: "Do not
+         # include an optional person if their inclusion causes
+         # ineligibility or a reduction in the grant." Both groups are
+diff --git a/policyengine_us/variables/household/expense/childcare/childcare_expenses.py b/policyengine_us/variables/household/expense/childcare/childcare_expenses.py
+index 78ac4fa555a5e..49535434427f3 100644
+--- a/policyengine_us/variables/household/expense/childcare/childcare_expenses.py
++++ b/policyengine_us/variables/household/expense/childcare/childcare_expenses.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.general import has_input_for_period
+ from policyengine_us.tools.social_security_inputs import holds_dataset_inputs
+ from policyengine_us.variables.gov.hhs.ccdf.child_care_charges_providers_absorb import (
+     listed_amounts,
+@@ -15,6 +16,13 @@ SUBSIDIES_AND_WRITE_OFFS = (
+     "child_care_charges_providers_absorb",
+ )
+ 
++# What the formula takes off a bill. Entered amounts can be below zero.
++PAYMENTS = (
++    "child_care_subsidies",
++    "child_care_subsidies_above_provider_bills",
++    "regular_child_care_charges_providers_absorb",
++)
++
+ # The part of each program's payment that covers after-school care. Colorado's
+ # is the only state program that adds after_school_expenses to the charges it
+ # pays. Vermont's reads them only to see which children share a bill.
+@@ -73,6 +81,15 @@ class childcare_expenses(Variable):
+         # and CCFAP tuition (PDF pages 1 and 6), Vermont's Child Development
+         # Division takes the state's payment off tuition.
+         bill = get_childcare_bill(spm_unit, period, minors_only=True)
++        # Payments and write-offs only lower a bill. Without any charge, skip
++        # every state's child care program: tax branches ask for this often.
++        # Charges that offset each other, or entered payments, need them all.
++        charges = spm_unit.members("pre_subsidy_childcare_expenses", period)
++        entered = any(
++            has_input_for_period(spm_unit.simulation, name, period) for name in PAYMENTS
++        )
++        if not (entered or charges.any() or bill.any()):
++            return spm_unit.filled_array(0.0)
+         subsidies = spm_unit("child_care_subsidies", period)
+         # What one provider collects above its bill pays none of another's.
+         above_bills = spm_unit("child_care_subsidies_above_provider_bills", period)
