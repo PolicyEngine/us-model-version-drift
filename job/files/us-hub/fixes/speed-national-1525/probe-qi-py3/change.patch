@@ -1,0 +1,482 @@
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicare/test_medicaid_eligible_with_medicare.py b/policyengine_us/tests/policy/baseline/gov/hhs/medicare/test_medicaid_eligible_with_medicare.py
+new file mode 100644
+index 000000000000..575150467fd5
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicare/test_medicaid_eligible_with_medicare.py
+@@ -0,0 +1,184 @@
++"""The premium rule asks medicaid_eligible_with_medicare instead of
++is_medicaid_eligible to save time. Both must agree for everyone on Medicare."""
++
++import numpy as np
++import pytest
++from policyengine_core.periods import period as to_period
++from policyengine_core.reforms import Reform
++
++from policyengine_us import CountryTaxBenefitSystem, Simulation
++from policyengine_us.variables.gov.hhs.medicare.savings_programs._medicaid_eligible_with_medicare import (
++    STATES_WITH_OWN_RULES,
++    medicaid_eligible_with_medicare,
++)
++
++SYSTEM = CountryTaxBenefitSystem()
++EXPANDED_QI_STATES = ["CT", "DC", "IN", "MA", "ME", "RI", "VT", "WA"]
++OTHER_STATES = ["FL", "KS", "MN", "NC", "NJ", "PA", "TX", "VA"]
++SSDI = {"months_receiving_social_security_disability": 36, "is_disabled": True}
++
++
++def homes(benefit):
++    """Homes with somebody on Medicare, who gets ``benefit`` a year."""
++    disabled = {**SSDI, "social_security_disability": benefit}
++    retired = {"social_security_retirement": benefit}
++    return {
++        "retired": [{"age": 70, **retired}],
++        "retired_couple": [{"age": 74, **retired}, {"age": 67, **retired}],
++        "disabled": [{"age": 45, **disabled}],
++        "disabled_parent": [{"age": 40, **disabled}, {"age": 8}],
++        "disabled_parent_and_worker": [
++            {"age": 41, **disabled},
++            {"age": 39, "employment_income": 9_000},
++            {"age": 6},
++        ],
++        "grandparent": [{"age": 68, **retired}, {"age": 5}],
++        "pregnant": [{"age": 31, "is_pregnant": True, **disabled}],
++        "young_adult": [
++            {"age": 47, "employment_income": 15_000},
++            {"age": 20, **disabled},
++        ],
++        "child": [
++            {"age": 36, "employment_income": benefit},
++            {"age": 10, "meets_medicare_esrd_entitlement": True},
++        ],
++        "high_medical_expenses": [
++            {"age": 80, "other_medical_expenses": 15_000, **retired}
++        ],
++        "several_groups_at_once": [
++            {
++                "age": 34,
++                "is_pregnant": True,
++                "other_medical_expenses": 25_000,
++                "medicaid_transitional_coverage_months": 12,
++                **disabled,
++            },
++            {"age": 7},
++        ],
++    }
++
++
++def simulate(states, year, entered=None, reform=None, only_home=None):
++    groups = ("households", "tax_units", "spm_units", "families", "marital_units")
++    situation = {"people": {}, **{group: {} for group in groups}}
++    for state in states:
++        for benefit in (9_000, 19_000, 24_000, 33_000, 48_000):
++            for shape, people in homes(benefit).items():
++                home = f"{state}_{benefit}_{shape}"
++                members = []
++                extra = entered if only_home in (None, home) else None
++                for number, values in enumerate(people):
++                    name = f"{home}_{number}"
++                    members.append(name)
++                    situation["people"][name] = {
++                        variable: {year: value}
++                        for variable, value in {**values, **(extra or {})}.items()
++                    }
++                for group in groups[:-1]:
++                    situation[group][home] = {"members": members}
++                situation["households"][home]["state_code"] = {year: state}
++                adults = [
++                    name
++                    for name in members
++                    if situation["people"][name]["age"][year] > 20
++                ]
++                situation["marital_units"][home] = {"members": adults}
++                for name in members:
++                    if name not in adults:
++                        situation["marital_units"][name] = {"members": [name]}
++    if reform:
++        return Simulation(situation=situation, reform=reform)
++    return Simulation(tax_benefit_system=SYSTEM, situation=situation)
++
++
++def compare(sim, year, needs_both_answers=True):
++    person = sim.populations["person"]
++    period = to_period(year)
++    asked = np.asarray(sim.calculate("medicare_enrolled", period)).astype(bool)
++    quick = medicaid_eligible_with_medicare(
++        person, period, SYSTEM.get_parameters_at_instant, asked
++    )
++    full = np.asarray(sim.calculate("is_medicaid_eligible", period))
++    names = np.array(list(person.ids))
++    assert list(names[asked & (np.asarray(quick) != full)]) == []
++    if needs_both_answers:
++        assert (asked & full).any() and (asked & ~full).any()
++
++
++@pytest.mark.parametrize("year", ["2024", "2026", "2027"])
++@pytest.mark.parametrize("states", [EXPANDED_QI_STATES, OTHER_STATES])
++def test_quick_answer_matches_medicaid_eligibility(states, year):
++    compare(simulate(states, year), year)
++
++
++def test_states_with_own_rules_match():
++    compare(simulate(STATES_WITH_OWN_RULES, "2026"), "2026")
++
++
++@pytest.mark.parametrize(
++    "variable",
++    [
++        "is_adult_for_medicaid",
++        "is_parent_for_medicaid",
++        "is_working_disabled_buy_in_for_medicaid",
++        "is_medically_needy_for_medicaid",
++        "ri_medicaid_state_funded_postpartum_eligible",
++    ],
++)
++def test_entered_group_counts(variable):
++    sim = simulate(["MA", "RI"], "2026", {variable: True})
++    person = sim.populations["person"]
++    period = to_period("2026")
++    asked = np.asarray(sim.calculate("medicare_enrolled", period)).astype(bool)
++    quick = medicaid_eligible_with_medicare(
++        person, period, SYSTEM.get_parameters_at_instant, asked
++    )
++    full = np.asarray(sim.calculate("is_medicaid_eligible", period))
++    assert (np.asarray(quick) == full)[asked].all()
++    assert full[asked].all()
++
++
++@pytest.mark.parametrize(
++    "variable",
++    [
++        "is_medicaid_eligible",
++        "is_adult_for_medicaid",
++        "is_parent_for_medicaid",
++        "is_parent_for_medicaid_nfc",
++        "is_pregnant_for_medicaid",
++        "meets_medicaid_medically_needy_limits",
++        "ca_wdp_eligible",
++    ],
++)
++def test_entry_in_another_home(variable):
++    compare(
++        simulate(
++            ["CA", *EXPANDED_QI_STATES],
++            "2026",
++            {variable: True},
++            None,
++            "CA_9000_retired",
++        ),
++        "2026",
++        needs_both_answers=False,
++    )
++
++
++@pytest.mark.parametrize("variable", ["is_medicaid_eligible", "medicaid_category"])
++def test_reform_counts(variable):
++    class abolition(Reform):
++        def apply(self):
++            self.neutralize_variable(variable)
++
++    sim = simulate(["MA", "ME"], "2026", reform=abolition)
++    period = to_period("2026")
++    asked = np.asarray(sim.calculate("medicare_enrolled", period)).astype(bool)
++    quick = medicaid_eligible_with_medicare(
++        sim.populations["person"],
++        period,
++        sim.tax_benefit_system.get_parameters_at_instant,
++        asked,
++    )
++    full = np.asarray(sim.calculate("is_medicaid_eligible", period))
++    assert (np.asarray(quick) == full)[asked].all()
++    assert not full[asked].any()
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.py
+index ebb17eb40c6c..f6d00676e6d8 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/parent/is_parent_for_medicaid_nfc.py
+@@ -63,6 +63,16 @@ def counts_partly_named_child(person, period, covered):
+     return elsewhere & (person("own_children_in_household", period) > explained)
+ 
+ 
++def caretaker_in_parent_group(person, period, parameters):
++    """Caretakers the parent group takes in before it tests a child's coverage."""
++    p = parameters(period).gov.hhs.medicaid.eligibility.categories.parent
++    state = person.household("state_code_str", period)
++    is_caretaker = person("is_medicaid_caretaker_of_dependent_child", period)
++    requires_deprivation = p.requires_deprivation[state].astype(bool)
++    is_single_parent = person("is_single_parent_household", period)
++    return is_caretaker & (~requires_deprivation | is_single_parent)
++
++
+ class is_parent_for_medicaid_nfc(Variable):
+     value_type = bool
+     entity = Person
+@@ -78,10 +88,7 @@ class is_parent_for_medicaid_nfc(Variable):
+         categories = parameters(period).gov.hhs.medicaid.eligibility.categories
+         p = categories.parent
+         state = person.household("state_code_str", period)
+-        is_caretaker = person("is_medicaid_caretaker_of_dependent_child", period)
+-        requires_deprivation = p.requires_deprivation[state].astype(bool)
+-        is_single_parent = person("is_single_parent_household", period)
+-        qualifies = is_caretaker & (~requires_deprivation | is_single_parent)
++        qualifies = caretaker_in_parent_group(person, period, parameters)
+         # Annual parameters use January 1, so Hawaii's November 10, 2016
+         # amendment first affects the 2017 calculation.
+         needs_enrollment = (state == "HI") & p.dependent_child.hi_requires_enrollment
+diff --git a/policyengine_us/variables/gov/hhs/medicare/savings_programs/_medicaid_eligible_with_medicare.py b/policyengine_us/variables/gov/hhs/medicare/savings_programs/_medicaid_eligible_with_medicare.py
+new file mode 100644
+index 000000000000..c93e9b7b0f99
+--- /dev/null
++++ b/policyengine_us/variables/gov/hhs/medicare/savings_programs/_medicaid_eligible_with_medicare.py
+@@ -0,0 +1,100 @@
++from policyengine_us.model_api import *
++from policyengine_us.tools.general import reform_changed_variable
++from policyengine_us.variables.gov.hhs.medicaid.eligibility.categories.parent.is_parent_for_medicaid_nfc import (
++    caretaker_in_parent_group,
++)
++
++# Each of these states has a Medicaid group, a test of a child's coverage or a
++# work requirement that medicaid_eligible_with_medicare leaves out.
++STATES_WITH_OWN_RULES = ["AR", "CA", "HI", "IL", "MS", "MT", "NY", "OR"]
++# The adult group excludes Medicare (42 CFR 435.119(b)(3)). The other groups
++# exist in some of the states above only.
++GROUPS_LEFT_OUT = [
++    "is_adult_for_medicaid",
++    "is_or_child_for_medicaid_expansion_chip",
++    "is_working_disabled_buy_in_for_medicaid",
++]
++# These groups also test age or pregnancy, which takes no tax calculation.
++GROUPS_WITH_QUICK_TEST = [
++    "is_infant_for_medicaid",
++    "is_older_child_for_medicaid",
++    "is_pregnant_for_medicaid",
++    "is_young_adult_for_medicaid",
++    "is_young_child_for_medicaid",
++]
++# An entry or a reform can differ from what medicaid_eligible_with_medicare assumes.
++ANNUAL_ASSUMPTIONS = [
++    *GROUPS_LEFT_OUT,
++    "ca_ffyp_eligible",
++    "ca_wdp_eligible",
++    "il_hbi_eligible",
++    "is_adult_for_medicaid_nfc",
++    "is_medicaid_eligible",
++    "is_medicaid_work_requirement_applicable_adult",
++    "is_medically_needy_for_medicaid",
++    "medicaid_category",
++    "ms_hmw_eligible",
++    "ny_non_magi_daca_medicaid_eligible",
++]
++MONTHLY_ASSUMPTIONS = ["il_hbwd_eligible", "ms_wd_eligible"]
++
++
++def medicaid_eligible_with_medicare(person, period, parameters, asked):
++    """is_medicaid_eligible for the people in ``asked``, who have Medicare.
++
++    The answer is meaningless for anyone else. is_medicaid_eligible works out
++    every group for everybody. That includes the coverage of all children, in
++    branches of their own, and the income tests of programs for disabled
++    workers. People on Medicare don't need these outside a few states. If
++    somebody in ``asked`` could need them, or if an entry or a reform sets them,
++    this reads is_medicaid_eligible itself.
++    """
++    simulation = person.simulation
++    system = simulation.tax_benefit_system
++
++    def is_set(variable, at=period):
++        return has_input_for_period(
++            simulation, variable, at
++        ) or reform_changed_variable(system, variable, at)
++
++    state = person.household("state_code_str", period)
++    needs_every_group = (
++        np.isin(state, STATES_WITH_OWN_RULES)
++        | ~person("is_medicare_eligible", period)
++        | person("is_medicaid_1115_mec_adult", period)
++    )
++    if (
++        (asked & needs_every_group).any()
++        or any(is_set(variable) for variable in ANNUAL_ASSUMPTIONS)
++        or any(is_set(variable, period.first_month) for variable in MONTHLY_ASSUMPTIONS)
++    ):
++        return person("is_medicaid_eligible", period)
++
++    parent = "is_parent_for_medicaid"
++    parent_is_set = is_set(parent) or is_set("is_parent_for_medicaid_nfc")
++    eligible = person("is_pa_ssp_only_for_medicaid", period)
++    for group in parameters(period).gov.hhs.medicaid.eligibility.categories.covered:
++        if group in GROUPS_LEFT_OUT:
++            continue
++        if group in GROUPS_WITH_QUICK_TEST and not is_set(group):
++            if not (asked & person(f"{group}_nfc", period)).any():
++                continue
++        if group == "is_medically_needy_for_medicaid":
++            # This group is for people outside the others. Either way they
++            # are eligible.
++            group = "meets_medicaid_medically_needy_limits"
++        if group == parent and not parent_is_set:
++            caretaker = caretaker_in_parent_group(person, period, parameters)
++            if (asked & caretaker).any():
++                eligible = eligible | (
++                    caretaker & person("is_parent_for_medicaid_fc", period)
++                )
++            continue
++        eligible = eligible | person(group, period)
++    eligible = eligible & person("is_medicaid_immigration_status_eligible", period)
++
++    postpartum = "ri_medicaid_state_funded_postpartum_eligible"
++    continues = person("ri_medicaid_postpartum_eligible", period.first_month)
++    if (asked & continues).any() or is_set(postpartum):
++        eligible = eligible | person(postpartum, period)
++    return eligible
+diff --git a/policyengine_us/variables/gov/hhs/medicare/savings_programs/income/_msp_tier_limits.py b/policyengine_us/variables/gov/hhs/medicare/savings_programs/income/_msp_tier_limits.py
+index e2607b590f4c..de64bd8965fa 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/savings_programs/income/_msp_tier_limits.py
++++ b/policyengine_us/variables/gov/hhs/medicare/savings_programs/income/_msp_tier_limits.py
+@@ -1,6 +1,20 @@
+ from policyengine_us.model_api import *
+ 
+ 
++def annual_cents(person, variable, period):
++    """Recover annual cents before comparing. Monthly float32 values can
++    otherwise put an income exactly at the limit on the wrong side."""
++    return np.round(person(variable, period).astype(float) * MONTHS_IN_YEAR, 2)
++
++
++def within_federal_qi_limit(person, period, parameters):
++    """The federal QI test for a month, whatever the state's own limit is."""
++    p = parameters(period).gov.hhs.medicare.savings_programs.eligibility.income
++    income = annual_cents(person, "msp_countable_income", period)
++    fpg = annual_cents(person, "msp_fpg", period)
++    return income < np.round(fpg * p.qi.fpl_limit, 2)
++
++
+ def msp_tier_limits(person, period, parameters, *, before_medicaid=False):
+     """Return the three independent MSP upper-limit tests for a month."""
+     p = parameters(period).gov.hhs.medicare.savings_programs.eligibility.income
+@@ -8,12 +22,8 @@ def msp_tier_limits(person, period, parameters, *, before_medicaid=False):
+     limits = p.state_fpl_limit
+     inclusive = limits.includes_upper_limit[state]
+ 
+-    # Recover annual cents before comparing. Monthly float32 values can
+-    # otherwise put an income exactly at the limit on the wrong side.
+-    income = np.round(
+-        person("msp_countable_income", period).astype(float) * MONTHS_IN_YEAR, 2
+-    )
+-    fpg = np.round(person("msp_fpg", period).astype(float) * MONTHS_IN_YEAR, 2)
++    income = annual_cents(person, "msp_countable_income", period)
++    fpg = annual_cents(person, "msp_fpg", period)
+     state_qmb = limits.qmb[state]
+     qmb = np.round(fpg * max_(p.qmb.fpl_limit, state_qmb), 2)
+     # Connecticut General Statutes §17b-256f requires income below 211%.
+@@ -26,7 +36,7 @@ def msp_tier_limits(person, period, parameters, *, before_medicaid=False):
+     # Keep the existing federal test during spend-down so that expanding
+     # QI cannot remove the premium expense that establishes eligibility.
+     if before_medicaid:
+-        within_qi = income < np.round(fpg * p.qi.fpl_limit, 2)
++        within_qi = within_federal_qi_limit(person, period, parameters)
+     else:
+         qi = np.round(fpg * max_(p.qi.fpl_limit, limits.qi[state]), 2)
+         within_qi = where(inclusive, income <= qi, income < qi)
+diff --git a/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_part_b_premium_coverage.py b/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_part_b_premium_coverage.py
+index d1e51a44b883..1844356af230 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_part_b_premium_coverage.py
++++ b/policyengine_us/variables/gov/hhs/medicare/savings_programs/msp_part_b_premium_coverage.py
+@@ -3,11 +3,15 @@ from policyengine_us.tools.period_branch import temporary_override_branch
+ from policyengine_us.variables.gov.hhs.medicaid.eligibility.is_federal_medicaid_immigration_status_eligible import (
+     federal_medicaid_immigration_status_eligible,
+ )
++from policyengine_us.variables.gov.hhs.medicare.savings_programs._medicaid_eligible_with_medicare import (
++    medicaid_eligible_with_medicare,
++)
+ from policyengine_us.variables.gov.hhs.medicare.savings_programs.eligibility.has_aged_or_disabled_medicaid_besides_msp import (
+     other_medicaid_buy_in,
+ )
+ from policyengine_us.variables.gov.hhs.medicare.savings_programs.income._msp_tier_limits import (
+     msp_tier_limits,
++    within_federal_qi_limit,
+ )
+ 
+ 
+@@ -22,7 +26,6 @@ def covered_premium(person, period, parameters, excludes_qi=False):
+     # immigration test (42 U.S.C. 1396b(v), 8 U.S.C. 1611(a) and 1613(a))
+     # applies. State-funded Medicaid coverage does not open it.
+ 
+-    medicaid_eligible = None
+     # Where the state's agreement pays Part B for every Medicaid group, a person
+     # with other Medicaid owes no premium either.
+     all_groups = (
+@@ -32,21 +35,18 @@ def covered_premium(person, period, parameters, excludes_qi=False):
+         ]
+         .astype(bool)
+     )
+-    monthly_coverage = 0
++    months = []
+     for month in period.get_subperiods(MONTH):
+         immigration_eligible = federal_medicaid_immigration_status_eligible(
+             person, month, parameters
+         )
+         asset_eligible = person("msp_asset_eligible", month)
+         qmb, slmb, qi = msp_tier_limits(person, month, parameters)
+-        _, _, federal_qi = msp_tier_limits(
+-            person, month, parameters, before_medicaid=True
+-        )
++        federal_qi = within_federal_qi_limit(person, month, parameters)
+         in_qi_band = ~qmb & ~slmb
+         qi_is_closed = excludes_qi & ~person(
+             "pa_spouse_without_medicaid_as_couple", month
+         )
+-        expanded_qi = in_qi_band & qi & ~federal_qi & ~all_groups
+         eligible_for_coverage = (
+             enrolled
+             & person("msp_income_eligible", month)
+@@ -54,25 +54,33 @@ def covered_premium(person, period, parameters, excludes_qi=False):
+             & immigration_eligible
+             & ~(qi_is_closed & in_qi_band)
+         )
+-        # 42 U.S.C. 1396a(a)(10)(E)(iv) gives other Medicaid priority over QI.
+-        if expanded_qi.any():
+-            if medicaid_eligible is None:
+-                # Medicaid also checks tax filing status, which can reach the
+-                # final bill via itemized deductions. Use the spend-down
+-                # premium for that calculation only, once per year.
+-                provisional = person("medicare_part_b_premium_before_buy_in", period)
+-                with temporary_override_branch(
+-                    person.simulation,
+-                    "medicaid_before_expanded_qi",
+-                    period,
+-                    {"medicare_part_b_premium": provisional},
+-                ) as branch:
+-                    applicant = branch.populations["person"]
+-                    medicaid_eligible = applicant("is_medicaid_eligible", period)
+-            eligible_for_coverage = eligible_for_coverage & ~(
+-                expanded_qi & medicaid_eligible
++        in_expanded_qi = (
++            eligible_for_coverage & in_qi_band & qi & ~federal_qi & ~all_groups
++        )
++        months.append((eligible_for_coverage, in_expanded_qi))
++
++    # 42 U.S.C. 1396a(a)(10)(E)(iv) gives other Medicaid priority over QI.
++    asked = np.any([in_expanded_qi for _, in_expanded_qi in months], axis=0)
++    medicaid_eligible = np.zeros_like(asked)
++    if asked.any():
++        # Medicaid also checks tax filing status, which can reach the final
++        # bill via itemized deductions. Use the spend-down premium for that
++        # calculation only, once per year.
++        provisional = person("medicare_part_b_premium_before_buy_in", period)
++        with temporary_override_branch(
++            person.simulation,
++            "medicaid_before_expanded_qi",
++            period,
++            {"medicare_part_b_premium": provisional},
++        ) as branch:
++            medicaid_eligible = medicaid_eligible_with_medicare(
++                branch.populations["person"], period, parameters, asked
+             )
+-        monthly_coverage += where(eligible_for_coverage, monthly_standard_premium, 0)
++
++    monthly_coverage = 0
++    for eligible_for_coverage, in_expanded_qi in months:
++        covered = eligible_for_coverage & ~(in_expanded_qi & medicaid_eligible)
++        monthly_coverage += where(covered, monthly_standard_premium, 0)
+     return monthly_coverage
+ 
+ 
