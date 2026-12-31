@@ -1,0 +1,236 @@
+diff --git a/policyengine_us/tests/core/test_stored_answers_after_entries.py b/policyengine_us/tests/core/test_stored_answers_after_entries.py
+new file mode 100644
+index 000000000000..a4a59ccbf69d
+--- /dev/null
++++ b/policyengine_us/tests/core/test_stored_answers_after_entries.py
+@@ -0,0 +1,115 @@
++"""Stored answers follow an entry that is made after they were calculated."""
++
++import numpy as np
++
++from policyengine_us import Simulation
++
++
++def one_home(people, state, year, **groups):
++    members = list(people)
++    return Simulation(
++        situation={
++            "people": people,
++            **groups,
++            "households": {"home": {"members": members, "state_code": {year: state}}},
++        }
++    )
++
++
++def test_entered_earnings_on_a_branch_replace_a_business_loss():
++    refugee = {"immigration_status": {2024: "REFUGEE"}, "years_since_us_entry": {2024: 0}}
++    people = {
++        "with_loss": {
++            **refugee,
++            "age": {2024: 45},
++            "employment_income_before_lsr": {2024: 13_656},
++            "self_employment_income_before_lsr": {2024: -7_920},
++            "child_support_expense": {2024: 12},
++            "tanf_gross_unearned_income": {"2024-07": 0},
++        },
++        "spouse": {
++            **refugee,
++            "age": {2024: 44},
++            "is_disabled": {2024: True},
++            "receives_ssi": {"2024-07": True},
++            "ssi": {"2024-07": 943},
++            "tanf_gross_unearned_income": {"2024-07": 0},
++        },
++    }
++    couple = {"couple": {"members": list(people)}}
++    simulation = one_home(people, "WA", 2024, marital_units=couple, spm_units=couple)
++    simulation.calculate("wa_tanf_countable_resources", "2024-07")
++
++    branch = simulation.get_branch("entered_earnings")
++    branch.set_input("tanf_gross_earned_income", "2024-07", np.array([478, 0]))
++    # An entered total shows no loss: the standard for one.
++    assert branch.calculate("wa_tanf_payment_standard", "2024-07").tolist() == [450]
++    # Without it, the loss keeps the spouse on SSI in the unit: the standard for two.
++    assert simulation.calculate("wa_tanf_payment_standard", "2024-07").tolist() == [570]
++
++
++def test_corrected_earnings_change_both_income_tests_of_californias_program():
++    worker = {
++        "worker": {
++            "age": {2026: 45},
++            "is_disabled": {2026: True},
++            "employment_income": {2026: 50_000},
++        }
++    }
++    simulation = one_home(worker, "CA", 2026)
++    assert simulation.calculate("ca_wdp_income_eligible", 2026).all()
++
++    simulation = one_home(worker, "CA", 2026)
++    assert not simulation.calculate("ca_wdp_ssi_ssp_income_eligible", 2026).any()
++    simulation.set_input("ca_wdp_gross_earned_income", 2026, np.array([100_000]))
++    assert not simulation.calculate("ca_wdp_income_eligible", 2026).any()
++
++
++def test_correction_of_one_month_changes_north_dakotas_answer_for_the_year():
++    people = {
++        "mother": {
++            "age": {2026: 40},
++            "person_id": {2026: 1},
++            "is_tax_unit_head": {2026: True},
++            "employment_income_before_lsr": {2026: 24_000},
++        },
++        "daughter": {
++            "age": {2026: 18},
++            "person_id": {2026: 2},
++            "parent_1_id": {2026: 1},
++            "parent_2_id": {2026: 99},
++            "is_tax_unit_head": {2026: True},
++        },
++        "baby": {
++            "age": {2026: 0},
++            "person_id": {2026: 3},
++            "parent_1_id": {2026: 2},
++            "parent_2_id": {2026: 98},
++            "is_tax_unit_head": {2026: False},
++        },
++    }
++    simulation = one_home(
++        people,
++        "ND",
++        2026,
++        spm_units={"home": {"members": list(people)}},
++        tax_units={
++            "mother": {"members": ["mother"]},
++            "daughter": {"members": ["daughter", "baby"]},
++        },
++    )
++    assert simulation.calculate("nd_tanf_budgets_stepfamily", "2026-04").all()
++    simulation.set_input("nd_tanf_unsettled_child_support", "2026-01", np.array([100]))
++    assert not simulation.calculate("nd_tanf_budgets_stepfamily", "2026-05").any()
++
++
++def test_corrected_federal_share_changes_delawares_share():
++    federal = "itemized_taxable_income_deductions_allowed_share"
++    filer = {"filer": {"age": {2026: 40}, "employment_income": {2026: 20_000}}}
++    simulation = one_home(
++        filer, "DE", 2026, tax_units={"unit": {"members": ["filer"], federal: {2026: 1}}}
++    )
++    simulation.calculate("de_claims_refundable_eitc", 2026)
++    simulation.set_input(federal, 2026, np.array([0.75]))
++    share = simulation.calculate("de_itemized_deductions_allowed_share", 2026)
++    assert share.tolist() == [0.75]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/credits/eitc/refundability_calculation/test_de_claims_refundable_eitc.py b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/credits/eitc/refundability_calculation/test_de_claims_refundable_eitc.py
+new file mode 100644
+index 000000000000..5349243c9c69
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/credits/eitc/refundability_calculation/test_de_claims_refundable_eitc.py
+@@ -0,0 +1,67 @@
++"""Reforms and entries with which the comparison doesn't need the allowed share."""
++
++import numpy as np
++from policyengine_core.reforms import Reform
++
++from policyengine_us import Simulation
++from policyengine_us.model_api import *
++
++SHARE = "de_itemized_deductions_allowed_share"
++WITH_REFUNDABLE = "de_income_tax_if_claiming_refundable_eitc"
++WITH_NON_REFUNDABLE = "de_income_tax_if_claiming_non_refundable_eitc"
++
++
++def simulate(reform=None, **entries):
++    entries = {name: {2026: value} for name, value in entries.items()}
++    return Simulation(
++        situation={
++            "people": {"filer": {"age": {2026: 40}}},
++            "tax_units": {"unit": {"members": ["filer"], **entries}},
++            "households": {"home": {"members": ["filer"], "state_code": {2026: "DE"}}},
++        },
++        **({} if reform is None else {"reform": reform}),
++    )
++
++
++def share_by_claim():
++    class de_itemized_deductions_allowed_share(Variable):
++        def formula(tax_unit, period, parameters):
++            return where(tax_unit("de_claims_refundable_eitc", period), 0, 1)
++
++    class reform(Reform):
++        def apply(self):
++            self.update_variable(de_itemized_deductions_allowed_share)
++
++    return reform
++
++
++def tax_for_all_years():
++    class de_income_tax_if_claiming_refundable_eitc(Variable):
++        value_type = float
++        entity = TaxUnit
++        label = "Delaware tax liability if claiming refundable Delaware EITC"
++        definition_period = ETERNITY
++        default_value = 500
++
++    class reform(Reform):
++        def apply(self):
++            self.replace_variable(de_income_tax_if_claiming_refundable_eitc)
++
++    return reform
++
++
++def test_reform_can_make_the_share_depend_on_the_claim():
++    # Without income, the other tax is zero.
++    simulation = simulate(share_by_claim(), **{WITH_REFUNDABLE: 500})
++    assert simulation.calculate("de_claims_refundable_eitc", 2026).tolist() == [False]
++
++
++def test_reform_can_supply_a_tax_for_all_years():
++    simulation = simulate(tax_for_all_years(), **{WITH_NON_REFUNDABLE: 501})
++    assert simulation.calculate("de_claims_refundable_eitc", 2026).tolist() == [True]
++
++
++def test_entered_income_tax_leaves_the_share_alone():
++    simulation = simulate(de_income_tax=501, **{WITH_REFUNDABLE: 500})
++    assert simulation.calculate("de_claims_refundable_eitc", 2026).tolist() == [True]
++    assert not simulation.get_holder(SHARE).get_known_periods()
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ia/dhs/fip/test_fip_standard.py b/policyengine_us/tests/policy/baseline/gov/states/ia/dhs/fip/test_fip_standard.py
+new file mode 100644
+index 000000000000..32ee16d1c965
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ia/dhs/fip/test_fip_standard.py
+@@ -0,0 +1,20 @@
++"""A reform can leave a family size out of the schedule."""
++
++from types import SimpleNamespace
++
++import numpy as np
++
++from policyengine_us.variables.gov.states.ia.dhs.fip._schedule import fip_standard
++
++
++class Amounts:
++    """The amounts for two and three people. There is none for one person."""
++
++    def __getitem__(self, sizes):
++        return np.array([{2: 361.0, 3: 426.0}[size] for size in np.asarray(sizes)])
++
++
++def test_only_sizes_that_occur_are_looked_up():
++    schedule = SimpleNamespace(main=Amounts(), additional=87)
++    sizes = np.array([3, 2, 5, 2])
++    assert fip_standard(sizes, 3, schedule).tolist() == [426, 361, 600, 361]
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/snap/income/rounding/test_round_snap_amount.py b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/rounding/test_round_snap_amount.py
+new file mode 100644
+index 000000000000..038982947e15
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/rounding/test_round_snap_amount.py
+@@ -0,0 +1,10 @@
++import numpy as np
++
++from policyengine_us.variables.gov.usda.snap.income.snap_rounding_helpers import (
++    ROUND_HALF_UP,
++    round_snap_amount,
++)
++
++
++def test_list_of_methods_changes_nothing():
++    assert round_snap_amount(np.array([1.508]), [ROUND_HALF_UP]).tolist() == [1.508]
