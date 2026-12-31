@@ -1,0 +1,119 @@
+diff --git a/changelog.d/nc-work-first-military-pay-and-trusts.fixed.md b/changelog.d/nc-work-first-military-pay-and-trusts.fixed.md
+index 341b4f8ce204..e27e23b04726 100644
+--- a/changelog.d/nc-work-first-military-pay-and-trusts.fixed.md
++++ b/changelog.d/nc-work-first-military-pay-and-trusts.fixed.md
+@@ -1 +1 @@
+-For periods starting on or after February 1, 2017, North Carolina's Work First program counts military retirement pay, military survivor annuities and income from trusts and estates as unearned income. In 2025, a parent and child with $3,600 a year from one of these sources and no other income receive $1,032 instead of $2,832. If the model mistakes a non-parent caretaker for a parent, a $9,600 military pension can reduce the annual grant from $2,832 to $0 instead of the child-only $2,172.
++For periods starting on or after February 1, 2017, North Carolina's Work First program counts military retirement pay, military survivor annuities and income from trusts and estates as unearned income. In 2025, a parent and child with $3,600 a year from one of these sources and no other income receive $1,032 instead of $2,832. If the model mistakes a non-parent caretaker for a parent, a $9,600 military pension can reduce the annual grant from $2,832 to $0 instead of the child-only $2,172. In a calculation with several households, SSI entered for one no longer brings the income of a parent in another, whose SSI the model calculates, into the budget.
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/nc/ncdhhs/tanf/nc_tanf_ssi_beside_other_homes.yaml b/policyengine_us/tests/policy/baseline/gov/states/nc/ncdhhs/tanf/nc_tanf_ssi_beside_other_homes.yaml
+new file mode 100644
+index 000000000000..1226ad265843
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/nc/ncdhhs/tanf/nc_tanf_ssi_beside_other_homes.yaml
+@@ -0,0 +1,76 @@
++# WF-114 leaves an SSI recipient's need and income out of the budget. The child
++# alone gets $362 x 50% x 12 = $2,172. Two people get $472 x 50% x 12 = $2,832.
++- name: A retiree whose SSI is calculated beside a home that enters SSI
++  period: 2025
++  input:
++    people:
++      a: &retiree {age: 40, military_retirement_pay: 3_600, ssi_if_takes_up: 6_000}
++      a1: &child {age: 8}
++      b: &entered {age: 40, ssi: 6_000}
++      b1: *child
++    spm_units: &homes
++      first: &first {members: [a, a1]}
++      second: &second {members: [b, b1]}
++    tax_units: *homes
++    households:
++      first: {<<: *first, state_code: NC}
++      second: {<<: *second, state_code: NC}
++  output:
++    # Both parents stay out. $362 x 50% x 12 for each child.
++    nc_tanf: [2_172.0000, 2_172.0000]
++
++- name: The home that enters SSI comes first
++  period: 2025
++  input:
++    people:
++      b: *entered
++      b1: *child
++      a: *retiree
++      a1: *child
++    spm_units: &reversed_homes
++      second: *second
++      first: *first
++    tax_units: *reversed_homes
++    households:
++      second: {<<: *second, state_code: NC}
++      first: {<<: *first, state_code: NC}
++  output:
++    nc_tanf: [2_172.0000, 2_172.0000]
++
++- name: The retiree with calculated SSI alone
++  period: 2025
++  input:
++    people:
++      a: *retiree
++      a1: *child
++    spm_units: &one_home
++      first: *first
++    tax_units: *one_home
++    households:
++      first: {<<: *first, state_code: NC}
++  output:
++    nc_tanf: 2_172.0000
++
++- name: A retiree without SSI beside a home that enters SSI
++  period: 2025
++  input:
++    people:
++      a: {age: 40, military_retirement_pay: 3_600, ssi: 0}
++      a1: *child
++      b: *entered
++      b1: *child
++      c: {age: 40, military_retirement_pay: 3_600}
++      c1: *child
++    spm_units: &three_homes
++      first: *first
++      second: *second
++      third: &third {members: [c, c1]}
++    tax_units: *three_homes
++    households:
++      first: {<<: *first, state_code: NC}
++      second: {<<: *second, state_code: NC}
++      third: {<<: *third, state_code: NC}
++  output:
++    # The entered zero counts, and no SSI is calculated for a parent of 40
++    # without a disability. ($472 x 12 - $3,600) x 50% = $1,032.
++    nc_tanf: [1_032.0000, 2_172.0000, 1_032.0000]
+diff --git a/policyengine_us/variables/gov/states/nc/ncdhhs/tanf/nc_tanf_ssi_recipient.py b/policyengine_us/variables/gov/states/nc/ncdhhs/tanf/nc_tanf_ssi_recipient.py
+index 173022e7555e..bee6dea46172 100644
+--- a/policyengine_us/variables/gov/states/nc/ncdhhs/tanf/nc_tanf_ssi_recipient.py
++++ b/policyengine_us/variables/gov/states/nc/ncdhhs/tanf/nc_tanf_ssi_recipient.py
+@@ -1,5 +1,9 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.general import has_input_for_period
+ from policyengine_us.tools.railroad_benefits import without_railroad_lump_sums
++from policyengine_us.variables.gov.states.de.dss.poc.de_poc_countable_income import (
++    reported,
++)
+ 
+ 
+ class nc_tanf_ssi_recipient(Variable):
+@@ -19,4 +23,14 @@ class nc_tanf_ssi_recipient(Variable):
+         # lump sum a resource, not income, after the month it arrives. SSI spreads
+         # a railroad lump sum over the year, so test receipt without the award.
+         without_awards = without_railroad_lump_sums(person, period)
+-        return (without_awards("ssi", period) > 0) | person("receives_ssi", period)
++        ssi = without_awards("ssi", period)
++        # An entered amount leaves zero for everybody without an entry
++        # (Core #810). For them the amount that the model calculates decides.
++        months = period.get_subperiods(MONTH)
++        if any(has_input_for_period(person.simulation, "ssi", m) for m in months):
++            own = np.any([reported(person, "ssi", m) for m in months], axis=0)
++            calculated = person("takes_up_ssi_if_eligible", period) * without_awards(
++                "ssi_if_takes_up", period
++            )
++            ssi = where(own, ssi, calculated)
++        return (ssi > 0) | person("receives_ssi", period)
