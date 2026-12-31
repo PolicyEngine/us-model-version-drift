@@ -1,0 +1,941 @@
+diff --git a/changelog.d/repair-us-013-ssi.fixed.md b/changelog.d/repair-us-013-ssi.fixed.md
+new file mode 100644
+index 000000000000..f8a42067ffc1
+--- /dev/null
++++ b/changelog.d/repair-us-013-ssi.fixed.md
+@@ -0,0 +1,4 @@
++Treat spouses without a residence as individuals for SSI and exclude parental income and resource deeming for children without a residence. Other programs keep their own rules for couples.
++Allow either spouse to report months when SSI treats the spouses as living apart in any state.
++Use reported monthly parental wages for SSI deeming and retain annual averages for missing months.
++Preserve cents in SSI resource totals.
+diff --git a/policyengine_us/tests/core/test_ssi_annual_income_inputs.py b/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
+index 22ebe72308e6..437236ba52ad 100644
+--- a/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
++++ b/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
+@@ -50,6 +50,7 @@ def make_small_system(parameters):
+         "co_resident_parent_2_index",
+         "ssi_co_resident_spouse_index",
+         "marital_unit_lived_apart",
++        "is_homeless",
+         "age",
+         "is_full_time_student",
+         "is_full_time_college_student",
+@@ -71,6 +72,7 @@ def make_small_system(parameters):
+         "ssi_spousal_deeming_child_allocations",
+         "pa_ssp_personal_care_separation",
+         "ssi_public_institution_exclusion_applies",
++        "ssi_household_separation_applies",
+         *ANNUAL_INPUT_VARIABLES,
+         *(f"{name}_monthly" for name in ANNUAL_INPUT_VARIABLES),
+     )
+diff --git a/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py b/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py
+index 4c7210e15acb..3317303ec5f3 100644
+--- a/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py
++++ b/policyengine_us/tests/core/test_ssi_monthly_ism_properties.py
+@@ -584,6 +584,8 @@ def test_couple_food_pmv_uses_payment_rate_and_splits_countable_income(month):
+ 
+     # No one here has a student exclusion, so a couple's total is each row's zero.
+     person.marital_unit = SimpleNamespace(sum=lambda values: values)
++    # Nobody here is without a residence.
++    person.household = lambda name, period: np.zeros(3, dtype=bool)
+     # Direct formula calls supply monthly values and no annual overrides.
+     # Keep the normal annual-input check with an empty input receipt store.
+     person.simulation = SimpleNamespace(
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicare/savings_programs/eligibility/msp_asset_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/medicare/savings_programs/eligibility/msp_asset_eligible.yaml
+index 21d62d8883ef..9460c0e37e0a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/medicare/savings_programs/eligibility/msp_asset_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicare/savings_programs/eligibility/msp_asset_eligible.yaml
+@@ -639,3 +639,60 @@
+         state_code: TX
+   output:
+     msp_asset_eligible: [false, false]
++
++- name: Texas MSP counts cents across owners, asset types and supplied totals
++  period: 2027-01
++  input:
++    people:
++      a1: {bank_account_assets: 5000.02}
++      a2: {bank_account_assets: 10469.98}
++      b1: {bank_account_assets: 5000.02, stock_assets: 10469.98}
++      b2: {age: 70}
++      c1: {bank_account_assets: 5000.02}
++      c2: {bond_assets: 10469.97}
++      d1: {bank_account_assets: 5000.02}
++      d2: {bond_assets: 10469.99}
++    marital_units:
++      a: {members: [a1, a2]}
++      b: {members: [b1, b2]}
++      c: {members: [c1, c2]}
++      d: {members: [d1, d2]}
++    households:
++      a: {members: [a1, a2], state_code: TX}
++      b: {members: [b1, b2], state_code: TX}
++      c: {members: [c1, c2], state_code: TX}
++      d: {members: [d1, d2], state_code: TX}
++  output:
++    # 500002 + 1046998 = 1547000 cents. Only d exceeds it by one.
++    msp_asset_eligible: [true, true, true, true, true, true, false, false]
++
++- name: Supplied SSI resources override the underlying accounts
++  period: 2027-01
++  input:
++    people:
++      first: {ssi_countable_resources: 5000.02, bank_account_assets: 90000}
++      second: {ssi_countable_resources: 10469.98}
++    marital_units:
++      pair: {members: [first, second]}
++    households:
++      home: {members: [first, second], state_code: TX}
++  output:
++    # The supplied 5000.02 + 10469.98 equals 15470.
++    msp_asset_eligible: [true, true]
++
++- name: Higher and abolished state limits continue to apply to cents
++  period: 2026-01
++  input:
++    people:
++      first: {bank_account_assets: 5000.02}
++      second: {stock_assets: 12999.98}
++      third: {bank_account_assets: 130000.01}
++    marital_units:
++      pair: {members: [first, second]}
++      single: {members: [third]}
++    households:
++      couple: {members: [first, second], state_code: MN}
++      individual: {members: [third], state_code: ME}
++  output:
++    # 5000.02 + 12999.98 = Minnesota's 18000. Maine has no test.
++    msp_asset_eligible: [true, true, true]
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/homeless_spouses_in_other_programs.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/homeless_spouses_in_other_programs.yaml
+new file mode 100644
+index 000000000000..d1b9670ac96c
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/homeless_spouses_in_other_programs.yaml
+@@ -0,0 +1,191 @@
++- name: Alameda GA counts spouses living together as one case with or without a residence
++  period: 2026-01
++  input:
++    people:
++      a: {age: 45}
++      b: {age: 44}
++      c: {age: 45}
++      d: {age: 44}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    tax_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    spm_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    households:
++      first: {members: [a, b], state_code: CA, in_ala: true, is_homeless: true}
++      second: {members: [c, d], state_code: CA, in_ala: true}
++  output:
++    # GA 9-5-0.111 and 9-4-3.1 give one couple grant less zero income.
++    ca_ala_general_assistance: [548.0000, 548.0000]
++
++- name: Wyoming POWER pools both spouses' earnings allowances without a residence
++  period: 2026-01
++  input:
++    people:
++      a: {age: 35, employment_income: 14400}
++      b: {age: 32}
++      child1: {age: 10}
++      child2: {age: 7}
++      c: {age: 35, employment_income: 14400}
++      d: {age: 32}
++      child3: {age: 10}
++      child4: {age: 7}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      one: {members: [child1]}
++      two: {members: [child2]}
++      three: {members: [child3]}
++      four: {members: [child4]}
++    tax_units:
++      first: {members: [a, b, child1, child2]}
++      second: {members: [c, d, child3, child4]}
++    spm_units:
++      first: {members: [a, b, child1, child2]}
++      second: {members: [c, d, child3, child4]}
++    households:
++      first: {members: [a, b, child1, child2], state_code: WY, is_homeless: true}
++      second: {members: [c, d, child3, child4], state_code: WY}
++  output:
++    # W.S. 42-2-103(e)(iv) and POWER 1101 give 902 - (14400/12 - 2 x 600).
++    wy_power: [902.0000, 902.0000]
++
++- name: CalWORKs excludes the named parent's spouse from other adults
++  period: 2026
++  input:
++    people:
++      a: {age: 30, person_id: 11}
++      b: {age: 35, person_id: 12}
++      child1: {age: 6, person_id: 13, parent_1_id: 11}
++      c: {age: 30, person_id: 21}
++      d: {age: 35, person_id: 22}
++      child2: {age: 6, person_id: 23, parent_1_id: 21}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      one: {members: [child1]}
++      two: {members: [child2]}
++    tax_units:
++      first: {members: [a, b, child1]}
++      second: {members: [c, d, child2]}
++    spm_units:
++      first: {members: [a, b, child1]}
++      second: {members: [c, d, child2]}
++    households:
++      first: {members: [a, b, child1], state_code: CA, is_homeless: true}
++      second: {members: [c, d, child2], state_code: CA}
++  output:
++    ca_tanf_has_other_adult: [false, false]
++
++- name: Mississippi TANF counts the stepparent's surplus in both families
++  period: 2026-01
++  input:
++    people:
++      a: {age: 30, person_id: 11}
++      b: {age: 35, person_id: 12, employment_income_before_lsr: 5160}
++      child1: {age: 6, person_id: 13, parent_1_id: 11, parent_2_id: 1010}
++      c: {age: 30, person_id: 21}
++      d: {age: 35, person_id: 22, employment_income_before_lsr: 5160}
++      child2: {age: 6, person_id: 23, parent_1_id: 21, parent_2_id: 1020}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      one: {members: [child1]}
++      two: {members: [child2]}
++    tax_units:
++      first: {members: [a, b, child1]}
++      second: {members: [c, d, child2]}
++    spm_units:
++      first: {members: [a, b, child1]}
++      second: {members: [c, d, child2]}
++    households:
++      first: {members: [a, b, child1], state_code: MS, is_homeless: true}
++      second: {members: [c, d, child2], state_code: MS}
++  output:
++    # Mississippi TANF Manual pp. 474-476. Only the stepparent has 5160/12 - 429.
++    ms_tanf_stepparent_income: [0.0000, 1.0000, 0.0000, 0.0000, 1.0000, 0.0000]
++
++- name: Iowa child care includes a separately filing spouse's wages
++  period: 2025-01
++  input:
++    people:
++      a: {age: 30, person_id: 11, employment_income: 18000, weekly_hours_worked_before_lsr: 40}
++      b: {age: 35, person_id: 12, employment_income: 30000, weekly_hours_worked_before_lsr: 40}
++      child1: {age: 4, person_id: 13, parent_1_id: 11, childcare_hours_per_week: 40, pre_subsidy_childcare_expenses: 12000, ia_cca_provider_type: LICENSED_CENTER}
++      c: {age: 30, person_id: 21, employment_income: 18000, weekly_hours_worked_before_lsr: 40}
++      d: {age: 35, person_id: 22, employment_income: 30000, weekly_hours_worked_before_lsr: 40}
++      child2: {age: 4, person_id: 23, parent_1_id: 21, childcare_hours_per_week: 40, pre_subsidy_childcare_expenses: 12000, ia_cca_provider_type: LICENSED_CENTER}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      one: {members: [child1]}
++      two: {members: [child2]}
++    tax_units:
++      parent1: {members: [a, child1]}
++      spouse1: {members: [b]}
++      parent2: {members: [c, child2]}
++      spouse2: {members: [d]}
++    spm_units:
++      first: {members: [a, b, child1]}
++      second: {members: [c, d, child2]}
++    households:
++      first: {members: [a, b, child1], state_code: IA, is_homeless: true}
++      second: {members: [c, d, child2], state_code: IA}
++  output:
++    # IAC 441-170.2(1)e includes both wages. $48,000 exceeds 160% of $26,650.
++    ia_cca: [0.0000, 0.0000]
++
++- name: Alaska child care counts a separately filing spouse in each family
++  period: 2025-01
++  input:
++    people:
++      a: {age: 30, person_id: 11, employment_income: 18000, weekly_hours_worked_before_lsr: 40}
++      b: {age: 35, person_id: 12, employment_income: 30000, weekly_hours_worked_before_lsr: 40}
++      child1: {age: 4, person_id: 13, parent_1_id: 11, childcare_hours_per_week: 40, pre_subsidy_childcare_expenses: 12000}
++      c: {age: 30, person_id: 21, employment_income: 18000, weekly_hours_worked_before_lsr: 40}
++      d: {age: 35, person_id: 22, employment_income: 30000, weekly_hours_worked_before_lsr: 40}
++      child2: {age: 4, person_id: 23, parent_1_id: 21, childcare_hours_per_week: 40, pre_subsidy_childcare_expenses: 12000}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      one: {members: [child1]}
++      two: {members: [child2]}
++    tax_units:
++      parent1: {members: [a, child1]}
++      spouse1: {members: [b]}
++      parent2: {members: [c, child2]}
++      spouse2: {members: [d]}
++    spm_units:
++      first: {members: [a, b, child1]}
++      second: {members: [c, d, child2]}
++    households:
++      first: {members: [a, b, child1], state_code: AK, is_homeless: true}
++      second: {members: [c, d, child2], state_code: AK}
++  output:
++    ak_ccap_family_member: [true, true, true, true, true, true]
++
++- name: Wisconsin spouses sharing a household live together on all four separate returns
++  period: 2026
++  input:
++    people:
++      a: {age: 45}
++      b: {age: 44}
++      c: {age: 45}
++      d: {age: 44}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++    tax_units:
++      one: {members: [a], filing_status: SEPARATE}
++      two: {members: [b], filing_status: SEPARATE}
++      three: {members: [c], filing_status: SEPARATE}
++      four: {members: [d], filing_status: SEPARATE}
++    households:
++      first: {members: [a, b], state_code: WI, is_homeless: true}
++      second: {members: [c, d], state_code: WI}
++  output:
++    wi_unemployment_lived_with_spouse: [true, true, true, true]
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_co_resident_spouse_index.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_co_resident_spouse_index.yaml
+new file mode 100644
+index 000000000000..cef1cd768faa
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_co_resident_spouse_index.yaml
+@@ -0,0 +1,64 @@
++- name: SSI treats homeless spouses as individuals and keeps their marriages
++  period: 2026
++  input:
++    people:
++      claimant: {age: 70}
++      worker: {age: 60, employment_income: 24000}
++      first: {age: 70}
++      second: {age: 70}
++      housed: {age: 70}
++      spouse: {age: 60, employment_income: 24000}
++    marital_units:
++      a: {members: [claimant, worker]}
++      b: {members: [first, second]}
++      c: {members: [housed, spouse]}
++    tax_units:
++      a: {members: [claimant, worker]}
++      b: {members: [first, second]}
++      c: {members: [housed, spouse]}
++    households:
++      a: {members: [claimant, worker], is_homeless: true}
++      b: {members: [first, second], is_homeless: true}
++      c: {members: [housed, spouse]}
++  output:
++    # 12 x 994 each without a residence. Housed, 12 x (1491 - (2000 - 85)/2).
++    is_ssi_married: [true, true, true, true, true, true]
++    # Each pair shares a household and marital unit. SI 00835.060 B.7
++    # changes the SSI payment, leaving each spouse linked to the other.
++    ssi_co_resident_spouse_index: [1, 0, 3, 2, 5, 4]
++    ssi: [11928, 0, 11928, 11928, 6402, 0]
++
++- name: A child without a residence has no parental income or resource deeming
++  period: 2026
++  input:
++    people:
++      p1: {age: 40, person_id: 1, employment_income: 42000}
++      c1: {age: 10, parent_1_id: 1, is_blind: true}
++      p2: {age: 40, person_id: 2, employment_income: 42000}
++      c2: {age: 10, parent_1_id: 2, is_blind: true}
++      p3: {age: 40, person_id: 3, bank_account_assets: 4500}
++      c3: {age: 10, parent_1_id: 3, is_blind: true}
++      p4: {age: 40, person_id: 4, bank_account_assets: 3999}
++      c4: {age: 10, parent_1_id: 4, is_blind: true}
++      p5: {age: 40, person_id: 5, bank_account_assets: 4001}
++      c5: {age: 10, parent_1_id: 5, is_blind: true}
++      adult: {age: 40, employment_income: 42000}
++      unrelated: {age: 10, is_blind: true}
++    tax_units:
++      a: {members: [p1, c1]}
++      b: {members: [p2, c2]}
++      c: {members: [p3, c3]}
++      d: {members: [p4, c4]}
++      e: {members: [p5, c5]}
++      f: {members: [adult, unrelated]}
++    households:
++      a: {members: [p1, c1], is_homeless: true}
++      b: {members: [p2, c2]}
++      c: {members: [p3, c3], is_homeless: true}
++      d: {members: [p4, c4]}
++      e: {members: [p5, c5]}
++      f: {members: [adult, unrelated]}
++  output:
++    # 12 x 994 without deeming. Housed, (3500 - 85)/2 - 994 - 20
++    # counts, leaving 12 x 300.50. Savings above 2000 + 2000 bar SSI.
++    ssi: [0, 11928, 0, 3606, 0, 11928, 0, 11928, 0, 0, 0, 11928]
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_household_separation_applies.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_household_separation_applies.yaml
+new file mode 100644
+index 000000000000..9d4da73cd1cf
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_household_separation_applies.yaml
+@@ -0,0 +1,53 @@
++- name: Effective separation on either spouse separates only their SSI budget
++  period: 2026
++  input:
++    people:
++      resident: {age: 70, is_in_residential_care_facility: true, ssi_household_separation_applies: true}
++      home: {age: 70, social_security_retirement: 23856}
++      first: {age: 70, is_in_residential_care_facility: true, social_security_retirement: 18000}
++      second: {age: 70, is_in_residential_care_facility: true, social_security_retirement: 3600, ssi_household_separation_applies: true}
++      pa: {age: 70, pa_ssp_care_home: PERSONAL_CARE}
++      spouse: {age: 70, social_security_retirement: 23856}
++      together: {age: 70}
++      partner: {age: 70}
++    marital_units:
++      a: {members: [resident, home]}
++      b: {members: [first, second]}
++      c: {members: [pa, spouse]}
++      d: {members: [together, partner]}
++    tax_units:
++      a: {members: [resident, home]}
++      b: {members: [first, second]}
++      c: {members: [pa, spouse]}
++      d: {members: [together, partner]}
++    households:
++      a: {members: [resident, home], state_code: TX}
++      b: {members: [first, second], state_code: TX}
++      c: {members: [pa, spouse], state_code: PA}
++      d: {members: [together, partner], state_code: TX}
++  output:
++    # Individuals get 12 x 994 or 12 x (994 - 300 + 20), with zero
++    # above 1014 monthly. Together each gets 12 x 1491 / 2.
++    ssi: [11928, 0, 0, 8568, 11928, 0, 8946, 8946]
++
++- name: Temporary stay, move, effective separation and reunion
++  period: 2026
++  input:
++    people:
++      claimant: {age: 70}
++      spouse:
++        age: 60
++        bank_account_assets: 3001
++        is_in_residential_care_facility: {2026-01: true, 2026-03: true, 2026-04: true}
++        ssi_household_separation_applies: {2026-04: true}
++    marital_units:
++      pair: {members: [claimant, spouse]}
++    households:
++      home: {members: [claimant, spouse], state_code: TX}
++  output:
++    # 3001 > 3000 except when separated. Only April pays 994.
++    ssi:
++      2026-01: [0, 0]
++      2026-03: [0, 0]
++      2026-04: [994, 0]
++      2026-05: [0, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_parent_monthly_wages.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_parent_monthly_wages.yaml
+new file mode 100644
+index 000000000000..8c8ebf048bb3
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_parent_monthly_wages.yaml
+@@ -0,0 +1,93 @@
++- name: Monthly parental wages distinguish two Kansas families with identical annual earnings
++  period: 2027
++  input:
++    people:
++      steady: {age: 40, person_id: 1, employment_income: 31212, child_support_expense: 2400}
++      first: {age: 10, person_id: 2, parent_1_id: 1, meets_ssi_disability_criteria: true, child_support_received: 4320}
++      falling:
++        age: 40
++        person_id: 3
++        employment_income: 31212
++        child_support_expense: 2400
++        ssi_parent_monthly_wages:
++          2027-01: 3801
++          2027-02: 3801
++          2027-03: 3801
++          2027-04: 3801
++          2027-05: 3801
++          2027-06: 3801
++          2027-07: 1401
++          2027-08: 1401
++          2027-09: 1401
++          2027-10: 1401
++          2027-11: 1401
++          2027-12: 1401
++      second: {age: 10, person_id: 4, parent_1_id: 3, meets_ssi_disability_criteria: true, child_support_received: 4320}
++    tax_units:
++      a: {members: [steady, first]}
++      b: {members: [falling, second]}
++    marital_units:
++      a: {members: [steady]}
++      b: {members: [first]}
++      c: {members: [falling]}
++      d: {members: [second]}
++    households:
++      a: {members: [steady, first], state_code: KS}
++      b: {members: [falling, second], state_code: KS}
++  output:
++    # (wages - 200 - 85)/2 - 1029, floored at zero, gives 129 or
++    # 729 then 0. Each child counts 360 x 2/3 - 20 = 220 more.
++    # Subtract 12 x 349 or 6 x (949 + 220) from 12 x 1029.
++    ssi_countable_income: [0, 4188, 0, 7014]
++    ssi: [0, 8160, 0, 5334]
++
++- name: Missing months retain the annual average while explicit wages replace only wages
++  period: 2027
++  input:
++    people:
++      parent:
++        age: 40
++        person_id: 1
++        employment_income: 31212
++        child_support_expense: 2400
++        pre_tax_health_insurance_premiums: 1200
++        self_employment_income: 1200
++        ssi_parent_monthly_wages: {2027-01: 0, 2027-02: 150, 2027-03: 3801}
++      child: {age: 10, person_id: 2, parent_1_id: 1, is_blind: true}
++    marital_units:
++      a: {members: [parent]}
++      b: {members: [child]}
++    tax_units:
++      a: {members: [parent, child]}
++    households:
++      a: {members: [parent, child]}
++  output:
++    # 200 support exhausts the first two months. Then 100 premiums
++    # and 100 self-employment offset. (3801 or 2601 - 285)/2 - 1029.
++    ssi_unearned_income_deemed_from_ineligible_parent_monthly:
++      2027-01: [0, 0]
++      2027-02: [0, 0]
++      2027-03: [0, 729]
++      2027-04: [0, 129]
++
++- name: Student parent uses actual monthly wages for the exclusion
++  period: 2027
++  input:
++    people:
++      parent:
++        age: 21
++        person_id: 1
++        is_full_time_student: true
++        ssi_parent_monthly_wages: {2027-01: 5001}
++      child: {age: 2, person_id: 2, parent_1_id: 1, is_blind: true}
++    marital_units:
++      a: {members: [parent]}
++      b: {members: [child]}
++    tax_units:
++      a: {members: [parent, child]}
++    households:
++      a: {members: [parent, child]}
++  output:
++    # (5001 - 2500 student exclusion - 85)/2 - 1029 = 179.
++    ssi_unearned_income_deemed_from_ineligible_parent_monthly:
++      2027-01: [0, 179]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/mn_msa.yaml b/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/mn_msa.yaml
+index 53678bf04d8a..1b34315eb738 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/mn_msa.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/mn_msa.yaml
+@@ -143,7 +143,7 @@
+     # $1,090 - ($1,029 - $20) = $81. The shared standard of $778.67 is below $1,009.
+     mn_msa: [81, 81, 0, 111, 81]
+ 
+-- name: Parental income that ends SSI leaves a homeless blind child on the living-alone standard
++- name: A homeless blind child keeps SSI and the living-alone standard whatever the parent earns
+   period: 2026
+   absolute_error_margin: 0.01
+   input:
+@@ -171,8 +171,10 @@
+       second: {members: [housed_parent, housed_child], state_code: MN}
+       third: {members: [guardian_parent, ward], state_code: MN, is_homeless: true}
+   output:
+-    # SSI still deems income. $1,055 - $994 = $61, plus $57 and $50.70 for the ward.
+-    mn_msa: [732, 0, 2_024.40]
++    # Without a residence no parent's income counts (POMS SI 01310.140 B.1.b), so
++    # each homeless child gets $994 of SSI: $1,055 - ($994 - $20) = $81 a month.
++    # The ward also gets $57 for the payee and 5% of $994, $49.70, for the guardian.
++    mn_msa: [972, 0, 2_252.40]
+ 
+ - name: Annual false entries keep a shared couple on the ordinary standard
+   period: 2026
+@@ -362,3 +364,38 @@
+     mn_msa:
+       2024-03: 81
+       2024-04: 0
++
++- name: A homeless blind child whose own income ends SSI lives with others
++  # Combined Manual 0020.21 gives the standard for living alone for "being
++  # homeless" to somebody who "receives SSI with Federal Living Arrangement A".
++  # Somebody who "does NOT receive SSI solely due to excess income, and lives
++  # with others" gets the standard for living with others.
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent_1: &parent_with_wages {age: 40, employment_income: 49_212, own_children_in_household: 1}
++      # $1,014 a month of Social Security ends SSI.
++      without_ssi: {age: 10, is_blind: true, social_security_survivors: 12_168}
++      parent_2: *parent_with_wages
++      # $1,013 a month leaves the last $1 of SSI.
++      with_last_dollar: {age: 10, is_blind: true, social_security_survivors: 12_156}
++    marital_units:
++      parent_1: {members: [parent_1]}
++      without_ssi: {members: [without_ssi]}
++      parent_2: {members: [parent_2]}
++      with_last_dollar: {members: [with_last_dollar]}
++    tax_units: &homeless_families
++      first: {members: [parent_1, without_ssi]}
++      second: {members: [parent_2, with_last_dollar]}
++    spm_units: *homeless_families
++    households:
++      first: {members: [parent_1, without_ssi], state_code: MN, is_homeless: true}
++      second: {members: [parent_2, with_last_dollar], state_code: MN, is_homeless: true}
++  output:
++    # $994 - ($1,014 - $20) and $994 - ($1,013 - $20). No parent's income counts.
++    ssi: [0, 0, 0, 1]
++    mn_msa_living_arrangement: [INDIVIDUAL_LIVING_WITH_OTHERS, INDIVIDUAL_LIVING_WITH_OTHERS, INDIVIDUAL_LIVING_WITH_OTHERS, INDIVIDUAL_LIVING_ALONE]
++    # Without SSI: $1,014 - $20 = $994 is above $755.33.
++    # With $1 of SSI: $1,055 - ($994 - $20) = $81.
++    mn_msa_person: [0, 0, 0, 81]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/mn_msa_shared_home.yaml b/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/mn_msa_shared_home.yaml
+index bce92f23cce1..cb6a515a9f48 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/mn_msa_shared_home.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mn/dhs/msa/mn_msa_shared_home.yaml
+@@ -513,9 +513,9 @@
+       housed: {members: [housed_parent, housed_child], state_code: {2024: MN, 2025: MN, 2026: MN}}
+   output:
+     ssi_federal_living_arrangement:
+-      2024-01: [OWN_HOUSEHOLD, CHILD_IN_PARENTAL_HOUSEHOLD, OWN_HOUSEHOLD, CHILD_IN_PARENTAL_HOUSEHOLD]
+-      2025-01: [OWN_HOUSEHOLD, CHILD_IN_PARENTAL_HOUSEHOLD, OWN_HOUSEHOLD, CHILD_IN_PARENTAL_HOUSEHOLD]
+-      2026-01: [OWN_HOUSEHOLD, CHILD_IN_PARENTAL_HOUSEHOLD, OWN_HOUSEHOLD, CHILD_IN_PARENTAL_HOUSEHOLD]
++      2024-01: [OWN_HOUSEHOLD, OWN_HOUSEHOLD, OWN_HOUSEHOLD, CHILD_IN_PARENTAL_HOUSEHOLD]
++      2025-01: [OWN_HOUSEHOLD, OWN_HOUSEHOLD, OWN_HOUSEHOLD, CHILD_IN_PARENTAL_HOUSEHOLD]
++      2026-01: [OWN_HOUSEHOLD, OWN_HOUSEHOLD, OWN_HOUSEHOLD, CHILD_IN_PARENTAL_HOUSEHOLD]
+     # Homeless: $1,004 - ($943 - $20), $1,028 - ($967 - $20) and
+     # $1,055 - ($994 - $20) are $81 each.
+     # Housed: $923, $947 and $974 are above $721, $737.33 and $755.33.
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_student_exclusion.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_student_exclusion.py
+index 1e0e1c5de5d7..9d0da38db18e 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_student_exclusion.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_student_exclusion.py
+@@ -9,12 +9,21 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spo
+ )
+ 
+ 
+-def ssi_earned_in_month(person, month):
++def ssi_earned_in_month(person, month, *, parent_wages=None):
+     """Honor monthly-supplied ssi_earned_income before falling back to year/12."""
+     supplied = monthly_input(person, month, "ssi_earned_income")
+     if supplied is not None:
+         return supplied
+-    return person("ssi_earned_income", month)
++    earned = person("ssi_earned_income", month)
++    if parent_wages is None or not np.any(parent_wages >= 0):
++        return earned
++    # Replace only the wage component. As in ssi_earned_income, cafeteria
++    # plan premiums cannot reduce earnings from other sources.
++    wages = person("employment_income", month)
++    premiums = max_(0, person("pre_tax_health_insurance_premiums", month))
++    old_net = wages - min_(max_(0, wages), premiums)
++    new_net = max_(0, parent_wages - premiums)
++    return where(parent_wages >= 0, earned - old_net + new_net, earned)
+ 
+ 
+ def ssi_student_earnings(person, period, parameters, earned):
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_deemed_income.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_deemed_income.py
+index 3528fed05f81..3130fcd7bd44 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_deemed_income.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/_ssi_parental_deemed_income.py
+@@ -162,15 +162,23 @@ def ssi_parental_deemed_income(
+ 
+     def _earned_for(month):
+         if earned_income is None:
+-            return ssi_earned_in_month(person, month)
++            return ssi_earned_in_month(
++                person, month, parent_wages=person("ssi_parent_monthly_wages", month)
++            )
+         if callable(earned_income):
+             return earned_income(month)
+         return earned_income
+ 
+     def _student_earned_for(month):
+         if earned_income is None:
+-            return person("ssi_student_earned_income", month)
+-        return ssi_student_earnings(person, month, parameters, _earned_for(month))
++            wages = person("ssi_parent_monthly_wages", month)
++            usual = person("ssi_student_earned_income", month)
++            if not np.any(wages >= 0):
++                return usual
++        counted = ssi_student_earnings(person, month, parameters, _earned_for(month))
++        if earned_income is None:
++            return where(wages >= 0, counted, usual)
++        return counted
+ 
+     earned = _earned_for(period)
+     if unearned is None:
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ssi_parent_monthly_wages.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ssi_parent_monthly_wages.py
+new file mode 100644
+index 000000000000..cae4f4c0556d
+--- /dev/null
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ssi_parent_monthly_wages.py
+@@ -0,0 +1,27 @@
++from policyengine_us.model_api import *
++
++
++class ssi_parent_monthly_wages(Variable):
++    value_type = float
++    entity = Person
++    definition_period = MONTH
++    unit = USD
++    default_value = -1
++    label = "Monthly gross wages for SSI parental deeming"
++    documentation = (
++        "Enter gross wages before pretax premiums on the parent for each "
++        "known month. Zero means no wages. Negative or omitted entries "
++        "retain the annual average. Entered months take precedence even "
++        "when their sum differs from annual employment income. Other "
++        "earnings and pretax premiums retain their annual averages. "
++        "A monthly ssi_earned_income entry takes precedence over this entry. "
++        "The model counts wages in the month received, so a November or "
++        "December raise lowers this year's payment here even though SSI "
++        "pays continuing recipients based on income two months earlier "
++        "and would apply the raise next year."
++    )
++    reference = "https://www.ecfr.gov/current/title-20/section-416.1165"
++
++    def formula(person, period, parameters):
++        # Missing months use the annual average, never a previous month's pay.
++        return person.filled_array(-1)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py
+index fad1b4831e85..533ec81d43db 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py
+@@ -92,8 +92,12 @@ def _ssi_established_spouse_indices(person, period, first, second):
+ 
+ 
+ def _ssi_spouse_index(person, period):
+-    """Use the cached yearly spouse row, excluding monthly separations."""
+-    spouse = person("ssi_co_resident_spouse_index", period.this_year)
++    """The spouse's row for SSI: none without a residence or in a month apart."""
++    year = period.this_year
++    spouse = person("ssi_co_resident_spouse_index", year)
++    # POMS SI 01310.140 B.1.b and SI 00835.060 B.7 treat spouses
++    # without a residence as individuals for both deeming and payment.
++    spouse = where(person.household("is_homeless", year), -1, spouse)
+     if period.unit == MONTH:
+         spouse = where(_ssi_spouses_separated(person, period), -1, spouse)
+     return spouse
+@@ -107,10 +111,14 @@ def _ssi_spouses_separated(person, period):
+     neither an eligible spouse nor a member of the other's household
+     (20 CFR 416.1801(c)).
+     """
+-    barred = person("ssi_public_institution_exclusion_applies", period)
++    separate = person("ssi_public_institution_exclusion_applies", period) | person(
++        "ssi_household_separation_applies", period
++    )
+     spouse = person("ssi_co_resident_spouse_index", period.this_year)
+-    spouse_barred = (spouse >= 0) & barred[np.maximum(spouse, 0)]
+-    return person("pa_ssp_personal_care_separation", period) | barred | spouse_barred
++    spouse_separate = (spouse >= 0) & separate[np.maximum(spouse, 0)]
++    return (
++        person("pa_ssp_personal_care_separation", period) | separate | spouse_separate
++    )
+ 
+ 
+ def _ssi_monthly_joint_claim(person, period):
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/ssi_countable_resources.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/ssi_countable_resources.py
+index 9d7ef9dd0247..cfbfbec56c43 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/ssi_countable_resources.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/ssi_countable_resources.py
+@@ -17,4 +17,12 @@ class ssi_countable_resources(Variable):
+         "https://secure.ssa.gov/poms.nsf/lnx/0501140000",  # POMS SI 01140.000 - Types of Countable Resources
+     )
+ 
+-    adds = "gov.ssa.ssi.eligibility.resources.countable"
++    dtype = np.float64
++
++    def formula(person, period, parameters):
++        sources = parameters(period).gov.ssa.ssi.eligibility.resources.countable
++        # Recover each balance's cents before adding across asset types.
++        cents = np.zeros(person.count, dtype=np.float64)
++        for source in sources:
++            cents += np.rint(person(source, period).astype(np.float64) * 100)
++        return cents / 100
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/_ssi_parental_deeming_child.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/_ssi_parental_deeming_child.py
+index 647d40d8540a..45b1dbc89a5b 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/_ssi_parental_deeming_child.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/_ssi_parental_deeming_child.py
+@@ -11,4 +11,7 @@ def _ssi_parental_deeming_child(person, period):
+         person("is_child", year)
+         & ~_ssi_is_married(person, year)
+         & ~person("is_household_head", year)
++        # POMS SI 01310.140 B.1.b requires a shared residence.
++        # The annual flag excludes people receiving free shelter all month.
++        & ~person.household("is_homeless", year)
+     )
+diff --git a/policyengine_us/variables/gov/ssa/ssi/ssi_household_separation_applies.py b/policyengine_us/variables/gov/ssa/ssi/ssi_household_separation_applies.py
+new file mode 100644
+index 000000000000..420ab6fd292c
+--- /dev/null
++++ b/policyengine_us/variables/gov/ssa/ssi/ssi_household_separation_applies.py
+@@ -0,0 +1,22 @@
++from policyengine_us.model_api import *
++
++
++class ssi_household_separation_applies(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = MONTH
++    label = "SSI household separation applies to the spouses"
++    documentation = (
++        "Enter on either spouse for each month SSI treats them as living "
++        "apart, starting the month after they cease sharing a household. "
++        "This includes permanent institutional placement even in a shared "
++        "room. Omit for temporary absences and months back together."
++    )
++    reference = (
++        "https://www.ecfr.gov/current/title-20/section-416.1830",
++        "https://secure.ssa.gov/poms.nsf/lnx/0500501154",
++    )
++
++    def formula(person, period, parameters):
++        # An earlier separation does not establish this month's status.
++        return person.filled_array(False)
+diff --git a/policyengine_us/variables/gov/states/_spouses.py b/policyengine_us/variables/gov/states/_spouses.py
+index 902b2be46c27..da9b526d57c5 100644
+--- a/policyengine_us/variables/gov/states/_spouses.py
++++ b/policyengine_us/variables/gov/states/_spouses.py
+@@ -5,7 +5,6 @@ from policyengine_us.variables.household.demographic.person._parent_links import
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_total,
+-    _ssi_spouse_index,
+ )
+ 
+ 
+@@ -58,4 +57,6 @@ def state_couple_total(person, year, values):
+ 
+ def state_is_married(person, year):
+     """Declared spouses, including apart, or the identified default-group pair."""
+-    return _state_retained_pair(person, year) | (_ssi_spouse_index(person, year) >= 0)
++    return _state_retained_pair(person, year) | (
++        person("ssi_co_resident_spouse_index", year) >= 0
++    )
+diff --git a/policyengine_us/variables/gov/states/ak/dpa/ccap/eligibility/ak_ccap_family_member.py b/policyengine_us/variables/gov/states/ak/dpa/ccap/eligibility/ak_ccap_family_member.py
+index 5ed5a5d3a48e..2efaae7f31cb 100644
+--- a/policyengine_us/variables/gov/states/ak/dpa/ccap/eligibility/ak_ccap_family_member.py
++++ b/policyengine_us/variables/gov/states/ak/dpa/ccap/eligibility/ak_ccap_family_member.py
+@@ -1,9 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.tools.parameters import FIRST_MODELED_YEAR
+ from policyengine_us.variables.gov.hhs.hhs_smi import smi_size_factor
+-from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+-    _ssi_spouse_index,
+-)
+ from policyengine_us.variables.gov.states.dc.dhs.tanf.dc_tanf_is_assistance_unit_member import (
+     PARENT_AGE_GAP,
+ )
+@@ -127,7 +124,7 @@ def ccap_family(person, period, parameters):
+             co_parent |= shared
+             co_parent[other[shared]] = True
+ 
+-    spouse = _ssi_spouse_index(person, year)
++    spouse = person("ssi_co_resident_spouse_index", year)
+     joint = person("is_tax_unit_head_or_spouse", year) & person.tax_unit(
+         "tax_unit_married", year
+     )
+diff --git a/policyengine_us/variables/gov/states/ia/hhs/cca/_application_family.py b/policyengine_us/variables/gov/states/ia/hhs/cca/_application_family.py
+index 331e12ff583f..20cf6de928e3 100644
+--- a/policyengine_us/variables/gov/states/ia/hhs/cca/_application_family.py
++++ b/policyengine_us/variables/gov/states/ia/hhs/cca/_application_family.py
+@@ -8,9 +8,6 @@ common child" (Employees' Manual 13-G, page 56).
+ """
+ 
+ from policyengine_us.model_api import *
+-from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+-    _ssi_spouse_index,
+-)
+ from policyengine_us.variables.gov.states.ia.hhs.cca._minor_parent_application import (
+     child_count,
+     has_unlinked_child,
+@@ -56,7 +53,7 @@ def family_of(person, period, parameters, children):
+     has_ids = has_parent_ids(person, year)
+     reports_child = has_unlinked_child(person, period)
+     first, second = parent_rows(person, year)
+-    spouse = _ssi_spouse_index(person, year)
++    spouse = person("ssi_co_resident_spouse_index", year)
+     files = person("is_tax_unit_head_or_spouse", year)
+     is_head = person("is_tax_unit_head", year)
+     head = person.tax_unit.max(np.where(is_head, rows, -1)).astype(int)
+diff --git a/policyengine_us/variables/gov/states/ia/hhs/cca/_minor_parent_application.py b/policyengine_us/variables/gov/states/ia/hhs/cca/_minor_parent_application.py
+index 8e64e6508189..78438b61d2e8 100644
+--- a/policyengine_us/variables/gov/states/ia/hhs/cca/_minor_parent_application.py
++++ b/policyengine_us/variables/gov/states/ia/hhs/cca/_minor_parent_application.py
+@@ -9,9 +9,6 @@ SPM units where they do (ia_cca_minor_parent_is_known).
+ 
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.hhs.tax_unit_fpg import fpg
+-from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+-    _ssi_spouse_index,
+-)
+ from policyengine_us.variables.gov.states.ia.hhs.cca.ia_cca_provider_type import (
+     IACCAProviderType,
+ )
+@@ -29,7 +26,9 @@ def parent_rows(person, period):
+     """
+     rows = co_resident_parent_indices(person, period)
+     named, second = np.maximum(*rows), np.minimum(*rows)
+-    spouse = np.where(named >= 0, _ssi_spouse_index(person, period)[named], -1)
++    spouse = np.where(
++        named >= 0, person("ssi_co_resident_spouse_index", period)[named], -1
++    )
+     return named, np.where(second >= 0, second, spouse)
+ 
+ 
+@@ -74,7 +73,7 @@ def is_minor(person, period, parameters):
+ 
+ def is_of_age(person, period, parameters):
+     """Whether each person is of full age. Marriage ends minority (Iowa Code 599.1)."""
+-    is_married = _ssi_spouse_index(person, period.this_year) >= 0
++    is_married = person("ssi_co_resident_spouse_index", period.this_year) >= 0
+     return is_married | ~is_minor(person, period, parameters)
+ 
+ 
+@@ -271,7 +270,7 @@ def is_in_adults_family(person, period, parameters):
+     has_minors_child = of_age & (child_count(person, year, minors_child) > 0)
+     adult = of_age & ~has_minors_child
+     adults_child = is_child_of(person, year, adult)
+-    spouse = _ssi_spouse_index(person, year)
++    spouse = person("ssi_co_resident_spouse_index", year)
+     belongs = (
+         ~has_minors_child
+         | adults_child
+@@ -323,7 +322,7 @@ def adults_yearly_income(spm_unit, period, parameters):
+     year = period.this_year
+     person = spm_unit.members
+     in_family = is_in_adults_family(person, period, parameters)
+-    single = _ssi_spouse_index(person, year) < 0
++    single = person("ssi_co_resident_spouse_index", year) < 0
+     dependent = ~person("is_tax_unit_head_or_spouse", year)
+     child = is_child_of(person, year, in_family)
+     counts_earnings = ~(
+diff --git a/policyengine_us/variables/gov/states/wi/tax/income/subtractions/wi_unemployment_lived_with_spouse.py b/policyengine_us/variables/gov/states/wi/tax/income/subtractions/wi_unemployment_lived_with_spouse.py
+index 5a3ed862d06c..ceababfe6bc4 100644
+--- a/policyengine_us/variables/gov/states/wi/tax/income/subtractions/wi_unemployment_lived_with_spouse.py
++++ b/policyengine_us/variables/gov/states/wi/tax/income/subtractions/wi_unemployment_lived_with_spouse.py
+@@ -1,7 +1,4 @@
+ from policyengine_us.model_api import *
+-from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+-    _ssi_spouse_index,
+-)
+ 
+ 
+ class wi_unemployment_lived_with_spouse(Variable):
+@@ -44,7 +41,7 @@ class wi_unemployment_lived_with_spouse(Variable):
+         lived_apart = tax_unit("eitc_spouses_lived_apart_last_six_months", period)
+         shared_home_before_separating = separated & ~lived_apart
+         # Spouses can share a household and marital unit across tax units.
+-        has_resident_spouse = _ssi_spouse_index(person, period) >= 0
++        has_resident_spouse = person("ssi_co_resident_spouse_index", period) >= 0
+         lived_together = (
+             tax_unit("cohabitating_spouses", period)
+             | tax_unit.any(filer & has_resident_spouse)
