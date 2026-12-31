@@ -1,0 +1,113 @@
+diff --git a/changelog.d/mi-exemptions-unrelated-residents.fixed.md b/changelog.d/mi-exemptions-unrelated-residents.fixed.md
+index f02b48334e86..86d99257fadf 100644
+--- a/changelog.d/mi-exemptions-unrelated-residents.fixed.md
++++ b/changelog.d/mi-exemptions-unrelated-residents.fixed.md
+@@ -1 +1 @@
+-Michigan's personal and special exemptions leave out an unrelated resident whom the filer can't claim. A filer with $60,000 of wages and a housemate with $10,000 of interest owes $2,303.50 in 2025 instead of $2,057.00. The home heating credit counts the same exemptions, so a filer with $11,600 of wages and a housemate with $9,000 of interest gets $118.80 instead of $245.40.
++Michigan's personal and special exemptions leave out an unrelated resident whom the filer can't claim. A filer with $60,000 of wages and a housemate with $10,000 of interest owes $2,303.50 in 2025 instead of $2,057.00. The home heating credit leaves out the same resident. A filer with $11,600 of wages, a housemate with $9,000 of interest and no heating costs entered gets $118.80 instead of $245.40.
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mi/tax/income/exemptions/mi_exemptions_unrelated_residents.yaml b/policyengine_us/tests/policy/baseline/gov/states/mi/tax/income/exemptions/mi_exemptions_unrelated_residents.yaml
+index f40df8ccbfbf..9ac818a6136e 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mi/tax/income/exemptions/mi_exemptions_unrelated_residents.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mi/tax/income/exemptions/mi_exemptions_unrelated_residents.yaml
+@@ -510,3 +510,44 @@
+   output:
+     # The housemate is left out of both counts: 1 of 1.
+     mi_home_heating_credit_eligible_rate: 1
++
++- name: Count before 2015
++  period: 2014
++  input: &four
++    people:
++      F: {<<: *filer, employment_income: 64_000, mi_disabled_exemption_eligible_person: false}
++      C: {<<: *child, age: 4, mi_disabled_exemption_eligible_person: false}
++      D: {<<: *child, age: 9, mi_disabled_exemption_eligible_person: false}
++      U: {<<: *resident, taxable_interest_income: 8_500, mi_disabled_exemption_eligible_person: false}
++    tax_units:
++      return: {members: [F, C, D, U]}
++    households:
++      home: {members: [F, C, D, U], state_code: MI}
++  output:
++    # Nobody is left out before 2015: 4 people.
++    mi_exemptions_count: 4
++
++- name: Count in 2015
++  period: 2015
++  input: *four
++  output:
++    # U's 8,500 is over the limit of 4,000 for a dependent: 4 - 1.
++    mi_exemptions_count: 3
++
++- name: Filer pays over half of the support costs entered
++  period: 2025
++  absolute_error_margin: 0.005
++  input:
++    <<: *home
++    people:
++      F: {<<: *filer, employment_income: 16_000}
++      U:
++        <<: *resident
++        taxable_interest_income: 5_000
++        care_and_support_payments_from_tax_filer: 7_000
++        care_and_support_costs: 12_000
++  output:
++    # 7,000 is over half of 12,000, and 5,000 is below 5,200. Two exemptions,
++    # 2 * 5,800, and (815 - 3.5% * 16,000) * 60%.
++    mi_exemptions: 11_600
++    mi_home_heating_credit: 153.0000
+diff --git a/policyengine_us/variables/gov/states/mi/tax/income/credits/home_heating/mi_home_heating_credit_eligible_rate.py b/policyengine_us/variables/gov/states/mi/tax/income/credits/home_heating/mi_home_heating_credit_eligible_rate.py
+index b93268ed431c..f004b2d68f24 100644
+--- a/policyengine_us/variables/gov/states/mi/tax/income/credits/home_heating/mi_home_heating_credit_eligible_rate.py
++++ b/policyengine_us/variables/gov/states/mi/tax/income/credits/home_heating/mi_home_heating_credit_eligible_rate.py
+@@ -1,6 +1,6 @@
+ from policyengine_us.model_api import *
+-from policyengine_us.variables.household.demographic.person.is_qualifying_relative_dependent import (
+-    unclaimable_unrelated_person,
++from policyengine_us.variables.gov.states.mi.tax.income.exemptions.mi_exemptions_count import (
++    left_out_of_heating_credit,
+ )
+ 
+ 
+@@ -17,10 +17,7 @@ class mi_home_heating_credit_eligible_rate(Variable):
+         dependent_elsewhere = person("claimed_as_dependent_on_another_return", period)
+         ft_student = person("is_full_time_student", period)
+ 
+-        # The income limit for an unrelated dependent starts in 2015 here.
+-        excluded = np.zeros(person.count, dtype=bool)
+-        if period.start.year >= 2015:
+-            excluded = unclaimable_unrelated_person(person, period, parameters)
++        excluded = left_out_of_heating_credit(person, period, parameters)
+         eligible_person = ~excluded & ~(ft_student & dependent_elsewhere)
+         eligible_people = tax_unit.sum(eligible_person)
+         # The heating credit is prorated based on the number of eligible people
+diff --git a/policyengine_us/variables/gov/states/mi/tax/income/exemptions/mi_exemptions_count.py b/policyengine_us/variables/gov/states/mi/tax/income/exemptions/mi_exemptions_count.py
+index 544e9e93e348..4c3e3848387e 100644
+--- a/policyengine_us/variables/gov/states/mi/tax/income/exemptions/mi_exemptions_count.py
++++ b/policyengine_us/variables/gov/states/mi/tax/income/exemptions/mi_exemptions_count.py
+@@ -1,9 +1,18 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.parameters import FIRST_MODELED_YEAR
+ from policyengine_us.variables.household.demographic.person.is_qualifying_relative_dependent import (
+     unclaimable_unrelated_person,
+ )
+ 
+ 
++def left_out_of_heating_credit(person, period, parameters):
++    """An unrelated resident whom the filer can't claim."""
++    # The federal tests for a dependent can't be worked out before this year.
++    if period.start.year < FIRST_MODELED_YEAR:
++        return np.zeros(person.count, dtype=bool)
++    return unclaimable_unrelated_person(person, period, parameters)
++
++
+ class mi_exemptions_count(Variable):
+     value_type = float
+     entity = TaxUnit
+@@ -21,7 +30,7 @@ class mi_exemptions_count(Variable):
+     def formula(tax_unit, period, parameters):
+         # MCL 206.527a(1)(c): "the number of exemptions claimed in the return".
+         person = tax_unit.members
+-        excluded = unclaimable_unrelated_person(person, period, parameters)
++        excluded = left_out_of_heating_credit(person, period, parameters)
+         special = person("mi_disabled_exemption_eligible_person", period) + person(
+             "mi_qualified_disabled_veteran", period
+         )
