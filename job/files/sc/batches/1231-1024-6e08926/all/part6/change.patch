@@ -1,0 +1,587 @@
+diff --git a/changelog.d/repair-us-012-colorado.fixed.md b/changelog.d/repair-us-012-colorado.fixed.md
+new file mode 100644
+index 000000000000..55fc4f9d38b0
+--- /dev/null
++++ b/changelog.d/repair-us-012-colorado.fixed.md
+@@ -0,0 +1,3 @@
++Colorado wage withholding uses taxable wages from 2027 when the employee's annual worksheet allowance is supplied.
++Colorado child care assistance counts net partnership profits when setting income eligibility and parent fees.
++From 2027, Colorado's Old Age Pension and state supplement treat a spouse or parent as covered by Medicaid in the months before a renewal that can end coverage, unless an application comes first.
+diff --git a/changelog.d/wa-partner-social-security-entry.fixed.md b/changelog.d/wa-partner-social-security-entry.fixed.md
+new file mode 100644
+index 000000000000..977b7e0e9b22
+--- /dev/null
++++ b/changelog.d/wa-partner-social-security-entry.fixed.md
+@@ -0,0 +1 @@
++For Washington's senior property tax exemption, enter an unmarried partner's Social Security in `wa_pte_cotenant_disposable_income` with the partner's other income. Since 2.301.24, a partner entered with `is_related_to_head_or_spouse: false` is off the owner's federal return, so the estimate no longer adds those benefits by itself.
+diff --git a/policyengine_us/parameters/gov/states/co/ccap/income/countable_income/sources.yaml b/policyengine_us/parameters/gov/states/co/ccap/income/countable_income/sources.yaml
+index a8fa26f227ff..098f53001dd9 100644
+--- a/policyengine_us/parameters/gov/states/co/ccap/income/countable_income/sources.yaml
++++ b/policyengine_us/parameters/gov/states/co/ccap/income/countable_income/sources.yaml
+@@ -5,6 +5,7 @@ values:
+     - employment_income
+     - self_employment_income
+     - sstb_self_employment_income
++    - co_ccap_partnership_income
+     - farm_operations_income
+     # Unearned income
+     - social_security
+diff --git a/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py b/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
+index 6c4fd80eae92..78b8337c21cf 100644
+--- a/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
++++ b/policyengine_us/tests/core/test_ssi_state_supplement_medicaid_dependency.py
+@@ -223,10 +223,11 @@ def test_co_oap_medicaid_branch_keeps_reported_coverage():
+     Spouse B, 40, earns $5,000/year as a SNAP workfare participant. With A's
+     income exempt the unit gets no SNAP, so B has no route to Medicaid and
+     B's earnings are deemed: (5,000 / 12 - 65) / 2 = 175.83/month, a grant
+-    of 856.17 paid as 856 (3.581(E)), or 10,272/year. Colorado ends no
++    of 856.17 paid as 856 (3.581(E)), from July on. Colorado ends no
+     coverage over the community engagement requirement before July 2027. The
+     three adults aged 40 have a July renewal, which makes the requirement
+-    count for them."""
++    count for them. It also shows that B had Medicaid from January to June,
++    so B's client gets 6 x 1,032 + 6 x 856 = 11,328/year."""
+     year = 2027
+     people = {
+         "client_a": {"age": {year: 62}},
+@@ -272,7 +273,7 @@ def test_co_oap_medicaid_branch_keeps_reported_coverage():
+     for name in variables:
+         np.testing.assert_array_equal(results[0][name], results[1][name])
+     assert results[0]["co_oap"][0] == pytest.approx(12_384)
+-    assert results[0]["co_oap"][2] == pytest.approx(10_272)
++    assert results[0]["co_oap"][2] == pytest.approx(11_328)
+ 
+ 
+ @pytest.mark.parametrize(
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..b48cb1cdc126
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/co/ccap/co_ccap_countable_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/co/ccap/co_ccap_countable_income.yaml
+new file mode 100644
+index 000000000000..ab4a75289634
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/co/ccap/co_ccap_countable_income.yaml
+@@ -0,0 +1,57 @@
++- name: Working partners and sole proprietors pay the same Denver fees
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      partner:
++        age: 30
++        weekly_hours_worked: 40
++        partnership_income: 40_000
++        expenses_deducted_from_business_and_rental_income: 5_000
++      child1: &child
++        age: 4
++        is_tax_unit_dependent: true
++        pre_subsidy_childcare_expenses: 12_000
++      proprietor: {age: 30, weekly_hours_worked: 40, self_employment_income: 40_000}
++      child2: *child
++      partner2: {age: 30, weekly_hours_worked: 40, partnership_income: 30_000}
++      child3: *child
++      proprietor2: {age: 30, weekly_hours_worked: 40, self_employment_income: 30_000}
++      child4: *child
++    spm_units: &units
++      a: {members: [partner, child1]}
++      b: {members: [proprietor, child2]}
++      c: {members: [partner2, child3]}
++      d: {members: [proprietor2, child4]}
++    families: *units
++    tax_units: *units
++    households:
++      a: {members: [partner, child1], state_code: CO, county: DENVER_COUNTY_CO}
++      b: {members: [proprietor, child2], state_code: CO, county: DENVER_COUNTY_CO}
++      c: {members: [partner2, child3], state_code: CO, county: DENVER_COUNTY_CO}
++      d: {members: [proprietor2, child4], state_code: CO, county: DENVER_COUNTY_CO}
++  output:
++    # 45,000 receipts less 5,000 expenses already gives 40,000 net.
++    # Monthly fee = floor(1% of net monthly income + 14% above the
++    # two-person guideline of 1,762.50 through September, then 1,803.33).
++    co_ccap_countable_income:
++      2026-09: [3_333.33, 3_333.33, 2_500, 2_500]
++    co_ccap_parent_fee:
++      2026-09: [253, 253, 128, 128]
++      2026-10: [247, 247, 122, 122]
++    # Subtract nine fees at the first rate and three at the second.
++    co_ccap_subsidy: [8_982, 8_982, 10_482, 10_482]
++
++- name: Count net partnership profit once without offsetting wages with losses
++  period: 2026
++  input:
++    state_code: [CO, CO, CO, CO]
++    employment_income: [12_000, 12_000, 12_000, 12_000]
++    partnership_income: [24_000, -6_000, 24_000, 0]
++    s_corp_income: [6_000, 0, 0, 6_000]
++    partnership_s_corp_income: [30_000, -6_000, 24_000, 6_000]
++    passive_partnership_s_corp_income: [0, 0, 24_000, 0]
++  output:
++    # 1,000 wages each month plus 2,000 for the first worker alone.
++    co_ccap_countable_income:
++      2026-10: [3_000, 1_000, 1_000, 1_000]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml b/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml
+index b04c54aa9c0d..844b7ef378c6 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.yaml
+@@ -208,3 +208,66 @@
+       2027-05: [0, 0]
+       2027-06: [230, 0]
+       2027-12: [230, 0]
++
++- name: Case 8, later renewals leave earlier months covered for both grants
++  period: 2027
++  input:
++    people:
++      older1: {age: 62}
++      worker1:
++        age: 40
++        employment_income: 5_000
++        medicaid_community_engagement_review: {2027-12: RENEWAL}
++      older2: {age: 62}
++      worker2:
++        age: 40
++        employment_income: 5_000
++        medicaid_community_engagement_review: {2027-02: RENEWAL, 2027-09: RENEWAL}
++      disabled1: {age: 45, is_ssi_disabled: true}
++      spouse1:
++        age: 40
++        pension_income: 9_600
++        medicaid_community_engagement_review: {2027-02: RENEWAL, 2027-12: RENEWAL}
++      disabled2: {age: 45, is_ssi_disabled: true}
++      spouse2:
++        age: 40
++        pension_income: 9_600
++        medicaid_community_engagement_review: {2027-09: RENEWAL}
++      disabled3: {age: 45, is_ssi_disabled: true}
++      spouse3:
++        age: 40
++        pension_income: 9_600
++        receives_medicaid: true
++        medicaid_community_engagement_review: {2027-09: RENEWAL}
++    tax_units: &renewals
++      a: {members: [older1, worker1]}
++      b: {members: [older2, worker2]}
++      c: {members: [disabled1, spouse1]}
++      d: {members: [disabled2, spouse2]}
++      e: {members: [disabled3, spouse3]}
++    marital_units: *renewals
++    families: *renewals
++    spm_units:
++      a: {members: [older1, worker1], takes_up_snap_if_eligible: false}
++      b: {members: [older2, worker2], takes_up_snap_if_eligible: false}
++      c: {members: [disabled1, spouse1], takes_up_snap_if_eligible: false}
++      d: {members: [disabled2, spouse2], takes_up_snap_if_eligible: false}
++      e: {members: [disabled3, spouse3], takes_up_snap_if_eligible: false}
++    households:
++      a: {members: [older1, worker1], state_code: CO}
++      b: {members: [older2, worker2], state_code: CO}
++      c: {members: [disabled1, spouse1], state_code: CO}
++      d: {members: [disabled2, spouse2], state_code: CO}
++      e: {members: [disabled3, spouse3], state_code: CO}
++  output:
++    # No deeming before review. February cannot end coverage. From review
++    # onward keep the annual model pending a known date of termination.
++    # With deeming, floor(1,032 - (5,000 / 12 - 65) / 2) = 856 and
++    # the spouse's 800 monthly pension exhausts the 230 supplement.
++    co_oap:
++      2027-08: [1_032, 0, 1_032, 0, 0, 0, 0, 0, 0, 0]
++      2027-11: [1_032, 0, 856, 0, 0, 0, 0, 0, 0, 0]
++    co_state_supplement:
++      2027-08: [0, 0, 0, 0, 230, 0, 230, 0, 230, 0]
++      2027-11: [0, 0, 0, 0, 230, 0, 0, 0, 230, 0]
++      2027-12: [0, 0, 0, 0, 0, 0, 0, 0, 230, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/co/tax/income/co_withheld_income_tax.yaml b/policyengine_us/tests/policy/baseline/gov/states/co/tax/income/co_withheld_income_tax.yaml
+index 07b0be4ddf22..1d3092d93f8d 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/co/tax/income/co_withheld_income_tax.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/co/tax/income/co_withheld_income_tax.yaml
+@@ -51,3 +51,29 @@
+     # 1,200,000 - 16,600 = 1,183,400; tax through $1,000,000 is 59,925,
+     # plus 183,400 * 0.084 = 15,405.60, for 75,330.60.
+     co_withheld_income_tax: 75_330.60
++
++- name: DR 1098 annual wages at each graduated threshold with the single allowance
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    state_code: [CO, CO, CO, CO, CO, CO, CO, CO, CO]
++    employment_income: [5_500, 20_000, 30_500, 100_000, 105_500, 505_500, 755_500, 1_005_500, 1_200_000]
++    co_withholding_allowance: [5_500, 5_500, 5_500, 5_500, 5_500, 5_500, 5_500, 5_500, 5_500]
++  output:
++    # Subtract 5,500. Successive full brackets add 925, 3,150, 17,600,
++    # 18,500 and 19,750. The last employee adds 194,500 x 8.4%.
++    co_withheld_income_tax: [0, 536.50, 925, 3_844, 4_075, 21_675, 40_175, 59_925, 76_263]
++
++- name: DR 1098 ignores interest and keeps each employee's allowance separate
++  period: 2027
++  absolute_error_margin: 0.01
++  input:
++    state_code: [CO, CO, CO, CO, CO]
++    employment_income: [0, 20_000, 20_000, 20_000, 20_000]
++    taxable_interest_income: [20_000, 10_000, 0, 0, 0]
++    co_withholding_allowance: [5_500, 5_500, 8_500, 11_000, 0]
++  output:
++    # 3.7% of 0, 14,500, 11,500 and 9,000. The last employee has no
++    # election on record and retains the estimate on 20,000 - 16,600.
++    co_withheld_income_tax: [0, 536.50, 425.50, 333, 125.80]
++    state_withheld_income_tax: [0, 536.50, 425.50, 333, 125.80]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wa/dor/property_tax_exemption/senior_disabled/wa_senior_disabled_property_tax_exemption.yaml b/policyengine_us/tests/policy/baseline/gov/states/wa/dor/property_tax_exemption/senior_disabled/wa_senior_disabled_property_tax_exemption.yaml
+index deac3f7232f0..1864a698285d 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/wa/dor/property_tax_exemption/senior_disabled/wa_senior_disabled_property_tax_exemption.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/wa/dor/property_tax_exemption/senior_disabled/wa_senior_disabled_property_tax_exemption.yaml
+@@ -1343,7 +1343,7 @@
+     wa_pte_combined_disposable_income: [50000, 50000, 50000, 80000, 50000, 90000, 50000, 30000]
+     wa_senior_disabled_property_tax_exemption: [0, 5760, 0, 0, 0, 0, 0, 5760]
+ 
+-- name: A partner's Social Security already counts in the tax unit of an owner who heads the return
++- name: An unmarried partner's Social Security counts once it is entered with their other income
+   period: 2026
+   absolute_error_margin: 0.004
+   input:
+@@ -1353,13 +1353,14 @@
+       o2: {age: 64, is_tax_unit_head: true, is_tax_unit_spouse: false, employment_income: 40_000, real_estate_taxes: 8_000, assessed_property_value: 700_000}
+       q2: {age: 63, is_tax_unit_dependent: false, is_related_to_head_or_spouse: false, social_security_retirement: 20_000}
+     tax_units:
+-      claim1: {members: [o1, q1], wa_pte_levies_exempt_for_all_tiers: 2_400}
+-      claim2: {members: [o2, q2], wa_pte_levies_exempt_for_all_tiers: 2_400, wa_pte_cotenant_disposable_income: 0.01}
++      claim1: {members: [o1, q1], wa_pte_levies_exempt_for_all_tiers: 2_400, wa_pte_cotenant_disposable_income: 20_000}
++      claim2: {members: [o2, q2], wa_pte_levies_exempt_for_all_tiers: 2_400, wa_pte_cotenant_disposable_income: 20_000.01}
+     households:
+       home1: {members: [o1, q1], state_code: WA, county: KING_COUNTY_WA}
+       home2: {members: [o2, q2], state_code: WA, county: KING_COUNTY_WA}
+   output:
+-    # 40,000 + the partner's 20,000 is at the 60,000 limit. Only the partner's other income is entered, here one cent.
++    # The partner isn't on the owner's federal return, so all of their income is entered.
++    # 40,000 + 20,000 of Social Security is at the 60,000 limit. One cent of other income is above it.
+     wa_pte_combined_disposable_income: [60000, 60000.01]
+     wa_senior_disabled_property_tax_exemption: [5760, 2960]
+ 
+@@ -1377,7 +1378,7 @@
+     tax_units:
+       claim1: {members: [o1], wa_pte_levies_exempt_for_all_tiers: 2_400}
+       claim2: {members: [o2], wa_pte_levies_exempt_for_all_tiers: 2_400}
+-      claim3: {members: [o3, q3], wa_pte_levies_exempt_for_all_tiers: 2_400}
++      claim3: {members: [o3, q3], wa_pte_levies_exempt_for_all_tiers: 2_400, wa_pte_cotenant_disposable_income: 29_999}
+       claim4: {members: [f4, d4], wa_pte_levies_exempt_for_all_tiers: 2_400}
+     households:
+       home1: {members: [o1], state_code: WA, county: KING_COUNTY_WA}
+@@ -1387,7 +1388,7 @@
+   output:
+     # Taxable benefits are 4,500 + 85% x (30,001 + 14,999.50 - 34,000) = 13,850.425. AGI is 43,851.425 and 16,148.575 stays untaxed.
+     # Together they are 30,001 + 29,999 = 60,000, the first limit. One more cent of wages is above it.
+-    # The third home's benefits are a resident partner's. The fourth owner is a dependent.
++    # The third home's benefits are a resident partner's and are entered. The fourth owner is a dependent.
+     # At 60,000 relief is 2,400 + 60% of 5,600. Above it, relief is 2,400 + 5,600 x 70,000 / 700,000.
+     wa_pte_combined_disposable_income: [60000, 60000.01, 60000, 60000]
+     wa_senior_disabled_property_tax_exemption: [5760, 2960, 5760, 5760]
+diff --git a/policyengine_us/variables/gov/states/co/ccap/co_ccap_partnership_income.py b/policyengine_us/variables/gov/states/co/ccap/co_ccap_partnership_income.py
+new file mode 100644
+index 000000000000..ac1cf245b937
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/co/ccap/co_ccap_partnership_income.py
+@@ -0,0 +1,24 @@
++from policyengine_us.model_api import *
++
++
++class co_ccap_partnership_income(Variable):
++    value_type = float
++    entity = Person
++    definition_period = MONTH
++    label = "Colorado CCAP income from a person's own partnership"
++    unit = USD
++    reference = (
++        "https://www.sos.state.co.us/CCR/GenerateRulePdf.do?ruleVersionId=11042&fileName=8%20CCR%201403-1#page=23",
++        "https://www.sos.state.co.us/CCR/GenerateRulePdf.do?ruleVersionId=12658&fileName=8%20CCR%201403-1#page=47",
++    )
++
++    def formula_2023_08_14(person, period, parameters):
++        # Section 3.105.1(I)(2), now 3.111(I)(2): income from one's own
++        # partnership less expenses. Schedule E already deducts the expenses.
++        # The passive subset can include S corporations. Count only the
++        # partnership profit left even if all that subset is partnership
++        # income. Leave losses and ambiguous passive amounts out as before.
++        year = period.this_year
++        profit = person("partnership_income", year)
++        passive = person("passive_partnership_s_corp_income", year)
++        return max_(profit - max_(passive, 0), 0) / MONTHS_IN_YEAR
+diff --git a/policyengine_us/variables/gov/states/co/ssa/_medicaid_applications.py b/policyengine_us/variables/gov/states/co/ssa/_medicaid_applications.py
+index bf357da41e0e..600787201275 100644
+--- a/policyengine_us/variables/gov/states/co/ssa/_medicaid_applications.py
++++ b/policyengine_us/variables/gov/states/co/ssa/_medicaid_applications.py
+@@ -27,3 +27,16 @@ def before_first_application(person, period, parameters):
+             first_application,
+         )
+     return (first_application > period.start.month) & ~had_coverage
++
++
++def receives_medicaid_this_month(person, period, parameters):
++    """Use evidenced coverage before a renewal without dating its termination."""
++    year = period.this_year
++    enrolled = person("co_adult_financial_medicaid_enrolled", year)
++    renewal = person("co_adult_financial_medicaid_renewal_month", year)
++    # The Colorado review input records initiation, not a termination date.
++    # Keep the annual determination from the review month onward.
++    prior_coverage = period.start.month < renewal
++    return prior_coverage | (
++        enrolled & ~before_first_application(person, period, parameters)
++    )
+diff --git a/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py b/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py
+index 437c3ef17b2c..ee5fa67fce6f 100644
+--- a/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py
++++ b/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_enrolled.py
+@@ -59,6 +59,14 @@ class co_adult_financial_medicaid_enrolled(Variable):
+             simulation,
+             branch_name,
+             period,
+-            {"co_adult_financial_medicaid_enrolled": np.asarray(reported, dtype=bool)},
++            {
++                "co_adult_financial_medicaid_enrolled": np.asarray(
++                    reported, dtype=bool
++                ),
++                # Keep only reported coverage in the SNAP calculation.
++                "co_adult_financial_medicaid_renewal_month": np.zeros(
++                    person.count, dtype=int
++                ),
++            },
+         ) as branch:
+             return branch.calculate("medicaid_enrolled", period) | reported
+diff --git a/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_renewal_month.py b/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_renewal_month.py
+new file mode 100644
+index 000000000000..e4472683ddf9
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/co/ssa/co_adult_financial_medicaid_renewal_month.py
+@@ -0,0 +1,33 @@
++from policyengine_us.model_api import *
++
++
++class co_adult_financial_medicaid_renewal_month(Variable):
++    value_type = int
++    entity = Person
++    definition_period = YEAR
++    defined_for = StateCode.CO
++    label = "First enforceable Medicaid renewal showing prior Colorado coverage"
++    unit = "month"
++    reference = (
++        "https://www.sos.state.co.us/CCR/GenerateRulePdf.do?fileName=9+CCR+2503-5&ruleVersionId=12428#page=78",
++        "https://www.sos.state.co.us/CCR/GenerateRulePdf.do?fileName=9+CCR+2503-5&ruleVersionId=12428#page=95",
++        "https://www.healthfirstcolorado.gov/are-work-requirements-still-starting-january-1-2027-i-heard-there-was-a-delay/",
++    )
++
++    def formula_2027(person, period, parameters):
++        p = parameters(period).gov.hhs.medicaid.eligibility.work_requirements
++        start = p.delayed_enforcement_start_month.renewal.CO
++        first = np.zeros(person.count, dtype=int)
++        # A renewal evidences earlier enrollment. An intervening application
++        # makes continuous coverage from January uncertain. Reviews during
++        # the hold-harmless period cannot end coverage for failing to work.
++        pending = person("takes_up_medicaid_if_eligible", period)
++        for month in period.get_subperiods(MONTH):
++            review = person("medicaid_community_engagement_review", month)
++            kinds = review.possible_values
++            pending = pending & (review != kinds.APPLICATION)
++            if month.start.month >= start:
++                renewal = pending & (review == kinds.RENEWAL)
++                first = where(renewal, month.start.month, first)
++                pending = pending & ~renewal
++        return first
+diff --git a/policyengine_us/variables/gov/states/co/ssa/oap/co_oap_deeming_exempt.py b/policyengine_us/variables/gov/states/co/ssa/oap/co_oap_deeming_exempt.py
+index f121a1ca7c12..b8fadfdabdb6 100644
+--- a/policyengine_us/variables/gov/states/co/ssa/oap/co_oap_deeming_exempt.py
++++ b/policyengine_us/variables/gov/states/co/ssa/oap/co_oap_deeming_exempt.py
+@@ -1,6 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states.co.ssa._medicaid_applications import (
+-    before_first_application,
++    receives_medicaid_this_month,
+ )
+ from policyengine_us.variables.gov.states.co.ssa.oap._spouses import (
+     co_oap_couple_total,
+@@ -59,7 +59,5 @@ class co_oap_deeming_exempt(Variable):
+         needs_medicaid = candidate & ~exempt
+         if not needs_medicaid.any():
+             return exempt
+-        medicaid = person(
+-            "co_adult_financial_medicaid_enrolled", year
+-        ) & ~before_first_application(person, period, parameters)
++        medicaid = receives_medicaid_this_month(person, period, parameters)
+         return exempt | (needs_medicaid & medicaid)
+diff --git a/policyengine_us/variables/gov/states/co/ssa/state_supplement/co_state_supplement_deeming_exempt.py b/policyengine_us/variables/gov/states/co/ssa/state_supplement/co_state_supplement_deeming_exempt.py
+index b04ad84d603f..cd641eddd13f 100644
+--- a/policyengine_us/variables/gov/states/co/ssa/state_supplement/co_state_supplement_deeming_exempt.py
++++ b/policyengine_us/variables/gov/states/co/ssa/state_supplement/co_state_supplement_deeming_exempt.py
+@@ -3,7 +3,7 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._apply_ssi_exclusi
+     _apply_ssi_exclusions,
+ )
+ from policyengine_us.variables.gov.states.co.ssa._medicaid_applications import (
+-    before_first_application,
++    receives_medicaid_this_month,
+ )
+ from policyengine_us.variables.gov.states.co.ssa.oap._precision import (
+     PRECISION,
+@@ -74,7 +74,5 @@ class co_state_supplement_deeming_exempt(Variable):
+         needs_medicaid = near_client & within_limit & ~exempt
+         if not needs_medicaid.any():
+             return exempt
+-        medicaid = person(
+-            "co_adult_financial_medicaid_enrolled", period.this_year
+-        ) & ~before_first_application(person, period, parameters)
++        medicaid = receives_medicaid_this_month(person, period, parameters)
+         return exempt | (needs_medicaid & medicaid)
+diff --git a/policyengine_us/variables/gov/states/co/tax/income/co_withheld_income_tax.py b/policyengine_us/variables/gov/states/co/tax/income/co_withheld_income_tax.py
+index 0433e59507ed..da106d7ff29b 100644
+--- a/policyengine_us/variables/gov/states/co/tax/income/co_withheld_income_tax.py
++++ b/policyengine_us/variables/gov/states/co/tax/income/co_withheld_income_tax.py
+@@ -26,9 +26,9 @@ class co_withheld_income_tax(Variable):
+         p_irs = parameters(period).gov.irs.deductions.standard
+         standard_deduction = p_irs.amount["SINGLE"]
+         reduced_agi = max_(agi - standard_deduction, 0)
+-        # Apply the graduated schedule to the same approximation of taxable
+-        # income. DR 1098 instead applies it to annual wages less a $5,500,
+-        # $8,500 or $11,000 allowance by W-4 filing status; this formula keeps
+-        # the approximation used for earlier years.
++        # Keep the AGI estimate only where the employee's election is unknown.
++        allowance = person("co_withholding_allowance", period)
++        wages = person("irs_employment_income", period)
++        base = where(allowance > 0, max_(wages - allowance, 0), reduced_agi)
+         p = parameters(period).gov.states.co.tax.income
+-        return p.graduated_rate.calc(reduced_agi)
++        return p.graduated_rate.calc(base)
+diff --git a/policyengine_us/variables/gov/states/co/tax/income/co_withholding_allowance.py b/policyengine_us/variables/gov/states/co/tax/income/co_withholding_allowance.py
+new file mode 100644
+index 000000000000..3e41ce8f51b0
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/co/tax/income/co_withholding_allowance.py
+@@ -0,0 +1,18 @@
++from policyengine_us.model_api import *
++
++
++class co_withholding_allowance(Variable):
++    value_type = float
++    entity = Person
++    label = "Colorado annual wage withholding allowance"
++    documentation = (
++        "Enter the annual DR 1098 allowance for the employee's W-4 election "
++        "($5,500, $8,500 or $11,000 in 2027). It fits one job with steady pay "
++        "all year. Leave blank or zero if unknown. "
++        "The tax return filing status does not determine this election."
++    )
++    unit = USD
++    definition_period = YEAR
++    reference = (
++        "https://tax.colorado.gov/sites/default/files/2026-11/DR_1098_2027.pdf#page=1"
++    )
+diff --git a/policyengine_us/variables/gov/states/wa/dor/property_tax_exemption/senior_disabled/income/wa_pte_cotenant_disposable_income.py b/policyengine_us/variables/gov/states/wa/dor/property_tax_exemption/senior_disabled/income/wa_pte_cotenant_disposable_income.py
+index 248ad73726be..c1f775888469 100644
+--- a/policyengine_us/variables/gov/states/wa/dor/property_tax_exemption/senior_disabled/income/wa_pte_cotenant_disposable_income.py
++++ b/policyengine_us/variables/gov/states/wa/dor/property_tax_exemption/senior_disabled/income/wa_pte_cotenant_disposable_income.py
+@@ -14,9 +14,10 @@ class wa_pte_cotenant_disposable_income(Variable):
+     definition_period = YEAR
+     label = "Washington Senior/Disabled PTE cotenant disposable income"
+     documentation = (
+-        "Yearly disposable income of co-owners who live in the home and are "
+-        "neither the claimant nor the spouse, and of a spouse or domestic "
+-        "partner whose income is outside the claimant's return. A dependent "
++        "Yearly disposable income, Social Security included, of co-owners who "
++        "live in the home and are neither the claimant nor the spouse, and of a "
++        "spouse or domestic partner whose income is outside the claimant's "
++        "return. A dependent "
+         "who owns part of the home needs an entry here, because a dependent's "
+         "own income is otherwise left out."
+     )
+diff --git a/policyengine_us/variables/gov/states/wa/dor/property_tax_exemption/senior_disabled/wa_pte_is_spouse_or_domestic_partner.py b/policyengine_us/variables/gov/states/wa/dor/property_tax_exemption/senior_disabled/wa_pte_is_spouse_or_domestic_partner.py
+index 255198005465..010a91c6c73f 100644
+--- a/policyengine_us/variables/gov/states/wa/dor/property_tax_exemption/senior_disabled/wa_pte_is_spouse_or_domestic_partner.py
++++ b/policyengine_us/variables/gov/states/wa/dor/property_tax_exemption/senior_disabled/wa_pte_is_spouse_or_domestic_partner.py
+@@ -12,10 +12,11 @@ class wa_pte_is_spouse_or_domestic_partner(Variable):
+         "living in the residence if the two share a tax unit and one of them is "
+         "a dependent in it, for example a filer who claims the owner as a "
+         "dependent. False or blank reports no relationship. For any other "
+-        "partner outside the claimant's return, enter disposable income in "
+-        "wa_pte_cotenant_disposable_income, like that of other occupying "
+-        "co-owners. Leave out that partner's Social Security if they share the "
+-        "claimant's tax unit: the estimate already counts it."
++        "partner outside the claimant's return, enter disposable income, Social "
++        "Security included, in wa_pte_cotenant_disposable_income, like that of "
++        "other occupying co-owners. If that partner shares the claimant's tax "
++        "unit, also enter is_related_to_head_or_spouse as false. It keeps their "
++        "Social Security off the claimant's return, so that it counts once."
+     )
+     definition_period = YEAR
+     defined_for = StateCode.WA
