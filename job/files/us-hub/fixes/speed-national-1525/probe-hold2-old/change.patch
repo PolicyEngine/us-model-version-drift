@@ -1,0 +1,759 @@
+diff --git a/changelog.d/national-size-speed.changed.md b/changelog.d/national-size-speed.changed.md
+new file mode 100644
+index 000000000000..1ccf2135b9f8
+--- /dev/null
++++ b/changelog.d/national-size-speed.changed.md
+@@ -0,0 +1 @@
++Make a run over 20,000 made-up homes of all states about three times as fast as in 2.301.7. Several rules repeated a calculation for every home, every month or every branch. The model now stores the result or skips the calculation when nobody can need it. This concerns Delaware's earned income tax credit, Colorado's disability credit, California's Working Disabled Program, Wisconsin's Caretaker Supplement, SNAP rounding, and cash aid in Arkansas, Iowa, North Dakota and Washington. No amount differed between the two versions for the made-up homes that we compared. When nobody can get Colorado's disability credit, the model no longer needs the state's rebate, so years before 2023 give zero instead of an error.
+diff --git a/policyengine_us/tests/core/test_stored_answers_after_entries.py b/policyengine_us/tests/core/test_stored_answers_after_entries.py
+new file mode 100644
+index 000000000000..a4a59ccbf69d
+--- /dev/null
++++ b/policyengine_us/tests/core/test_stored_answers_after_entries.py
+@@ -0,0 +1,115 @@
++"""Stored answers follow an entry that is made after they were calculated."""
++
++import numpy as np
++
++from policyengine_us import Simulation
++
++
++def one_home(people, state, year, **groups):
++    members = list(people)
++    return Simulation(
++        situation={
++            "people": people,
++            **groups,
++            "households": {"home": {"members": members, "state_code": {year: state}}},
++        }
++    )
++
++
++def test_entered_earnings_on_a_branch_replace_a_business_loss():
++    refugee = {"immigration_status": {2024: "REFUGEE"}, "years_since_us_entry": {2024: 0}}
++    people = {
++        "with_loss": {
++            **refugee,
++            "age": {2024: 45},
++            "employment_income_before_lsr": {2024: 13_656},
++            "self_employment_income_before_lsr": {2024: -7_920},
++            "child_support_expense": {2024: 12},
++            "tanf_gross_unearned_income": {"2024-07": 0},
++        },
++        "spouse": {
++            **refugee,
++            "age": {2024: 44},
++            "is_disabled": {2024: True},
++            "receives_ssi": {"2024-07": True},
++            "ssi": {"2024-07": 943},
++            "tanf_gross_unearned_income": {"2024-07": 0},
++        },
++    }
++    couple = {"couple": {"members": list(people)}}
++    simulation = one_home(people, "WA", 2024, marital_units=couple, spm_units=couple)
++    simulation.calculate("wa_tanf_countable_resources", "2024-07")
++
++    branch = simulation.get_branch("entered_earnings")
++    branch.set_input("tanf_gross_earned_income", "2024-07", np.array([478, 0]))
++    # An entered total shows no loss: the standard for one.
++    assert branch.calculate("wa_tanf_payment_standard", "2024-07").tolist() == [450]
++    # Without it, the loss keeps the spouse on SSI in the unit: the standard for two.
++    assert simulation.calculate("wa_tanf_payment_standard", "2024-07").tolist() == [570]
++
++
++def test_corrected_earnings_change_both_income_tests_of_californias_program():
++    worker = {
++        "worker": {
++            "age": {2026: 45},
++            "is_disabled": {2026: True},
++            "employment_income": {2026: 50_000},
++        }
++    }
++    simulation = one_home(worker, "CA", 2026)
++    assert simulation.calculate("ca_wdp_income_eligible", 2026).all()
++
++    simulation = one_home(worker, "CA", 2026)
++    assert not simulation.calculate("ca_wdp_ssi_ssp_income_eligible", 2026).any()
++    simulation.set_input("ca_wdp_gross_earned_income", 2026, np.array([100_000]))
++    assert not simulation.calculate("ca_wdp_income_eligible", 2026).any()
++
++
++def test_correction_of_one_month_changes_north_dakotas_answer_for_the_year():
++    people = {
++        "mother": {
++            "age": {2026: 40},
++            "person_id": {2026: 1},
++            "is_tax_unit_head": {2026: True},
++            "employment_income_before_lsr": {2026: 24_000},
++        },
++        "daughter": {
++            "age": {2026: 18},
++            "person_id": {2026: 2},
++            "parent_1_id": {2026: 1},
++            "parent_2_id": {2026: 99},
++            "is_tax_unit_head": {2026: True},
++        },
++        "baby": {
++            "age": {2026: 0},
++            "person_id": {2026: 3},
++            "parent_1_id": {2026: 2},
++            "parent_2_id": {2026: 98},
++            "is_tax_unit_head": {2026: False},
++        },
++    }
++    simulation = one_home(
++        people,
++        "ND",
++        2026,
++        spm_units={"home": {"members": list(people)}},
++        tax_units={
++            "mother": {"members": ["mother"]},
++            "daughter": {"members": ["daughter", "baby"]},
++        },
++    )
++    assert simulation.calculate("nd_tanf_budgets_stepfamily", "2026-04").all()
++    simulation.set_input("nd_tanf_unsettled_child_support", "2026-01", np.array([100]))
++    assert not simulation.calculate("nd_tanf_budgets_stepfamily", "2026-05").any()
++
++
++def test_corrected_federal_share_changes_delawares_share():
++    federal = "itemized_taxable_income_deductions_allowed_share"
++    filer = {"filer": {"age": {2026: 40}, "employment_income": {2026: 20_000}}}
++    simulation = one_home(
++        filer, "DE", 2026, tax_units={"unit": {"members": ["filer"], federal: {2026: 1}}}
++    )
++    simulation.calculate("de_claims_refundable_eitc", 2026)
++    simulation.set_input(federal, 2026, np.array([0.75]))
++    share = simulation.calculate("de_itemized_deductions_allowed_share", 2026)
++    assert share.tolist() == [0.75]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/chhs/wdp/eligibility/ca_wdp_passed_income_tests.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/chhs/wdp/eligibility/ca_wdp_passed_income_tests.yaml
+new file mode 100644
+index 000000000000..13d0d5c7ea01
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/chhs/wdp/eligibility/ca_wdp_passed_income_tests.yaml
+@@ -0,0 +1,32 @@
++- name: An entry for one worker leaves the income tests of another worker alone
++  period: 2026
++  input:
++    people:
++      person1:
++        age: 45
++        is_disabled: true
++        employment_income: 50_000
++        social_security_disability: 20_000
++        ssi_countable_resources: 10_000
++      person2:
++        age: 45
++        is_disabled: true
++        employment_income: 100_000
++        ssi_countable_resources: 10_000
++        ca_wdp_passed_income_tests: 3
++    tax_units:
++      tax_unit1:
++        members: [person1]
++      tax_unit2:
++        members: [person2]
++    households:
++      household1:
++        members: [person1]
++        state_code: CA
++      household2:
++        members: [person2]
++        state_code: CA
++  output:
++    # The second worker earns too much, whatever is entered.
++    ca_wdp_income_eligible: [true, false]
++    ca_wdp_eligible: [true, false]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/credits/eitc/refundability_calculation/de_claims_refundable_eitc.yaml b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/credits/eitc/refundability_calculation/de_claims_refundable_eitc.yaml
+index a553116f17ad..ddead126a224 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/credits/eitc/refundability_calculation/de_claims_refundable_eitc.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/credits/eitc/refundability_calculation/de_claims_refundable_eitc.yaml
+@@ -15,3 +15,12 @@
+     de_income_tax_if_claiming_non_refundable_eitc: 501
+   output:
+     de_claims_refundable_eitc: true
++
++- name: Entered taxes are compared in a year without a federal limitation in the model
++  period: 2008
++  input:
++    state_code: DE
++    de_income_tax_if_claiming_refundable_eitc: 500
++    de_income_tax_if_claiming_non_refundable_eitc: 501
++  output:
++    de_claims_refundable_eitc: true
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/credits/eitc/refundability_calculation/test_de_claims_refundable_eitc.py b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/credits/eitc/refundability_calculation/test_de_claims_refundable_eitc.py
+new file mode 100644
+index 000000000000..5349243c9c69
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/de/tax/income/credits/eitc/refundability_calculation/test_de_claims_refundable_eitc.py
+@@ -0,0 +1,67 @@
++"""Reforms and entries with which the comparison doesn't need the allowed share."""
++
++import numpy as np
++from policyengine_core.reforms import Reform
++
++from policyengine_us import Simulation
++from policyengine_us.model_api import *
++
++SHARE = "de_itemized_deductions_allowed_share"
++WITH_REFUNDABLE = "de_income_tax_if_claiming_refundable_eitc"
++WITH_NON_REFUNDABLE = "de_income_tax_if_claiming_non_refundable_eitc"
++
++
++def simulate(reform=None, **entries):
++    entries = {name: {2026: value} for name, value in entries.items()}
++    return Simulation(
++        situation={
++            "people": {"filer": {"age": {2026: 40}}},
++            "tax_units": {"unit": {"members": ["filer"], **entries}},
++            "households": {"home": {"members": ["filer"], "state_code": {2026: "DE"}}},
++        },
++        **({} if reform is None else {"reform": reform}),
++    )
++
++
++def share_by_claim():
++    class de_itemized_deductions_allowed_share(Variable):
++        def formula(tax_unit, period, parameters):
++            return where(tax_unit("de_claims_refundable_eitc", period), 0, 1)
++
++    class reform(Reform):
++        def apply(self):
++            self.update_variable(de_itemized_deductions_allowed_share)
++
++    return reform
++
++
++def tax_for_all_years():
++    class de_income_tax_if_claiming_refundable_eitc(Variable):
++        value_type = float
++        entity = TaxUnit
++        label = "Delaware tax liability if claiming refundable Delaware EITC"
++        definition_period = ETERNITY
++        default_value = 500
++
++    class reform(Reform):
++        def apply(self):
++            self.replace_variable(de_income_tax_if_claiming_refundable_eitc)
++
++    return reform
++
++
++def test_reform_can_make_the_share_depend_on_the_claim():
++    # Without income, the other tax is zero.
++    simulation = simulate(share_by_claim(), **{WITH_REFUNDABLE: 500})
++    assert simulation.calculate("de_claims_refundable_eitc", 2026).tolist() == [False]
++
++
++def test_reform_can_supply_a_tax_for_all_years():
++    simulation = simulate(tax_for_all_years(), **{WITH_NON_REFUNDABLE: 501})
++    assert simulation.calculate("de_claims_refundable_eitc", 2026).tolist() == [True]
++
++
++def test_entered_income_tax_leaves_the_share_alone():
++    simulation = simulate(de_income_tax=501, **{WITH_REFUNDABLE: 500})
++    assert simulation.calculate("de_claims_refundable_eitc", 2026).tolist() == [True]
++    assert not simulation.get_holder(SHARE).get_known_periods()
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ia/dhs/fip/test_fip_standard.py b/policyengine_us/tests/policy/baseline/gov/states/ia/dhs/fip/test_fip_standard.py
+new file mode 100644
+index 000000000000..32ee16d1c965
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ia/dhs/fip/test_fip_standard.py
+@@ -0,0 +1,20 @@
++"""A reform can leave a family size out of the schedule."""
++
++from types import SimpleNamespace
++
++import numpy as np
++
++from policyengine_us.variables.gov.states.ia.dhs.fip._schedule import fip_standard
++
++
++class Amounts:
++    """The amounts for two and three people. There is none for one person."""
++
++    def __getitem__(self, sizes):
++        return np.array([{2: 361.0, 3: 426.0}[size] for size in np.asarray(sizes)])
++
++
++def test_only_sizes_that_occur_are_looked_up():
++    schedule = SimpleNamespace(main=Amounts(), additional=87)
++    sizes = np.array([3, 2, 5, 2])
++    assert fip_standard(sizes, 3, schedule).tolist() == [426, 361, 600, 361]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/nd/dhs/tanf/nd_tanf_can_leave_people_out_all_year.yaml b/policyengine_us/tests/policy/baseline/gov/states/nd/dhs/tanf/nd_tanf_can_leave_people_out_all_year.yaml
+new file mode 100644
+index 000000000000..232c209213b8
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/nd/dhs/tanf/nd_tanf_can_leave_people_out_all_year.yaml
+@@ -0,0 +1,26 @@
++- name: An entry for one home leaves the daughter's household in another home alone
++  period: 2026-04
++  input:
++    people:
++      mother1: {age: {2026: 40}, person_id: {2026: 1}, is_tax_unit_head: {2026: true}, employment_income_before_lsr: {2026: 0}}
++      daughter1: {age: {2026: 17}, person_id: {2026: 2}, parent_1_id: {2026: 1}, parent_2_id: {2026: 99}, is_tax_unit_head: {2026: true}}
++      baby1: {age: {2026: 0}, person_id: {2026: 3}, parent_1_id: {2026: 2}, parent_2_id: {2026: 98}, is_tax_unit_head: {2026: false}}
++      mother2: {age: {2026: 40}, person_id: {2026: 1}, is_tax_unit_head: {2026: true}, employment_income_before_lsr: {2026: 24_000}}
++      daughter2: {age: {2026: 18}, person_id: {2026: 2}, parent_1_id: {2026: 1}, parent_2_id: {2026: 99}, is_tax_unit_head: {2026: true}}
++      baby2: {age: {2026: 0}, person_id: {2026: 3}, parent_1_id: {2026: 2}, parent_2_id: {2026: 98}, is_tax_unit_head: {2026: false}}
++    spm_units:
++      unit1: {members: [mother1, daughter1, baby1], nd_tanf_can_leave_people_out_all_year: {2026: true}}
++      unit2: {members: [mother2, daughter2, baby2]}
++    tax_units:
++      return1: {members: [mother1]}
++      daughters_return1: {members: [daughter1, baby1]}
++      return2: {members: [mother2]}
++      daughters_return2: {members: [daughter2, baby2]}
++    households:
++      home1: {members: [mother1, daughter1, baby1], state_code: {2026: ND}}
++      home2: {members: [mother2, daughter2, baby2], state_code: {2026: ND}}
++  output:
++    # The daughter of 17 stays in her mother's household: $962 for three. The one of 18
++    # has a household of her own with her baby: $739 for two.
++    nd_tanf_budgets_stepfamily: [false, true]
++    nd_tanf: [962, 739]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wa/dshs/tanf/eligibility/wa_tanf_loss_keeps_grant.yaml b/policyengine_us/tests/policy/baseline/gov/states/wa/dshs/tanf/eligibility/wa_tanf_loss_keeps_grant.yaml
+new file mode 100644
+index 000000000000..925871bbf451
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/wa/dshs/tanf/eligibility/wa_tanf_loss_keeps_grant.yaml
+@@ -0,0 +1,23 @@
++- name: An entry for one home leaves the loss of another home alone
++  period: 2024-07
++  absolute_error_margin: 0.01
++  input:
++    people:
++      with_loss: &refugee_who_pays {age: {2024: 45}, immigration_status: {2024: REFUGEE}, years_since_us_entry: {2024: 0}, employment_income_before_lsr: {2024: 13_656}, self_employment_income_before_lsr: {2024: -7_920}, child_support_expense: {2024: 12}}
++      spouse_1: &refugee_with_ssi {age: {2024: 44}, immigration_status: {2024: REFUGEE}, years_since_us_entry: {2024: 0}, is_disabled: {2024: true}, receives_ssi: true, ssi: 943}
++      without_loss: {<<: *refugee_who_pays, self_employment_income_before_lsr: {2024: 0}}
++      spouse_2: *refugee_with_ssi
++    marital_units:
++      with_loss: {members: [with_loss, spouse_1]}
++      without_loss: {members: [without_loss, spouse_2]}
++    spm_units:
++      with_loss: {members: [with_loss, spouse_1]}
++      without_loss: {members: [without_loss, spouse_2], wa_tanf_loss_keeps_grant: true}
++    households:
++      with_loss: {members: [with_loss, spouse_1], state_code: {2024: WA}}
++      without_loss: {members: [without_loss, spouse_2], state_code: {2024: WA}}
++  output:
++    # The loss keeps both spouses in the first unit, with the standard for two. The
++    # second home has no loss, so the spouse on SSI stays out: the standard for one.
++    wa_tanf_payment_standard: [570, 450]
++    wa_rca: [331, 331]
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/snap/income/rounding/test_round_snap_amount.py b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/rounding/test_round_snap_amount.py
+new file mode 100644
+index 000000000000..93e132873bff
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/usda/snap/income/rounding/test_round_snap_amount.py
+@@ -0,0 +1,50 @@
++"""round_snap_amount takes a single number, arrays of any shape, and arguments
++that only have their full shape together."""
++
++import numpy as np
++import pytest
++
++from policyengine_us.variables.gov.usda.snap.income.snap_rounding_helpers import (
++    DROP_CENTS,
++    DROP_STORED_CENTS,
++    KEEP_CENTS,
++    ROUND_HALF_UP,
++    ROUND_TO_CENTS,
++    round_snap_amount,
++)
++
++
++@pytest.mark.parametrize(
++    "method, expected",
++    [
++        (KEEP_CENTS, 1.508),
++        (ROUND_HALF_UP, 2),
++        (DROP_CENTS, 1),
++        (DROP_STORED_CENTS, 1),
++        (ROUND_TO_CENTS, 1.51),
++    ],
++)
++def test_single_number(method, expected):
++    rounded = round_snap_amount(1.508, method)
++    assert np.shape(rounded) == ()
++    assert rounded == expected
++
++
++def test_more_than_one_dimension():
++    amount = np.array([[1.5, 2.4], [0, -3.6]])
++    method = np.array([ROUND_HALF_UP, DROP_CENTS])
++    assert round_snap_amount(amount, method).tolist() == [[2, 2], [0, -3]]
++
++
++def test_list_of_methods_changes_nothing():
++    assert round_snap_amount(np.array([1.508]), [ROUND_HALF_UP]).tolist() == [1.508]
++
++
++def test_is_yearly_can_widen_the_shape():
++    # 24,587.99 a year is stored as an amount a little under 2,049 a month.
++    amount = np.array([24_587.99], dtype=np.float32) / 12
++    is_yearly = np.array([[True], [False]])
++    assert round_snap_amount(amount, DROP_CENTS, is_yearly).tolist() == [
++        [2_048],
++        [2_049],
++    ]
+diff --git a/policyengine_us/variables/gov/states/ar/dhs/tea/_ar_tea_family.py b/policyengine_us/variables/gov/states/ar/dhs/tea/_ar_tea_family.py
+index ca2c6720d284..ce8bc7202062 100644
+--- a/policyengine_us/variables/gov/states/ar/dhs/tea/_ar_tea_family.py
++++ b/policyengine_us/variables/gov/states/ar/dhs/tea/_ar_tea_family.py
+@@ -452,6 +452,9 @@ def match_other_parents(person, period, p):
+     can_join = person("ar_tea_immigration_status_eligible", period) & ~receives_ssi(
+         person, period
+     )
++    # Only such a child can have a parent to match. Most data name no parents at all.
++    if not (minor_with_one_id & can_join).any():
++        return
+     elsewhere = parents_live_elsewhere(person, period)
+     matched_first = (
+         ~has_parent_ids(person, year)
+diff --git a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_income_eligible.py b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_income_eligible.py
+index c98de8acd073..38d8fd032576 100644
+--- a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_income_eligible.py
++++ b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_income_eligible.py
+@@ -1,6 +1,6 @@
+ from policyengine_us.model_api import *
+-from policyengine_us.variables.gov.states.ca.chhs.wdp.eligibility._ca_wdp_annual_spousal_deeming import (
+-    ca_wdp_income_tests,
++from policyengine_us.variables.gov.states.ca.chhs.wdp.eligibility.ca_wdp_passed_income_tests import (
++    stored_ca_wdp_income_tests,
+ )
+ 
+ 
+@@ -60,5 +60,5 @@ class ca_wdp_income_eligible(Variable):
+     defined_for = StateCode.CA
+ 
+     def formula(person, period, parameters):
+-        passes_250_percent, _ = ca_wdp_income_tests(person, period, parameters)
++        passes_250_percent, _ = stored_ca_wdp_income_tests(person, period, parameters)
+         return passes_250_percent
+diff --git a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_passed_income_tests.py b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_passed_income_tests.py
+new file mode 100644
+index 000000000000..07e1e6a5d94a
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_passed_income_tests.py
+@@ -0,0 +1,40 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.ca.chhs.wdp.eligibility._ca_wdp_annual_spousal_deeming import (
++    ca_wdp_income_tests,
++)
++
++# What ca_wdp_passed_income_tests adds up.
++PASSES_250_PERCENT = 1
++PASSES_SSI_SSP = 2
++
++
++def stored_ca_wdp_income_tests(person, period, parameters):
++    """ca_wdp_income_tests, which is worked out once for both variables that ask.
++
++    An entry for one person reads as zero for all others, so entries don't count.
++    """
++    stored = "ca_wdp_passed_income_tests"
++    if has_input_for_period(person.simulation, stored, period):
++        return ca_wdp_income_tests(person, period, parameters)
++    passed = person(stored, period)
++    return (passed & PASSES_250_PERCENT) > 0, passed >= PASSES_SSI_SSP
++
++
++class ca_wdp_passed_income_tests(Variable):
++    value_type = int
++    entity = Person
++    label = "California 250 Percent Working Disabled Program income tests passed"
++    documentation = (
++        "One for the 250 percent test, plus two for the SSI/SSP test. The two "
++        "tests share a budget, so ca_wdp_income_eligible and "
++        "ca_wdp_ssi_ssp_income_eligible both read this result."
++    )
++    definition_period = YEAR
++    defined_for = StateCode.CA
++    reference = "https://www.dhcs.ca.gov/wp-content/uploads/2025/10/MC20338.pdf#page=1"
++
++    def formula(person, period, parameters):
++        passes_250_percent, passes_ssi_ssp = ca_wdp_income_tests(
++            person, period, parameters
++        )
++        return passes_250_percent * PASSES_250_PERCENT + passes_ssi_ssp * PASSES_SSI_SSP
+diff --git a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_ssi_ssp_income_eligible.py b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_ssi_ssp_income_eligible.py
+index 977201848255..34ab71576e54 100644
+--- a/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_ssi_ssp_income_eligible.py
++++ b/policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/ca_wdp_ssi_ssp_income_eligible.py
+@@ -1,6 +1,6 @@
+ from policyengine_us.model_api import *
+-from policyengine_us.variables.gov.states.ca.chhs.wdp.eligibility._ca_wdp_annual_spousal_deeming import (
+-    ca_wdp_income_tests,
++from policyengine_us.variables.gov.states.ca.chhs.wdp.eligibility.ca_wdp_passed_income_tests import (
++    stored_ca_wdp_income_tests,
+ )
+ 
+ 
+@@ -57,5 +57,5 @@ class ca_wdp_ssi_ssp_income_eligible(Variable):
+     defined_for = StateCode.CA
+ 
+     def formula(person, period, parameters):
+-        _, passes_ssi_ssp = ca_wdp_income_tests(person, period, parameters)
++        _, passes_ssi_ssp = stored_ca_wdp_income_tests(person, period, parameters)
+         return passes_ssi_ssp
+diff --git a/policyengine_us/variables/gov/states/co/tax/income/credits/disability_assistance/co_dac_eligible.py b/policyengine_us/variables/gov/states/co/tax/income/credits/disability_assistance/co_dac_eligible.py
+index e24c214a9281..749f6a7f2560 100644
+--- a/policyengine_us/variables/gov/states/co/tax/income/credits/disability_assistance/co_dac_eligible.py
++++ b/policyengine_us/variables/gov/states/co/tax/income/credits/disability_assistance/co_dac_eligible.py
+@@ -42,6 +42,11 @@ class co_dac_eligible(Variable):
+     reference = co_dac_eligible_before_rebate.reference
+ 
+     def formula(tax_unit, period, parameters):
+-        return tax_unit("co_dac_eligible_before_rebate", period) & (
+-            tax_unit("co_ptc_rebate", period) == 0
+-        )
++        before_rebate = tax_unit("co_dac_eligible_before_rebate", period)
++        # The credit needs a disability that is entered for it. The rebate's income
++        # test asks for state aid and with it for Medicaid and SNAP, and the choice
++        # to itemize asks for this credit in two branches. So leave the rebate out
++        # when nobody could get the credit.
++        if not before_rebate.any():
++            return before_rebate
++        return before_rebate & (tax_unit("co_ptc_rebate", period) == 0)
+diff --git a/policyengine_us/variables/gov/states/de/tax/income/credits/eitc/refundability_calculation/de_claims_refundable_eitc.py b/policyengine_us/variables/gov/states/de/tax/income/credits/eitc/refundability_calculation/de_claims_refundable_eitc.py
+index 9c447324a5b1..885ada3c9c4c 100644
+--- a/policyengine_us/variables/gov/states/de/tax/income/credits/eitc/refundability_calculation/de_claims_refundable_eitc.py
++++ b/policyengine_us/variables/gov/states/de/tax/income/credits/eitc/refundability_calculation/de_claims_refundable_eitc.py
+@@ -11,6 +11,23 @@ class de_claims_refundable_eitc(Variable):
+     defined_for = StateCode.DE
+ 
+     def formula(tax_unit, period, parameters):
++        # Each of the two calculations below runs in a branch of its own. The share of
++        # the itemized deductions that is allowed is the same in both, so work it out
++        # before they branch, and they inherit it. In them it would open one more
++        # branch, which starts without any result and repeats the cash aid and the
++        # housing assistance of every state. Entered taxes don't need the share, and
++        # the limitation has no values before 2009.
++        both_are_entered = all(
++            has_input_for_period(tax_unit.simulation, tax, period)
++            for tax in (
++                "de_income_tax_if_claiming_refundable_eitc",
++                "de_income_tax_if_claiming_non_refundable_eitc",
++            )
++        )
++        limitation = parameters(period).gov.irs.deductions.itemized.limitation
++        if not both_are_entered and hasattr(limitation, "applies"):
++            if limitation.applies and limitation.obbb.applies:
++                tax_unit("de_itemized_deductions_allowed_share", period)
+         de_income_tax_if_claiming_refundable_eitc = tax_unit(
+             "de_income_tax_if_claiming_refundable_eitc", period
+         )
+diff --git a/policyengine_us/variables/gov/states/ia/dhs/fip/_schedule.py b/policyengine_us/variables/gov/states/ia/dhs/fip/_schedule.py
+index cc2f4f9a7ed9..1281a6d8ea2c 100644
+--- a/policyengine_us/variables/gov/states/ia/dhs/fip/_schedule.py
++++ b/policyengine_us/variables/gov/states/ia/dhs/fip/_schedule.py
+@@ -4,7 +4,11 @@ from policyengine_us.model_api import *
+ def fip_standard(size, max_size, schedule):
+     capped_size = max_(1, min_(size, max_size)).astype(int)
+     extra = max_(size - capped_size, 0)
+-    return where(size > 0, schedule.main[capped_size] + schedule.additional * extra, 0)
++    # Look up one amount for each size, not one by name for every home: the income
++    # tests ask for a standard some 250 times a month.
++    sizes = np.arange(1, np.max(capped_size, initial=1) + 1)
++    main = schedule.main[sizes][capped_size - 1]
++    return where(size > 0, main + schedule.additional * extra, 0)
+ 
+ 
+ # Amounts are stored in single precision, so an exact tie can land a few
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_budgets_stepfamily.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_budgets_stepfamily.py
+index c47e177940e6..a6ed98d5f127 100644
+--- a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_budgets_stepfamily.py
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_budgets_stepfamily.py
+@@ -168,7 +168,18 @@ def _can_leave_people_out_all_year(spm_unit, period, parameters):
+     can = _can_leave_people_out(spm_unit, period, parameters)
+     if not np.any(can):
+         return can
++    # The year's answer is the same in each of its months, so it is worked out once.
++    # An entry for one home reads as false in all others, so entries don't count.
++    stored = "nd_tanf_can_leave_people_out_all_year"
++    if has_input_for_period(spm_unit.simulation, stored, period.this_year):
++        return can & can_leave_people_out_each_month(spm_unit, period, parameters)
++    return can & spm_unit(stored, period.this_year)
++
++
++def can_leave_people_out_each_month(spm_unit, period, parameters):
++    """Whether each month of the year with an eligible child lets people be left out."""
+     person = spm_unit.members
++    can = spm_unit.filled_array(True)
+     for month in period.this_year.get_subperiods(MONTH):
+         eligible_child = (
+             person("is_person_demographic_tanf_eligible", month)
+diff --git a/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_can_leave_people_out_all_year.py b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_can_leave_people_out_all_year.py
+new file mode 100644
+index 000000000000..051e22f68b71
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/nd/dhs/tanf/eligibility/nd_tanf_can_leave_people_out_all_year.py
+@@ -0,0 +1,24 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.nd.dhs.tanf.eligibility.nd_tanf_budgets_stepfamily import (
++    can_leave_people_out_each_month,
++)
++
++
++class nd_tanf_can_leave_people_out_all_year(Variable):
++    value_type = bool
++    entity = SPMUnit
++    label = "Entries let people be left out of the North Dakota TANF household all year"
++    documentation = (
++        "Whether the entries for each month of the year that has an eligible child "
++        "let people be left out, and show who pays for child care. "
++        "nd_tanf_budgets_stepfamily asks for this in every month."
++    )
++    definition_period = YEAR
++    defined_for = StateCode.ND
++    reference = (
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_45_05.htm",
++        "https://www.nd.gov/dhs/policymanuals/40019/400_19_105_40_55.htm",
++    )
++
++    def formula(spm_unit, period, parameters):
++        return can_leave_people_out_each_month(spm_unit, period, parameters)
+diff --git a/policyengine_us/variables/gov/states/wa/dshs/tanf/eligibility/wa_tanf_income_eligible.py b/policyengine_us/variables/gov/states/wa/dshs/tanf/eligibility/wa_tanf_income_eligible.py
+index afb5deb14c75..4e6f1a32a9ea 100644
+--- a/policyengine_us/variables/gov/states/wa/dshs/tanf/eligibility/wa_tanf_income_eligible.py
++++ b/policyengine_us/variables/gov/states/wa/dshs/tanf/eligibility/wa_tanf_income_eligible.py
+@@ -148,6 +148,17 @@ def _support_comes_off(spm_unit, period, parameters):
+ 
+ 
+ def get_wa_loss_keeps_grant(spm_unit, period, parameters):
++    """wa_tanf_loss_keeps_grant, which is worked out once a month for all who ask.
++
++    An entry for one home reads as false in all others, so entries don't count.
++    """
++    stored = "wa_tanf_loss_keeps_grant"
++    if has_input_for_period(spm_unit.simulation, stored, period):
++        return loss_keeps_grant(spm_unit, period, parameters)
++    return spm_unit(stored, period)
++
++
++def loss_keeps_grant(spm_unit, period, parameters):
+     """Whether a family with a business loss keeps the grant for everybody.
+ 
+     A loss doesn't lower a person's other earnings (WAC 388-450-0085(4)). Somebody on
+diff --git a/policyengine_us/variables/gov/states/wa/dshs/tanf/eligibility/wa_tanf_loss_keeps_grant.py b/policyengine_us/variables/gov/states/wa/dshs/tanf/eligibility/wa_tanf_loss_keeps_grant.py
+new file mode 100644
+index 000000000000..9c071bccf22e
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/wa/dshs/tanf/eligibility/wa_tanf_loss_keeps_grant.py
+@@ -0,0 +1,25 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.wa.dshs.tanf.eligibility.wa_tanf_income_eligible import (
++    loss_keeps_grant,
++)
++
++
++class wa_tanf_loss_keeps_grant(Variable):
++    value_type = bool
++    entity = SPMUnit
++    label = "Washington family with a business loss keeps the grant for everybody"
++    documentation = (
++        "Whether a business loss lowers somebody's other earnings in a home where "
++        "anybody gets SSI, or where somebody other than the head and the head's "
++        "spouse has income. The grant is then the standard for everybody, less "
++        "everybody's income after the loss. TANF, SFA and RCA all ask for this, "
++        "many times a month."
++    )
++    definition_period = MONTH
++    reference = (
++        "https://app.leg.wa.gov/wac/default.aspx?cite=388-450-0085",
++        "https://app.leg.wa.gov/wac/default.aspx?cite=388-408-0020",
++    )
++
++    def formula(spm_unit, period, parameters):
++        return loss_keeps_grant(spm_unit, period, parameters)
+diff --git a/policyengine_us/variables/gov/states/wi/dhs/ssp/wi_cts_area_i.py b/policyengine_us/variables/gov/states/wi/dhs/ssp/wi_cts_area_i.py
+index d24fe5465bf4..11ef5da809c4 100644
+--- a/policyengine_us/variables/gov/states/wi/dhs/ssp/wi_cts_area_i.py
++++ b/policyengine_us/variables/gov/states/wi/dhs/ssp/wi_cts_area_i.py
+@@ -10,7 +10,10 @@ class wi_cts_area_i(Variable):
+ 
+     def formula(person, period, parameters):
+         p = parameters(period).gov.states.wi.dhs.ssp.cts
+-        county = person.household("county", period.this_year).decode_to_str()
+-        return np.isin(county, p.area_i_counties) | person.household(
+-            "wi_cts_tribal_area_i", period
++        county = person.household("county", period.this_year)
++        # Look up the name of each county that occurs once, not of each person's.
++        _, first, index = np.unique(
++            np.asarray(county), return_index=True, return_inverse=True
+         )
++        is_listed = np.isin(county[first].decode_to_str(), p.area_i_counties)
++        return is_listed[index] | person.household("wi_cts_tribal_area_i", period)
+diff --git a/policyengine_us/variables/gov/usda/snap/income/snap_rounding_helpers.py b/policyengine_us/variables/gov/usda/snap/income/snap_rounding_helpers.py
+index e96fad67bc5d..87169d93f1f4 100644
+--- a/policyengine_us/variables/gov/usda/snap/income/snap_rounding_helpers.py
++++ b/policyengine_us/variables/gov/usda/snap/income/snap_rounding_helpers.py
+@@ -62,7 +62,10 @@ class SnapRounding(NamedTuple):
+ def snap_rounding(spm_unit, period, parameters):
+     """The rounding methods of each household's state."""
+     p = parameters(period).gov.usda.snap.income.rounding
+-    state = spm_unit.household("state_code_str", period)
++    # Look each state up once, not once for every household that lives there.
++    state, place = np.unique(
++        spm_unit.household("state_code_str", period), return_inverse=True
++    )
+     method = p.method[state]
+     unlisted = where(method == ROUND_TO_CENTS, ROUND_TO_CENTS, KEEP_CENTS)
+ 
+@@ -98,7 +101,9 @@ def snap_rounding(spm_unit, period, parameters):
+     drops_all_cents = np.isin(state, p.drop_yearly_cents_states)
+     return SnapRounding(
+         *[
+-            where((step == DROP_CENTS) & ~drops_all_cents, DROP_STORED_CENTS, step)
++            where((step == DROP_CENTS) & ~drops_all_cents, DROP_STORED_CENTS, step)[
++                place
++            ]
+             for step in steps
+         ]
+     )
+@@ -235,22 +240,29 @@ def round_snap_amount(amount, method, is_yearly=None):
+     """Round a monthly SNAP amount by each household's `method`.
+ 
+     `is_yearly` says which amounts are one whole yearly amount: see drop_cents.
++
++    Most amounts are zero, and no method changes a zero. So each method only looks
++    at the other amounts of its own households. The result is in 64 bits, in the
++    shape that the arguments have together.
+     """
+-    return select(
+-        [
+-            method == ROUND_HALF_UP,
+-            method == DROP_CENTS,
+-            method == DROP_STORED_CENTS,
+-            method == ROUND_TO_CENTS,
+-        ],
+-        [
+-            round_half_up(amount),
+-            drop_cents(amount, is_yearly),
+-            drop_cents(amount, is_yearly=False),
+-            round_to_cents(amount),
+-        ],
+-        default=amount,
+-    )
++    checked = [] if is_yearly is None else [is_yearly]
++    arrays = np.broadcast_arrays(amount, method, *checked)
++    shape = arrays[0].shape
++    amount, method, *checked = [np.ravel(array) for array in arrays]
++    rounded = amount.astype(np.float64)
++    steps = {
++        ROUND_HALF_UP: lambda rows: round_half_up(amount[rows]),
++        DROP_CENTS: lambda rows: drop_cents(amount[rows], *[x[rows] for x in checked]),
++        DROP_STORED_CENTS: lambda rows: drop_cents(amount[rows], is_yearly=False),
++        ROUND_TO_CENTS: lambda rows: round_to_cents(amount[rows]),
++    }
++    # A zero below zero, as in 0 * -1, comes back as a plain zero.
++    is_amount = (amount != 0) | np.signbit(amount)
++    for step, round_amount in steps.items():
++        rows = np.flatnonzero(is_amount & (method == step))
++        if rows.size:
++            rounded[rows] = round_amount(rows)
++    return rounded.reshape(shape)
+ 
+ 
+ def is_calculated(stored, calculated):
