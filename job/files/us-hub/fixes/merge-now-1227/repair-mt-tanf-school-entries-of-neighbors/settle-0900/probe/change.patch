@@ -1,0 +1,301 @@
+diff --git a/changelog.d/mt-tanf-school-entries-of-neighbors.fixed.md b/changelog.d/mt-tanf-school-entries-of-neighbors.fixed.md
+index 3af9b12deb54..71705c852c5f 100644
+--- a/changelog.d/mt-tanf-school-entries-of-neighbors.fixed.md
++++ b/changelog.d/mt-tanf-school-entries-of-neighbors.fixed.md
+@@ -1 +1 @@
+-Another family's `is_in_k12_school` entry in the same calculation no longer decides whether a student without that entry counts as a child for Montana cash aid. Beside such a family, a parent with no income whose child turns 18 in July and leaves school in September now gets $4,600 in 2026 instead of $6,900.
++Another family's `is_in_k12_school` entry in the same calculation no longer decides whether a student without that entry counts as a child for Montana cash aid. Beside such a family, a parent with no income whose child turns 18 in July and leaves school in September now gets $4,600 in 2026 instead of $6,900. A student of 17 in full-time secondary study, with `mt_tanf_school_attendance` entered as NONE for the whole year, now counts as one in equivalent training after turning 18.
+diff --git a/policyengine_us/tests/core/test_mt_tanf_k12_written_by_a_program.py b/policyengine_us/tests/core/test_mt_tanf_k12_written_by_a_program.py
+new file mode 100644
+index 000000000000..efd508d19171
+--- /dev/null
++++ b/policyengine_us/tests/core/test_mt_tanf_k12_written_by_a_program.py
+@@ -0,0 +1,84 @@
++"""A K-12 entry that a program writes after the households were built.
++
++No household enters is_in_k12_school, so the written array holds for everybody
++in Montana TANF. Beside a household's own entry, students without one keep the
++assumption of school from 5 to 17. A parent and a student get $575 a month in
++2026.
++"""
++
++import numpy as np
++import pytest
++
++from policyengine_us import Simulation
++
++JULY = {f"2026-{m:02}": 17 if m < 7 else 18 for m in range(1, 13)}
++# Full-time high school until August, then none.
++LEAVES = {
++    f"2026-{m:02}": "FULL_TIME_HIGH_SCHOOL" if m < 9 else "NONE" for m in range(1, 13)
++}
++STUDENTS = {
++    # Already 18, in full-time high school until August.
++    "leaver of 18": {"age": 18, "mt_tanf_school_attendance": LEAVES},
++    # 18 in July, equivalent training from September.
++    "trainee from September": {
++        "age": 17,
++        "monthly_age": JULY,
++        "mt_tanf_school_attendance": LEAVES,
++    },
++}
++
++
++def grants(students, written):
++    people, members = {}, {}
++    for n, name in enumerate(students):
++        members[f"home{n}"] = [f"parent{n}", f"student{n}"]
++        people[f"parent{n}"] = {"person_id": 2 * n + 1, "age": 41}
++        people[f"student{n}"] = {
++            "person_id": 2 * n + 2,
++            "parent_1_id": 2 * n + 1,
++            "is_related_to_head_or_spouse": True,
++            "is_tax_unit_dependent": True,
++            "is_in_secondary_school": True,
++            "is_full_time_student": True,
++            **STUDENTS[name],
++        }
++    situation = {
++        "people": {
++            name: {k: v if isinstance(v, dict) else {2026: v} for k, v in row.items()}
++            for name, row in people.items()
++        }
++    }
++    for group in ("families", "spm_units", "tax_units", "households"):
++        situation[group] = {name: {"members": [*who]} for name, who in members.items()}
++    for household in situation["households"].values():
++        household["state_code"] = {2026: "MT"}
++    simulation = Simulation(situation=situation)
++    if written is not None:
++        array = [value for in_k12 in written for value in (False, in_k12)]
++        simulation.set_input("is_in_k12_school", 2026, np.array(array))
++    return simulation.calculate("mt_tanf", 2026)
++
++
++@pytest.mark.parametrize(
++    "student, written, grant",
++    [
++        # In K-12, so the months after August aren't training: 8 x $575.
++        ("leaver of 18", True, 4_600),
++        # Not in K-12, so the full-time study from September is training.
++        ("leaver of 18", False, 6_900),
++        ("trainee from September", False, 6_900),
++        # In K-12 or nothing written: six months under 18, July and August.
++        ("trainee from September", True, 4_600),
++        ("trainee from September", None, 4_600),
++    ],
++)
++def test_a_written_array_counts_as_an_entry(student, written, grant):
++    written = None if written is None else [written]
++    np.testing.assert_allclose(grants([student], written), [grant])
++
++
++@pytest.mark.parametrize("order", [1, -1])
++def test_a_written_array_holds_for_each_home(order):
++    homes = [("leaver of 18", True, 4_600), ("trainee from September", False, 6_900)]
++    names, written, expected = zip(*homes[::order])
++    np.testing.assert_allclose(grants(names, written), expected)
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mt/dhs/tanf/eligibility/mt_tanf_no_school_all_year.yaml b/policyengine_us/tests/policy/baseline/gov/states/mt/dhs/tanf/eligibility/mt_tanf_no_school_all_year.yaml
+new file mode 100644
+index 000000000000..0adaa7569f87
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/mt/dhs/tanf/eligibility/mt_tanf_no_school_all_year.yaml
+@@ -0,0 +1,118 @@
++# ARM 37.78.103(35) counts a full-time student in an equivalent program through
++# 18. No school in any month plus full-time secondary study is such a program.
++# Each two-person home has no income and gets $575 for each month with a child.
++- name: Year-round trainee turns 18 in February and the parent enters K-12 false
++  period: 2026
++  input: &alone
++    people:
++      parent: &parent {person_id: 1, age: 41, is_in_k12_school: false}
++      student: &trainee
++        person_id: 2
++        parent_1_id: 1
++        age: 17
++        monthly_age: &february {2026-01: 17, 2026-02: 18, 2026-03: 18, 2026-04: 18, 2026-05: 18, 2026-06: 18, 2026-07: 18, 2026-08: 18, 2026-09: 18, 2026-10: 18, 2026-11: 18, 2026-12: 18}
++        is_related_to_head_or_spouse: true
++        is_tax_unit_dependent: true
++        is_in_secondary_school: true
++        is_full_time_student: true
++        mt_tanf_school_attendance: NONE
++    tax_units: &one
++      first: &first {members: [parent, student]}
++    spm_units: *one
++    households:
++      first: &home {<<: *first, state_code: MT}
++  output:
++    # January under 18 and eleven months of training at 18: 12 x $575.
++    mt_tanf: 6900.0000
++
++- name: The same trainee without any K-12 entry
++  period: 2026
++  input:
++    <<: *alone
++    people:
++      parent: &blank_parent {person_id: 1, age: 41}
++      student: *trainee
++  output:
++    # The entries show the same training: 12 x $575.
++    mt_tanf: 6900.0000
++
++- name: The trainee's own K-12 true holds
++  period: 2026
++  input:
++    <<: *alone
++    people:
++      parent: *blank_parent
++      student: {<<: *trainee, is_in_k12_school: true}
++  output:
++    # An own true means no equivalent training, so January alone: 1 x $575.
++    mt_tanf: 575.0000
++
++- name: No school and no secondary study isn't training
++  period: 2026
++  input:
++    <<: *alone
++    people:
++      parent: *parent
++      student: {<<: *trainee, is_in_secondary_school: false}
++  output:
++    # Only January is under 18: 1 x $575.
++    mt_tanf: 575.0000
++
++- name: One month of high school keeps the assumption of school
++  period: 2026
++  input:
++    <<: *alone
++    people:
++      parent: *parent
++      student: &left_in_february
++        <<: *trainee
++        mt_tanf_school_attendance: {2026-01: FULL_TIME_HIGH_SCHOOL, 2026-02: NONE, 2026-03: NONE, 2026-04: NONE, 2026-05: NONE, 2026-06: NONE, 2026-07: NONE, 2026-08: NONE, 2026-09: NONE, 2026-10: NONE, 2026-11: NONE, 2026-12: NONE}
++  output:
++    # The student left high school in February. January is under 18: 1 x $575.
++    mt_tanf: 575.0000
++
++- name: Trainee, pupil with a K-12 entry and school leaver in one calculation
++  period: 2026
++  input:
++    people:
++      parent: *blank_parent
++      student: *trainee
++      other: &other {person_id: 3, age: 41}
++      pupil: &pupil {person_id: 4, parent_1_id: 3, age: 10, is_related_to_head_or_spouse: true, is_tax_unit_dependent: true, is_in_k12_school: true}
++      third_parent: &third_parent {person_id: 5, age: 41}
++      leaver: &leaver {<<: *left_in_february, person_id: 6, parent_1_id: 5}
++    tax_units: &three
++      first: *first
++      second: &second {members: [other, pupil]}
++      third: &third {members: [third_parent, leaver]}
++    spm_units: *three
++    households:
++      first: *home
++      second: &second_home {<<: *second, state_code: MT}
++      third: &third_home {<<: *third, state_code: MT}
++  output:
++    # 12, 12 and 1 x $575.
++    mt_tanf: [6900.0000, 6900.0000, 575.0000]
++
++- name: The same three homes in reverse order
++  period: 2026
++  input:
++    people:
++      third_parent: *third_parent
++      leaver: *leaver
++      other: *other
++      pupil: *pupil
++      parent: *blank_parent
++      student: *trainee
++    tax_units: &reverse
++      third: *third
++      second: *second
++      first: *first
++    spm_units: *reverse
++    households:
++      third: *third_home
++      second: *second_home
++      first: *home
++  output:
++    # 1, 12 and 12 x $575.
++    mt_tanf: [575.0000, 6900.0000, 6900.0000]
+diff --git a/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py b/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py
+index 42b3ea84c161..bfe3e57533da 100644
+--- a/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py
++++ b/policyengine_us/variables/gov/states/mt/dhs/tanf/eligibility/mt_tanf_eligible_child.py
+@@ -24,11 +24,29 @@ def own_college_status(person, year):
+     entered = holder.get_input_periods(simulation.branch_name)
+     for entry in sorted(entered, key=lambda entry: entry.start):
+         if entry.start <= year.start:
+-            value = holder.get_array(entry, simulation.branch_name)
++            value = person(name, entry)
+             status = where(reported(person, name, entry) | value, value, status)
+     return status
+ 
+ 
++def own_training(person, period):
++    """Whether the student's own entry shows equivalent training in this month.
++
++    Beside a family that enters the whole year, Core carries another student's
++    last monthly entry into later months. And in the months of such an entry it
++    puts false over the yearly entries of the others. So where a household was
++    built from entries, only a month with an own entry counts, and a yearly true
++    holds over a stored false.
++    """
++    name = "mt_tanf_full_time_equivalent_training"
++    stored = person(name, period)
++    own = entered_values(person, name, period)
++    if own is None:
++        return stored
++    by_year = entered_values(person, name, period.this_year)
++    return np.array(own, dtype=bool) & (stored | np.array(by_year, dtype=bool))
++
++
+ class mt_tanf_full_time_equivalent_training(Variable):
+     value_type = bool
+     entity = Person
+@@ -100,15 +118,20 @@ class mt_tanf_eligible_child(Variable):
+         full_time_secondary = person("is_in_secondary_school", year) & person(
+             "is_full_time_student", year
+         )
+-        # Another family's entry gives everybody without one a false. Put back
+-        # the assumption of is_in_k12_school for them: school from 5 to 17.
+-        k12_entered = reported(person, "is_in_k12_school", year)
+-        years_old = person("age", year)
+-        in_k12 = where(
+-            k12_entered,
+-            person("is_in_k12_school", year),
+-            (years_old >= 5) & (years_old <= 17),
+-        )
++        # An entry for one person leaves a stored false for everybody without one.
++        # Give them the assumption of is_in_k12_school back: school from 5 to 17.
++        # It fails where the student's own months all show no school. An array
++        # that a program writes without any entry counts for everybody.
++        k12 = "is_in_k12_school"
++        in_k12 = person(k12, year)
++        k12_entered = reported(person, k12, year)
++        if k12_entered.any() or not has_input_for_period(person.simulation, k12, year):
++            years_old = person("age", year)
++            no_school = person.filled_array(True)
++            for month in year.get_subperiods(MONTH):
++                no_school &= person("mt_tanf_school_attendance", month) == status.NONE
++            assumed = (years_old >= 5) & (years_old <= 17) & ~no_school
++            in_k12 = where(k12_entered, in_k12, assumed)
+         # Secondary enrollment can impute full-time study. In a supplied
+         # array, only pupils explicitly marked true have a true value.
+         # Full-time college study is not training equivalent to high school.
+@@ -119,13 +142,8 @@ class mt_tanf_eligible_child(Variable):
+             & k12_entered
+             & ~own_college_status(person, year)
+         )
+-        # Read the student's own entry for the month. Beside another family's entry
+-        # Core can carry a month's value on or put its default over a yearly one.
+         training = "mt_tanf_full_time_equivalent_training"
+-        confirmed = person(training, period)
+-        own_months = entered_values(person, training, period)
+-        if own_months is not None and any(v is not None for v in own_months):
+-            confirmed = np.array([bool(v) for v in own_months])
++        confirmed = own_training(person, period)
+         # A false rules training out. But with K-12 and attendance blank, the
+         # yearly entries still show full-time high school.
+         ruled_out = reported(person, training, period) & (
