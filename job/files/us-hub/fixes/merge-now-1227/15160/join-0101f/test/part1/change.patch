@@ -1,0 +1,640 @@
+diff --git a/changelog.d/one-helper-for-own-entries.fixed.md b/changelog.d/one-helper-for-own-entries.fixed.md
+new file mode 100644
+index 000000000000..b4e35596d7d5
+--- /dev/null
++++ b/changelog.d/one-helper-for-own-entries.fixed.md
+@@ -0,0 +1 @@
++Put the check for a person's or home's own entry into one shared helper. A chart that varies an input now counts it as entered, so Kentucky and Arizona cash aid follow the varied earnings.
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..b48cb1cdc126
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/test_own_entries.py b/policyengine_us/tests/test_own_entries.py
+new file mode 100644
+index 000000000000..1951b7a8e896
+--- /dev/null
++++ b/policyengine_us/tests/test_own_entries.py
+@@ -0,0 +1,361 @@
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++from policyengine_core.periods import period
++from policyengine_core.simulations.simulation_builder import SimulationBuilder
++
++from policyengine_us import Simulation
++from policyengine_us.system import system
++from policyengine_us.variables.gov.states.de.dss.poc.de_poc_countable_income import (
++    entered_values,
++    reported,
++)
++
++YEAR = period(2026)
++MONTH = period("2026-03")
++
++# Entity, variable, period, explicit zero/false/default choice, other answer.
++INPUTS = [
++    ("person", "railroad_benefits", YEAR, 0, 1200),
++    ("person", "ssi", MONTH, 0, 100),
++    ("person", "is_military", YEAR, False, True),
++    ("person", "takes_up_ssi_if_eligible", YEAR, False, True),
++    ("person", "american_opportunity_credit_claimed_prior_years", YEAR, 0, 2),
++    ("person", "ssi_category", YEAR, "NONE", "AGED"),
++    ("tax_unit", "recapture_of_investment_credit", YEAR, 0, 1200),
++    ("tax_unit", "slcsp", MONTH, 0, 100),
++    ("tax_unit", "tax_unit_files_schedule_f", YEAR, False, True),
++    ("tax_unit", "takes_up_eitc", YEAR, False, True),
++    ("tax_unit", "eitc_child_count", YEAR, 0, 2),
++    (
++        "tax_unit",
++        "clean_vehicle_credit_prior_year_filing_status",
++        YEAR,
++        "SINGLE",
++        "JOINT",
++    ),
++    ("spm_unit", "spm_unit_pre_subsidy_childcare_expenses", YEAR, 0, 1200),
++    ("spm_unit", "ebb_monthly", MONTH, 0, 100),
++    ("spm_unit", "enrolled_in_ebb", YEAR, False, True),
++    ("spm_unit", "takes_up_snap_if_eligible", YEAR, False, True),
++    ("spm_unit", "ri_liheap_household_size", YEAR, 0, 2),
++    ("spm_unit", "school_meal_tier", YEAR, "PAID", "FREE"),
++    ("household", "local_sales_tax_rate", YEAR, 0, 0.02),
++    ("household", "slcsp_age_0", MONTH, 0, 100),
++    ("household", "in_wilmington", YEAR, False, True),
++    ("household", "tenant_pays_utilities", YEAR, False, True),
++    ("household", "household_vehicles_owned", YEAR, 0, 2),
++    ("household", "local_sales_tax_table", YEAR, "A", "B"),
++]
++
++
++@pytest.mark.parametrize("answer", ["blank", "zero", "value"])
++@pytest.mark.parametrize("neighbor", ["alone", "first", "last"])
++def test_own_entries(answer, neighbor):
++    # Exercise all 24 inputs together, with one fresh population per layout.
++    homes = {"target": answer}
++    if neighbor == "first":
++        homes = {"other": "value", **homes}
++    elif neighbor == "last":
++        homes["other"] = "value"
++    situation = {"people": {home: {} for home in homes}}
++    for group in ("tax_units", "spm_units", "households"):
++        situation[group] = {home: {"members": [home]} for home in homes}
++    expected = []
++    for entity, name, when, zero, value in INPUTS:
++        rows = situation["people" if entity == "person" else entity + "s"]
++        values = []
++        for home, kind in homes.items():
++            item = {"blank": None, "zero": zero, "value": value}[kind]
++            values.append(item)
++            if item is not None:
++                rows[home][name] = {str(when): item}
++        expected.append(values)
++
++    sim = SimulationBuilder().build_from_entities(system, situation)
++    for (entity, name, when, _, _), values in zip(INPUTS, expected):
++        population = sim.populations[entity]
++        assert entered_values(population, name, when) == values, name
++        assert reported(population, name, when).tolist() == [
++            kind != "blank" for kind in homes.values()
++        ], name
++
++
++def test_builder_default_period_and_yearly_input_for_month():
++    builder = SimulationBuilder()
++    builder.set_default_period("2026")
++    sim = builder.build_from_entities(
++        system,
++        {
++            "people": {
++                "a": {"is_military": False, "ssi": {2026: 0}},
++                "b": {"is_military": {"2025": True}, "ssi": {"2026": 1200}},
++                "c": {},
++            },
++        },
++    )
++    people = sim.populations["person"]
++    assert reported(people, "is_military", YEAR).tolist() == [True, False, False]
++    assert reported(people, "is_military", period(2025)).tolist() == [
++        False,
++        True,
++        False,
++    ]
++    assert reported(people, "ssi", MONTH).tolist() == [True, True, False]
++    assert entered_values(people, "ssi", MONTH) == [0, 1200, None]
++
++
++def test_branch_inherits_pre_response_wages_but_parent_misses_branch_inputs():
++    sim = Simulation(
++        situation={
++            "people": {"a": {}, "b": {"employment_income_before_lsr": {2026: 0}}}
++        }
++    )
++    branch = sim.get_branch("copy", clone_system=False)
++    people = branch.populations["person"]
++    assert reported(people, "employment_income", YEAR).tolist() == [False, True]
++    branch.set_input("is_military", 2026, np.array([True, False]))
++    assert not reported(sim.populations["person"], "is_military", YEAR).any()
++
++
++def test_direct_array_without_individual_records():
++    sim = Simulation(situation={"age": [16, 17]})
++    sim.set_input("is_military", 2026, np.array([False, True]))
++    people = sim.populations["person"]
++    assert entered_values(people, "is_military", YEAR) is None
++    assert reported(people, "is_military", YEAR).tolist() == [True, True]
++
++
++def test_chart_repeats_original_rows():
++    sim = Simulation(
++        situation={
++            "people": {"a": {}, "b": {"is_military": {2026: False}}},
++            "axes": [
++                [{"name": "age", "period": "2026", "min": 20, "max": 40, "count": 3}]
++            ],
++        }
++    )
++    people = sim.populations["person"]
++    assert reported(people, "is_military", YEAR).tolist() == [False, True] * 3
++
++
++def test_other_family_reporting_no_school_does_not_override_pupil_assumption():
++    situation = {"people": {}}
++    for group in ("tax_units", "spm_units", "households"):
++        situation[group] = {}
++    for home in ("a", "b"):
++        parent, pupil = home + "_parent", home + "_pupil"
++        situation["people"][parent] = {"age": {2026: 35}}
++        situation["people"][pupil] = {
++            "age": {2026: 17},
++            "employment_income": {2026: 6000},
++            "is_full_time_student": {2026: False},
++        }
++        for group in ("tax_units", "spm_units", "households"):
++            situation[group][home] = {"members": [parent, pupil]}
++        situation["households"][home]["state_code"] = {2026: "DE"}
++    situation["people"]["b_pupil"]["is_in_k12_school"] = {2026: False}
++    sim = Simulation(situation=situation)
++    # DSSM 11003.9.1(6)(E) excludes minor pupils' wages. The second
++    # teenager is not in school, so the family counts 6,000 / 12.
++    np.testing.assert_array_equal(
++        sim.calculate("de_poc_countable_income", MONTH), [0.0000, 500.0000]
++    )
++
++
++def test_null_record_is_blank():
++    population = SimpleNamespace(
++        count=2,
++        entity=SimpleNamespace(plural="people"),
++        simulation=SimpleNamespace(
++            situation_input={"people": {"a": None, "b": {"is_military": {2026: False}}}}
++        ),
++    )
++    assert entered_values(population, "is_military", YEAR) == [None, False]
++
++
++def test_delaware_reexports_shared_helpers():
++    from policyengine_us.tools import own_entries
++
++    assert reported is own_entries.reported
++    assert entered_values is own_entries.entered_values
++
++
++def test_wage_axis_preserves_other_people():
++    sim = Simulation(
++        situation={
++            "people": {
++                "a": {"age": {2026: 35}, "employment_income": {2026: None}},
++                "b": {"age": {2026: 33}, "employment_income": {2026: 20000}},
++                "c": {"age": {2026: 8}},
++            },
++            "axes": [
++                [
++                    {
++                        "name": "employment_income",
++                        "period": "2026",
++                        "min": 0,
++                        "max": 40000,
++                        "count": 3,
++                    }
++                ]
++            ],
++        }
++    )
++    people = sim.populations["person"]
++    assert (
++        reported(people, "employment_income", YEAR).tolist() == [True, True, False] * 3
++    )
++    assert entered_values(people, "employment_income", YEAR) == [
++        0.0000,
++        20000.0000,
++        None,
++        20000.0000,
++        20000.0000,
++        None,
++        40000.0000,
++        20000.0000,
++        None,
++    ]
++
++
++def test_boolean_axis_counts_false_for_the_selected_child():
++    sim = Simulation(
++        situation={
++            "people": {"parent": {"age": {2026: 30}}, "child": {"age": {2026: 5}}},
++            "axes": [
++                [
++                    {
++                        "name": "chip_enrolled",
++                        "index": 1,
++                        "period": "2026",
++                        "min": False,
++                        "max": True,
++                        "count": 2,
++                    }
++                ]
++            ],
++        }
++    )
++    people = sim.populations["person"]
++    assert reported(people, "chip_enrolled", YEAR).tolist() == [False, True] * 2
++    assert entered_values(people, "chip_enrolled", YEAR) == [None, False, None, True]
++
++
++def test_first_day_zero_only_counts_in_its_month():
++    sim = Simulation(situation={"people": {"a": {"ssi": {"2026-09-01": 0}}, "b": {}}})
++    people = sim.populations["person"]
++    for month in ("2026-08", "2026-09", "2026-10"):
++        assert reported(people, "ssi", period(month)).tolist() == [
++            month == "2026-09",
++            False,
++        ]
++
++
++def test_kentucky_counts_chart_earnings():
++    situation = {"people": {"parent": {"age": {2026: 30}}, "child": {"age": {2026: 5}}}}
++    for group in ("tax_units", "spm_units", "households"):
++        situation[group] = {"home": {"members": ["parent", "child"]}}
++    situation["households"]["home"]["state_code"] = {2026: "KY"}
++    situation["axes"] = [
++        [
++            {
++                "name": "tanf_gross_earned_income",
++                "period": "2026",
++                "min": 0,
++                "max": 24000,
++                "count": 2,
++            }
++        ]
++    ]
++    sim = Simulation(situation=situation)
++    # The parent's monthly gross is the annual total / 12. The child earns nothing.
++    np.testing.assert_array_equal(
++        sim.calculate("ky_ktap_gross_earned_income", MONTH),
++        [0.0000, 0.0000, 2000.0000, 0.0000],
++    )
++
++
++@pytest.mark.parametrize("earner", ["a", "b"])
++@pytest.mark.parametrize("neighbor", [False, True])
++def test_spouses_keep_separate_entries(earner, neighbor):
++    people = {"a": {"age": {2026: 35}}, "b": {"age": {2026: 33}}}
++    people[earner]["employment_income"] = {2026: 12000}
++    homes = {"couple": {"members": ["a", "b"]}}
++    if neighbor:
++        people["c"] = {"employment_income": {2026: 24000}}
++        homes["other"] = {"members": ["c"]}
++    situation = {"people": people}
++    for group in ("marital_units", "tax_units", "spm_units", "households"):
++        situation[group] = homes
++    sim = SimulationBuilder().build_from_entities(system, situation)
++    population = sim.populations["person"]
++    expected = [12000.0000 if key == earner else None for key in ("a", "b")]
++    if neighbor:
++        expected.append(24000.0000)
++    assert entered_values(population, "employment_income", YEAR) == expected
++    assert reported(population, "employment_income", YEAR).tolist() == [
++        value is not None for value in expected
++    ]
++
++
++PRIZE = "wy_ssp_monthly_gambling_winnings"
++# Core reads each of these as July 2026.
++JULY = ["2026-07", "2026-7", "month:2026-07", "2026-07-01", "day:2026-07-01"]
++
++
++@pytest.mark.parametrize("when", JULY)
++def test_month_counts_however_it_is_written(when):
++    people = {"a": {PRIZE: {when: 0}}, "b": {PRIZE: {2026: 12}}, "c": {}}
++    population = Simulation(situation={"people": people}).populations["person"]
++    for month in range(1, 13):
++        own = 0 if month == 7 else None
++        asked = period(f"2026-{month:02}")
++        assert entered_values(population, PRIZE, asked) == [own, 12, None]
++        assert reported(population, PRIZE, asked).tolist() == [month == 7, True, False]
++
++
++@pytest.mark.parametrize("when", JULY)
++def test_chart_month_counts_however_it_is_written(when):
++    axis = {"name": PRIZE, "period": when, "min": 0, "max": 36, "count": 2}
++    sim = Simulation(situation={"people": {"a": {}, "b": {}}, "axes": [[axis]]})
++    people = sim.populations["person"]
++    july, august = period("2026-07"), period("2026-08")
++    assert entered_values(people, PRIZE, july) == [0.0000, None, 36.0000, None]
++    assert reported(people, PRIZE, july).tolist() == [True, False] * 2
++    assert not reported(people, PRIZE, august).any()
++
++
++def test_yearly_chart_of_a_monthly_input_counts_in_each_month():
++    axis = {"name": PRIZE, "period": "2026", "min": 0, "max": 1200, "count": 2}
++    sim = Simulation(situation={"people": {"a": {}, "b": {}}, "axes": [[axis]]})
++    people = sim.populations["person"]
++    for month in ("2026-01", "2026-12"):
++        # $1,200 / 12 = $100.
++        values = entered_values(people, PRIZE, period(month))
++        assert values == [0.0000, None, 100.0000, None]
++        assert reported(people, PRIZE, period(month)).tolist() == [True, False] * 2
++
++
++def test_january_first_is_the_whole_year_only_for_a_yearly_input():
++    dated = {"is_military": {"2026-01-01": False}, PRIZE: {"2026-01-01": 36}}
++    sim = Simulation(situation={"people": {"a": dated, "b": {}}})
++    people = sim.populations["person"]
++    assert entered_values(people, "is_military", YEAR) == [False, None]
++    assert reported(people, "is_military", YEAR).tolist() == [True, False]
++    assert entered_values(people, PRIZE, period("2026-01")) == [36, None]
++    assert entered_values(people, PRIZE, YEAR) == [None, None]
++
++
++def test_wyoming_supplement_follows_a_chart_of_july_winnings():
++    situation = {"people": {"winner": {"age": {2026: 71}}}}
++    for group in ("marital_units", "tax_units", "spm_units", "households"):
++        situation[group] = {"home": {"members": ["winner"]}}
++    situation["households"]["home"]["state_code"] = {2026: "WY"}
++    axis = {"name": PRIZE, "period": "2026-7", "min": 0, "max": 36, "count": 2}
++    situation["axes"] = [[axis]]
++    sim = Simulation(situation=situation)
++    # W.S. 42-2-103(d) pays $20 for each month without other income. A prize
++    # of $36 in July ends July's payment: $20 * 11 = $220.
++    np.testing.assert_array_equal(sim.calculate("wy_ssp", 2026), [240.0000, 220.0000])
+diff --git a/policyengine_us/tools/own_entries.py b/policyengine_us/tools/own_entries.py
+new file mode 100644
+index 000000000000..9fef21c87249
+--- /dev/null
++++ b/policyengine_us/tools/own_entries.py
+@@ -0,0 +1,99 @@
++"""Use reported when a formula needs to distinguish a missing entry from an
++explicit answer, and never compare a stored value with zero to infer entry.
++
++Ask for the variable's definition period, even for a yearly input in a
++monthly formula. The website supplies defaults for blank plain inputs, so
++a default there can stand for a blank. An array set directly on a household
++with individual records is not yet recognized as an entry.
++"""
++
++import numpy as np
++from policyengine_core.periods import DAY, MONTH, YEAR, period as to_period
++
++from policyengine_us.tools.general import has_input_for_period
++from policyengine_us.variables.gov.simulation.behavioral_response_measurements import (
++    PRE_RESPONSE_INPUTS,
++)
++
++
++def defined_by_month(population, name):
++    """Whether the variable has an amount for each month, like SSI."""
++    holder = population.simulation.get_holder(name)
++    return holder.variable.definition_period == MONTH
++
++
++def entered_values(population, name, period):
++    """Return original answers with None for blanks, or None without matching rows."""
++    simulation = population.simulation
++    situation = getattr(simulation, "situation_input", None) or getattr(
++        simulation, "_ltss_builder_input", None
++    )
++    rows = (situation or {}).get(population.entity.plural)
++    if not rows or population.count % len(rows):
++        return None
++    default = getattr(simulation, "_ltss_builder_default_period", None) or getattr(
++        simulation, "default_input_period", None
++    )
++
++    year = period.start.year
++    # A yearly entry of a monthly variable counts for each month of that year.
++    keys = (period, period.first_day, period.this_year)
++
++    def counts(when):
++        """Whether Core stores an entry with this date for the asked period."""
++        if when.unit == DAY and period.unit == YEAR and when in keys:
++            # January 1 stands for the year, or for January if there are months.
++            return not defined_by_month(population, name)
++        # Core stores an entry for July 1 as July's.
++        return when in keys
++
++    def read(value):
++        if isinstance(value, dict):
++            # Core reads "2026-7" and "month:2026-07" as July 2026 too.
++            dated = {to_period(k): v for k, v in value.items() if v is not None}
++            return next(
++                (dated[key] for key in keys if key in dated and counts(key)), None
++            )
++        if default:
++            when = to_period(default)
++            if YEAR in (when.unit, period.unit):
++                return value if when.start.year == year else None
++            return value if when == period else None
++        return value
++
++    # The input builder stores wages under their pre-response names.
++    base = PRE_RESPONSE_INPUTS.get(name)
++    values = []
++    for row in rows.values():
++        row = row or {}
++        value = read(row.get(name))
++        if value is None and base:
++            value = read(row.get(base))
++        values.append(value)
++    # Axes repeat the same base population for each point.
++    values *= population.count // len(rows)
++    # A chart supplies the selected row even when its record is blank.
++    for group in situation.get("axes") or ():
++        for axis in group:
++            if axis["name"] not in (name, base):
++                continue
++            row = axis.get("index") or 0
++            when = axis.get("period") or default
++            if 0 <= row < len(rows) and when and counts(to_period(when)):
++                cells = slice(row, None, len(rows))
++                values[cells] = population(base or name, period)[cells].tolist()
++    return values
++
++
++def reported(population, name, period):
++    """Identify rows with their own input visible on this simulation branch."""
++    base = PRE_RESPONSE_INPUTS.get(name)
++    if not has_input_for_period(population.simulation, name, period) and not (
++        base and has_input_for_period(population.simulation, base, period)
++    ):
++        return np.zeros(population.count, dtype=bool)
++    values = entered_values(population, name, period)
++    if values is None:
++        # Flat inputs and direct array writes without rows cover the population.
++        return np.ones(population.count, dtype=bool)
++    return np.array([value is not None for value in values])
+diff --git a/policyengine_us/variables/gov/states/de/dss/poc/de_poc_countable_income.py b/policyengine_us/variables/gov/states/de/dss/poc/de_poc_countable_income.py
+index 62db521524ec..d0c845b6e248 100644
+--- a/policyengine_us/variables/gov/states/de/dss/poc/de_poc_countable_income.py
++++ b/policyengine_us/variables/gov/states/de/dss/poc/de_poc_countable_income.py
+@@ -1,7 +1,9 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.hhs.tax_unit_fpg import fpg
+-from policyengine_us.variables.gov.simulation.behavioral_response_measurements import (
+-    PRE_RESPONSE_INPUTS,
++from policyengine_us.tools.own_entries import (
++    defined_by_month,
++    entered_values as entered_values,
++    reported,
+ )
+ 
+ 
+@@ -80,62 +82,6 @@ def monthly_income(spm_unit, period, parameters):
+     return spm_unit.sum(total)
+ 
+ 
+-def entered_values(population, name, period):
+-    """Recover row-level inputs before Core fills missing cells with defaults."""
+-    simulation = population.simulation
+-    situation = getattr(simulation, "situation_input", None) or getattr(
+-        simulation, "_ltss_builder_input", None
+-    )
+-    rows = (situation or {}).get(population.entity.plural)
+-    if not rows or population.count % len(rows):
+-        return None
+-    default = getattr(simulation, "_ltss_builder_default_period", None) or getattr(
+-        simulation, "default_input_period", None
+-    )
+-
+-    def read(value):
+-        # A yearly entry of a monthly variable counts for each month of that year.
+-        year = period.start.year
+-        if isinstance(value, dict):
+-            # Core reads "2026-7" and "month:2026-07" as July 2026 too.
+-            dated = {to_period(k): v for k, v in value.items() if v is not None}
+-            # It also stores an entry for July 1 as July's.
+-            first_day = period.first_day if period.unit == MONTH else period
+-            keys = (period, first_day, period.this_year)
+-            return next((dated[key] for key in keys if key in dated), None)
+-        if default:
+-            when = to_period(default)
+-            if YEAR in (when.unit, period.unit):
+-                return value if when.start.year == year else None
+-            return value if when == period else None
+-        return value
+-
+-    # The input builder stores wages under their pre-response names.
+-    base = PRE_RESPONSE_INPUTS.get(name)
+-    values = []
+-    for row in rows.values():
+-        value = read(row.get(name))
+-        if value is None and base:
+-            value = read(row.get(base))
+-        values.append(value)
+-    # Axes repeat the same base population for each point.
+-    return values * (population.count // len(rows))
+-
+-
+-def reported(population, name, period):
+-    base = PRE_RESPONSE_INPUTS.get(name)
+-    if not has_input_for_period(population.simulation, name, period) and not (
+-        base and has_input_for_period(population.simulation, base, period)
+-    ):
+-        return np.zeros(population.count, dtype=bool)
+-    values = entered_values(population, name, period)
+-    if values is None:
+-        # Flat inputs and direct array writes cover the whole population.
+-        return np.ones(population.count, dtype=bool)
+-    return np.array([value is not None for value in values])
+-
+-
+ def income_period(person, name, month):
+     # SSI is monthly, while earnings and most other sources are annual.
+-    unit = person.simulation.get_holder(name).variable.definition_period
+-    return month if unit == MONTH else month.this_year
++    return month if defined_by_month(person, name) else month.this_year
