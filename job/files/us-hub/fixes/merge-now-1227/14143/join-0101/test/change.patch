@@ -1,0 +1,3285 @@
+diff --git a/changelog.d/ssi-noncitizen-spouse-on-main.fixed.md b/changelog.d/ssi-noncitizen-spouse-on-main.fixed.md
+new file mode 100644
+index 000000000000..4bbff7d2add3
+--- /dev/null
++++ b/changelog.d/ssi-noncitizen-spouse-on-main.fixed.md
+@@ -0,0 +1 @@
++SSI now treats a spouse who fails the citizenship or qualified-noncitizen test as an ineligible spouse and applies the income deeming rules. In 2026, a Texas senior with no income whose ineligible spouse receives $1,000 a month in Social Security receives $6,132 a year in SSI instead of $3,066. California CAPI accounts for the spouse’s actual SSI and state supplement payments.
+diff --git a/policyengine_us/tests/core/test_ssi_monthly_state_readers.py b/policyengine_us/tests/core/test_ssi_monthly_state_readers.py
+index a7d704bd3016..de97c3103274 100644
+--- a/policyengine_us/tests/core/test_ssi_monthly_state_readers.py
++++ b/policyengine_us/tests/core/test_ssi_monthly_state_readers.py
+@@ -1,4 +1,4 @@
+-"""Check Maryland PAA and California SSP against changes to one month's ISM."""
++"""Check Maryland PAA and California SSI/SSP against changes to one month's ISM."""
+ 
+ import numpy as np
+ import pytest
+@@ -19,6 +19,7 @@ VARIABLES = (
+     "md_paa_countable_income",
+     "md_paa_imputed_federal_ssi",
+     "md_paa",
++    "ssi",
+     "ca_state_supplement_person",
+ )
+ 
+@@ -62,12 +63,6 @@ def _situation(profiles, annual_earned, annual_unearned):
+                     md_paa_eligible={YEAR: True},
+                     md_paa_total_cost_of_care={YEAR: 18_000},
+                 )
+-            else:
+-                # Hold paid SSI fixed to isolate the CAPI split budget.
+-                # The spouse has no income, so the claimant's own income
+-                # controls the split. Let both states compute countable
+-                # income because an annual override affects every row.
+-                values["ssi"] = {YEAR: 7_200}
+             situation["people"][person] = values
+             if state == "CA":
+                 spouse = f"{unit}_spouse"
+@@ -97,6 +92,14 @@ def _monthly(simulation, variable):
+     return np.stack([simulation.calculate(variable, month) for month in MONTHS])
+ 
+ 
++def _california_payment(simulation):
++    # A spouse on CAPI has no joint claim with the citizen (20 CFR 416.1801(c)).
++    # SSA pays the citizen SSI and SSP together, from the citizen's own income.
++    return _monthly(simulation, "ssi") + _monthly(
++        simulation, "ca_state_supplement_person"
++    )
++
++
+ @settings(max_examples=8, deadline=None, database=None, derandomize=True)
+ @given(
+     ism=st.integers(20, 200),
+@@ -157,7 +160,7 @@ def test_state_readers_keep_a_december_ism_change_in_december(
+ 
+     constant = rows["constant", "CA", "CITIZEN"]
+     changed = rows["changed", "CA", "CITIZEN"]
+-    payment = results["ca_state_supplement_person"][-1]
++    payment = results["ssi"][-1] + results["ca_state_supplement_person"][-1]
+     assert payment[constant] - payment[changed] == pytest.approx(extra, abs=0.011)
+ 
+ 
+@@ -191,11 +194,11 @@ def test_constant_ism_keeps_the_annual_exclusion_result(
+         )
+ 
+     index = rows["constant", "CA", "CITIZEN"]
+-    payment = _monthly(simulation, "ca_state_supplement_person")[:, index]
++    payment = _california_payment(simulation)[:, index]
+     # POMS SI 01415.056 B.2.a gives the 2024 aged standard of $1,182.94.
+     # Federal administration rounds a positive balance and pays at least $1.
+     # https://secure.ssa.gov/apps10/poms.nsf/lnx/0501415056
+-    balance = max(1_182.94 - 600 - countable, 0)
++    balance = max(1_182.94 - countable, 0)
+     if balance == 0:
+         np.testing.assert_allclose(payment, 0, atol=0.01)
+     else:
+@@ -229,7 +232,7 @@ def test_state_readers_keep_a_small_ism_exclusion_in_its_month(
+     situation, rows = _situation(profiles, annual_earned, 0)
+     simulation = Simulation(tax_benefit_system=system, situation=situation)
+     countable = _monthly(simulation, "md_paa_countable_income")
+-    supplement = _monthly(simulation, "ca_state_supplement_person")
++    payment = _california_payment(simulation)
+ 
+     for name, profile in profiles.items():
+         expected = [
+@@ -243,23 +246,19 @@ def test_state_readers_keep_a_small_ism_exclusion_in_its_month(
+ 
+     constant = rows["constant", "CA", "CITIZEN"]
+     changed = rows["changed", "CA", "CITIZEN"]
+-    np.testing.assert_allclose(
+-        supplement[:11, constant], supplement[:11, changed], atol=0.01
+-    )
++    np.testing.assert_allclose(payment[:11, constant], payment[:11, changed], atol=0.01)
+     # SSA applies the same exclusions to this person's own income in each
+     # month (20 CFR 416.1112(c)). In December, as in every other month, it
+-    # pays the 2024 aged standard of $1,182.94, less $600 of SSI and that
+-    # month's countable income, rounded up to the cent. For example, $10 of
+-    # ISM and $200 of earnings leave 0 + (200 - 65 - 10) / 2 = $62.50
+-    # countable and a $520.44 payment; a December ISM of $25 leaves
+-    # (25 - 20) + (200 - 65) / 2 = $72.50 and a $510.44 payment.
++    # pays the 2024 aged standard of $1,182.94 less that month's countable
++    # income, as SSI and SSP. For example, $10 of ISM and $200 of earnings
++    # leave 0 + (200 - 65 - 10) / 2 = $62.50 countable and pay $1,120.44; a
++    # December ISM of $25 leaves (25 - 20) + (200 - 65) / 2 = $72.50 and
++    # pays $1,110.44.
+     for name, profile in profiles.items():
+         expected = [
+-            1_182.94
+-            - 600
+-            - _maryland_reference_countable(annual_earned / 12, monthly_ism)
++            1_182.94 - _maryland_reference_countable(annual_earned / 12, monthly_ism)
+             for monthly_ism in profile
+         ]
+         np.testing.assert_allclose(
+-            supplement[:, rows[name, "CA", "CITIZEN"]], expected, atol=0.011
++            payment[:, rows[name, "CA", "CITIZEN"]], expected, atol=0.011
+         )
+diff --git a/policyengine_us/tests/core/test_ssi_spousal_deeming_invariants.py b/policyengine_us/tests/core/test_ssi_spousal_deeming_invariants.py
+index a20ce521ddb0..f65cb5250223 100644
+--- a/policyengine_us/tests/core/test_ssi_spousal_deeming_invariants.py
++++ b/policyengine_us/tests/core/test_ssi_spousal_deeming_invariants.py
+@@ -355,9 +355,8 @@ def test_couple_status_and_ssi_do_not_depend_on_tax_roles(role_grid):
+ 
+ 
+ def test_couple_status_matches_the_couple_definitions(role_grid):
+-    # 416.1801(c) and 416.1160(d), with aged, blind or disabled status
+-    # standing for SSI eligibility (ssi_claim_is_joint does not apply the
+-    # citizenship condition).
++    # Under 416.1801(c) and 416.1160(d), both spouses in this grid meet
++    # the citizenship condition, so only aged, blind or disabled status varies.
+     for index, aged in enumerate(role_grid["aged"]):
+         couple = aged[0] and aged[1]
+         assert np.all(role_grid["joint"][index, :, :2] == couple)
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/medically_needy/is_medically_needy_for_medicaid.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/medically_needy/is_medically_needy_for_medicaid.yaml
+index 249d7ea2d7da..20398aa14acc 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/medically_needy/is_medically_needy_for_medicaid.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/eligibility/categories/medically_needy/is_medically_needy_for_medicaid.yaml
+@@ -2592,3 +2592,22 @@
+         state_code: HI
+   output:
+     is_medically_needy_for_medicaid: [false, false]
++
++- name: New York spenddown uses one exclusion for aged spouses even if one fails SSI immigration rules.
++  period: 2026
++  absolute_error_margin: 0.005
++  input:
++    people:
++      a0: {age: 70, social_security_retirement: 14400, immigration_status: CITIZEN, is_optional_senior_or_disabled_for_medicaid: false, medicaid_medically_needy_medical_expenses: 0}
++      b0: {age: 68, social_security_retirement: 14400, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20, is_optional_senior_or_disabled_for_medicaid: false, medicaid_medically_needy_medical_expenses: 0}
++    tax_units:
++      unit0: {members: [a0, b0]}
++    marital_units:
++      unit0: {members: [a0, b0]}
++    households:
++      unit0: {members: [a0, b0], state_code: NY}
++  output:
++    # $28,800 - 12 x $20 = $28,560 below $29,868 with no expenses.
++    is_medically_needy_for_medicaid: [true, true]
++    medicaid_medically_needy_ssi_countable_income_monthly:
++      2026-01: [1190, 1190]
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/income/medicaid_optional_senior_or_disabled_countable_income.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/income/medicaid_optional_senior_or_disabled_countable_income.yaml
+index bc6af7cce7ee..e2e718fec5f4 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/income/medicaid_optional_senior_or_disabled_countable_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicaid/income/medicaid_optional_senior_or_disabled_countable_income.yaml
+@@ -1721,3 +1721,169 @@
+     # $9,807.40 + $2,000 + $1,200.60 - $240 = $12,768.
+     medicaid_optional_senior_or_disabled_income_limit: 12_768
+     is_optional_senior_or_disabled_income_eligible: true
++
++- name: Medicaid combines aged or disabled spouses once regardless of SSI immigration eligibility.
++  period: 2026
++  absolute_error_margin: 0.005
++  input:
++    people:
++      a0: {age: 70, social_security_retirement: 9600, immigration_status: CITIZEN}
++      b0: {age: 68, social_security_retirement: 9600, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++      a1: {age: 70, social_security_retirement: 11000, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++      b1: {age: 68, social_security_retirement: 11000, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++      a2: {age: 50, is_disabled: true, meets_ssi_disability_criteria: true, social_security_retirement: 13200, immigration_status: CITIZEN}
++      b2: {age: 68, social_security_retirement: 5964, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++      a3: {age: 50, is_disabled: true, meets_ssi_disability_criteria: true, social_security_retirement: 13200, immigration_status: CITIZEN}
++      b3: {age: 68, social_security_retirement: 5976, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++      a4: {age: 70, social_security_retirement: 18000, immigration_status: CITIZEN}
++      b4: {age: 68, social_security_retirement: 3600, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++    tax_units:
++      unit0: {members: [a0, b0]}
++      unit1: {members: [a1, b1]}
++      unit2: {members: [a2, b2]}
++      unit3: {members: [a3, b3]}
++      unit4: {members: [a4, b4]}
++    marital_units:
++      unit0: {members: [a0, b0]}
++      unit1: {members: [a1, b1]}
++      unit2: {members: [a2, b2]}
++      unit3: {members: [a3, b3]}
++      unit4: {members: [a4, b4]}
++    households:
++      unit0: {members: [a0, b0], state_code: PA}
++      unit1: {members: [a1, b1], state_code: PA}
++      unit2: {members: [a2, b2], state_code: PA}
++      unit3: {members: [a3, b3], state_code: PA}
++      unit4: {members: [a4, b4], state_code: IL}
++  output:
++    # PA subtracts 12 x $20 from 19,200, 22,000, 19,164 and 19,176
++    # before halving. Only 21,760 exceeds the $21,640 couple limit.
++    # IL subtracts 12 x $25 from 21,600 and divides by two.
++    medicaid_optional_senior_or_disabled_countable_income: [9480, 9480, 10880, 10880, 9462, 9462, 9468, 9468, 10650, 10650]
++    is_optional_senior_or_disabled_income_eligible: [true, true, false, false, true, true, true, true, true, true]
++
++- name: California tests a mixed-status aged couple on one budget before premium deductions.
++  period: 2026
++  absolute_error_margin: 0.005
++  input:
++    people:
++      a0: {age: 70, social_security_retirement: 12000, immigration_status: CITIZEN}
++      b0: {age: 68, social_security_retirement: 12000, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++    tax_units:
++      unit0: {members: [a0, b0]}
++    marital_units:
++      unit0: {members: [a0, b0]}
++    households:
++      unit0: {members: [a0, b0], state_code: CA}
++  output:
++    # $24,000 - 12 x $20 = $23,760, below $29,880 even without premiums.
++    is_optional_senior_or_disabled_income_eligible: [true, true]
++
++- name: Medicaid applies one student exclusion and one shelter maximum to each mixed-status couple.
++  period: 2026-01
++  absolute_error_margin: 0.005
++  input:
++    people:
++      first: {age: 20, is_blind: true, is_full_time_student: true, ssi_earned_income: {2026: 18000}, immigration_status: CITIZEN}
++      second: {age: 21, is_blind: true, is_full_time_student: true, ssi_earned_income: {2026: 18000}, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++      third: {age: 70, ssi_receives_outside_shelter_support: true, immigration_status: CITIZEN}
++      fourth: {age: 68, ssi_receives_outside_shelter_support: true, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++    tax_units:
++      students: {members: [first, second]}
++      seniors: {members: [third, fourth]}
++    marital_units:
++      students: {members: [first, second]}
++      seniors: {members: [third, fourth]}
++    households:
++      students: {members: [first, second], state_code: PA}
++      seniors: {members: [third, fourth], state_code: NE}
++  output:
++    # POMS SI 00820.510 E.2: (36000 / 12 - 2410 - 20 - 65) / 2 / 2 = 126.25.
++    # 416.1140: (1491 / 3 + 20 - 20) / 2 = 248.50 in Nebraska, which counts the
++    # support. Pennsylvania's own rule leaves it out.
++    medicaid_optional_senior_or_disabled_countable_income_monthly: [126.25, 126.25, 248.50, 248.50]
++    medicaid_medically_needy_ssi_countable_income_monthly: [126.25, 126.25, 248.50, 248.50]
++
++- name: Pennsylvania admits mixed-status couples up to and including the annual income limit.
++  period: 2026
++  input:
++    people:
++      a0: {age: 70, social_security_retirement: 10940, immigration_status: CITIZEN}
++      b0: {age: 68, social_security_retirement: 10939.99, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++      a1: {age: 70, social_security_retirement: 10940, immigration_status: CITIZEN}
++      b1: {age: 68, social_security_retirement: 10940, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++      a2: {age: 70, social_security_retirement: 10940, immigration_status: CITIZEN}
++      b2: {age: 68, social_security_retirement: 10940.01, immigration_status: LEGAL_PERMANENT_RESIDENT, years_since_us_entry: 10, ssi_qualifying_quarters_earnings: 20}
++    tax_units:
++      unit0: {members: [a0, b0]}
++      unit1: {members: [a1, b1]}
++      unit2: {members: [a2, b2]}
++    marital_units:
++      unit0: {members: [a0, b0]}
++      unit1: {members: [a1, b1]}
++      unit2: {members: [a2, b2]}
++    households:
++      unit0: {members: [a0, b0], state_code: PA}
++      unit1: {members: [a1, b1], state_code: PA}
++      unit2: {members: [a2, b2], state_code: PA}
++  output:
++    # $21,880 +/- a cent less 12 x $20 = $21,640 +/- a cent.
++    is_optional_senior_or_disabled_income_eligible: [true, true, true, true, false, false]
++
++- name: Each state's own rule on shelter support applies once to a mixed-status couple.
++  period: 2026-01
++  absolute_error_margin: 0.005
++  input:
++    people:
++      pa_citizen: {age: 70, ssi_receives_outside_shelter_support: true}
++      pa_noncitizen: {age: 68, ssi_receives_outside_shelter_support: true, immigration_status: UNDOCUMENTED}
++      co_citizen: {age: 70, ssi_receives_outside_shelter_support: true}
++      co_noncitizen: {age: 68, ssi_receives_outside_shelter_support: true, immigration_status: UNDOCUMENTED}
++      ks_citizen: {age: 70, ssi_receives_outside_shelter_support: true}
++      ks_noncitizen: {age: 68, ssi_receives_outside_shelter_support: true, immigration_status: UNDOCUMENTED}
++    tax_units:
++      pa_couple: {members: [pa_citizen, pa_noncitizen]}
++      co_couple: {members: [co_citizen, co_noncitizen]}
++      ks_couple: {members: [ks_citizen, ks_noncitizen]}
++    marital_units:
++      pa_couple: {members: [pa_citizen, pa_noncitizen]}
++      co_couple: {members: [co_citizen, co_noncitizen]}
++      ks_couple: {members: [ks_citizen, ks_noncitizen]}
++    households:
++      pa_couple: {members: [pa_citizen, pa_noncitizen], state_code: PA}
++      co_couple: {members: [co_citizen, co_noncitizen], state_code: CO}
++      ks_couple: {members: [ks_citizen, ks_noncitizen], state_code: KS}
++  output:
++    # Pennsylvania leaves the support out. Colorado caps it at a third of the couple
++    # rate: ($1,491 / 3 - $20) / 2 = $238.50. Kansas leaves it out of the medically
++    # needy budget. Its optional pathway stands in for SSI's group here, because one
++    # spouse fails the immigration test: ($1,491 / 3 + $20 - $20) / 2 = $248.50.
++    medicaid_optional_senior_or_disabled_countable_income_monthly: [0, 0, 238.50, 238.50, 248.50, 248.50]
++    medicaid_medically_needy_ssi_countable_income_monthly: [0, 0, 238.50, 238.50, 0, 0]
++
++- name: Two unrelated Medicaid couples retain their own shelter values and income months.
++  period: 2026-05
++  input:
++    people:
++      a: {age: {2026: 70}, ssi_in_kind_support_month: {2026: SECOND_MONTH_BEFORE}, ssi_receives_outside_shelter_support: {2026-03: true, 2026-05: true}, ssi_shelter_support_value: {2026-03: 220, 2026-05: 320}}
++      b: {age: {2026: 68}, immigration_status: {2026: UNDOCUMENTED}}
++      c: {age: {2026: 70}, ssi_receives_outside_shelter_support: true}
++      d: {age: {2026: 68}, immigration_status: {2026: UNDOCUMENTED}, ssi_receives_outside_shelter_support: true}
++    households:
++      actual: {members: [a, b], state_code: {2026: NE}}
++      presumed: {members: [c, d], state_code: {2026: NE}}
++    marital_units:
++      actual: {members: [a, b]}
++      presumed: {members: [c, d]}
++    tax_units:
++      actual: {members: [a, b]}
++      presumed: {members: [c, d]}
++    families:
++      actual: {members: [a, b]}
++      presumed: {members: [c, d]}
++  output:
++    # 416.420(a), 416.1147(c): March's $220 replaces the presumed value
++    # only for the first couple. ($220 - $20) / 2 = $100 per spouse.
++    # The second uses ($1,491 / 3 + $20 - $20) / 2 = $248.50.
++    medicaid_optional_senior_or_disabled_countable_income_monthly: [100, 100, 248.50, 248.50]
++    medicaid_medically_needy_ssi_countable_income_monthly: [100, 100, 248.50, 248.50]
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicare/savings_programs/income/msp_noncitizen_spouse_in_care.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/medicare/savings_programs/income/msp_noncitizen_spouse_in_care.yaml
+new file mode 100644
+index 000000000000..0d055d2485f9
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicare/savings_programs/income/msp_noncitizen_spouse_in_care.yaml
+@@ -0,0 +1,94 @@
++# The spouse is aged, blind or disabled but fails SSI's citizenship test, so SSI has no
++# joint claim (20 CFR 416.1801(c)). 2026 guideline for one person: $15,960 / 12 = $1,330 a
++# month. For two: $21,640 / 12 = $1,803.33. An ineligible spouse's income above
++# $1,491 - $994 = $497 a month is deemed (416.1163(d)) if the two live together.
++- name: A facility that Medicaid pays for separates a noncitizen's income from the spouse's Medicare Savings Program test.
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      citizen1: {age: 70, pension_income: 12_000}
++      spouse1: {age: 62, meets_ssi_disability_criteria: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 19_200, ssi_lives_in_medical_treatment_facility: true, ssi_medicaid_pays_majority_of_care: true}
++      citizen2: {age: 70, pension_income: 12_000, ssi_lives_in_medical_treatment_facility: true, ssi_medicaid_pays_majority_of_care: true}
++      spouse2: {age: 62, meets_ssi_disability_criteria: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 19_200}
++      citizen3: {age: 70, pension_income: 16_080}
++      spouse3: {age: 62, meets_ssi_disability_criteria: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 5_964, ssi_lives_in_medical_treatment_facility: true, ssi_medicaid_pays_majority_of_care: true}
++      citizen4: {age: 70, pension_income: 16_080}
++      spouse4: {age: 62, meets_ssi_disability_criteria: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 5_964.12, ssi_lives_in_medical_treatment_facility: true, ssi_medicaid_pays_majority_of_care: true}
++      citizen5: {age: 70, pension_income: 16_080}
++      spouse5: {age: 62, meets_ssi_disability_criteria: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 5_964.12}
++    marital_units:
++      m1: {members: [citizen1, spouse1]}
++      m2: {members: [citizen2, spouse2]}
++      m3: {members: [citizen3, spouse3]}
++      m4: {members: [citizen4, spouse4]}
++      m5: {members: [citizen5, spouse5]}
++    tax_units:
++      t1: {members: [citizen1, spouse1]}
++      t2: {members: [citizen2, spouse2]}
++      t3: {members: [citizen3, spouse3]}
++      t4: {members: [citizen4, spouse4]}
++      t5: {members: [citizen5, spouse5]}
++    spm_units:
++      s1: {members: [citizen1, spouse1]}
++      s2: {members: [citizen2, spouse2]}
++      s3: {members: [citizen3, spouse3]}
++      s4: {members: [citizen4, spouse4]}
++      s5: {members: [citizen5, spouse5]}
++    households:
++      h1: {members: [citizen1, spouse1], state_code: TX}
++      h2: {members: [citizen2, spouse2], state_code: TX}
++      h3: {members: [citizen3, spouse3], state_code: TX}
++      h4: {members: [citizen4, spouse4], state_code: TX}
++      h5: {members: [citizen5, spouse5], state_code: TX}
++  output:
++    # 416.414(b)(3): with one of the two in care, each has their own income.
++    # 1 and 2: 1,000 - 20 = 980 and 1,600 - 20 = 1,580. Deemed, the citizen would have
++    #   1,000 + 1,600 - 20 = 2,580, above 135% of the couple guideline (2,434.50).
++    # 3 and 4: 1,340 - 20 = 1,320, and 497 - 20 = 477 or 497.01 - 20 = 477.01.
++    # 5, both at home: 497.01 is above 497, so 1,340 + 497.01 - 20 = 1,817.01 for each.
++    msp_tests_as_couple: [false, false, false, false, false, false, false, false, true, true]
++    msp_countable_income: [980, 1_580, 980, 1_580, 1_320, 477, 1_320, 477.01, 1_817.01, 1_817.01]
++    msp_fpg: [1_330, 1_330, 1_330, 1_330, 1_330, 1_330, 1_330, 1_330, 1_803.33, 1_803.33]
++    # Only the citizens are on Medicare. 120% of the couple guideline is 2,164.
++    is_qmb_eligible: [true, false, true, false, true, false, true, false, false, false]
++    is_slmb_eligible: [false, false, false, false, false, false, false, false, true, false]
++
++- name: An entered facility arrangement separates a noncitizen's income from the spouse's Medicare Savings Program test.
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      citizen: {age: 70, pension_income: 12_000}
++      spouse: {age: 62, meets_ssi_disability_criteria: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 19_200, ssi_federal_living_arrangement: MEDICAL_TREATMENT_FACILITY}
++    marital_units:
++      couple: {members: [citizen, spouse]}
++    tax_units:
++      couple: {members: [citizen, spouse]}
++    households:
++      home: {members: [citizen, spouse], state_code: TX}
++  output:
++    # As the first couple above: 1,000 - 20 = 980 and 1,600 - 20 = 1,580.
++    msp_tests_as_couple: [false, false]
++    msp_countable_income: [980, 1_580]
++    is_qmb_eligible: [true, false]
++
++- name: A public institution separates a noncitizen's income from the spouse's Medicare Savings Program test.
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input:
++    people:
++      citizen: {age: 70, pension_income: 12_000}
++      spouse: {age: 62, meets_ssi_disability_criteria: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 19_200, ssi_in_public_institution_full_month: true}
++    marital_units:
++      couple: {members: [citizen, spouse]}
++    tax_units:
++      couple: {members: [citizen, spouse]}
++    households:
++      home: {members: [citizen, spouse], state_code: TX}
++  output:
++    # 416.1160(d) and 416.1801(c): a resident of a public institution isn't a member of the
++    # household, so nothing is deemed: 1,000 - 20 = 980 and 1,600 - 20 = 1,580.
++    msp_tests_as_couple: [false, false]
++    msp_countable_income: [980, 1_580]
++    is_qmb_eligible: [true, false]
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/is_ssi_spousal_deeming_applies_monthly.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/is_ssi_spousal_deeming_applies_monthly.yaml
+index 24d124a04b19..57747f53050a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/is_ssi_spousal_deeming_applies_monthly.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/is_ssi_spousal_deeming_applies_monthly.yaml
+@@ -406,3 +406,102 @@
+         state_code: AL
+   output:
+     is_ssi_spousal_deeming_applies_monthly: {1984-01: [false, false], 1984-12: [false, false]}
++
++- name: One spouse in a Medicaid-funded facility separates two aged spouses for income deeming.
++  period: 2026-01
++  input:
++    people:
++      a: {age: 70}
++      b: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 18000, ssi_lives_in_medical_treatment_facility: true, ssi_medicaid_pays_majority_of_care: true}
++      c: {age: 70, ssi_lives_in_medical_treatment_facility: true, ssi_medicaid_pays_majority_of_care: true}
++      d: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 12000}
++      e: {age: 70}
++      f: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 18000, ssi_lives_in_medical_treatment_facility: true, ssi_medicaid_pays_majority_of_care: true}
++      g: {age: 70}
++      h: {age: 68, immigration_status: UNDOCUMENTED, pension_income: 18000, ssi_lives_in_medical_treatment_facility: true, ssi_medicaid_pays_majority_of_care: false}
++    marital_units:
++      spouse_away: {members: [a, b]}
++      claimant_away: {members: [c, d]}
++      california: {members: [e, f]}
++      private_pay: {members: [g, h]}
++    tax_units:
++      spouse_away: {members: [a, b]}
++      claimant_away: {members: [c, d]}
++      california: {members: [e, f]}
++      private_pay: {members: [g, h]}
++    households:
++      spouse_away: {members: [a, b], state_code: TX}
++      claimant_away: {members: [c, d], state_code: TX}
++      california: {members: [e, f], state_code: CA}
++      private_pay: {members: [g, h], state_code: TX}
++  output:
++    # 416.414(b), 416.1160(a): own income zero, so 994 at home or 30
++    # in care. Without majority funding, 1,491 - (1,500 - 20) = 11.
++    ssi: [994, 0, 30, 0, 994, 0, 11, 0]
++
++- name: A temporary stay at the community rate keeps deeming, and an entered facility arrangement ends it.
++  period: 2026-01
++  input:
++    people:
++      a: {age: 70, ssi_lives_in_medical_treatment_facility: true, ssi_medicaid_pays_majority_of_care: true, ssi_temporary_institutionalization_applies: true}
++      b: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 18000}
++      c: {age: 70, ssi_federal_living_arrangement: MEDICAL_TREATMENT_FACILITY}
++      d: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 18000}
++      e: {age: 70}
++      f: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 18000, ssi_federal_living_arrangement: MEDICAL_TREATMENT_FACILITY}
++    marital_units:
++      temporary: {members: [a, b]}
++      claimant_away: {members: [c, d]}
++      spouse_away: {members: [e, f]}
++    tax_units:
++      temporary: {members: [a, b]}
++      claimant_away: {members: [c, d]}
++      spouse_away: {members: [e, f]}
++    households:
++      temporary: {members: [a, b], state_code: TX}
++      claimant_away: {members: [c, d], state_code: TX}
++      spouse_away: {members: [e, f], state_code: TX}
++  output:
++    # 416.212 continues the community calculation: 1,491 - (1,500 - 20) = 11.
++    # 416.414(b)(3): with one spouse at the $30 rate, own income of zero counts.
++    is_ssi_spousal_deeming_applies_monthly: [true, false, false, false, false, false]
++    ssi: [11, 0, 30, 0, 994, 0]
++
++- name: Deeming above the rate difference cannot increase individual SSI.
++  period: 2026-01
++  input:
++    people:
++      a: {age: 70, pension_income: 3600}
++      b: {age: 68, immigration_status: UNDOCUMENTED, pension_income: 5964}
++      c: {age: 70, pension_income: 3600}
++      d: {age: 68, immigration_status: UNDOCUMENTED, pension_income: 5976}
++      e: {age: 70}
++      f: {age: 68, immigration_status: UNDOCUMENTED, pension_income: 5976}
++      g: {age: 50, is_disabled: true, meets_ssi_disability_criteria: true}
++      h: {age: 68, immigration_status: UNDOCUMENTED}
++      i: {age: 70, immigration_status: UNDOCUMENTED}
++      j: {age: 68, immigration_status: UNDOCUMENTED}
++    marital_units:
++      at: {members: [a, b]}
++      above: {members: [c, d]}
++      capped: {members: [e, f]}
++      disabled: {members: [g, h]}
++      neither: {members: [i, j]}
++    tax_units:
++      at: {members: [a, b]}
++      above: {members: [c, d]}
++      capped: {members: [e, f]}
++      disabled: {members: [g, h]}
++      neither: {members: [i, j]}
++    households:
++      at: {members: [a, b], state_code: TX}
++      above: {members: [c, d], state_code: TX}
++      capped: {members: [e, f], state_code: TX}
++      disabled: {members: [g, h], state_code: TX}
++      neither: {members: [i, j], state_code: TX}
++  output:
++    # 416.1163(d)-(e): $497 does not trigger deeming, so 994 - 280 = 714.
++    # At $498, min(714, 1491 - 300 - 498 + 20) = 713. With no own
++    # income min(994, 1491 - 498 + 20) = 994. Only eligible people collect.
++    is_ssi_spousal_deeming_applies_monthly: [false, false, true, false, true, false, false, false, false, false]
++    ssi: [714, 0, 713, 0, 994, 0, 994, 0, 0, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/noncitizen_spouse_business_loss.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/noncitizen_spouse_business_loss.yaml
+new file mode 100644
+index 000000000000..8a6f1a1a8ee2
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/noncitizen_spouse_business_loss.yaml
+@@ -0,0 +1,92 @@
++# One spouse's business loss beyond their own earnings comes off the other's earnings (POMS
++# SI 00820.210 B.2.c), unless a facility separates the two budgets (20 CFR 416.414(b)(3)).
++# Monthly amounts for 2026: wages of 1,000 and a farm loss of 500, so 500 counts in a shared
++# budget. SSI then counts (500 - 20 - 65) / 2 = 207.50, or (1,000 - 20 - 65) / 2 = 457.50
++# from the full wages.
++- name: A spouse's farm loss comes off wages once in the SSI, Medicaid and CAPI budgets.
++  period: 2026-01
++  absolute_error_margin: 0.005
++  input:
++    people:
++      worker1: {age: 70, employment_income: 12_000}
++      farmer1: {age: 50, farm_operations_income: -6_000}
++      worker2: {age: 70, employment_income: 12_000}
++      farmer2: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, farm_operations_income: -6_000}
++      worker3: {age: 70, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, employment_income: 12_000}
++      farmer3: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, farm_operations_income: -6_000}
++    marital_units:
++      m1: {members: [worker1, farmer1]}
++      m2: {members: [worker2, farmer2]}
++      m3: {members: [worker3, farmer3]}
++    tax_units:
++      t1: {members: [worker1, farmer1]}
++      t2: {members: [worker2, farmer2]}
++      t3: {members: [worker3, farmer3]}
++    households:
++      h1: {members: [worker1, farmer1], state_code: CA}
++      h2: {members: [worker2, farmer2], state_code: CA}
++      h3: {members: [worker3, farmer3], state_code: CA}
++  output:
++    # The first two workers are paid alone: 994 - 207.50.
++    ssi: [786.50, 0, 786.50, 0, 0, 0]
++    # A farmer of 50 has no budget. Two spouses of 65 or older take half each.
++    medicaid_medically_needy_ssi_countable_income_monthly: [207.50, 0, 103.75, 103.75, 103.75, 103.75]
++    # CAPI for a couple: 2,098.83 - 207.50 = 1,891.33. Beside a citizen, SSI of 786.50 and the
++    # state supplement of 239.94 come off.
++    ca_capi_person: [0, 0, 0, 864.89, 945.665, 945.665]
++
++- name: A spouse's farm loss stays out of the worker's budget while a facility separates them.
++  period: 2026-01
++  absolute_error_margin: 0.005
++  input:
++    people:
++      worker: {age: 70, employment_income: 12_000}
++      farmer: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, farm_operations_income: -6_000, ssi_federal_living_arrangement: MEDICAL_TREATMENT_FACILITY}
++    marital_units:
++      couple: {members: [worker, farmer]}
++    tax_units:
++      couple: {members: [worker, farmer]}
++    households:
++      home: {members: [worker, farmer], state_code: TX}
++  output:
++    # 994 - 457.50.
++    ssi: [536.50, 0]
++    medicaid_medically_needy_ssi_countable_income_monthly: [457.50, 0]
++
++- name: A spouse's farm loss spreads a student's yearly exclusion over more months.
++  period: 2026-06
++  absolute_error_margin: 0.005
++  input:
++    people:
++      student: {age: 21, is_blind: true, is_full_time_student: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 0, employment_income: 24_000}
++      farmer: {age: 30, is_blind: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 0, farm_operations_income: -12_000}
++    marital_units:
++      couple: {members: [student, farmer]}
++    tax_units:
++      couple: {members: [student, farmer]}
++    households:
++      home: {members: [student, farmer], state_code: CA}
++  output:
++    # POMS SI 00820.510: wages of 2,000 less the loss of 1,000 leave 1,000 a month. Five months
++    # use 5,000 of the 9,730 for the year, so June's 1,000 stays out as well. Without the
++    # loss, the exclusion would have run out in May.
++    medicaid_medically_needy_ssi_countable_income_monthly: [0, 0]
++    ca_capi_countable_income: [0, 0]
++
++- name: Kentucky counts nothing from a noncitizen spouse whom a facility separates.
++  period: 2026-01
++  absolute_error_margin: 0.005
++  input:
++    people:
++      citizen: {age: 70}
++      spouse: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 36_000, ssi_federal_living_arrangement: MEDICAL_TREATMENT_FACILITY}
++    marital_units:
++      couple: {members: [citizen, spouse]}
++    tax_units:
++      couple: {members: [citizen, spouse]}
++    households:
++      home: {members: [citizen, spouse], state_code: KY}
++  output:
++    # 20 CFR 416.1160(a)(1) and 416.414(b)(3): the citizen has no income of their own.
++    ssi: [994, 0]
++    ky_ssp_countable_income: [0, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/noncitizen_spouse_care_and_children.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/noncitizen_spouse_care_and_children.yaml
+new file mode 100644
+index 000000000000..bdadc7d51362
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/noncitizen_spouse_care_and_children.yaml
+@@ -0,0 +1,107 @@
++# 2026 federal benefit rates: $994 for one person, $1,491 for a couple, $30 in a facility
++# that Medicaid mostly pays for. The spouse's income is deemed above $1,491 - $994 = $497 a
++# month (20 CFR 416.1163(d)).
++- name: An entered facility arrangement leaves each spouse their own income on both sides of the rate difference.
++  period: 2026-01
++  absolute_error_margin: 0.001
++  input:
++    people:
++      citizen1: {age: 70}
++      spouse1: {age: 69, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 5_964, ssi_federal_living_arrangement: MEDICAL_TREATMENT_FACILITY}
++      citizen2: {age: 70}
++      spouse2: {age: 69, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 5_964.12, ssi_federal_living_arrangement: MEDICAL_TREATMENT_FACILITY}
++      citizen3: {age: 70}
++      spouse3: {age: 69, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 19_200, ssi_federal_living_arrangement: MEDICAL_TREATMENT_FACILITY}
++      citizen4: {age: 70, ssi_federal_living_arrangement: MEDICAL_TREATMENT_FACILITY}
++      spouse4: {age: 69, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 5_964.12}
++      citizen5: {age: 70, ssi_federal_living_arrangement: MEDICAL_TREATMENT_FACILITY}
++      spouse5: {age: 69, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 19_200}
++    marital_units:
++      m1: {members: [citizen1, spouse1]}
++      m2: {members: [citizen2, spouse2]}
++      m3: {members: [citizen3, spouse3]}
++      m4: {members: [citizen4, spouse4]}
++      m5: {members: [citizen5, spouse5]}
++    tax_units:
++      t1: {members: [citizen1, spouse1]}
++      t2: {members: [citizen2, spouse2]}
++      t3: {members: [citizen3, spouse3]}
++      t4: {members: [citizen4, spouse4]}
++      t5: {members: [citizen5, spouse5]}
++    households:
++      h1: {members: [citizen1, spouse1], state_code: TX}
++      h2: {members: [citizen2, spouse2], state_code: TX}
++      h3: {members: [citizen3, spouse3], state_code: TX}
++      h4: {members: [citizen4, spouse4], state_code: TX}
++      h5: {members: [citizen5, spouse5], state_code: TX}
++  output:
++    # 416.414(b)(3): the citizens have no income of their own, so 994 at home and 30 in care.
++    ssi: [994, 0, 994, 0, 994, 0, 30, 0, 30, 0]
++
++- name: Private insurance that mostly pays for a spouse's care separates the spouses only if the spouse is under 18.
++  period: 2026-01
++  absolute_error_margin: 0.001
++  input:
++    people:
++      citizen1: {age: 19, is_blind: true, is_tax_unit_head: true}
++      spouse1: {age: 17, is_blind: true, is_tax_unit_spouse: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 0, pension_income: 14_400, ssi_lives_in_medical_treatment_facility: true, ssi_private_insurance_helps_pay_majority_of_care: true}
++      citizen2: {age: 19, is_blind: true, is_tax_unit_head: true}
++      spouse2: {age: 17, is_blind: true, is_tax_unit_spouse: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 0, pension_income: 14_400}
++      citizen3: {age: 19, is_blind: true, is_tax_unit_head: true}
++      spouse3: {age: 18, is_blind: true, is_tax_unit_spouse: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 0, pension_income: 14_400, ssi_lives_in_medical_treatment_facility: true, ssi_private_insurance_helps_pay_majority_of_care: true}
++    marital_units:
++      m1: {members: [citizen1, spouse1]}
++      m2: {members: [citizen2, spouse2]}
++      m3: {members: [citizen3, spouse3]}
++    tax_units:
++      t1: {members: [citizen1, spouse1]}
++      t2: {members: [citizen2, spouse2]}
++      t3: {members: [citizen3, spouse3]}
++    households:
++      h1: {members: [citizen1, spouse1], state_code: TX}
++      h2: {members: [citizen2, spouse2], state_code: TX}
++      h3: {members: [citizen3, spouse3], state_code: TX}
++  output:
++    # 416.414(a): private insurance counts for a person under 18. The first citizen has no
++    # countable income: 994. For the others 1,200 is deemed: 1,491 - (1,200 - 20) = 311.
++    ssi: [994, 0, 311, 0, 311, 0]
++
++- name: A child without parent IDs counts as the couple's own child for the allocation.
++  period: 2026-01
++  absolute_error_margin: 0.001
++  input:
++    people:
++      citizen: {age: 70}
++      spouse: {age: 69, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 11_400}
++      child: {age: 8}
++    marital_units:
++      couple: {members: [citizen, spouse]}
++      child: {members: [child]}
++    tax_units:
++      family: {members: [citizen, spouse, child]}
++    households:
++      home: {members: [citizen, spouse, child], state_code: TX}
++  output:
++    # 416.1163(b): the child's allocation is 497. 950 - 497 = 453 is not above 497, so
++    # nothing is deemed.
++    ssi: [994, 0, 0]
++
++- name: A grandchild whose parent ID names a parent outside the home brings no allocation.
++  period: 2026-01
++  absolute_error_margin: 0.001
++  input:
++    people:
++      citizen: {age: 70}
++      spouse: {age: 69, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, pension_income: 11_400}
++      grandchild: {age: 8, parent_1_id: 990_000}
++    marital_units:
++      couple: {members: [citizen, spouse]}
++      grandchild: {members: [grandchild]}
++    tax_units:
++      family: {members: [citizen, spouse, grandchild]}
++    households:
++      home: {members: [citizen, spouse, grandchild], state_code: TX}
++  output:
++    # 416.1160(d) counts only a child of the claimant, the spouse or the claimant's
++    # parents. 950 is above 497: 1,491 - (950 - 20) = 561.
++    ssi: [561, 0, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/resources/deemed/is_ssi_spousal_resource_deeming_applies.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/resources/deemed/is_ssi_spousal_resource_deeming_applies.yaml
+index a285e3f7ed5f..38d119047bd4 100644
+--- a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/resources/deemed/is_ssi_spousal_resource_deeming_applies.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/resources/deemed/is_ssi_spousal_resource_deeming_applies.yaml
+@@ -501,7 +501,7 @@
+     meets_ssi_resource_test: [true, true, false]
+ 
+ # The same rule for a couple in the usual tax-unit head and spouse roles:
+-# both are aged, so their claim is joint, but the spouse is not eligible for
++# Both are aged, but their claim is individual because the spouse fails
+ # SSI (416.1801(c)(1), 416.1160(d)). Resources are deemed with the
+ # ineligible-spouse exclusion: 3,001 - 2,000 = 1,001 <= 3,000.
+ - name: An immigration-ineligible aged spouse in the tax-unit spouse role keeps ineligible-spouse exclusions
+@@ -531,7 +531,7 @@
+       home:
+         members: [claimant, spouse]
+   output:
+-    ssi_claim_is_joint: [true, true]
++    ssi_claim_is_joint: [false, false]
+     is_ssi_spousal_resource_deeming_applies: [true, true]
+     ssi_resources_deemed_from_ineligible_spouse: [1001, 0]
+     meets_ssi_resource_test: [true, false]
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_claim_is_joint.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_claim_is_joint.yaml
+index 449057da4db3..5128fbbfbf54 100644
+--- a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_claim_is_joint.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_claim_is_joint.yaml
+@@ -335,3 +335,89 @@
+     # unit. A parent and child aren't husband and wife, so neither is the
+     # other's eligible spouse (20 CFR 416.1801(c), 416.1806).
+     ssi_claim_is_joint: [false, false]
++
++- name: Married SSI applicants with different citizenship and qualifying quarter histories.
++  period: 2026-01
++  input:
++    people:
++      applicant: {age: 70, immigration_status: CITIZEN}
++      spouse: {age: 70, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, social_security_retirement: 12_000}
++      no_income: {age: 70, immigration_status: CITIZEN}
++      excluded: {age: 70, immigration_status: UNDOCUMENTED}
++      qualified: {age: 70, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 40}
++      partner: {age: 70, immigration_status: CITIZEN}
++      first: {age: 70, immigration_status: CITIZEN}
++      second: {age: 70, immigration_status: CITIZEN}
++    marital_units:
++      a: {members: [applicant, spouse]}
++      b: {members: [no_income, excluded]}
++      c: {members: [qualified, partner]}
++      d: {members: [first, second]}
++    tax_units:
++      a: {members: [applicant, spouse]}
++      b: {members: [no_income, excluded]}
++      c: {members: [qualified, partner]}
++      d: {members: [first, second]}
++    households:
++      a: {members: [applicant, spouse], state_code: TX}
++      b: {members: [no_income, excluded], state_code: TX}
++      c: {members: [qualified, partner], state_code: TX}
++      d: {members: [first, second], state_code: TX}
++  output:
++    ssi_claim_is_joint: [false, false, false, false, true, true, true, true]
++    is_ssi_eligible_spouse: [false, false, false, false, false, true, false, true]
++    is_ssi_ineligible_spouse: [false, true, false, true, false, false, false, false]
++    # 20 CFR 416.1163: 1,000 - 20 = 980. The other couples have no income.
++    ssi_countable_income_monthly: [980, 980, 0, 0, 0, 0, 0, 0]
++    # min(994, 1,491 - 980) = 511. Joint claims pay 1,491 / 2 each.
++    ssi: [511, 0, 994, 0, 745.50, 745.50, 745.50, 745.50]
++
++- name: Before 1975 the joint test uses only aged, blind or disabled status.
++  period: 1974
++  input:
++    people:
++      a: {age: 70, is_ssi_aged_blind_disabled: true, is_tax_unit_head: true, immigration_status: CITIZEN}
++      b: {age: 68, is_ssi_aged_blind_disabled: true, is_tax_unit_spouse: true, immigration_status: UNDOCUMENTED}
++    marital_units:
++      couple: {members: [a, b]}
++    tax_units:
++      couple: {members: [a, b]}
++  output:
++    ssi_claim_is_joint: [true, true]
++    is_ssi_ineligible_spouse: [false, false]
++
++- name: From January 1975 both spouses must meet the SSI status test.
++  period: 1975
++  input:
++    people:
++      a: {age: 70, is_ssi_aged_blind_disabled: true, is_tax_unit_head: true, immigration_status: CITIZEN}
++      b: {age: 68, is_ssi_aged_blind_disabled: true, is_tax_unit_spouse: true, immigration_status: UNDOCUMENTED}
++    marital_units:
++      couple: {members: [a, b]}
++    tax_units:
++      couple: {members: [a, b]}
++  output:
++    ssi_claim_is_joint: [false, false]
++    is_ssi_ineligible_spouse: [false, true]
++
++- name: The ineligible spouse's income must exceed the federal rate difference.
++  period: 2026-01
++  input:
++    people:
++      a: {age: 70}
++      b: {age: 70, immigration_status: UNDOCUMENTED, pension_income: 5963.88}
++      c: {age: 70}
++      d: {age: 70, immigration_status: UNDOCUMENTED, pension_income: 5964}
++      e: {age: 70}
++      f: {age: 70, immigration_status: UNDOCUMENTED, pension_income: 5964.12}
++    marital_units:
++      below: {members: [a, b]}
++      at: {members: [c, d]}
++      above: {members: [e, f]}
++    households:
++      below: {members: [a, b], state_code: TX}
++      at: {members: [c, d], state_code: TX}
++      above: {members: [e, f], state_code: TX}
++  output:
++    # 416.1163(d): 1,491 - 994 = 497. Monthly amounts 496.99, 497, 497.01.
++    is_ssi_spousal_deeming_applies_monthly: [false, false, false, false, true, false]
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_living_arrangement_integration.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_living_arrangement_integration.yaml
+index 500b5a820333..2eefca1209d3 100644
+--- a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_living_arrangement_integration.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/ssi_living_arrangement_integration.yaml
+@@ -841,11 +841,9 @@
+       household:
+         members: [citizen, noncitizen]
+   output:
+-    # NOTE: SSI should pay the citizen the individual rate less the $800 of
+-    # Social Security: $914 - ($800 - $20) = $134. The model pays half the
+-    # couple's budget (issue 10481): ($1,371 - ($800 + $477 - $20)) / 2 = $57.
+-    # Leaving out January's food would pay $295.50, further from $134.
+-    ssi: [57, 0]
++    # The spouse cannot receive SSI, so the citizen gets the individual rate
++    # less countable Social Security (20 CFR 416.1163): $914 - ($800 - $20) = $134.
++    ssi: [134, 0]
+ 
+ - name: Case 9i, shelter for one spouse from September 2026 lowers the couple's payments from November.
+   period: 2026
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ak/dpa/ssp/ak_ssp.yaml b/policyengine_us/tests/policy/baseline/gov/states/ak/dpa/ssp/ak_ssp.yaml
+index da1b7d0bd647..3ad4768eea69 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ak/dpa/ssp/ak_ssp.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ak/dpa/ssp/ak_ssp.yaml
+@@ -310,3 +310,42 @@
+   output:
+     ssi: [791, 0]
+     ak_ssp: [100, 0]
++
++- name: Case 10, aged spouse ineligible for SSI because of immigration status.
++  period: 2026-01
++  input:
++    people:
++      claimant: {age: 70, immigration_status: CITIZEN}
++      spouse: {age: 68, immigration_status: UNDOCUMENTED}
++    marital_units:
++      couple: {members: [claimant, spouse]}
++    households:
++      home: {members: [claimant, spouse], state_code: AK}
++  output:
++    # Alaska APA Standards, January 2026, A2S less federal SSI = 1,515 - 994.
++    ak_ssp: [521, 0]
++    ak_ssp_claim_type: [COUPLE_ONE_ELIGIBLE, INDIVIDUAL]
++
++- name: One Alaska claimant counts spouse income only while living together.
++  period: 2026-01
++  input:
++    people:
++      a: {age: 70, social_security_retirement: 1812}
++      b: {age: 68, immigration_status: UNDOCUMENTED, pension_income: 10188}
++      c: {age: 70, social_security_retirement: 984}
++      d: {age: 68, immigration_status: UNDOCUMENTED, pension_income: 7776, ssi_lives_in_medical_treatment_facility: true, ssi_medicaid_pays_majority_of_care: true}
++    marital_units:
++      together: {members: [a, b]}
++      apart: {members: [c, d]}
++    tax_units:
++      together: {members: [a, b]}
++      apart: {members: [c, d]}
++    households:
++      together: {members: [a, b], state_code: AK}
++      apart: {members: [c, d], state_code: AK}
++  output:
++    # 7 AAC 40.300, 40.370: 151 + 849 - 20 = 980, SSI = 1491 - 980.
++    # APA = 1515 - (980 + 511) = 24. In care 40.240(c)(3) separates
++    # budgets, so SSI = 994 - (82 - 20) and APA = 1356 - 932 - 62.
++    ssi: [511, 0, 932, 0]
++    ak_ssp: [24, 0, 362, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi.yaml
+index b9c9d8714c1f..2ea12b69a80c 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi.yaml
+@@ -142,11 +142,10 @@
+         living_arrangements_allow_for_food_preparation: true
+   output:
+     # The citizen receives SSI/SSP, which counts as the CAPI member's
+-    # unearned income (MPP 49-035.221). The model pays the citizen SSI of
+-    # 1,491 / 2 = 745.50 and a state supplement of 1,233.94 - 745.50 =
+-    # 488.44 per month; SSA pays 994 + 239.94, the same 1,233.94 total.
++    # unearned income (MPP 49-035.221). The citizen receives the
++    # individual 994 + 239.94 = 1,233.94 per month.
+     # CAPI = couple standard 2,098.83 (MPP 49-050.13, no offset) - 0 income
+-    # - 745.50 - 488.44 = 864.89 per month; 864.89 x 12 = 10,378.68.
++    # - 994 - 239.94 = 864.89 per month; 864.89 x 12 = 10,378.68.
+     ca_capi_person: [0, 10_378.68]
+     ca_capi: 10_378.68
+ 
+@@ -269,27 +268,18 @@
+         state_code: CA
+         living_arrangements_allow_for_food_preparation: false
+   output:
+-    # Both spouses are aged, so the model applies the SSI couple computation:
+-    # (500 + 500 - 20) / 2 = 490 a month each (5,880 a year).
+-    ssi_countable_income: [5_880, 5_880]
+-    # The citizen's SSI is 1,450 / 2 - 490 = 235 a month.
+-    # NOTE: SSA deems none of the CAPI member's income, because income
+-    # counted in figuring CAPI is excluded from deeming (20 CFR
+-    # 416.1161(a)(2)-(3); POMS SI 01320.141 A), so it pays the citizen 487 +
+-    # 368.81 = 855.81. The model's SSI is still the couple computation
+-    # (#10481), so it pays 235 + 620.81, the same 855.81.
+-    ssi: [2_820, 0] # 235 * 12
+-    # The citizen's state supplement is the 1,206.94 + 128.87 = 1,335.81
+-    # no-cooking individual standard less SSI 235 and the citizen's own
+-    # 500 - 20 = 480: 620.81 a month.
+-    ca_state_supplement: 7_449.72 # 620.81 * 12
++    # 20 CFR 416.1161(a)(2)-(3), SI 01320.141 A: the pension used for
++    # CAPI is excluded from deeming. Each counts (500 - 20) * 12.
++    ssi_countable_income: [5_760, 5_760]
++    ssi: [5_844, 0] # (967 - 480) * 12
++    ca_state_supplement: 4_425.72 # (1,335.81 - 480 - 487) * 12
+     # The CAPI member takes the whole couple standard (MPP 49-050.13), the
+     # 2,057.83 + 257.74 = 2,315.57 no-cooking aged couple standard, with no
+     # offset since June 2019 (WIC 18941).
+     ca_capi_payment_standard: [0, 27_786.84] # 2,315.57 * 12
+-    # The couple's countable income 490 + 490 = 980 (MPP 49-055.32) and the
+-    # citizen's SSI/SSP 235 + 620.81, counted as unearned income based on
++    # The couple's countable income 500 + 500 - 20 = 980 (MPP 49-055.32) and the
++    # citizen's SSI/SSP 487 + 368.81, counted as unearned income based on
+     # need (MPP 49-035.221), are subtracted:
+-    # 2,315.57 - 980 - 235 - 620.81 = 479.76 a month.
++    # 2,315.57 - 980 - 487 - 368.81 = 479.76 a month.
+     ca_capi_person: [0, 5_757.12] # 479.76 * 12
+     ca_capi: 5_757.12
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_countable_income.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_countable_income.yaml
+index 814bda32e663..30e4eda2bdb6 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_countable_income.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_countable_income.yaml
+@@ -76,3 +76,57 @@
+     ssi_countable_income_monthly: 0
+     ca_capi_countable_income: 0
+     ca_capi_person: 1_091.27
++
++- name: Outside shelter support is capped once for CAPI couples including mixed couples.
++  period: 2026-01
++  absolute_error_margin: 0.005
++  input:
++    people:
++      a: {age: 70, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, ssi_receives_outside_shelter_support: true}
++      b: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, ssi_receives_outside_shelter_support: true}
++      c: {age: 70, immigration_status: CITIZEN, ssi_receives_outside_shelter_support: true}
++      d: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, ssi_receives_outside_shelter_support: true}
++    marital_units:
++      both: {members: [a, b]}
++      mixed: {members: [c, d]}
++    tax_units:
++      both: {members: [a, b]}
++      mixed: {members: [c, d]}
++    households:
++      both: {members: [a, b], state_code: CA}
++      mixed: {members: [c, d], state_code: CA}
++  output:
++    # MPP 49-035.522 and SI 00835.300 C.2. One PMV = 1,491 / 3 + 20.
++    # (2,098.83 - (517 - 20)) / 2 = 800.915 for two CAPI recipients.
++    # With a citizen, subtract SSI (994 - 994 / 3) and SSP (239.94)
++    # from 1,601.83, leaving 699.2233 for the CAPI recipient.
++    ca_capi_person: [800.915, 800.915, 0, 699.22]
++    ca_capi_countable_income: [248.5, 248.5, 248.5, 248.5]
++    ssi: [0, 0, 662.6667, 0]
++
++- name: Actual shelter support a cent below, at and above the CAPI couple cap.
++  period: 2026-01
++  absolute_error_margin: 0.001
++  input:
++    people:
++      a: {age: 70, immigration_status: UNDOCUMENTED, ssi_receives_outside_shelter_support: true, ssi_shelter_support_value: 250}
++      b: {age: 70, immigration_status: UNDOCUMENTED, ssi_receives_outside_shelter_support: true, ssi_shelter_support_value: 266.99}
++      c: {age: 70, immigration_status: UNDOCUMENTED, ssi_receives_outside_shelter_support: true, ssi_shelter_support_value: 250}
++      d: {age: 70, immigration_status: UNDOCUMENTED, ssi_receives_outside_shelter_support: true, ssi_shelter_support_value: 267}
++      e: {age: 70, immigration_status: UNDOCUMENTED, ssi_receives_outside_shelter_support: true, ssi_shelter_support_value: 250}
++      f: {age: 70, immigration_status: UNDOCUMENTED, ssi_receives_outside_shelter_support: true, ssi_shelter_support_value: 267.01}
++    marital_units:
++      below: {members: [a, b]}
++      at: {members: [c, d]}
++      above: {members: [e, f]}
++    tax_units:
++      below: {members: [a, b]}
++      at: {members: [c, d]}
++      above: {members: [e, f]}
++    households:
++      below: {members: [a, b], state_code: CA}
++      at: {members: [c, d], state_code: CA}
++      above: {members: [e, f], state_code: CA}
++  output:
++    # (min(250 + actual, 1,491 / 3 + 20) - 20) / 2 per spouse.
++    ca_capi_countable_income: [248.495, 248.495, 248.5, 248.5, 248.5, 248.5]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_payment_standard.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_payment_standard.yaml
+index 1bf2135a3ebe..c22620778fe9 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_payment_standard.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_payment_standard.yaml
+@@ -81,7 +81,7 @@
+         state_code: CA
+         living_arrangements_allow_for_food_preparation: true
+   output:
+-    # Both spouses are aged, so the SSI couple computation applies.
++    # Both spouses qualify for CAPI, so MPP 49-055.4 splits the standard.
+     # Couple standard 2,098.83 with no offset; each member receives one-half
+     # (MPP 49-055.4): 2,098.83 / 2 = 1,049.415.
+     ca_capi_payment_standard: [1_049.415, 1_049.415]
+@@ -575,7 +575,8 @@
+   output:
+     # The unrelated facility input does not separate these spouses. Only
+     # their two shares of the aged couple standard count: 2,098.83 / 2.
+-    ssi_couple_computation_applies: [true, true, false]
++    # Neither spouse passes the SSI status test (20 CFR 416.1160(d)).
++    ssi_couple_computation_applies: [false, false, false]
+     ca_capi_payment_standard: [1_049.415, 1_049.415, 0]
+     ca_capi_person: [1_049.415, 1_049.415, 0]
+ 
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_person.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_person.yaml
+index 3bb0bf3490ce..3402b5b98b3f 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_person.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_person.yaml
+@@ -22,9 +22,10 @@
+         state_code: CA
+         living_arrangements_allow_for_food_preparation: true
+   output:
+-    # The couple's countable income is 420 - 20 general exclusion = 400 per
+-    # month, split equally as SSI does for a couple: 200 per month each.
+-    ssi_countable_income: [200, 200]
++    # SSI counts each person's own income (416.1160(d)). CAPI counts
++    # (420 - 20) / 2 = 200 each under MPP 49-055.4.
++    ssi_countable_income: [400, 0]
++    ca_capi_countable_income: [200, 200]
+     # Couple standard 2,098.83 (no offset since June 2019, WIC 18941), less
+     # the couple's countable income 400 = 1,698.83 (MPP 49-055.32); each
+     # member receives one-half (MPP 49-055.4): 849.415.
+@@ -190,8 +191,7 @@
+         # is below the 497 deeming threshold (1,491 - 994), so the citizen
+         # receives the individual rate with no countable income: SSI 994
+         # plus state supplement 239.94 (POMS SI 01415.058). The case supplies
+-        # these, since the model's split of the couple's SSI and income is
+-        # being reworked separately.
++        # these values to isolate the CAPI mixed-couple formula.
+         ssi: 994
+         ssi_countable_income: {2026: 0}
+         ca_state_supplement_person: 239.94
+@@ -200,10 +200,7 @@
+         immigration_status: LEGAL_PERMANENT_RESIDENT
+         ssi_qualifying_quarters_earnings: 39
+         # 420 per month foreign pension; her own countable income is
+-        # 420 - 20 = 400 per month (4,800 per year). The model's SSI couple
+-        # computation would split the couple's income, so the case supplies
+-        # her own income, as it does the citizen's values, to isolate the
+-        # CAPI mixed-couple formula.
++        # 420 - 20 = 400 per month (4,800 per year).
+         pension_income: 5_040
+         ssi_countable_income: {2026: 4_800}
+     marital_units:
+@@ -419,8 +416,8 @@
+   output:
+     # The child fails SSI's noncitizen test, so the state supplement leaves
+     # out the child's standard and CAPI pays it: 994 + 97.27 = 1,091.27. The
+-    # citizen gets 745.50 SSI and 1,233.94 - 745.50 = 488.44 supplement, so
+-    # the CAPI spouse gets 2,098.83 - 745.50 - 488.44 = 864.89.
++    # citizen gets 994 SSI and 1,233.94 - 994 = 239.94 supplement, so
++    # the CAPI spouse gets 2,098.83 - 994 - 239.94 = 864.89.
+     ca_capi_person: [0, 864.89, 1_091.27]
+ 
+ - name: Case 13, one CAPI person with a spouse who is not aged, blind or disabled and earns below the deeming threshold.
+@@ -679,8 +676,8 @@
+         state_code: CA
+         living_arrangements_allow_for_food_preparation: true
+   output:
+-    # Only the citizen spouse's 745.50 SSI and 488.44 supplement count:
+-    # 2,098.83 - 745.50 - 488.44 = 864.89.
++    # Only the citizen spouse's 994 SSI and 239.94 supplement count:
++    # 2,098.83 - 994 - 239.94 = 864.89.
+     ca_capi_person: [0, 864.89, 0]
+ 
+ - name: Case 22, CAPI child with no marital units is not a second CAPI member of a mixed couple.
+@@ -754,15 +751,12 @@
+         state_code: CA
+         living_arrangements_allow_for_food_preparation: false
+   output:
+-    # The marriage pairs the minor with person2. Countable income is
+-    # (500 - 20) / 2 = 240 a month each, and the minor's SSI is
+-    # 967 - 240 = 727 a month.
+-    ssi: [8_724, 0, 0] # 727 * 12
+-    # The minor's supplement: 967 + 97.27 - 727 - max(0, 480 - (2,315.57 -
+-    # 1,064.27)) = 337.27 a month.
+-    ca_state_supplement_person: [4_047.24, 0, 0] # 337.27 * 12
++    # SI 01320.141 A excludes the pension used for CAPI. The minor
++    # receives the individual 967 plus the disabled minor share of 97.27.
++    ssi: [11_604, 0, 0] # 967 * 12
++    ca_state_supplement_person: [1_167.24, 0, 0] # 97.27 * 12
+     # person2's mixed-couple CAPI subtracts the minor's SSI and supplement:
+-    # 2,315.57 - 480 - (727 + 337.27) = 771.30 a month.
++    # 2,315.57 - 480 - (967 + 97.27) = 771.30 a month.
+     ca_capi_person: [0, 9_255.60, 0] # 771.30 * 12
+ 
+ - name: CAPI mixed-couple income excludes an unrelated adult's SSI payment.
+@@ -1033,3 +1027,128 @@
+       second_child:
+         ssi_unearned_income_deemed_from_ineligible_parent_monthly: 0
+         ca_capi_person: 618.27
++
++- name: An aged spouse receiving neither SSI nor SSP contributes income through CAPI deeming.
++  period: 2026-01
++  absolute_error_margin: 0.001
++  input:
++    people:
++      citizen:
++        age: 72
++        immigration_status: CITIZEN
++        social_security_retirement: 15_600
++      applicant:
++        age: 68
++        immigration_status: LEGAL_PERMANENT_RESIDENT
++        ssi_qualifying_quarters_earnings: 39
++    marital_units:
++      couple:
++        members: [citizen, applicant]
++    households:
++      home:
++        members: [citizen, applicant]
++        state_code: CA
++        living_arrangements_allow_for_food_preparation: true
++  output:
++    # 1,300 - 20 = 1,280 exceeds the individual standard of 1,233.94.
++    ssi: [0, 0]
++    ca_state_supplement_person: [0, 0]
++    # MPP 49-005(i)(2), SI 01320.430 D:
++    # min(994, 1,491 - 1,280) + min(239.94, 607.83) = 450.94.
++    ca_capi_person: [0, 450.94]
++
++- name: CAPI switches from a paid SSP spouse to deeming at the individual standard.
++  period: 2026-01
++  absolute_error_margin: 0.001
++  input:
++    people:
++      a: {age: 72, immigration_status: CITIZEN, social_security_retirement: 15047.16}
++      b: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39}
++      c: {age: 72, immigration_status: CITIZEN, social_security_retirement: 15047.28}
++      d: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39}
++      e: {age: 72, immigration_status: CITIZEN, social_security_retirement: 15047.40}
++      f: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39}
++    marital_units:
++      below: {members: [a, b]}
++      at: {members: [c, d]}
++      above: {members: [e, f]}
++    tax_units:
++      below: {members: [a, b]}
++      at: {members: [c, d]}
++      above: {members: [e, f]}
++    households:
++      below: {members: [a, b], state_code: CA}
++      at: {members: [c, d], state_code: CA}
++      above: {members: [e, f], state_code: CA}
++  output:
++    # Annual / 12 - 20 = 1,233.93, 1,233.94, 1,233.95. The cent of
++    # SSP below the standard pays the $1 minimum (SI 02001.005).
++    ssi: [0, 0, 0, 0, 0, 0]
++    ca_state_supplement_person: [1, 0, 0, 0, 0, 0]
++    # Mixed: 2,098.83 - 1,233.93 - 1. Deemed: 1,491 - income + 239.94.
++    ca_capi_person: [0, 863.90, 0, 497, 0, 496.99]
++
++- name: Mixed CAPI couple at the point where the pension exhausts the preliminary CAPI balance.
++  period: 2026-01
++  absolute_error_margin: 0.001
++  input:
++    people:
++      a: {age: 70, immigration_status: CITIZEN}
++      b: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 10618.56}
++      c: {age: 70, immigration_status: CITIZEN}
++      d: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 10618.68}
++      e: {age: 70, immigration_status: CITIZEN}
++      f: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 10618.8}
++      g: {age: 70, immigration_status: CITIZEN}
++      h: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 12000}
++    marital_units:
++      below: {members: [a, b]}
++      at: {members: [c, d]}
++      above: {members: [e, f]}
++      higher: {members: [g, h]}
++    tax_units:
++      below: {members: [a, b]}
++      at: {members: [c, d]}
++      above: {members: [e, f]}
++      higher: {members: [g, h]}
++    households:
++      below: {members: [a, b], state_code: CA}
++      at: {members: [c, d], state_code: CA}
++      above: {members: [e, f], state_code: CA}
++      higher: {members: [g, h], state_code: CA}
++  output:
++    # 2,098.83 - 1,233.94 + 20 = 884.89. At 884.88 CAPI has a cent left.
++    # At and above 884.89, SSI = 1,491 - (pension - 20), SSP = 239.94,
++    # and CAPI pays 2,098.83 - 1,491 - 239.94 = 367.89.
++    ssi: [994, 0, 626.11, 0, 626.10, 0, 511, 0]
++    ca_state_supplement_person: [239.94, 0, 239.94, 0, 239.94, 0, 239.94, 0]
++    ca_capi_person: [0, 0.01, 0, 367.89, 0, 367.89, 0, 367.89]
++
++- name: Only actual SSI or SSP receipt makes the citizen a paid spouse for CAPI.
++  period: 2026-01
++  absolute_error_margin: 0.001
++  input:
++    people:
++      a: {age: 70, takes_up_ssi_if_eligible: true}
++      b: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 7200}
++      c: {age: 70, takes_up_ssi_if_eligible: false}
++      d: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 7200}
++    marital_units:
++      paid: {members: [a, b]}
++      unpaid: {members: [c, d]}
++    tax_units:
++      paid: {members: [a, b]}
++      unpaid: {members: [c, d]}
++    spm_units:
++      paid: {members: [a, b]}
++      unpaid: {members: [c, d]}
++    households:
++      paid: {members: [a, b], state_code: CA}
++      unpaid: {members: [c, d], state_code: CA}
++  output:
++    # MPP 49-005(e)(3), (i)(2): 600 - 20 = 580. With receipt,
++    # 2098.83 - 580 - 994 - 239.94 = 284.89. Without receipt,
++    # min(994 - 580, 1491 - 580) + min(239.94, 607.83) = 653.94.
++    ssi: [994, 0, 0, 0]
++    ca_state_supplement_person: [239.94, 0, 0, 0]
++    ca_capi_person: [0, 284.89, 0, 653.94]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_student_couples.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_student_couples.yaml
+new file mode 100644
+index 000000000000..3c0f8245cba5
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/ca_capi_student_couples.yaml
+@@ -0,0 +1,181 @@
++# POMS SI 00820.510 E.2 gives an eligible couple one student exclusion: $2,410 a month
++# and $9,730 a year in 2026. MPP 49-005(e)(3) makes a CAPI recipient's spouse an
++# eligible spouse if the spouse gets CAPI, SSI or SSP. The standard of a couple with two
++# blind spouses is $2,324.35 a month, and that of two aged spouses $2,098.83.
++- name: Two CAPI students share one student exclusion at, below and above the monthly limit.
++  period: 2026
++  absolute_error_margin: 0.001
++  input:
++    people:
++      a1: {age: 20, is_blind: true, is_full_time_student: true, employment_income: 16_080, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_head: true}
++      a2: {age: 21, is_blind: true, is_full_time_student: true, employment_income: 16_320, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++      b1: {age: 20, is_blind: true, is_full_time_student: true, employment_income: 4_800, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_head: true}
++      b2: {age: 21, is_blind: true, is_full_time_student: true, employment_income: 24_119.88, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++      c1: {age: 20, is_blind: true, is_full_time_student: true, employment_income: 4_800, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_head: true}
++      c2: {age: 21, is_blind: true, is_full_time_student: true, employment_income: 24_120, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++      d1: {age: 20, is_blind: true, is_full_time_student: true, employment_income: 4_800, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_head: true}
++      d2: {age: 21, is_blind: true, is_full_time_student: true, employment_income: 24_120.12, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++    marital_units:
++      a: {members: [a1, a2]}
++      b: {members: [b1, b2]}
++      c: {members: [c1, c2]}
++      d: {members: [d1, d2]}
++    tax_units:
++      a: {members: [a1, a2]}
++      b: {members: [b1, b2]}
++      c: {members: [c1, c2]}
++      d: {members: [d1, d2]}
++    spm_units:
++      a: {members: [a1, a2]}
++      b: {members: [b1, b2]}
++      c: {members: [c1, c2]}
++      d: {members: [d1, d2]}
++    households:
++      a: {members: [a1, a2], state_code: CA}
++      b: {members: [b1, b2], state_code: CA}
++      c: {members: [c1, c2], state_code: CA}
++      d: {members: [d1, d2], state_code: CA}
++  output:
++    # Wages of 1,340 + 1,360 = 2,700, then 400 + 2,009.99, 400 + 2,010 and 400 + 2,010.01.
++    # Each spouse gets half of 2,324.35 less the couple's countable income.
++    # January: (2,700 - 2,410 - 85) / 2 = 102.50. 2,324.35 - 102.50 = 2,221.85, half 1,110.925.
++    #   The others have at most 0.01 left, which the $20 exclusion covers: 1,162.175.
++    # May: 9,730 - 4 x 2,410 = 90 is left (90.04 after 4 x 2,409.99).
++    #   (2,700 - 90 - 85) / 2 = 1,262.50. 1,061.85, half 530.925.
++    #   (2,409.99 - 90.04 - 85) / 2 = 1,117.475. 1,206.875, half 603.4375.
++    #   (2,410 - 90 - 85) / 2 = 1,117.50. 1,206.85, half 603.425.
++    #   (2,410.01 - 90 - 85) / 2 = 1,117.505. 1,206.845, half 603.4225.
++    # June on: nothing is left. (2,700 - 85) / 2 = 1,307.50. 1,016.85, half 508.425.
++    #   1,162.495, 1,162.50 and 1,162.505: halves of 580.9275, 580.925 and 580.9225.
++    ca_capi_person:
++      2026-01: [1_110.925, 1_110.925, 1_162.175, 1_162.175, 1_162.175, 1_162.175, 1_162.175, 1_162.175]
++      2026-04: [1_110.925, 1_110.925, 1_162.175, 1_162.175, 1_162.175, 1_162.175, 1_162.175, 1_162.175]
++      2026-05: [530.925, 530.925, 603.4375, 603.4375, 603.425, 603.425, 603.4225, 603.4225]
++      2026-06: [508.425, 508.425, 580.9275, 580.9275, 580.925, 580.925, 580.9225, 580.9225]
++      2026-12: [508.425, 508.425, 580.9275, 580.9275, 580.925, 580.925, 580.9225, 580.9225]
++
++- name: A CAPI student shares the exclusion with a spouse paid SSI, but not with a spouse paid neither SSI nor SSP.
++  period: 2026
++  absolute_error_margin: 0.001
++  input:
++    people:
++      citizen1: {age: 20, is_blind: true, is_full_time_student: true, employment_income: 16_080, takes_up_ssi_if_eligible: true, is_tax_unit_head: true}
++      noncitizen1: {age: 21, is_blind: true, is_full_time_student: true, employment_income: 16_320, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++      citizen2: {age: 20, is_blind: true, is_full_time_student: true, employment_income: 16_080, takes_up_ssi_if_eligible: false, is_tax_unit_head: true}
++      noncitizen2: {age: 21, is_blind: true, is_full_time_student: true, employment_income: 16_320, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++    marital_units:
++      paid: {members: [citizen1, noncitizen1]}
++      unpaid: {members: [citizen2, noncitizen2]}
++    tax_units:
++      paid: {members: [citizen1, noncitizen1]}
++      unpaid: {members: [citizen2, noncitizen2]}
++    spm_units:
++      paid: {members: [citizen1, noncitizen1]}
++      unpaid: {members: [citizen2, noncitizen2]}
++    households:
++      paid: {members: [citizen1, noncitizen1], state_code: CA}
++      unpaid: {members: [citizen2, noncitizen2], state_code: CA}
++  output:
++    # SSI pays the citizen alone and keeps a separate exclusion (E.1). The wages of 1,340
++    # are excluded through July (7 x 1,340 = 9,380). August: 350 is left,
++    # (1,340 - 350 - 85) / 2 = 452.50 and 994 - 452.50 = 541.50. September:
++    # (1,340 - 85) / 2 = 627.50 and 994 - 627.50 = 366.50. The supplement is 324.32.
++    ssi:
++      2026-01: [994, 0, 0, 0]
++      2026-05: [994, 0, 0, 0]
++      2026-08: [541.5, 0, 0, 0]
++      2026-09: [366.5, 0, 0, 0]
++    ca_state_supplement_person:
++      2026-01: [324.32, 0, 0, 0]
++      2026-05: [324.32, 0, 0, 0]
++      2026-08: [324.32, 0, 0, 0]
++      2026-09: [324.32, 0, 0, 0]
++    # Paid spouse, one exclusion for both: 2,324.35 less the couple's countable income and
++    # the citizen's SSI and SSP.
++    #   January: 2,324.35 - 102.50 - 1,318.32 = 903.53.
++    #   May: 2,324.35 - 1,262.50 - 1,318.32 is below 0.
++    #   August: 2,324.35 - 1,307.50 - 865.82 = 151.03.
++    #   September: 2,324.35 - 1,307.50 - 690.82 = 326.03.
++    # Unpaid spouse, an ineligible spouse (MPP 49-005(i)(2)), two exclusions: the wages of
++    # 1,360 are excluded through July (7 x 1,360 = 9,520).
++    #   January and May: 994 + 324.32 = 1,318.32.
++    #   August: 210 is left. Alone (1,360 - 210 - 85) / 2 = 532.50, together
++    #   (990 + 1,150 - 85) / 2 = 1,027.50. min(994 - 532.50, 1,491 - 1,027.50) + 324.32 = 785.82.
++    #   September: together 1,307.50. 1,491 - 1,307.50 + 324.32 = 507.82.
++    ca_capi_person:
++      2026-01: [0, 903.53, 0, 1_318.32]
++      2026-05: [0, 0, 0, 1_318.32]
++      2026-08: [0, 151.03, 0, 785.82]
++      2026-09: [0, 326.03, 0, 507.82]
++
++- name: An unrelated aged couple and a couple with one working student keep their CAPI beside two working students.
++  period: 2026
++  absolute_error_margin: 0.001
++  input:
++    people:
++      aged1: {age: 70, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_head: true}
++      aged2: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++      student1: {age: 20, is_blind: true, is_full_time_student: true, employment_income: 16_080, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_head: true}
++      student2: {age: 21, is_blind: true, is_full_time_student: true, employment_income: 16_320, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++      worker: {age: 20, is_blind: true, is_full_time_student: true, employment_income: 16_080, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_head: true}
++      partner: {age: 21, is_blind: true, is_full_time_student: true, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++      aged3: {age: 70, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_head: true}
++      aged4: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++    marital_units:
++      before: {members: [aged1, aged2]}
++      students: {members: [student1, student2]}
++      one_worker: {members: [worker, partner]}
++      after: {members: [aged3, aged4]}
++    tax_units:
++      before: {members: [aged1, aged2]}
++      students: {members: [student1, student2]}
++      one_worker: {members: [worker, partner]}
++      after: {members: [aged3, aged4]}
++    spm_units:
++      before: {members: [aged1, aged2]}
++      students: {members: [student1, student2]}
++      one_worker: {members: [worker, partner]}
++      after: {members: [aged3, aged4]}
++    households:
++      before: {members: [aged1, aged2], state_code: CA}
++      students: {members: [student1, student2], state_code: CA}
++      one_worker: {members: [worker, partner], state_code: CA}
++      after: {members: [aged3, aged4], state_code: CA}
++  output:
++    # Aged couples: 2,098.83 / 2 = 1,049.415. The two students are as in the first case.
++    # One worker: 1,340 is excluded through July (7 x 1,340 = 9,380). August: 350 is left,
++    # (1,340 - 350 - 85) / 2 = 452.50. (2,324.35 - 452.50) / 2 = 935.925. September:
++    # (1,340 - 85) / 2 = 627.50. (2,324.35 - 627.50) / 2 = 848.425.
++    ca_capi_person:
++      2026-01: [1_049.415, 1_049.415, 1_110.925, 1_110.925, 1_162.175, 1_162.175, 1_049.415, 1_049.415]
++      2026-05: [1_049.415, 1_049.415, 530.925, 530.925, 1_162.175, 1_162.175, 1_049.415, 1_049.415]
++      2026-08: [1_049.415, 1_049.415, 508.425, 508.425, 935.925, 935.925, 1_049.415, 1_049.415]
++      2026-09: [1_049.415, 1_049.415, 508.425, 508.425, 848.425, 848.425, 1_049.415, 1_049.415]
++
++- name: An entered student exclusion counts as given in the couple's CAPI budget.
++  period: 2026
++  absolute_error_margin: 0.001
++  input:
++    people:
++      student1: {age: 20, is_blind: true, is_full_time_student: true, employment_income: 16_080, ssi_blind_or_disabled_working_student_exclusion: 6_000, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_head: true}
++      student2: {age: 21, is_blind: true, is_full_time_student: true, employment_income: 16_320, ssi_blind_or_disabled_working_student_exclusion: 6_000, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++      aged1: {age: 70, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_head: true}
++      aged2: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 24, is_tax_unit_spouse: true}
++    marital_units:
++      students: {members: [student1, student2]}
++      aged: {members: [aged1, aged2]}
++    tax_units:
++      students: {members: [student1, student2]}
++      aged: {members: [aged1, aged2]}
++    spm_units:
++      students: {members: [student1, student2]}
++      aged: {members: [aged1, aged2]}
++    households:
++      students: {members: [student1, student2], state_code: CA}
++      aged: {members: [aged1, aged2], state_code: CA}
++  output:
++    # 6,000 / 12 = 500 each. (2,700 - 1,000 - 85) / 2 = 807.50.
++    # (2,324.35 - 807.50) / 2 = 758.425 in every month.
++    ca_capi_person:
++      2026-01: [758.425, 758.425, 1_049.415, 1_049.415]
++      2026-12: [758.425, 758.425, 1_049.415, 1_049.415]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/is_ssi_spousal_deeming_applies_monthly.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/is_ssi_spousal_deeming_applies_monthly.yaml
+new file mode 100644
+index 000000000000..e68b2fb402d1
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/capi/is_ssi_spousal_deeming_applies_monthly.yaml
+@@ -0,0 +1,59 @@
++- name: California SSI deems the spouse's pension before CAPI began (1985-01).
++  period: 1985-01
++  input:
++    people:
++      a: {age: 70, immigration_status: CITIZEN}
++      b: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 3600}
++    marital_units:
++      couple: {members: [a, b]}
++    households:
++      home: {members: [a, b], state_code: CA}
++  output:
++    # MPP 49-005(b). 488 - (3,600 / 12 - 20) = 208.
++    is_ssi_spousal_deeming_applies_monthly: [true, false]
++    ssi: [208, 0]
++
++- name: California SSI deems the spouse's pension before CAPI began (1997-01).
++  period: 1997-01
++  input:
++    people:
++      a: {age: 70, immigration_status: CITIZEN}
++      b: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, pension_income: 3600}
++    marital_units:
++      couple: {members: [a, b]}
++    households:
++      home: {members: [a, b], state_code: CA}
++  output:
++    # MPP 49-005(b). 726 - (3,600 / 12 - 20) = 446.
++    is_ssi_spousal_deeming_applies_monthly: [true, false]
++    ssi: [446, 0]
++
++- name: California SSI deems the spouse's pension before CAPI began (1998-11).
++  period: 1998-11
++  input:
++    people:
++      a: {age: {1998: 70}, immigration_status: {1998: CITIZEN}}
++      b: {age: {1998: 68}, immigration_status: {1998: LEGAL_PERMANENT_RESIDENT}, ssi_qualifying_quarters_earnings: {1998: 39}, pension_income: {1998: 3600}}
++    marital_units:
++      couple: {members: [a, b]}
++    households:
++      home: {members: [a, b], state_code: {1998: CA}}
++  output:
++    # MPP 49-005(b). 741 - (3,600 / 12 - 20) = 461.
++    is_ssi_spousal_deeming_applies_monthly: [true, false]
++    ssi: [461, 0]
++
++- name: California SSI excludes the CAPI spouse's income in its first month (1998-12).
++  period: 1998-12
++  input:
++    people:
++      a: {age: {1998: 70}, immigration_status: {1998: CITIZEN}}
++      b: {age: {1998: 68}, immigration_status: {1998: LEGAL_PERMANENT_RESIDENT}, ssi_qualifying_quarters_earnings: {1998: 39}, pension_income: {1998: 3600}}
++    marital_units:
++      couple: {members: [a, b]}
++    households:
++      home: {members: [a, b], state_code: {1998: CA}}
++  output:
++    # MPP 49-005(b). CAPI starts, so SSI pays the full individual rate.
++    is_ssi_spousal_deeming_applies_monthly: [false, false]
++    ssi: [494, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/state_supplement/ca_state_supplement.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/state_supplement/ca_state_supplement.yaml
+index 0c73e7ef4f86..c0dbff2da995 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/state_supplement/ca_state_supplement.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/state_supplement/ca_state_supplement.yaml
+@@ -391,17 +391,13 @@
+     # is not counted.
+     ca_state_supplement: 4_425.72 # 368.81 * 12
+ 
+-# Under the model's SSI couple computation each aged spouse carries half of
+-# the couple's countable income for SSI. SSA treats the noncitizen spouse as
++# SSA treats the noncitizen spouse as
+ # an ineligible spouse (20 CFR 416.1160(d)) but deems none of the spouse's
+ # income: CAPI is a public income-maintenance payment (20 CFR 416.1142(a)(6);
+ # POMS SI 00830.175), and income counted in figuring it is not deemed
+ # (20 CFR 416.1161(a)(2)-(3); POMS SI 01320.141 A). So the supplement counts
+ # the citizen's own income. 2025: the couple federal benefit rate is $1,450;
+ # the no-cooking individual standard is $1,206.94 + $128.87 = $1,335.81.
+-# NOTE: SSA pays SSI of 967 - 480 = 487 and a supplement of 368.81. The
+-# model's SSI is still the couple computation, 235 (#10481), so its
+-# supplement is 620.81; the citizen's total, 855.81, is the same.
+ - name: Case 11, 2025 aged citizen married to a CAPI-eligible spouse, the supplement counts the citizen's own income.
+   period: 2025
+   absolute_error_margin: 0.01
+@@ -436,16 +432,11 @@
+     # SSI and the state supplement bar person2 for immigration status, so she
+     # is CAPI-eligible.
+     ca_capi_eligible_person: [false, true]
+-    # Both spouses are aged, so the model applies the SSI couple computation:
+-    # (500 + 500 - 20) / 2 = 490 a month each (5,880 a year).
+-    ssi_countable_income: [5_880, 5_880]
+-    # person1's SSI is 1,450 / 2 - 490 = 235 a month.
+-    ssi: [2_820, 0] # 235 * 12
+-    # One eligible aged member without cooking facilities, so the standard is
+-    # 1,206.94 + 128.87 = 1,335.81.
+-    # The supplement counts the citizen's own 500 - 20 = 480:
+-    # 1,335.81 - 235 - 480 = 620.81 a month.
+-    ca_state_supplement: 7_449.72 # 620.81 * 12
++    # 20 CFR 416.1161(a)(2)-(3), SI 01320.141 A: the pension used for
++    # CAPI is excluded from deeming. Each counts (500 - 20) * 12.
++    ssi_countable_income: [5_760, 5_760]
++    ssi: [5_844, 0] # (967 - 480) * 12
++    ca_state_supplement: 4_425.72 # (1,335.81 - 480 - 487) * 12
+ 
+ - name: Case 12, 2025 aged citizen sharing an SPM unit with an undocumented sibling who is not CAPI-eligible keeps the supplement.
+   period: 2025
+@@ -562,15 +553,12 @@
+         state_code: CA
+         living_arrangements_allow_for_food_preparation: true
+   output:
+-    # The model's SSI couple computation gives each spouse (1,600 - 20) / 2
+-    # = 790, so the citizen's SSI is max(745.50 - 790, 0) = 0. The supplement
+-    # counts the citizen's own 800 - 20 = 780: 1,233.94 - 0 - 780 = 453.94.
+-    # SSA pays the citizen 994 - 780 = 214 of SSI and 239.94 of supplement,
+-    # the same 453.94 in all (#10481).
+-    ssi: [0, 0]
+-    ca_state_supplement: 453.94
++    # SI 01320.141 A excludes the pension used for CAPI.
++    # SSI = 994 - (800 - 20) = 214. SSP = 1,233.94 - 994.
++    ssi: [214, 0]
++    ca_state_supplement: 239.94
+     # The spouse is paid, so CAPI is the mixed-couple amount:
+-    # 2,098.83 - 1,580 - 0 - 453.94 = 64.89.
++    # 2,098.83 - 1,580 - 214 - 239.94 = 64.89.
+     ca_capi_person: [0, 64.89]
+ 
+ - name: Case 15, 2026 mixed couple whose CAPI spouse has too much income for CAPI, so the spouse's income is deemed.
+@@ -597,8 +585,7 @@
+   output:
+     # The spouse's 2,000 - 20 = 1,980 leaves no CAPI, so it is deemed (20 CFR
+     # 416.1163): the lesser of 1,233.94 - 0 and 2,098.83 - 1,980 = 118.83.
+-    # The model's joint SSI is max(745.50 - 990, 0) = 0, so the supplement is
+-    # 118.83.
++    # Federal SSI is zero because 1,980 exceeds 1,491.
+     ssi: [0, 0]
+     ca_state_supplement: 118.83
+     # CAPI: 2,098.83 - 1,980 - 118.83 = 0.
+@@ -630,13 +617,10 @@
+   output:
+     # The spouse receives no CAPI, so 20 CFR 416.1161(a)(2)-(3) does not
+     # apply and the spouse's 700 a month, above the 1,491 - 994 = 497
+-    # threshold, is deemed (20 CFR 416.1163). The model's joint SSI gives each
+-    # spouse (320 + 700 - 20) / 2 = 500: SSI 745.50 - 500 = 245.50 and a
+-    # supplement of 1,233.94 - 245.50 - 500 = 488.44, 733.94 in all.
+-    # NOTE: SSA pays min(994 - 300, 1,491 - 1,000) = 491 of SSI and 239.94 of
+-    # supplement, 730.94 in all; the gap is the joint SSI (#10481).
+-    ssi: [245.50, 0]
+-    ca_state_supplement: 488.44
++    # threshold, is deemed (20 CFR 416.1163). Countable = 320 + 700 - 20.
++    # SSI = min(994 - 300, 1,491 - 1,000). SSP = min(239.94, 607.83).
++    ssi: [491, 0]
++    ca_state_supplement: 239.94
+     ca_capi_person: [0, 0]
+ 
+ - name: Case 17, 2025 aged couple sharing an SPM unit with an unrelated CAPI-eligible adult, marital units omitted, keeps the couple computation.
+@@ -727,11 +711,9 @@
+         living_arrangements_allow_for_food_preparation: false
+   output:
+     # The couple's countable total excludes person3's income, so person1 gets
+-    # Case 11's mixed-couple supplement: 620.81 a month. person3 alone gets
+-    # 355.81 a month. Summing the whole default marital unit would add
+-    # person3's 980 to the couple total: max(480, 1,960 - 979.76) = 980.24,
+-    # leaving 120.57 a month for the couple.
+-    ca_state_supplement: [7_449.72, 4_269.72]
++    # Case 11's supplement (1,335.81 - 967) * 12. Person3 gets
++    # (1,335.81 - 980) * 12 separately.
++    ca_state_supplement: [4_425.72, 4_269.72]
+ 
+ - name: Case 19, 2025 mixed couple with explicit marital units in which a third adult claims the spouse as a tax dependent, the supplement follows the marriage.
+   period: 2025
+@@ -776,12 +758,9 @@
+         state_code: CA
+         living_arrangements_allow_for_food_preparation: false
+   output:
+-    # The marriage, not the tax roles, sets Case 11's values. person1's SSI
+-    # is 1,450 / 2 - 490 = 235 a month.
+-    ssi: [2_820, 0, 0] # 235 * 12
+-    # The supplement counts the citizen's own 500 - 20 = 480:
+-    # 1,335.81 - 235 - 480 = 620.81 a month.
+-    ca_state_supplement: [7_449.72, 0] # 620.81 * 12
++    # As in Case 11, the pension is excluded under SI 01320.141 A.
++    ssi: [5_844, 0, 0] # (967 - 480) * 12
++    ca_state_supplement: [4_425.72, 0] # (1,335.81 - 967) * 12
+     # person2's CAPI is 479.76 a month, as with ordinary tax roles.
+     ca_capi: [5_757.12, 0] # 479.76 * 12
+ 
+@@ -807,7 +786,7 @@
+     # CDSS projects the 239.94 share for January 2027 (2026 May Revision, page 27).
+     ca_state_supplement: 2_879.28 # 239.94 * 12
+ 
+-- name: Case 21, 2026 mixed couple's supplement rounds up to the next cent like other federal payments.
++- name: Case 21, 2026 mixed couple with fractional income below the federal rate keeps the full supplement.
+   period: 2026-01
+   absolute_error_margin: 0.001
+   input:
+@@ -830,9 +809,8 @@
+         state_code: CA
+         living_arrangements_allow_for_food_preparation: true
+   output:
+-    # 1,233.94 - 0 - (800.0833 - 20) = 453.8567, which rounds up to 453.86
+-    # (POMS SI 02001.010 A.2).
+-    ca_state_supplement_person: [453.86, 0]
++    # SSI = 994 - (800.0833 - 20). The full supplement remains.
++    ca_state_supplement_person: [239.94, 0]
+ 
+ - name: California counts January's SSI in-kind support for the SSI member of a split SSI and CAPI couple.
+   period: 2024-01
+@@ -865,13 +843,10 @@
+           2024: true
+   output:
+     ca_capi_eligible_person: [false, true]
+-    # Couple PMV = 1,415 / 3 + 20 = 491.666667 for the recipient.
+-    ssi_in_kind_support_and_maintenance_monthly: [491.666667, 0]
+-    # SSI = 1,415 / 2 - (491.666667 - 20) / 2 = 471.666667.
+-    ssi: [471.666667, 0]
+-    # Own income = 491.666667 - 20 = 471.666667.
+-    # SSP = ceil_cent(1,182.94 - 471.666667 - 471.666667) = 239.61.
+-    ca_state_supplement_person: [239.61, 0]
++    # Individual PMV = 943 / 3 + 20 (SI 00835.300).
++    ssi_in_kind_support_and_maintenance_monthly: [334.333333, 0]
++    ssi: [628.666667, 0] # 943 - 943 / 3
++    ca_state_supplement_person: [239.94, 0] # 1,182.94 - 943
+ 
+ - name: California counts November's SSI in-kind support in the split couple's November supplement.
+   period: 2024-11
+@@ -905,9 +880,9 @@
+   output:
+     ca_capi_eligible_person: [false, true]
+     # November uses September food; the January arithmetic still applies.
+-    ssi_in_kind_support_and_maintenance_monthly: [491.666667, 0]
+-    ssi: [471.666667, 0]
+-    ca_state_supplement_person: [239.61, 0]
++    ssi_in_kind_support_and_maintenance_monthly: [334.333333, 0]
++    ssi: [628.666667, 0]
++    ca_state_supplement_person: [239.94, 0]
+ 
+ - name: California counts no SSI in-kind support in the split couple's December 2024 supplement.
+   period: 2024-12
+@@ -940,11 +915,26 @@
+           2024: true
+   output:
+     ca_capi_eligible_person: [false, true]
+-    # October food no longer counts; SSI = 1,415 / 2 = 707.50.
++    # October food no longer counts; SSI = 943 - 0.
+     ssi_in_kind_support_and_maintenance_monthly: [0, 0]
+-    ssi: [707.50, 0]
+-    # SSP = 1,182.94 - 707.50 - 0 = 475.44.
+-    ca_state_supplement_person: [475.44, 0]
++    ssi: [943, 0]
++    # SSP = 1,182.94 - 943 = 239.94.
++    ca_state_supplement_person: [239.94, 0]
++
++- name: A mixed couple's supplement rounds up when own income exceeds the federal rate.
++  period: 2026-01
++  absolute_error_margin: 0.001
++  input:
++    people:
++      citizen: {age: 72, immigration_status: CITIZEN, social_security_retirement: 13_201}
++      spouse: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39}
++    marital_units:
++      couple: {members: [citizen, spouse]}
++    households:
++      home: {members: [citizen, spouse], state_code: CA}
++  output:
++    # SI 02001.010 A.2: 1,233.94 - (13,201 / 12 - 20) = 153.8567.
++    ca_state_supplement_person: [153.86, 0]
+ 
+ - name: Case 22, 2026 aged individual with Social Security and farm profit.
+   period: 2026
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/state_supplement/ca_state_supplement_person.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/state_supplement/ca_state_supplement_person.yaml
+index 6bb487ea7ecd..42de50745c1d 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/state_supplement/ca_state_supplement_person.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/state_supplement/ca_state_supplement_person.yaml
+@@ -996,12 +996,11 @@
+         state_code: CA
+         living_arrangements_allow_for_food_preparation: false
+   output:
+-    # (500 + 1,500 - 20) / 2 = 990 a month each, so the couple gets no SSI.
+-    ssi_countable_income: [11_880, 11_880, 0] # 990 * 12
++    # No CAPI remains, so 416.1163 counts (500 + 1,500 - 20) * 12
++    # for the citizen. The spouse's own income is (1,500 - 20) * 12.
++    ssi_countable_income: [23_760, 17_760, 0]
+     ssi: [0, 0, 0]
+-    # The couple total is 1,980, so person1 counts
+-    # max(480, 1,980 - (2,315.57 - 1,335.81)) = 1,000.24 a month and gets
+-    # 1,335.81 - 1,000.24 = 335.57.
++    # SI 01320.430 D: min(368.81, 2,315.57 - 1,980) = 335.57.
+     ca_state_supplement_person: [4_026.84, 0, 0] # 335.57 * 12
+ 
+ - name: California budgets mixed couples with each month's shelter support
+@@ -1096,9 +1095,9 @@
+   output:
+     people:
+       recipient:
+-        # January countable: 1,000 - (2,098.83 - 1,233.94) = 135.11.
+-        # January supplement: 1,233.94 - 0 - 135.11 = 1,098.83.
++        # January: 416.2025 counts the individual's supplied income.
++        # 1,233.94 - 1,000 = 233.94.
+         # June supplement: 1,233.94 - 994 - 0 = 239.94.
+         ca_state_supplement_person:
+-          2026-01: 1_098.83
++          2026-01: 233.94
+           2026-06: 239.94
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/co/ssa/oap/co_oap_eligible.yaml b/policyengine_us/tests/policy/baseline/gov/states/co/ssa/oap/co_oap_eligible.yaml
+index c92838ce2d1e..324489f4188f 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/co/ssa/oap/co_oap_eligible.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/co/ssa/oap/co_oap_eligible.yaml
+@@ -254,3 +254,41 @@
+     state_code: CO
+   output:
+     co_oap_eligible: true
++
++- name: Married clients share the OAP resource limit even without a joint SSI claim.
++  period: 2026
++  input:
++    people:
++      a: {age: 70, immigration_status: CITIZEN, ssi_countable_resources: 2500}
++      b: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, ssi_countable_resources: 0}
++      c: {age: 70, immigration_status: CITIZEN, ssi_countable_resources: 3001}
++      d: {age: 68, immigration_status: LEGAL_PERMANENT_RESIDENT, ssi_qualifying_quarters_earnings: 39, ssi_countable_resources: 0}
++      e: {age: 70, ssi_countable_resources: 1500}
++      f: {age: 68, ssi_countable_resources: 1499.99}
++      g: {age: 70, ssi_countable_resources: 2_050.10}
++      h: {age: 68, ssi_countable_resources: 949.90}
++      i: {age: 70, ssi_countable_resources: 1500}
++      j: {age: 68, ssi_countable_resources: 1500.01}
++    marital_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      below: {members: [e, f]}
++      at: {members: [g, h]}
++      above: {members: [i, j]}
++    tax_units:
++      first: {members: [a, b]}
++      second: {members: [c, d]}
++      below: {members: [e, f]}
++      at: {members: [g, h]}
++      above: {members: [i, j]}
++    households:
++      first: {members: [a, b], state_code: CO}
++      second: {members: [c, d], state_code: CO}
++      below: {members: [e, f], state_code: CO}
++      at: {members: [g, h], state_code: CO}
++      above: {members: [i, j], state_code: CO}
++  output:
++    # 9 CCR 2503-5, 3.520.71(A)(1) and 3.520.72(A). Joint assets must be below $3,000.
++    # $2,500 + $0 passes and $3,001 + $0 fails. $1,500 + $1,499.99 passes,
++    # $2,050.10 + $949.90 = $3,000 fails and $1,500 + $1,500.01 fails.
++    co_oap_eligible: [true, true, false, false, true, true, false, false, false, false]
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/medically_needy/medicaid_medically_needy_income_from_spouse.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/medically_needy/medicaid_medically_needy_income_from_spouse.py
+index 77a14da2ba45..802c69f9c19c 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/medically_needy/medicaid_medically_needy_income_from_spouse.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/medically_needy/medicaid_medically_needy_income_from_spouse.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    ssi_abd_couple,
++)
+ from policyengine_us.variables.gov.hhs.medicaid.income._couple_standard import (
+     spouses_split_by_facility,
+ )
+@@ -123,4 +126,6 @@ class medicaid_medically_needy_income_from_spouse(Variable):
+         # because its maximum value falls once SSI deems income (POMS SI 01320.150
+         # B.1).
+         deemed = ssi_deemed_income_with_counted_support(person, period, parameters)
+-        return where(budgeted_together | split, counted - deemed, 0)
++        # Two aged, blind or disabled spouses already share one budget.
++        adjust = (budgeted_together | split) & ~ssi_abd_couple(person, period)
++        return where(adjust, counted - deemed, 0)
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/medically_needy/medicaid_medically_needy_ssi_countable_income_monthly.py b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/medically_needy/medicaid_medically_needy_ssi_countable_income_monthly.py
+index a21d39e4a065..32eaced3afa3 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/medically_needy/medicaid_medically_needy_ssi_countable_income_monthly.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/eligibility/categories/medically_needy/medicaid_medically_needy_ssi_countable_income_monthly.py
+@@ -4,6 +4,10 @@ from policyengine_us.variables.gov.hhs.medicaid.income._applies_ssi_support_rule
+ )
+ from policyengine_us.variables.gov.hhs.medicaid.income._medicaid_senior_or_disabled_marital_unearned_income import (
+     medicaid_senior_or_disabled_marital_unearned_income,
++    medicaid_marital_earned_income,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    ssi_abd_couple,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input import (
+     annual_input,
+@@ -30,7 +34,7 @@ class medicaid_medically_needy_ssi_countable_income_monthly(Variable):
+     label = "SSI countable income under the state's Medicaid income rules"
+     unit = USD
+     definition_period = MONTH
+-    documentation = "SSI countable income for Medicaid's medically needy test. It equals ssi_countable_income_monthly, except that a state whose rules count the interest and dividends SSI excludes counts the person's own, and an eligible spouse's, here. A state whose deeming rule counts a parent's interest and dividends deems them to the child. A state whose rules leave out in-kind support and maintenance doesn't count it, and Colorado and Indiana count it up to one-third of the federal benefit rate. SSI's deemed amount from an ineligible spouse follows the same rule. A 209(b) state counts support payments in full, received or paid, unless its own rule names the exclusion. Virginia uses its own parental budget. A supplied ssi_countable_income, ssi_countable_income_monthly, ssi_marital_unearned_income or SSI parent deemed amount is used as given."
++    documentation = "SSI countable income for Medicaid's medically needy test. Two aged, blind or disabled spouses share a budget regardless of SSI immigration status unless a facility separates them. States may count the person's and spouse's interest and dividends that SSI excludes. A state whose deeming rule counts a parent's interest and dividends deems them to the child. A state whose rules leave out in-kind support and maintenance doesn't count it, and Colorado and Indiana count it up to one-third of the federal benefit rate. SSI's deemed amount from an ineligible spouse follows the same rule. A 209(b) state counts support payments in full, received or paid, unless its own rule names the exclusion. Virginia and Missouri use their own parental budgets. A supplied ssi_countable_income, ssi_countable_income_monthly, ssi_marital_unearned_income or SSI parent deemed amount is used as given."
+     reference = (
+         "https://www.ecfr.gov/current/title-42/section-435.601",
+         "https://www.ecfr.gov/current/title-42/section-435.602",
+@@ -53,8 +57,9 @@ class medicaid_medically_needy_ssi_countable_income_monthly(Variable):
+         if supplied_month is not None:
+             return supplied_month
+ 
++        couple = ssi_abd_couple(person, period)
+         unearned_income = medicaid_senior_or_disabled_marital_unearned_income(
+-            person, period
++            person, period, couple
+         )
+         # SSI's parent amount leaves out the parent's interest and dividends
+         # (20 CFR 416.1161(a)(26)). A supplied amount is used as given, and
+@@ -164,10 +169,15 @@ class medicaid_medically_needy_ssi_countable_income_monthly(Variable):
+             parameters,
+             parent_deemed=parent_deemed,
+             unearned_income=unearned_income,
++            earned_income=medicaid_marital_earned_income(
++                person, period, parameters, couple
++            ),
++            student_exclusion=0,  # Already deducted from Medicaid earnings.
+             spousal_deemed=ssi_deemed_income_with_counted_support(
+                 person, period, parameters
+             ),
+             in_kind_support=medicaid_senior_or_disabled_in_kind_support(
+                 person, period, parameters
+             ),
++            couple_computation=couple,
+         )
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/income/_couple_standard.py b/policyengine_us/variables/gov/hhs/medicaid/income/_couple_standard.py
+index 21e62963b7bd..cd05aeee3d39 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/income/_couple_standard.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/income/_couple_standard.py
+@@ -6,6 +6,7 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spo
+     _ssi_couple_budget_total,
+     _ssi_couple_total,
+     _ssi_spouse_index,
++    ssi_abd_couple,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.status.ssi_federal_living_arrangement import (
+     SSIFederalLivingArrangement,
+@@ -39,9 +40,10 @@ def couple_budget_total(
+     # computation, as a spend-down budget totals a couple. An unrelated member
+     # of a default marital unit stays out, and that member's own total leaves
+     # out the couple.
++    couple = ssi_abd_couple(person, period)
+     return where(
+-        person("ssi_couple_computation_applies", period),
+-        _ssi_couple_budget_total(person, period, values),
++        couple,
++        _ssi_couple_budget_total(person, period, values, couple_computation=couple),
+         _ssi_couple_total(person, period, values),
+     )
+ 
+@@ -53,7 +55,7 @@ def spouses_split_by_facility(person: Population, period: Period) -> ArrayLike:
+     # community spouse shall be deemed available to the institutionalized spouse"
+     # (42 USC 1396r-5(b)(1)), and that section supersedes any inconsistent Medicaid
+     # provision ((a)(1)). Core reads this month-defined stock at a year's last month,
+-    # as income reads ssi_couple_computation_applies, so both agree on a part-year
++    # as income reads the facility inputs, so both agree on a part-year
+     # stay.
+     in_facility = (
+         person("ssi_federal_living_arrangement", period)
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/income/_medicaid_senior_or_disabled_in_kind_support.py b/policyengine_us/variables/gov/hhs/medicaid/income/_medicaid_senior_or_disabled_in_kind_support.py
+index c9eed1beb6d6..6948533c4d42 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/income/_medicaid_senior_or_disabled_in_kind_support.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/income/_medicaid_senior_or_disabled_in_kind_support.py
+@@ -2,6 +2,7 @@
+ 
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.hhs.medicaid.income._medicaid_senior_or_disabled_marital_unearned_income import (
++    medicaid_in_kind_support,
+     medicaid_senior_or_disabled_marital_unearned_income,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input import (
+@@ -16,6 +17,7 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_inelig
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_income,
+     _ssi_spouse_index,
++    ssi_abd_couple,
+ )
+ 
+ 
+@@ -25,23 +27,23 @@ def medicaid_senior_or_disabled_in_kind_support(
+     """SSI's in-kind support and maintenance for a month, where the state counts it.
+ 
+     SSI's methods apply (42 CFR 435.601(b)) unless the state's own rule leaves
+-    the support out or limits it. `optional_pathway` is true for the budget of the
+-    optional senior or disabled pathway, which some people enter through SSI's group.
++    the support out or limits it. Two aged, blind or disabled spouses have one value,
++    whatever SSI's citizenship test says of either. `optional_pathway` is true for the
++    budget of the optional senior or disabled pathway, which some people enter through
++    SSI's group.
+     """
+     support = person("ssi_in_kind_support_and_maintenance_monthly", period)
+     if not np.any(support):
+         return support
++    couple = ssi_abd_couple(person, period)
++    value = medicaid_in_kind_support(person, period, parameters, couple)
+     state = person.household("state_code_str", period)
+     # Colorado (10 CCR 2505-10 8.100.5) and Indiana (IHCPPM 2815.10.00) cap the
+     # support at one-third of the federal benefit rate, without SSI's extra $20.
+     # NOTE: Colorado values a declared amount at one-third of the recipient's
+     # share of the rent. SSI's value stands in for that here.
+     ssi = parameters(period).gov.ssa.ssi
+-    benefit_rate = where(
+-        person("ssi_couple_computation_applies", period),
+-        ssi.amount.couple,
+-        ssi.amount.individual,
+-    )
++    benefit_rate = where(couple, ssi.amount.couple, ssi.amount.individual)
+     is_capped = np.isin(state, ["CO", "IN"])
+     cap = where(is_capped, benefit_rate * ssi.income.ism.pmv_fbr_fraction, np.inf)
+     p = parameters(
+@@ -50,7 +52,7 @@ def medicaid_senior_or_disabled_in_kind_support(
+     counts = p.counts_in_kind_support[state].astype(bool)
+     if optional_pathway:
+         counts = counts | _tested_as_ssi_group(person, period, parameters)
+-    counted = counts * min_(support, cap)
++    counted = counts * min_(value, cap)
+     # Keep the precision, so nobody else in the calculation rounds differently.
+     return counted.astype(support.dtype)
+ 
+@@ -82,7 +84,7 @@ def _tested_as_ssi_group(person, period, parameters):
+         return ssi_group_only
+     fails_test = ~person("is_medicaid_immigration_status_eligible", year)
+     spouse = np.maximum(_ssi_spouse_index(person, year), 0)
+-    shares_budget = person("ssi_couple_computation_applies", period)
++    shares_budget = ssi_abd_couple(person, period)
+     return ssi_group_only & (fails_test | (shares_budget & fails_test[spouse]))
+ 
+ 
+@@ -107,7 +109,11 @@ def change_from_in_kind_support(person, period, support, cash_income, spouse_add
+         person, period, "ssi_blind_or_disabled_working_student_exclusion_monthly"
+     )
+     earned = earned - min_(max_(earned, 0), student_exclusion)
+-    unearned = medicaid_senior_or_disabled_marital_unearned_income(person, period)
++    # The callers use no change for two aged, blind or disabled spouses, who share
++    # one budget.
++    unearned = medicaid_senior_or_disabled_marital_unearned_income(
++        person, period, ssi_abd_couple(person, period)
++    )
+     cash_earned, cash_unearned = [income.astype(float) for income in cash_income]
+     earned, unearned = [
+         where(np.abs(own - cash) < 0.005, cash, own)
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/income/_medicaid_senior_or_disabled_marital_unearned_income.py b/policyengine_us/variables/gov/hhs/medicaid/income/_medicaid_senior_or_disabled_marital_unearned_income.py
+index 3b0b00368e17..0d689406b083 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/income/_medicaid_senior_or_disabled_marital_unearned_income.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/income/_medicaid_senior_or_disabled_marital_unearned_income.py
+@@ -1,18 +1,36 @@
+-"""A couple's unearned income under a state's Medicaid rules for aged, blind, or disabled people."""
++"""Income for Medicaid's aged, blind or disabled budgets (42 CFR 435.601)."""
+ 
+ from policyengine_us.variables.gov.hhs.medicaid.income._applies_ssi_support_rule import (
+     applies_ssi_support_rule,
+ )
++from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input import (
++    annual_input,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._ssi_student_exclusion import (
++    ssi_student_exclusion,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._monthly_input import (
+     monthly_input,
+ )
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.ism.ssi_in_kind_support_month import (
++    SSIInKindSupportMonth,
++    _support_periods,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.ssi_blind_or_disabled_working_student_exclusion_monthly import (
++    ssi_student_budget_earnings,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_income,
++    _ssi_couple_total,
++    _ssi_spouse_index,
++    ssi_abd_couple,
++    ssi_separate_budgets,
+ )
+ 
+ 
+-def medicaid_senior_or_disabled_marital_unearned_income(person, period):
+-    """A person's unearned income, combined with a spouse's as SSI combines it.
++def medicaid_senior_or_disabled_marital_unearned_income(person, period, couple):
++    """A person's unearned income, combined for two aged, blind or disabled spouses.
+ 
+     It holds the interest and dividends SSI excludes where the state counts
+     them. A supplied ssi_marital_unearned_income is used as given, as SSI
+@@ -30,7 +48,88 @@ def medicaid_senior_or_disabled_marital_unearned_income(person, period):
+     if supplied is not None:
+         return supplied
+     return _ssi_couple_income(
+-        person, period, "medicaid_senior_or_disabled_unearned_income"
++        person,
++        period,
++        "medicaid_senior_or_disabled_unearned_income",
++        couple_computation=couple,
+     ) - applies_ssi_support_rule(person, period, ["MN", "VA"]) * person(
+         "ssi_child_support_exclusion", period
+     )
++
++
++def medicaid_marital_earned_income(person, period, parameters, couple):
++    """Apply a single student exclusion to the same spouses' combined wages."""
++    earned = monthly_input(person, period, "ssi_marital_earned_income")
++    if earned is None:
++        # As in ssi_marital_earned_income, a spouse's excess business loss comes
++        # off (POMS SI 00820.210 B.2.c), except in a month with separate budgets.
++        earned = where(
++            ssi_separate_budgets(person, period),
++            max_(person("ssi_earned_income", period), 0),
++            _ssi_couple_income(
++                person,
++                period,
++                "ssi_earned_income_after_spousal_loss",
++                couple_computation=couple,
++            ),
++        )
++    name = "ssi_blind_or_disabled_working_student_exclusion_monthly"
++    eligible = person(
++        "is_ssi_blind_or_disabled_working_student_exclusion_eligible", period.this_year
++    )
++    if (
++        np.any(couple & (eligible > 0))
++        and monthly_input(person, period, name) is None
++        and annual_input(
++            person, period, "ssi_blind_or_disabled_working_student_exclusion"
++        )
++        is None
++    ):
++        # POMS SI 00820.510 E.2 pools the spouses' monthly and yearly limits.
++        individual = ssi_student_exclusion(
++            person,
++            period,
++            parameters,
++            lambda month: ssi_student_budget_earnings(person, month),
++            couple_test=ssi_abd_couple,
++        )
++        exclusion = where(
++            couple, _ssi_couple_total(person, period, individual), individual
++        )
++    else:
++        exclusion = _ssi_couple_income(person, period, name, couple_computation=couple)
++    return max_(0, earned - exclusion)
++
++
++def medicaid_in_kind_support(person, period, parameters, couple):
++    """Use one couple PMV, regardless of SSI's individual or deemed amounts."""
++    ism = person("ssi_in_kind_support_and_maintenance_monthly", period)
++    if not np.any(couple & (ism > 0)):
++        return ism
++    # Honor supplied amounts. For a computed budget, the couple PMV is
++    # already the unit amount (20 CFR 416.1140), even if SSI itself uses
++    # the individual or deemed rate. A lower actual value rebuts the PMV.
++    for name in ("ssi_in_kind_support_and_maintenance", "ssi_pmv_amount"):
++        if (
++            annual_input(person, period, name) is not None
++            or monthly_input(person, period, f"{name}_monthly") is not None
++        ):
++            return ism
++    p = parameters(period).gov.ssa.ssi
++    pmv = p.amount.couple * p.income.ism.pmv_fbr_fraction + p.income.exclusions.general
++    actual = person("ssi_shelter_support_value", period)
++    # Follow SSI’s income month, including the first months after a stop.
++    second_month = (
++        person("ssi_in_kind_support_month", period.this_year)
++        == SSIInKindSupportMonth.SECOND_MONTH_BEFORE
++    )
++    if np.any(second_month):
++        for month, selected in _support_periods(person, period, second_month):
++            actual = where(selected, person("ssi_shelter_support_value", month), actual)
++    # 416.1147(c): either spouse can report the whole couple value.
++    partner = np.maximum(_ssi_spouse_index(person, period), 0)
++    applies = person("ssi_pmv_applies", period)
++    actual = where(applies, actual, 0)
++    actual = max_(actual, actual[partner])
++    couple_ism = where(actual > 0, min_(actual, pmv), pmv)
++    return where(couple & (applies | applies[partner]), couple_ism, ism)
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/income/deemed/from_ineligible_spouse/medicaid_optional_senior_or_disabled_income_deemed_from_ineligible_spouse_monthly.py b/policyengine_us/variables/gov/hhs/medicaid/income/deemed/from_ineligible_spouse/medicaid_optional_senior_or_disabled_income_deemed_from_ineligible_spouse_monthly.py
+index cf81fbd02823..b23be1eb8a07 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/income/deemed/from_ineligible_spouse/medicaid_optional_senior_or_disabled_income_deemed_from_ineligible_spouse_monthly.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/income/deemed/from_ineligible_spouse/medicaid_optional_senior_or_disabled_income_deemed_from_ineligible_spouse_monthly.py
+@@ -7,6 +7,7 @@ from policyengine_us.variables.gov.hhs.medicaid.income._couple_standard import (
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_total,
++    ssi_abd_couple,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_ineligible_spouse._spouse_unearned_income_ssi_excludes import (
+     spouse_unearned_income_ssi_excludes,
+@@ -148,7 +149,8 @@ class medicaid_optional_senior_or_disabled_income_deemed_from_ineligible_spouse_
+             )
+             deemed_amount = (deemed_amount + change).astype(deemed_amount.dtype)
+         return where(
+-            person("is_ssi_aged_blind_disabled", period),
++            person("is_ssi_aged_blind_disabled", period)
++            & ~ssi_abd_couple(person, period),
+             deeming_applies * deemed_amount,
+             0,
+         )
+diff --git a/policyengine_us/variables/gov/hhs/medicaid/income/medicaid_optional_senior_or_disabled_countable_income_monthly.py b/policyengine_us/variables/gov/hhs/medicaid/income/medicaid_optional_senior_or_disabled_countable_income_monthly.py
+index 755834a5521d..4e6763656bfd 100644
+--- a/policyengine_us/variables/gov/hhs/medicaid/income/medicaid_optional_senior_or_disabled_countable_income_monthly.py
++++ b/policyengine_us/variables/gov/hhs/medicaid/income/medicaid_optional_senior_or_disabled_countable_income_monthly.py
+@@ -4,6 +4,7 @@ from policyengine_us.variables.gov.hhs.medicaid.income._apply_medicaid_optional_
+ )
+ from policyengine_us.variables.gov.hhs.medicaid.income._medicaid_senior_or_disabled_marital_unearned_income import (
+     medicaid_senior_or_disabled_marital_unearned_income,
++    medicaid_marital_earned_income,
+ )
+ from policyengine_us.variables.gov.hhs.medicaid.income._medicaid_senior_or_disabled_in_kind_support import (
+     medicaid_senior_or_disabled_in_kind_support,
+@@ -12,7 +13,7 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input impo
+     annual_input,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+-    _ssi_couple_income,
++    ssi_abd_couple,
+     _ssi_couple_total,
+     _ssi_spouse_index,
+ )
+@@ -54,16 +55,16 @@ class medicaid_optional_senior_or_disabled_countable_income_monthly(Variable):
+         if supplied is not None:
+             return supplied / MONTHS_IN_YEAR
+ 
+-        exclusion = _ssi_couple_income(
+-            person, period, "ssi_blind_or_disabled_working_student_exclusion_monthly"
++        couple_computation = ssi_abd_couple(person, period)
++        earned_income = medicaid_marital_earned_income(
++            person, period, parameters, couple_computation
+         )
+-        earned_income = max_(0, person("ssi_marital_earned_income", period) - exclusion)
+ 
+-        # A couple's unearned income is combined as SSI combines it. It holds
++        # A couple's unearned income uses the same budget as earnings. It holds
+         # the interest and dividends SSI excludes where the state counts them.
+         # A supplied ssi_marital_unearned_income is used as given.
+         total_unearned_income = medicaid_senior_or_disabled_marital_unearned_income(
+-            person, period
++            person, period, couple_computation
+         ) + (
+             person(
+                 "medicaid_optional_senior_or_disabled_unearned_income_deemed_from_ineligible_parent_monthly",
+@@ -74,7 +75,6 @@ class medicaid_optional_senior_or_disabled_countable_income_monthly(Variable):
+             )
+         )
+ 
+-        couple_computation = person("ssi_couple_computation_applies", period)
+         state = person.household("state_code_str", period)
+         p = parameters(
+             period
+diff --git a/policyengine_us/variables/gov/hhs/medicare/savings_programs/income/msp_tests_as_couple.py b/policyengine_us/variables/gov/hhs/medicare/savings_programs/income/msp_tests_as_couple.py
+index ee356c6ad67e..49b492614eff 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/savings_programs/income/msp_tests_as_couple.py
++++ b/policyengine_us/variables/gov/hhs/medicare/savings_programs/income/msp_tests_as_couple.py
+@@ -7,6 +7,7 @@ from policyengine_us.variables.gov.hhs.medicare.savings_programs.income._msp_spo
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_spouse_index,
++    ssi_abd_couple,
+ )
+ 
+ 
+@@ -71,6 +72,14 @@ class msp_tests_as_couple(Variable):
+         deemed_test_is_stricter = (
+             deemed_countable * individual_fpg > own_countable * couple_fpg
+         )
++        # Two aged, blind or disabled spouses of whom one fails SSI's citizenship
++        # test have no joint claim (416.1801(c)). A medical facility or a public
++        # institution separates them all the same.
++        abd = person("is_ssi_aged_blind_disabled", year)
++        abd_spouses = abd & (spouse >= 0) & abd[np.maximum(spouse, 0)]
++        split_by_facility = split_by_facility | (
++            abd_spouses & ~ssi_abd_couple(person, period)
++        )
+         apart = split_by_facility | msp_spouses_are_individuals(person, period, spouse)
+         return msp_spouses_combine_income(person, period, spouse) | (
+             spouse_income_is_deemed & ~apart & deemed_test_is_stricter
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_countable_income.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_countable_income.py
+index 5e279ebc22a7..380e82c4b9a5 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_countable_income.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_countable_income.py
+@@ -19,8 +19,10 @@ def ssi_countable_income(
+     earned_income=None,
+     spousal_deemed=None,
+     in_kind_support=None,
++    student_exclusion=None,
++    couple_computation=None,
+ ):
+-    """Apply SSI exclusions, using supplied income components when available.
++    """Apply SSI exclusions, allowing Medicaid to supply its own couple budget.
+ 
+     ``unearned_income`` replaces the person's own (or eligible couple's
+     combined) unearned income for a program that counts sources SSI excludes.
+@@ -29,13 +31,14 @@ def ssi_countable_income(
+     """
+     # SI 00820.510 E.2 applies one student exclusion to the same spouses
+     # whose wages enter the budget.
+-    exclusion = _ssi_couple_income(
+-        person, period, "ssi_blind_or_disabled_working_student_exclusion_monthly"
+-    )
++    if student_exclusion is None:
++        student_exclusion = _ssi_couple_income(
++            person, period, "ssi_blind_or_disabled_working_student_exclusion_monthly"
++        )
+     # SSI's marital income variables already combine eligible spouses' income.
+     if earned_income is None:
+         earned_income = person("ssi_marital_earned_income", period)
+-    earned_income = max_(0, earned_income - exclusion)
++    earned_income = max_(0, earned_income - student_exclusion)
+ 
+     if unearned_income is None:
+         unearned_income = person("ssi_marital_unearned_income", period)
+@@ -59,7 +62,8 @@ def ssi_countable_income(
+     )
+ 
+     # Each eligible spouse takes half the couple's countable income.
+-    both_eligible = person("ssi_couple_computation_applies", period)
++    if couple_computation is None:
++        couple_computation = person("ssi_couple_computation_applies", period)
+ 
+     # Add deemed spouse income after excluding the individual's own income.
+     if spousal_deemed is None:
+@@ -74,7 +78,7 @@ def ssi_countable_income(
+         ~is_aged_blind_disabled,
+         0,
+         where(
+-            both_eligible,
++            couple_computation,
+             personal_countable / 2,
+             personal_countable + spousal_deemed,
+         ),
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_student_exclusion.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_student_exclusion.py
+index 1e0e1c5de5d7..8ebfb916bce8 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_student_exclusion.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/_ssi_student_exclusion.py
+@@ -53,6 +53,7 @@ def ssi_student_exclusion(
+     family_budget=False,
+     deemor=False,
+     pool_any=None,
++    couple_test=None,
+ ):
+     """Apply one monthly and yearly limit to the student's or pair's earnings."""
+     earnings_for = (
+@@ -65,20 +66,28 @@ def ssi_student_exclusion(
+         return own_period
+ 
+     claimant = not (family_budget or deemor)
+-    has_couple = False
+-    if claimant and np.any(person.marital_unit.nb_persons() > 1):
+-        has_couple = True
+-    joint_period = (
+-        person("ssi_couple_computation_applies", period) if has_couple else False
++    # A caller can name the couple itself, because Medicaid and CAPI count
++    # spouses together whom SSI pays separately.
++    has_couple = claimant and (
++        couple_test is not None or np.any(person.marital_unit.nb_persons() > 1)
+     )
+ 
++    def joint_for(month):
++        if not has_couple:
++            return False
++        if couple_test is not None:
++            return couple_test(person, month)
++        return person("ssi_couple_computation_applies", month)
++
++    joint_period = joint_for(period)
++
+     def month_data(month):
+         own = earnings_for(month)
+         p = parameters(
+             month
+         ).gov.ssa.ssi.income.exclusions.blind_or_disabled_working_student
+         eligible = _eligible_month(person, month, family_budget, pool_any=pool_any)
+-        joint = person("ssi_couple_computation_applies", month) if has_couple else False
++        joint = joint_for(month)
+         if not p.extended:
+             eligible = eligible & np.logical_not(deemor | joint)
+         own_elig = where(eligible, own, 0)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/README.md b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/README.md
+index 998357422b62..925bad403231 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/README.md
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/README.md
+@@ -53,7 +53,7 @@ The implementation follows these steps according to the regulations:
+ 
+ SSA deems income from a spouse who lives with the claimant and does not qualify for SSI under §416.1160(d). We find that spouse through the co-resident spouse test in `eligibility/resources/deemed/_ssi_spouses.py`. We also use that test for resource deeming and joint claims.
+ 
+-NOTE: We still treat a spouse who meets SSI age, blindness, or disability criteria but fails citizenship or qualified-noncitizen conditions as part of a joint claim ([issue 10481](https://github.com/PolicyEngine/policyengine-us/issues/10481)). State supplements and Medicaid use that joint-claim flag for couple methodology. For resources, we treat that spouse as ineligible (`_ssi_resource_couple`).
++From January 1975, a joint claim requires both spouses to be aged, blind or disabled and to pass SSI's citizenship or qualified-noncitizen test. A spouse who fails the latter test is an ineligible spouse for income and resource deeming. In California, the monthly calculation excludes income used to determine CAPI eligibility under [20 CFR §416.1161(a)(2)–(3)](https://www.law.cornell.edu/cfr/text/20/416.1161) and [POMS SI 01320.141 A](https://secure.ssa.gov/apps10/poms.nsf/lnx/0501320141).
+ 
+ ## Exclusions Applied
+ 
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/is_ssi_spousal_deeming_applies_monthly.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/is_ssi_spousal_deeming_applies_monthly.py
+index 00311490b84b..52c08c5913cb 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/is_ssi_spousal_deeming_applies_monthly.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/is_ssi_spousal_deeming_applies_monthly.py
+@@ -2,12 +2,18 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input impo
+     annual_input,
+ )
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    ssi_abd_couple,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.status.ssi_federal_living_arrangement import (
+     SSIFederalLivingArrangement,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_ineligible_spouse._ssi_monthly_spousal_deeming import (
+     ssi_spouse_deeming_applies,
+ )
++from policyengine_us.variables.gov.states.ca.cdss.capi._ca_capi_ssi_ssp_standard import (
++    ca_spouse_receives_capi,
++)
+ 
+ 
+ class is_ssi_spousal_deeming_applies_monthly(Variable):
+@@ -16,9 +22,13 @@ class is_ssi_spousal_deeming_applies_monthly(Variable):
+     label = "SSI spousal deeming applies"
+     definition_period = MONTH
+     reference = (
++        "https://www.law.cornell.edu/cfr/text/20/416.1160#a_1",
++        "https://www.law.cornell.edu/cfr/text/20/416.414#b_3",
+         "https://www.law.cornell.edu/cfr/text/20/416.1163",
+         "https://www.ecfr.gov/current/title-20/section-416.1163#p-416.1163(f)(5)",
++        "https://www.law.cornell.edu/cfr/text/20/416.1161#a_3",
+         "https://secure.ssa.gov/poms.nsf/lnx/0501320400",
++        "https://secure.ssa.gov/apps10/poms.nsf/lnx/0501320141",
+     )
+     documentation = """
+     Returns True when spousal deeming applies according to 20 CFR §416.1163.
+@@ -27,7 +37,7 @@ class is_ssi_spousal_deeming_applies_monthly(Variable):
+     1. Person is aged, blind, or disabled (not part of an eligible couple).
+        SSI's noncitizen test is applied in is_ssi_eligible, so programs that
+        use SSI methodology also deem spouse income to noncitizens.
+-    2. Spouse is ineligible (not aged/blind/disabled)
++    2. Spouse is ineligible and their income is not excluded for CAPI
+     3. Spouse's leftover income (after child allocations) exceeds the difference
+        between couple FBR and individual FBR
+     4. The $30 medical treatment facility rate does not apply to the person
+@@ -44,7 +54,7 @@ class is_ssi_spousal_deeming_applies_monthly(Variable):
+ 
+         # Deeming applies when the spouse has more left after the allocations
+         # than the difference between the couple and individual rates.
+-        exceeds_differential = ssi_spouse_deeming_applies(person, period, parameters)
++        applies = ssi_spouse_deeming_applies(person, period, parameters)
+ 
+         # 20 CFR 416.1163(f)(5): "If you become a resident of a medical care
+         # facility and the $30 Federal benefit rate applies, we do not deem
+@@ -54,9 +64,21 @@ class is_ssi_spousal_deeming_applies_monthly(Variable):
+         # own countable income, "excluding any income deemed to you" (416.414).
+         # The model uses the $30 rate in every month with this arrangement, also
+         # during a short stay in which SSA goes on paying the full rate.
+-        # NOTE: A spouse in a facility is still deemed (issue 10455, item 2).
++        # NOTE: A spouse in a facility who is not aged, blind or disabled is
++        # still deemed (issue 10455, item 2).
+         facility_rate_applies = (
+             person("ssi_federal_living_arrangement", period)
+             == SSIFederalLivingArrangement.MEDICAL_TREATMENT_FACILITY
+         )
+-        return exceeds_differential & ~facility_rate_applies
++        applies = applies & ~facility_rate_applies
++        # 416.1160(a)(1), 416.414(b)(3): use separate incomes when only
++        # one of two aged, blind or disabled spouses is in covered care.
++        if np.any(applies):
++            applies = applies & ~ssi_abd_couple(person, period, separated=True)
++        # 416.1161(a)(2)-(3): exclude income used to compute public
++        # income-maintenance payments, including California CAPI.
++        if np.any(
++            applies & (person.household("state_code", period.this_year) == StateCode.CA)
++        ):
++            applies = applies & ~ca_spouse_receives_capi(person, period, parameters)
++        return applies
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/marital/ssi_marital_earned_income.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/marital/ssi_marital_earned_income.py
+index cc594a734400..8b3884298600 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/marital/ssi_marital_earned_income.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/marital/ssi_marital_earned_income.py
+@@ -1,6 +1,7 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_income,
++    ssi_separate_budgets,
+ )
+ 
+ 
+@@ -26,9 +27,8 @@ class ssi_marital_earned_income(Variable):
+             person, period, "ssi_earned_income_after_spousal_loss"
+         )
+         # In a month with separate budgets, a spouse's loss stays out as well.
+-        separate = person("ssi_claim_is_joint", period.this_year) & ~person(
+-            "ssi_couple_computation_applies", period
+-        )
+         return where(
+-            separate, max_(person("ssi_earned_income", period), 0), pooled_earnings
++            ssi_separate_budgets(person, period),
++            max_(person("ssi_earned_income", period), 0),
++            pooled_earnings,
+         )
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ssi_blind_or_disabled_working_student_exclusion_monthly.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ssi_blind_or_disabled_working_student_exclusion_monthly.py
+index 229cb0df08b4..bbd937949173 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ssi_blind_or_disabled_working_student_exclusion_monthly.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/ssi_blind_or_disabled_working_student_exclusion_monthly.py
+@@ -10,6 +10,9 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._ssi_student_exclu
+     ssi_earned_in_month,
+     ssi_student_exclusion,
+ )
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    ssi_separate_budgets,
++)
+ 
+ 
+ def state_student_exclusion(person, period, parameters, earnings):
+@@ -40,6 +43,21 @@ def ssi_budget_earned_in_month(person, month):
+     return person("ssi_earned_income_after_spousal_loss", month)
+ 
+ 
++def ssi_student_budget_earnings(person, month):
++    """A month's wages to which a blind or disabled student's exclusion applies."""
++    eligible = person(
++        "is_ssi_blind_or_disabled_working_student_exclusion_eligible",
++        month.this_year,
++    )
++    earned = ssi_budget_earned_in_month(person, month)
++    own = max_(0, ssi_earned_in_month(person, month))
++    if np.any(earned != own):
++        # A spouse's loss reduces wages in a budget the spouses share,
++        # not in separate budgets (20 CFR 416.414(b)(3)).
++        earned = where(ssi_separate_budgets(person, month), own, earned)
++    return where(eligible, max_(0, earned), 0)
++
++
+ class ssi_blind_or_disabled_working_student_exclusion_monthly(Variable):
+     value_type = float
+     entity = Person
+@@ -58,21 +76,9 @@ class ssi_blind_or_disabled_working_student_exclusion_monthly(Variable):
+         if supplied is not None:
+             return supplied / MONTHS_IN_YEAR
+ 
+-        eligible = person(
+-            "is_ssi_blind_or_disabled_working_student_exclusion_eligible",
+-            period.this_year,
++        return ssi_student_exclusion(
++            person,
++            period,
++            parameters,
++            lambda month: ssi_student_budget_earnings(person, month),
+         )
+-
+-        def student_earnings(month):
+-            earned = ssi_budget_earned_in_month(person, month)
+-            own = max_(0, ssi_earned_in_month(person, month))
+-            if np.any(earned != own):
+-                # A spouse's loss reduces wages in a budget the spouses share,
+-                # not in separate budgets (20 CFR 416.414(b)(3)).
+-                separate = person("ssi_claim_is_joint", month) & ~person(
+-                    "ssi_couple_computation_applies", month
+-                )
+-                earned = where(separate, own, earned)
+-            return where(eligible, max_(0, earned), 0)
+-
+-        return ssi_student_exclusion(person, period, parameters, student_earnings)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py
+index fad1b4831e85..b61187cd7fe0 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py
+@@ -120,6 +120,40 @@ def _ssi_monthly_joint_claim(person, period):
+     )
+ 
+ 
++def ssi_abd_couple(person, period, *, separated=False):
++    """Co-resident ABD spouses, regardless of citizenship (416.414(b))."""
++    spouse = _ssi_spouse_index(person, period)
++    partner = np.maximum(spouse, 0)
++    abd = person("is_ssi_aged_blind_disabled", period.this_year)
++    pair = (spouse >= 0) & abd & abd[partner]
++    # The living arrangement includes a supplied one, as in Medicaid's
++    # spouses_split_by_facility. It keeps a temporary stay under 416.212 at home.
++    arrangement = person("ssi_federal_living_arrangement", period)
++    facility = arrangement == arrangement.possible_values.MEDICAL_TREATMENT_FACILITY
++    split = facility != facility[partner]
++    return pair & (split if separated else ~split)
++
++
++def ssi_separate_budgets(person, period):
++    """Whether two aged, blind or disabled spouses have separate budgets this month.
++
++    416.414(b)(3) counts each spouse's own income while a facility separates
++    them, also if SSI's citizenship test keeps them from a joint claim
++    (416.1801(c)). ``period`` is the month.
++    """
++    year = period.this_year
++    spouse = _ssi_spouse_index(person, year)
++    abd = person("is_ssi_aged_blind_disabled", year)
++    pair = (spouse >= 0) & abd & abd[np.maximum(spouse, 0)]
++    joint = person("ssi_claim_is_joint", year)
++    together = where(
++        joint,
++        person("ssi_couple_computation_applies", period),
++        ssi_abd_couple(person, period),
++    )
++    return (joint | pair) & ~together
++
++
+ def _ssi_eligible_apart_from_means(person, period):
+     """Aged, blind or disabled and meeting SSI's citizenship condition.
+ 
+@@ -139,9 +173,8 @@ def _ssi_eligible_apart_from_means(person, period):
+ def _ssi_resource_couple(person, period):
+     """Whether 416.1205(b) combines a joint claim's resources.
+ 
+-    A joint claim pairs two aged, blind or disabled spouses. When one of them
+-    fails the citizenship condition, they are not an eligible couple
+-    (416.1801(c)), so the other's resources are tested with the spouse's
++    A spouse who fails the citizenship condition prevents a joint claim
++    (416.1801(c)). Even with a supplied joint flag, their resources are
+     deemed under 416.1202(a), with the ineligible-spouse exclusions.
+     """
+     eligible = _ssi_eligible_apart_from_means(person, period)
+@@ -181,7 +214,7 @@ def _ssi_couple_total(person, period, values):
+     return values + where(spouse >= 0, values[np.maximum(spouse, 0)], 0)
+ 
+ 
+-def _ssi_couple_income(person, period, variable):
++def _ssi_couple_income(person, period, variable, *, couple_computation=None):
+     """A person's income, plus the spouse's when the couple computation applies.
+ 
+     416.1802(b)(1) counts an eligible couple's combined income. 416.414(b)(3)
+@@ -193,7 +226,8 @@ def _ssi_couple_income(person, period, variable):
+     status of the year's last month, which is how Core reads a monthly status
+     over a year.
+     """
+-    couple_computation = person("ssi_couple_computation_applies", period)
++    if couple_computation is None:
++        couple_computation = person("ssi_couple_computation_applies", period)
+     income = person(variable, period)
+     if not np.any(income) or not np.any(couple_computation):
+         return income
+@@ -206,9 +240,7 @@ def _ssi_couple_larger(person, period, values):
+ 
+     In-kind support and maintenance has one value for an eligible couple
+     (20 CFR 416.1147(c)), so support entered for one spouse counts for both.
+-    Other people keep their own value, and so does a couple in which one
+-    spouse fails SSI's citizenship condition, although the couple computation
+-    still covers that pair (issue 10481). ``period`` is the month.
++    Other people keep their own value. ``period`` is the month.
+     """
+     couple_computation = person("ssi_couple_computation_applies", period)
+     if not np.any(values) or not np.any(couple_computation):
+@@ -220,7 +252,7 @@ def _ssi_couple_larger(person, period, values):
+     return where(eligible_couple, np.maximum(values, values[spouse]), values)
+ 
+ 
+-def _ssi_couple_budget_total(person, period, values):
++def _ssi_couple_budget_total(person, period, values, *, couple_computation=None):
+     """A couple's total: both spouses' values plus their dependents'.
+ 
+     A dependent is an unmarried tax dependent who shares the marital unit of
+@@ -228,10 +260,12 @@ def _ssi_couple_budget_total(person, period, values):
+     couple's dependent and an unrelated member of a default marital unit stay
+     out. ``period`` is the year of the spouse test.
+     """
++    if couple_computation is None:
++        couple_computation = person("ssi_couple_computation_applies", period)
+     dependent = (
+         person("is_tax_unit_dependent", period)
+         & (_ssi_spouse_index(person, period) < 0)
+-        & person.marital_unit.any(person("ssi_couple_computation_applies", period))
++        & person.marital_unit.any(couple_computation)
+     )
+     return _ssi_couple_total(person, period, values) + person.tax_unit.sum(
+         where(dependent, values, 0)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/is_ssi_spousal_resource_deeming_applies.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/is_ssi_spousal_resource_deeming_applies.py
+index 18e184d3091e..2523c5477395 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/is_ssi_spousal_resource_deeming_applies.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/resources/deemed/is_ssi_spousal_resource_deeming_applies.py
+@@ -27,8 +27,8 @@ class is_ssi_spousal_resource_deeming_applies(Variable):
+         # already combined. The spouse is identified as a parent's spouse is in parental
+         # deeming. 416.1167 retains an absent person's household membership:
+         # enter a temporarily absent spouse in the household they remain in.
+-        # A joint claim whose other member fails the citizenship condition
+-        # is not an eligible couple (416.1801(c)), so it deems too.
++        # When a spouse fails the citizenship condition, the claim is
++        # individual and the spouse’s resources are deemed (416.1801(c)).
+         spouse = _ssi_spouse_index(person, period)
+         return (
+             person("is_ssi_aged_blind_disabled", period)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_eligible_spouse.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_eligible_spouse.py
+index cd4fabf8fec7..33755f7cf6ce 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_eligible_spouse.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_eligible_spouse.py
+@@ -7,10 +7,14 @@ class is_ssi_eligible_spouse(Variable):
+     label = "Is an SSI-eligible spouse"
+     unit = USD
+     definition_period = YEAR
+-    reference = "https://uscode.house.gov/us/usc/t42/s1382c/#b"
++    reference = (
++        "https://uscode.house.gov/us/usc/t42/s1382c/#b",
++        "https://www.law.cornell.edu/cfr/text/20/416.1801#c",
++    )
+ 
+     def formula(person, period, parameters):
+-        # This label follows the tax-unit spouse role within a joint claim.
++        # The joint claim tests both spouses' age, blindness or disability
++        # and citizenship or qualified-noncitizen status before this role test.
+         # A married couple with no tax-unit spouse role has no member
+         # carrying the eligible-spouse label.
+         spouse = person("is_tax_unit_spouse", period)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_ineligible_spouse.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_ineligible_spouse.py
+index 54b88ed40690..42467d36e31d 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_ineligible_spouse.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/is_ssi_ineligible_spouse.py
+@@ -1,5 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_eligible_apart_from_means,
+     _ssi_spouse_index,
+ )
+ 
+@@ -20,8 +21,16 @@ class is_ssi_ineligible_spouse(Variable):
+         # 416.1160(d): 'Ineligible spouse means someone who lives with you as
+         # your husband or wife and is not eligible for SSI benefits.' The
+         # spouse test is the one joint claims and resource deeming use, so a
+-        # spouse who is not a tax-unit head or spouse still counts. Like
+-        # ssi_claim_is_joint, this tests aged, blind or disabled status only.
++        # spouse who is not a tax-unit head or spouse still counts.
+         abd = person("is_ssi_aged_blind_disabled", period)
+         spouse = _ssi_spouse_index(person, period)
+         return ~abd & (spouse >= 0) & abd[np.maximum(spouse, 0)]
++
++    def formula_1975_01_01(person, period, parameters):
++        spouse = _ssi_spouse_index(person, period)
++        partner = np.maximum(spouse, 0)
++        abd = person("is_ssi_aged_blind_disabled", period)
++        eligible = _ssi_eligible_apart_from_means(person, period)
++        # State programs still deem a non-ABD spouse's income to an ABD
++        # noncitizen. Two ABD noncitizens cannot both deem to one another.
++        return (spouse >= 0) & ((~abd & abd[partner]) | (~eligible & eligible[partner]))
+diff --git a/policyengine_us/variables/gov/ssa/ssi/ssi_claim_is_joint.py b/policyengine_us/variables/gov/ssa/ssi/ssi_claim_is_joint.py
+index c1480bf7d2ce..4b5604db8283 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/ssi_claim_is_joint.py
++++ b/policyengine_us/variables/gov/ssa/ssi/ssi_claim_is_joint.py
+@@ -1,5 +1,6 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_eligible_apart_from_means,
+     _ssi_spouse_index,
+ )
+ 
+@@ -23,8 +24,14 @@ class ssi_claim_is_joint(Variable):
+         # husband or wife, living together), not by tax-unit head and spouse
+         # roles, which go to the two oldest adults of a tax unit when roles
+         # are not supplied. Both must be aged, blind or disabled.
+-        # NOTE: We do not apply the citizenship condition here (issue 10481).
+         # State supplements and Medicaid use this SSI couple methodology.
+         abd = person("is_ssi_aged_blind_disabled", period)
+         spouse = _ssi_spouse_index(person, period)
+         return abd & (spouse >= 0) & abd[np.maximum(spouse, 0)]
++
++    def formula_1975_01_01(person, period, parameters):
++        # 416.1801(c): both spouses must qualify. Full SSI eligibility
++        # depends on the resource test, which itself reads joint status.
++        eligible = _ssi_eligible_apart_from_means(person, period)
++        spouse = _ssi_spouse_index(person, period)
++        return eligible & (spouse >= 0) & eligible[np.maximum(spouse, 0)]
+diff --git a/policyengine_us/variables/gov/states/ak/dpa/ssp/ak_ssp_claim_type.py b/policyengine_us/variables/gov/states/ak/dpa/ssp/ak_ssp_claim_type.py
+index ee465dfab930..7053dc72696d 100644
+--- a/policyengine_us/variables/gov/states/ak/dpa/ssp/ak_ssp_claim_type.py
++++ b/policyengine_us/variables/gov/states/ak/dpa/ssp/ak_ssp_claim_type.py
+@@ -19,7 +19,8 @@ class ak_ssp_claim_type(Variable):
+     possible_values = AKSSPClaimType
+     default_value = AKSSPClaimType.INDIVIDUAL
+     reference = (
+-        "https://www.ssa.gov/policy/docs/progdesc/ssi_st_asst/2011/ak.pdf#page=2"
++        "https://www.ssa.gov/policy/docs/progdesc/ssi_st_asst/2011/ak.pdf#page=2",
++        "http://dpaweb.hss.state.ak.us/POLICY/PDF/APA-Standards.pdf",
+     )
+ 
+     def formula(person, period, parameters):
+@@ -33,15 +34,9 @@ class ak_ssp_claim_type(Variable):
+         # treated as a joint couple claim.
+         living_arrangement = person("ak_ssp_living_arrangement", period)
+         shared_living_arrangement = living_arrangement == living_arrangement[partner]
+-        is_eligible_individual = person("is_ssi_aged_blind_disabled", period.this_year)
+-        # COUPLE_ONE_ELIGIBLE requires exactly one spouse to be
+-        # individually ABD-eligible. If both spouses qualify but they
+-        # are not jointly claiming, they should not be misclassified
+-        # as a one-eligible couple.
+-        spouse_is_eligible = has_spouse & is_eligible_individual[partner]
+-        one_eligible_couple = (
+-            ~joint_claim & is_eligible_individual & has_spouse & ~spouse_is_eligible
+-        )
++        # The one-eligible rate includes a spouse who fails the SSI status test.
++        ineligible = person("is_ssi_ineligible_spouse", period.this_year)
++        one_eligible_couple = ~joint_claim & has_spouse & ineligible[partner]
+         # 7 AAC 40.240(c)(3) separates spouses for a full month in care.
+         arrangement = person("ssi_federal_living_arrangement", period)
+         medical = arrangement == arrangement.possible_values.MEDICAL_TREATMENT_FACILITY
+diff --git a/policyengine_us/variables/gov/states/ak/dpa/ssp/ak_ssp_countable_income.py b/policyengine_us/variables/gov/states/ak/dpa/ssp/ak_ssp_countable_income.py
+index c4be5fedd9e2..9c4cd06f0a19 100644
+--- a/policyengine_us/variables/gov/states/ak/dpa/ssp/ak_ssp_countable_income.py
++++ b/policyengine_us/variables/gov/states/ak/dpa/ssp/ak_ssp_countable_income.py
+@@ -12,6 +12,7 @@ from policyengine_us.variables.gov.ssa.ssi._ssi_living_arrangement_amount import
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_income,
+     _ssi_couple_total,
++    ssi_separate_budgets,
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._apply_ssi_exclusions import (
+     _apply_ssi_exclusions_monthly,
+@@ -36,7 +37,7 @@ def _ak_ssp_cash_budgets(person, period, parameters, received=None):
+             couple_computation, _ssi_couple_total(person, year, values), values
+         )
+ 
+-    separate = person("ssi_claim_is_joint", year) & ~couple_computation
++    separate = ssi_separate_budgets(person, period)
+ 
+     def annual_cents(source):
+         amount = person(source, year)
+diff --git a/policyengine_us/variables/gov/states/ca/cdss/capi/_ca_capi_ssi_ssp_standard.py b/policyengine_us/variables/gov/states/ca/cdss/capi/_ca_capi_ssi_ssp_standard.py
+index 7ae8cf7e7e90..5b3abd4284ff 100644
+--- a/policyengine_us/variables/gov/states/ca/cdss/capi/_ca_capi_ssi_ssp_standard.py
++++ b/policyengine_us/variables/gov/states/ca/cdss/capi/_ca_capi_ssi_ssp_standard.py
+@@ -1,4 +1,21 @@
++from datetime import date
++
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input import (
++    annual_input,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._apply_ssi_exclusions import (
++    _apply_ssi_exclusions_monthly,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._monthly_input import (
++    monthly_input,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._ssi_student_exclusion import (
++    ssi_student_exclusion,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.ssi_blind_or_disabled_working_student_exclusion_monthly import (
++    ssi_student_budget_earnings,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_total,
+     _ssi_spouse_index,
+@@ -10,19 +27,134 @@ from policyengine_us.variables.gov.states.ca.cdss.state_supplement._ca_state_sup
+ 
+ 
+ def ca_capi_couple_computation(person, period):
+-    """Whether CAPI and SSP compute the person with their spouse as a couple.
++    """Identify potential CAPI couples before checking the spouse's payment.
+ 
+-    SSI's couple computation, except that a couple with exactly one spouse in
+-    a Title XIX facility is computed separately (20 CFR 416.414(b)(3)), when
+-    only the California facility input marks it. The facility count covers
+-    the person and the spouse SSI's spouse test identifies, so the default
+-    marital unit of a situation that omits marital units adds no one else.
++    MPP 49-005(e)(3) includes both CAPI and SSI/SSP spouses. A single
++    facility resident is computed separately (20 CFR 416.414(b)(3)).
+     """
++    abd = person("is_ssi_aged_blind_disabled", period.this_year)
++    pair = _ssi_couple_total(person, period.this_year, abd.astype(int)) == 2
+     in_facility = ca_in_title_xix_facility(person, period)
+     one_in_facility = (
+         _ssi_couple_total(person, period.this_year, in_facility.astype(int)) == 1
+     )
+-    return person("ssi_couple_computation_applies", period) & ~one_in_facility
++    return pair & ~one_in_facility
++
++
++def ca_capi_eligible_couple(person, period):
++    """Whether both spouses get CAPI, or one does and the other SSI or SSP.
++
++    MPP 49-005(e)(3) makes them eligible spouses. A spouse who is paid
++    neither is an ineligible spouse (MPP 49-005(i)(2)).
++    """
++    year = period.this_year
++    capi = person("ca_capi_eligible_person", year).astype(int)
++    recipients = _ssi_couple_total(person, year, capi)
++    paid = _ssi_couple_total(person, year, ca_capi_spouse_ssi_ssp(person, period)) > 0
++    return ca_capi_couple_computation(person, period) & (
++        (recipients == 2) | ((recipients == 1) & paid)
++    )
++
++
++def ca_capi_student_exclusion(person, period, parameters, couple_test):
++    """Share one student exclusion between the spouses ``couple_test`` names.
++
++    SSI pays these spouses separately, so its own amount holds a full
++    exclusion for each (POMS SI 00820.510 E). An entered one is kept.
++    """
++    own = person("ssi_blind_or_disabled_working_student_exclusion_monthly", period)
++    if (
++        not np.any(own)
++        or monthly_input(
++            person, period, "ssi_blind_or_disabled_working_student_exclusion_monthly"
++        )
++        is not None
++        or annual_input(
++            person, period, "ssi_blind_or_disabled_working_student_exclusion"
++        )
++        is not None
++    ):
++        return own
++    shared = ssi_student_exclusion(
++        person,
++        period,
++        parameters,
++        lambda month: ssi_student_budget_earnings(person, month),
++        couple_test=couple_test,
++    )
++    return where(couple_test(person, period), shared, own).astype(own.dtype)
++
++
++def ca_capi_income_budgets(
++    person, period, parameters, other_unearned=0, couple_student_exclusion=None
++):
++    """Apply one set of SSI exclusions per budget (MPP 49-035.12).
++
++    The first budget is the person's own, with their own student exclusion.
++    The second is the couple's.
++    """
++    # SSI's wages, less a spouse's excess business loss (SI 00820.210 B.2.c).
++    wages = person("ssi_earned_income_after_spousal_loss", period)
++    student_exclusion = person(
++        "ssi_blind_or_disabled_working_student_exclusion_monthly", period
++    )
++    if couple_student_exclusion is None:
++        couple_student_exclusion = student_exclusion
++    earned = max_(0, wages - student_exclusion)
++    couple_earned = max_(0, wages - couple_student_exclusion)
++    unearned = person("ssi_unearned_income", period) + other_unearned
++    own = _apply_ssi_exclusions_monthly(earned, unearned, parameters, period)
++    combined = _apply_ssi_exclusions_monthly(
++        _ssi_couple_total(person, period.this_year, couple_earned),
++        _ssi_couple_total(person, period.this_year, unearned),
++        parameters,
++        period,
++    )
++    return own, combined
++
++
++def ca_spouse_receives_capi(person, period, parameters):
++    """Test for a positive CAPI balance before deeming (SI 01320.141 A).
++
++    Reading CAPI payments here would recurse through SSI. Compare the
++    couple budget with the SSI/SSP due on own income. This preliminary
++    budget omits ISM because the presumed maximum depends on deeming.
++
++    The rules are circular when deeming itself leaves a positive CAPI
++    balance. SSI deems and CAPI pays the rest, so together with SSP the
++    couple receives its standard less its countable income.
++    """
++    # MPP 49-005(b) sets the earliest possible CAPI payment date.
++    if period.start.date < date(1998, 12, 1):
++        return np.zeros(person.count, dtype=bool)
++    spouse = _ssi_spouse_index(person, period.this_year)
++    candidate = (spouse >= 0) & person("ca_capi_eligible_person", period.this_year)[
++        np.maximum(spouse, 0)
++    ]
++    if not np.any(candidate):
++        return candidate
++    # Use the spouse's resource test even if the spouses have separate
++    # SPM units. The full CAPI test reads the payment and would recurse.
++    resources = person.spm_unit("ca_capi_resource_eligible", period.this_year)
++    candidate = candidate & resources[np.maximum(spouse, 0)]
++    # The payment can't be read here either, so the couple always shares the
++    # student exclusion. A spouse who is paid nothing gets nothing either way.
++    student_exclusion = ca_capi_student_exclusion(
++        person, period, parameters, ca_capi_couple_computation
++    )
++    own, combined = ca_capi_income_budgets(
++        person, period, parameters, couple_student_exclusion=student_exclusion
++    )
++    individual, couple = ca_capi_ssi_ssp_standard(person, period, parameters)
++    offset = parameters(period).gov.states.ca.cdss.capi.payment_standard_offset
++    standard = couple - offset.mixed_couple
++    used = combined + max_(individual - own, 0)
++    tolerance = min_(2 * np.spacing(standard.astype(np.float32)), 0.005)
++    return (
++        candidate
++        & ca_capi_couple_computation(person, period)
++        & (standard - used > tolerance)
++    )
+ 
+ 
+ def ca_capi_spouse_ssi_ssp(person, period):
+diff --git a/policyengine_us/variables/gov/states/ca/cdss/capi/ca_capi_countable_income.py b/policyengine_us/variables/gov/states/ca/cdss/capi/ca_capi_countable_income.py
+index 5068085b135a..82cc9c1a6210 100644
+--- a/policyengine_us/variables/gov/states/ca/cdss/capi/ca_capi_countable_income.py
++++ b/policyengine_us/variables/gov/states/ca/cdss/capi/ca_capi_countable_income.py
+@@ -1,4 +1,13 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.ca.cdss.capi._ca_capi_ssi_ssp_standard import (
++    ca_capi_couple_computation,
++    ca_capi_eligible_couple,
++    ca_capi_income_budgets,
++    ca_capi_student_exclusion,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    _ssi_couple_total,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input import (
+     annual_input,
+ )
+@@ -18,7 +27,7 @@ class ca_capi_countable_income(Variable):
+     definition_period = MONTH
+     defined_for = StateCode.CA
+     # Counties apply SSI income and deeming steps under MPP 49-035.12,
+-    # .71 and .722 (PDF pages 25 and 30).
++    # .522, .71 and .722 (PDF pages 25, 27 and 30).
+     reference = (
+         "https://www.cdss.ca.gov/Portals/9/CAPI/CAPI_Regulations-Accessible.pdf#page=30"
+     )
+@@ -49,6 +58,29 @@ class ca_capi_countable_income(Variable):
+                 person, period, parameters, recipients=recipients
+             )
+ 
+-        return ssi_countable_income(
++        countable = ssi_countable_income(
+             person, period, parameters, parent_deemed=parent_deemed
+         )
++        # The general and the earned income exclusion apply once to the couple,
++        # and so does the student exclusion if both are eligible spouses.
++        joint = ca_capi_couple_computation(person, period)
++        # MPP 49-035.522 and SI 00835.300 C.2 cap the couple's combined
++        # support at one presumed maximum, even with separate SSI claims.
++        p = parameters(period).gov.ssa.ssi
++        cap = (
++            p.amount.couple * p.income.ism.pmv_fbr_fraction
++            + p.income.exclusions.general
++        )
++        support = person("ssi_in_kind_support_and_maintenance_monthly", period)
++        couple_support = min_(_ssi_couple_total(person, period.this_year, support), cap)
++        student_exclusion = ca_capi_student_exclusion(
++            person, period, parameters, ca_capi_eligible_couple
++        )
++        _, combined = ca_capi_income_budgets(
++            person,
++            period,
++            parameters,
++            couple_support / 2 + parent_deemed,
++            student_exclusion,
++        )
++        return where(joint, combined / 2, countable)
+diff --git a/policyengine_us/variables/gov/states/ca/cdss/capi/ca_capi_person.py b/policyengine_us/variables/gov/states/ca/cdss/capi/ca_capi_person.py
+index 0a87edcb2e77..a068f8615e30 100644
+--- a/policyengine_us/variables/gov/states/ca/cdss/capi/ca_capi_person.py
++++ b/policyengine_us/variables/gov/states/ca/cdss/capi/ca_capi_person.py
+@@ -1,12 +1,10 @@
+ from policyengine_us.model_api import *
+-from policyengine_us.variables.gov.ssa.ssi.eligibility.income._apply_ssi_exclusions import (
+-    _apply_ssi_exclusions,
+-)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_total,
+ )
+ from policyengine_us.variables.gov.states.ca.cdss.capi._ca_capi_ssi_ssp_standard import (
+     ca_capi_couple_computation,
++    ca_capi_income_budgets,
+     ca_capi_spouse_ssi_ssp,
+     ca_capi_ssi_ssp_standard,
+ )
+@@ -32,26 +30,7 @@ class ca_capi_person(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        # When only the California facility input separates a couple that SSI
+-        # computes jointly, ssi_countable_income holds half the couple's
+-        # income; each spouse's own income counts (20 CFR 416.414(b)(3)).
+-        # NOTE: this own income leaves out in-kind support and the student
+-        # earned income exclusion, which SSI's joint computation would apply.
+-        separated = person(
+-            "ssi_couple_computation_applies", period
+-        ) & ~ca_capi_couple_computation(person, period)
+-        own_alone = (
+-            _apply_ssi_exclusions(
+-                person("ssi_earned_income", period.this_year),
+-                person("ssi_unearned_income", period.this_year),
+-                parameters,
+-                period.this_year,
+-            )
+-            / MONTHS_IN_YEAR
+-        )
+-        countable_income = where(
+-            separated, own_alone, person("ca_capi_countable_income", period)
+-        )
++        countable_income = person("ca_capi_countable_income", period)
+         payment_standard = person("ca_capi_payment_standard", period)
+         deemed_income = person(
+             "ssi_income_deemed_from_ineligible_spouse_monthly", period
+@@ -70,8 +49,6 @@ class ca_capi_person(Variable):
+         # Mixed couple: the spouse's SSI/SSP counts as unearned income based on
+         # need (MPP 49-035.221), subtracted with the couple's countable income
+         # from the couple standard (MPP 49-055.32).
+-        # NOTE: SSI couple status ignores SSI's noncitizen test, so the model
+-        # can still pay such a spouse SSI that SSA would not (issue 10481).
+         capi_eligible = person("ca_capi_eligible_person", period.this_year)
+         joint = ca_capi_couple_computation(person, period)
+         couple_with_spouse = joint & ~(
+@@ -107,6 +84,16 @@ class ca_capi_person(Variable):
+         )
+         fbr = parameters(period).gov.ssa.ssi.amount
+         individual_federal = fbr.individual - own_income
++        # The unpaid spouse contributes to the combined budget only.
++        own_alone, _ = ca_capi_income_budgets(
++            person,
++            period,
++            parameters,
++            person("ssi_in_kind_support_and_maintenance_monthly", period),
++        )
++        individual_federal = where(
++            unpaid_spouse, fbr.individual - own_alone, individual_federal
++        )
+         deeming_income = where(unpaid_spouse, couple_income, countable_income)
+         couple_federal = fbr.couple - deeming_income
+         federal = max_(min_(individual_federal, couple_federal), 0)
+diff --git a/policyengine_us/variables/gov/states/ca/cdss/state_supplement/ca_state_supplement_person.py b/policyengine_us/variables/gov/states/ca/cdss/state_supplement/ca_state_supplement_person.py
+index e94183a66fef..d0ff25f04159 100644
+--- a/policyengine_us/variables/gov/states/ca/cdss/state_supplement/ca_state_supplement_person.py
++++ b/policyengine_us/variables/gov/states/ca/cdss/state_supplement/ca_state_supplement_person.py
+@@ -1,17 +1,9 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.ssa.ssi._ssi_state_supplement import (
+-    federal_supplement_payment,
+     ssi_state_supplement,
+ )
+-from policyengine_us.variables.gov.ssa.ssi.eligibility.income._apply_ssi_exclusions import (
+-    _apply_ssi_exclusions_monthly,
+-)
+-from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+-    _ssi_couple_total,
+-)
+ from policyengine_us.variables.gov.states.ca.cdss.capi._ca_capi_ssi_ssp_standard import (
+     ca_capi_couple_computation,
+-    ca_capi_ssi_ssp_standard,
+ )
+ from policyengine_us.variables.gov.states.ca.cdss.state_supplement._ca_state_supplement_rates import (
+     ca_state_supplement_rates,
+@@ -39,81 +31,14 @@ class ca_state_supplement_person(Variable):
+         # A couple with one spouse in a Title XIX facility is computed
+         # separately, including when only the California input marks it (20 CFR
+         # 416.414(b)(3)).
+-        joint = ca_capi_couple_computation(person, period)
++        joint = person(
++            "ssi_couple_computation_applies", period
++        ) & ca_capi_couple_computation(person, period)
+         individual_rate, couple_rate = ca_state_supplement_rates(
+             person, period, parameters, joint
+         )
+         # SSA administers the supplement, so the federal income, couple,
+         # deeming and rounding rules apply (POMS SI 01415.058 A).
+-        payment = ssi_state_supplement(
++        return ssi_state_supplement(
+             person, period, parameters, individual_rate, couple_rate, joint=joint
+         )
+-
+-        # SSA treats a spouse who fails SSI's citizen or qualified-noncitizen
+-        # test as an ineligible spouse (20 CFR 416.1160(d)), but SSI couple
+-        # status ignores that test (issue 10481). So the model's SSI is the
+-        # couple computation, and the supplement makes up the rest of the
+-        # recipient's individual standard. If the spouse receives CAPI, none of
+-        # the income counted for CAPI is deemed (20 CFR 416.1161(a)(2)-(3)), so
+-        # the recipient's own income counts, not half of the couple's. Otherwise
+-        # the spouse's income is deemed (20 CFR 416.1163, 416.2025(b)(3)).
+-        # Taking the lesser of the individual and couple totals gives both:
+-        # it equals own income whenever the spouse would receive CAPI.
+-        # NOTE: POMS SI 01320.430 D takes the lesser of each part separately;
+-        # the totals keep CAPI at zero when the spouse's income is deemed.
+-        immigration_status = person("immigration_status", period.this_year)
+-        is_citizen = immigration_status == immigration_status.possible_values.CITIZEN
+-        is_qualified_noncitizen = person(
+-            "is_ssi_qualified_noncitizen", period.this_year
+-        )
+-        fails_test = ~(is_citizen | is_qualified_noncitizen)
+-        # The exclusion needs a spouse who can receive CAPI, so key on CAPI
+-        # eligibility rather than on SSI's noncitizen test alone (issue 10482).
+-        # Find the spouse as SSI's couple tests do, so the default marital
+-        # unit of a situation that omits marital units does not pair a
+-        # recipient with an unrelated member's CAPI eligibility or income.
+-        capi_eligible = person("ca_capi_eligible_person", period.this_year)
+-        spouse_capi_eligible = joint & (
+-            _ssi_couple_total(person, period.this_year, capi_eligible.astype(int)) > 0
+-        )
+-        split_couple = spouse_capi_eligible | (
+-            joint
+-            & (_ssi_couple_total(person, period.this_year, fails_test.astype(int)) > 0)
+-        )
+-        earned = max_(
+-            person("ssi_earned_income", period)
+-            - person("ssi_blind_or_disabled_working_student_exclusion", period),
+-            0,
+-        )
+-        # NOTE: in-kind support uses the couple's presumed maximum value here,
+-        # because SSI still treats the pair as a couple.
+-        ism = person("ssi_in_kind_support_and_maintenance_monthly", period)
+-        unearned = person("ssi_unearned_income", period) + ism
+-        # Apply exclusions to the current month before computing its supplement.
+-        own_countable_income = _apply_ssi_exclusions_monthly(
+-            earned, unearned, parameters, period
+-        )
+-        ssi_countable_income = person("ssi_countable_income_monthly", period)
+-        couple_income = _ssi_couple_total(
+-            person, period.this_year, ssi_countable_income
+-        )
+-        individual_standard, couple_standard = ca_capi_ssi_ssp_standard(
+-            person, period, parameters
+-        )
+-        mixed_countable_income = max_(
+-            own_countable_income,
+-            couple_income - (couple_standard - individual_standard),
+-        )
+-        countable_income = where(
+-            spouse_capi_eligible, mixed_countable_income, ssi_countable_income
+-        )
+-        split_amount = max_(
+-            individual_standard - person("ssi", period) - countable_income, 0
+-        )
+-        split_payment = federal_supplement_payment(
+-            split_amount, parameters, period
+-        ) * person("takes_up_ssi_if_eligible", period.this_year)
+-        # WIC 12150 entitles people who receive SSI or "who but for their
+-        # income" could, which is SSI eligibility without its income test.
+-        eligible = person("is_ssi_eligible", period)
+-        return eligible * where(split_couple, split_payment, payment)
+diff --git a/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_countable_income.py b/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_countable_income.py
+index e6aa1b5726a1..367f4749ff6e 100644
+--- a/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_countable_income.py
++++ b/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_countable_income.py
+@@ -13,6 +13,7 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_inelig
+ )
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_income,
++    ssi_abd_couple,
+ )
+ from policyengine_us.variables.gov.states.ky.dcbs.ssp.ky_ssp_earned_income_deemed_from_ineligible_spouse import (
+     _ky_ssp_spouse_deemed_earned_income,
+@@ -115,10 +116,13 @@ def _ky_ssp_spouse_deemed_income(
+         deeming_applies = annual_input(person, period, "is_ssi_spousal_deeming_applies")
+     if deeming_applies is None:
+         # As in SSI, no spouse's income counts in a month at the $30 facility
+-        # rate (20 CFR 416.1163(f)(5)).
++        # rate (20 CFR 416.1163(f)(5)), or while a facility separates two aged,
++        # blind or disabled spouses (416.1160(a)(1), 416.414(b)(3)).
+         arrangement = person("ssi_federal_living_arrangement", period)
+-        deeming_applies = person("is_ssi_aged_blind_disabled", period) & (
+-            arrangement != arrangement.possible_values.MEDICAL_TREATMENT_FACILITY
++        deeming_applies = (
++            person("is_ssi_aged_blind_disabled", period)
++            & (arrangement != arrangement.possible_values.MEDICAL_TREATMENT_FACILITY)
++            & ~ssi_abd_couple(person, period, separated=True)
+         )
+     # §8(3)-(6) conserves income after the joint disregard, also where the
+     # deeming decision is supplied.
+diff --git a/policyengine_us/variables/gov/states/ma/dta/ssp/ma_state_supplement.py b/policyengine_us/variables/gov/states/ma/dta/ssp/ma_state_supplement.py
+index 7d6839883d6d..3bf02274f50d 100644
+--- a/policyengine_us/variables/gov/states/ma/dta/ssp/ma_state_supplement.py
++++ b/policyengine_us/variables/gov/states/ma/dta/ssp/ma_state_supplement.py
+@@ -21,6 +21,7 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spo
+     _ssi_couple_total,
+     _ssi_monthly_joint_claim,
+     _ssi_spouse_index,
++    ssi_separate_budgets,
+ )
+ from policyengine_us.variables.gov.states.ma.dta.ssp.ma_maximum_state_supplement import (
+     _ma_state_supplement_rate,
+@@ -135,7 +136,7 @@ def _precise_countable_income(person, period, parameters, deeming_applies):
+     # SSI takes a spouse's excess business loss off these earnings, except in
+     # a month with separate budgets for the two spouses.
+     earned = where(
+-        person("ssi_claim_is_joint", period) & ~joint,
++        ssi_separate_budgets(person, period),
+         _monthly_cash_income(person, period, "ssi_earned_income"),
+         _monthly_cash_income(person, period, "ssi_earned_income_after_spousal_loss"),
+     )
+diff --git a/policyengine_us/variables/gov/states/md/dhs/fia/paa/md_paa_imputed_federal_ssi.py b/policyengine_us/variables/gov/states/md/dhs/fia/paa/md_paa_imputed_federal_ssi.py
+index 110dfb5cc298..721c1fe766f5 100644
+--- a/policyengine_us/variables/gov/states/md/dhs/fia/paa/md_paa_imputed_federal_ssi.py
++++ b/policyengine_us/variables/gov/states/md/dhs/fia/paa/md_paa_imputed_federal_ssi.py
+@@ -5,6 +5,9 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._apply_ssi_exclusi
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._monthly_input import (
+     monthly_input,
+ )
++from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
++    ssi_abd_couple,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.status._ssi_age_attainment import (
+     ssi_age_reached,
+     ssi_payment_deferred,
+@@ -40,9 +43,11 @@ class md_paa_imputed_federal_ssi(Variable):
+         imputed_ssi = person("ssi_if_takes_up", period)
+         # The fallbacks start with the applicant's own federal earnings,
+         # including the SSI self-employment deduction and student exclusion.
+-        separate = person("ssi_claim_is_joint", period.this_year) & (
+-            ssi_facility_separates_spouses(person, period)
+-        )
++        # A facility also separates spouses without a joint claim.
++        separate = (
++            person("ssi_claim_is_joint", period.this_year)
++            & ssi_facility_separates_spouses(person, period)
++        ) | ssi_abd_couple(person, period, separated=True)
+         earned = where(
+             separate,
+             person("ssi_earned_income", period),
+diff --git a/source_conflicts/candidates.yaml b/source_conflicts/candidates.yaml
+index 3199ef55b22e..c17660502ec4 100644
+--- a/source_conflicts/candidates.yaml
++++ b/source_conflicts/candidates.yaml
+@@ -33135,8 +33135,8 @@ candidates:
+   state: ruled
+   note: 'PE-US follows the regulations for the Medicare Savings Programs: spouses are an eligible couple only if each
+     is eligible for SSI, and any other spouse is an ineligible spouse, with income deemed above the rate difference.
+-    The SSI variables (is_ssi_ineligible_spouse, ssi_couple_computation_applies) still classify by aged, blind or
+-    disabled status. Ruled by the project lead, 2026-11-02: https://github.com/PolicyEngine/policyengine-us/pull/10633'
++    From 1975, SSI spouse classification also requires citizenship or qualified noncitizen status for an
++    eligible spouse. Ruled by the project lead, 2026-11-02: https://github.com/PolicyEngine/policyengine-us/pull/10633'
+ - id: us:niit-excess-business-loss-addback
+   program: income-tax
+   years:
