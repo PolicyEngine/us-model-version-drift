@@ -1,0 +1,257 @@
+diff --git a/changelog.d/az-tanf-care-limit-by-monthly-age.fixed.md b/changelog.d/az-tanf-care-limit-by-monthly-age.fixed.md
+new file mode 100644
+index 000000000000..1dda9e0317d8
+--- /dev/null
++++ b/changelog.d/az-tanf-care-limit-by-monthly-age.fixed.md
+@@ -0,0 +1 @@
++Arizona cash assistance now uses the child's monthly age, when entered, to apply the $200 and $175 limits on deductible care. Families that enter only a yearly age keep the same amounts.
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..b48cb1cdc126
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/az/hhs/tanf/az_tanf_dependent_care_by_month.yaml b/policyengine_us/tests/policy/baseline/gov/states/az/hhs/tanf/az_tanf_dependent_care_by_month.yaml
+index 5407f70ecfc0..a3b55368a2e1 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/az/hhs/tanf/az_tanf_dependent_care_by_month.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/az/hhs/tanf/az_tanf_dependent_care_by_month.yaml
+@@ -253,3 +253,131 @@
+   output:
+     # min(1,200 / 12, 175), min(300, 175), min(300, 200).
+     az_tanf_dependent_care_deduction: [100.0000, 175.0000, 200.0000]
++
++- name: A baby born in July keeps the limit under two before birth
++  period: 2026-06
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent: *parent
++      baby: &newborn
++        age: {2026: 0}
++        monthly_age: {"2026-01": -1, "2026-02": -1, "2026-03": -1, "2026-04": -1, "2026-05": -1, "2026-06": -1, "2026-07": 0, "2026-08": 0, "2026-09": 0, "2026-10": 0, "2026-11": 0, "2026-12": 0}
++        is_tax_unit_dependent: {2026: true}
++      older: {age: {2026: 6}, is_tax_unit_dependent: {2026: true}}
++    tax_units:
++      unit: {members: [parent, baby, older]}
++    spm_units:
++      family: {members: [parent, baby, older], childcare_expenses: {2026: 3_300}}
++    households:
++      home: {members: [parent, baby, older], state_code: {2026: AZ}}
++  output:
++    # The older child costs 12 x $175 and the baby 6 x $200, so the year has
++    # $2,100 + $1,200 = $3,300. Each month gets min(3,300 / 12, 200 + 175) = 275.
++    az_tanf_dependent_care_deduction:
++      2026-06: 275.0000
++      2026-07: 275.0000
++
++- name: An only child born in July
++  period: 2026-06
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent: *parent
++      baby: *newborn
++    tax_units:
++      unit: {members: [parent, baby]}
++    spm_units:
++      family: {members: [parent, baby], childcare_expenses: {2026: 1_200}}
++    households:
++      home: {members: [parent, baby], state_code: {2026: AZ}}
++  output:
++    # Care costs 6 x $200 = $1,200 after the birth, all of it within the limit.
++    # Each month gets min(1,200 / 12, 200) = 100, which makes $1,200 a year.
++    az_tanf_dependent_care_deduction:
++      2026-06: 100.0000
++      2026-07: 100.0000
++
++- name: Explicit monthly age zero overrides yearly age two in that month only
++  period: 2026-06
++  absolute_error_margin: 0.01
++  input:
++    people:
++      parent: *parent
++      child:
++        age: {2026: 2}
++        monthly_age: {"2026-06": 0}
++        is_tax_unit_dependent: {2026: true}
++    tax_units:
++      unit: {members: [parent, child]}
++    spm_units:
++      family: *family
++    households:
++      home: *home
++  output:
++    # min(300, 200) in June. July has no entry, so age two gives min(300, 175).
++    az_tanf_dependent_care_deduction:
++      2026-06: 200.0000
++      2026-07: 175.0000
++
++- name: Direct age_in_month entry leaves a sibling's yearly age intact
++  period: 2026-06
++  input:
++    people:
++      parent: *parent
++      younger: &four {age: {2026: 4}, is_tax_unit_dependent: {2026: true}}
++      older: &eight
++        age: {2026: 8}
++        age_in_month: {"2026-06": 8}
++        is_tax_unit_dependent: {2026: true}
++    tax_units:
++      unit: {members: [parent, younger, older]}
++    spm_units:
++      family: {members: [parent, younger, older], childcare_expenses: {2026: 4_800}}
++    households:
++      home: {members: [parent, younger, older], state_code: {2026: AZ}}
++  output:
++    # Both children are at least two. min(4,800 / 12, 175 + 175) = 350.
++    az_tanf_dependent_care_deduction: 350.0000
++
++- name: Direct age_in_month entry in the second family leaves the first unchanged
++  period: 2026-06
++  input:
++    people:
++      parent1: *parent
++      child1: *four
++      parent2: *parent
++      child2: *eight
++    tax_units:
++      t1: &tax1 {members: [parent1, child1]}
++      t2: &tax2 {members: [parent2, child2]}
++    spm_units:
++      s1: &care1 {members: [parent1, child1], childcare_expenses: {2026: 2_760}}
++      s2: &care2 {members: [parent2, child2], childcare_expenses: {2026: 2_760}}
++    households:
++      h1: *h1
++      h2: *h2
++  output:
++    # Each family has one child aged two or older. min(2,760 / 12, 175) = 175.
++    az_tanf_dependent_care_deduction: [175.0000, 175.0000]
++
++- name: Direct age_in_month entry in the first family leaves the second unchanged
++  period: 2026-06
++  input:
++    people:
++      parent2: *parent
++      child2: *eight
++      parent1: *parent
++      child1: *four
++    tax_units:
++      t2: *tax2
++      t1: *tax1
++    spm_units:
++      s2: *care2
++      s1: *care1
++    households:
++      h2: *h2
++      h1: *h1
++  output:
++    # Reversing the families leaves each limit at min(2,760 / 12, 175) = 175.
++    az_tanf_dependent_care_deduction: [175.0000, 175.0000]
+diff --git a/policyengine_us/variables/gov/states/az/hhs/tanf/income/az_tanf_dependent_care_deduction.py b/policyengine_us/variables/gov/states/az/hhs/tanf/income/az_tanf_dependent_care_deduction.py
+index 3c13f62673a5..fb5de4d6de38 100644
+--- a/policyengine_us/variables/gov/states/az/hhs/tanf/income/az_tanf_dependent_care_deduction.py
++++ b/policyengine_us/variables/gov/states/az/hhs/tanf/income/az_tanf_dependent_care_deduction.py
+@@ -5,6 +5,9 @@ from policyengine_us.variables.gov.states.az.hhs.tanf.eligibility.az_tanf_income
+ from policyengine_us.variables.gov.states.vt.dcf.ccfap.vt_ccfap_child_bill import (
+     itemizes_childcare_charges,
+ )
++from policyengine_us.variables.household.demographic.age.age_in_month import (
++    each_age_in_month,
++)
+ 
+ # A.R.S. § 46-292(P)(1) was in force on December 30, 2026, but the page
+ # gives no start date for this sentence. Keep pooling before January 2026.
+@@ -49,12 +52,15 @@ class az_tanf_dependent_care_deduction(Variable):
+         p = parameters(period).gov.states.az.hhs.tanf.income.deductions.care_expenses
+ 
+         person = spm_unit.members
+-        age = person("age_in_month", period)
++        # The yearly bill is spread over all months, so a month before birth,
++        # entered as -1, keeps the limit for a child under two.
++        age = max_(each_age_in_month(person, period), 0)
+ 
+         # Per ARS 46-292, the disregard covers the actual amount billed for
+         # the care of an adult or child dependent household member.
+-        # The limit follows the child's age in the month, falling back to
+-        # the yearly age when the household enters no monthly age.
++        # The limit follows the age entered for the month in monthly_age, or
++        # the yearly age without one. One monthly_age amount for the whole year
++        # puts a twelfth of it into every month.
+         child_cents = annual_cents(spm_unit, "childcare_expenses", period.this_year)
+         adult_cents = spm_unit.sum(
+             annual_cents(person, "care_expenses", period.this_year)
