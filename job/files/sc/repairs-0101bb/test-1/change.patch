@@ -1,0 +1,1250 @@
+diff --git a/changelog.d/us-snap-cash-aid-time-limit.fixed.md b/changelog.d/us-snap-cash-aid-time-limit.fixed.md
+new file mode 100644
+index 000000000000..d42e2dc73a69
+--- /dev/null
++++ b/changelog.d/us-snap-cash-aid-time-limit.fixed.md
+@@ -0,0 +1 @@
++Fixed SNAP time limits for parents on cash aid. The model assumes compliance in covered months unless a refusal or applicable sanction shows otherwise. In 2026 examples, reporting the end of Arkansas aid for every month after January reduces annual SNAP by $2,752, calculating a blank time-limit answer restores $3,000, and an entered D.C. work sanction reduces SNAP by $3,000.
+diff --git a/policyengine_us/tests/core/test_snap_work_rule_answers_set_later.py b/policyengine_us/tests/core/test_snap_work_rule_answers_set_later.py
+new file mode 100644
+index 000000000000..3126d7f4daac
+--- /dev/null
++++ b/policyengine_us/tests/core/test_snap_work_rule_answers_set_later.py
+@@ -0,0 +1,128 @@
++"""Only the Python API can supply answers after building the household."""
++
++import numpy as np
++import pytest
++
++from policyengine_us import Simulation
++
++YEAR = "2026"
++MONTHS = [f"{YEAR}-{month:02d}" for month in range(1, 13)]
++REFUSAL = "is_tanf_work_requirement_noncompliant"
++TIME_LIMIT = "meets_snap_abawd_work_requirements"
++
++
++def build_home(states, used=3, entered=None):
++    situation = {
++        entity: {}
++        for entity in (
++            "people",
++            "tax_units",
++            "families",
++            "marital_units",
++            "spm_units",
++            "households",
++        )
++    }
++    for state in states:
++        single = states == ["AR"]
++        adult = f"{state}_adult"
++        members = [adult]
++        person = {"age": {YEAR: 35 if single else 38 if state == "DC" else 43}}
++        situation["people"][adult] = person
++        if not single:
++            person["snap_abawd_countable_months_used"] = {YEAR: used}
++            child = f"{state}_child"
++            members.append(child)
++            situation["people"][child] = {"age": {YEAR: 15}}
++        for name in members:
++            situation["marital_units"][name] = {"members": [name]}
++        for entity in ("tax_units", "families", "spm_units"):
++            situation[entity][state] = {"members": members}
++        situation["households"][state] = {
++            "members": members,
++            "state_code": {YEAR: state},
++        }
++        unit = situation["spm_units"][state]
++        if len(states) == 2:
++            unit["receives_tanf"] = {YEAR: False}
++        if state == "DC":
++            unit["is_tanf_enrolled"] = dict.fromkeys(MONTHS, True)
++            if entered is True:
++                person[REFUSAL] = dict.fromkeys(MONTHS, True)
++            elif entered is False:
++                for name in members:
++                    situation["people"][name][REFUSAL] = {YEAR: False}
++    return Simulation(situation=situation)
++
++
++def snap(simulation):
++    return (
++        np.asarray(simulation.calculate("snap", 2026), dtype=np.float64)
++        .round(2)
++        .tolist()
++    )
++
++
++# The $629 x 0.94 grant costs 9 x $115 + 3 x $113 = $1,374.
++# With the parent: 9 x $431 + 3 x $449. Child alone: 9 x $183 + 3 x $193.
++@pytest.mark.parametrize(
++    "used,months,answers,expected",
++    [
++        (3, MONTHS, [True] * 12, 2226),  # 3,600 - 1,374
++        # No month counts in D.C. before July 2026: 9 x 431 + 3 x 193.
++        (0, MONTHS, [True] * 12, 4458),
++        (3, MONTHS[:1], [True], 2226),  # January holds: 3,600 - 1,374
++        (3, MONTHS[:2], [True, False], 4978),  # 5,226 - 248
++        (3, MONTHS[6:], [True] * 6, 3714),  # 6 x 431 + 3 x 183 + 3 x 193
++    ],
++)
++def test_later_refusal(used, months, answers, expected):
++    simulation = build_home(["DC"], used)
++    for month, answer in zip(months, answers, strict=True):
++        simulation.set_input(REFUSAL, month, np.array([answer, False]))
++    assert snap(simulation) == [expected]
++
++
++@pytest.mark.parametrize(
++    "eligible_months,expected",
++    [
++        (3, 894),  # 3 x 298
++        (1, 298),  # 1 x 298
++        (0, 0),  # 0 x 298
++    ],
++)
++def test_later_time_limit(eligible_months, expected):
++    simulation = build_home(["AR"])
++    for index, month in enumerate(MONTHS):
++        simulation.set_input(TIME_LIMIT, month, np.array([index < eligible_months]))
++    assert snap(simulation) == [expected]
++
++
++@pytest.mark.parametrize(
++    "entered,expected",
++    [
++        (None, 5226),  # No refusal: 6,600 - 1,374
++        (False, 5226),  # Annual false: 6,600 - 1,374
++        (True, 2226),  # Monthly refusal: 3,600 - 1,374
++    ],
++)
++def test_initial_refusal(entered, expected):
++    assert snap(build_home(["DC"], entered=entered)) == [expected]
++
++
++# In either order and at either entry time, DC gets 3,600 - 1,374
++# and Arkansas gets the full 9 x 546 + 3 x 562.
++@pytest.mark.parametrize("later", [True, False])
++@pytest.mark.parametrize(
++    "states,answers,expected",
++    [
++        (["DC", "AR"], [True, False, False, False], [2226, 6600]),
++        (["AR", "DC"], [False, False, True, False], [6600, 2226]),
++    ],
++)
++def test_refusal_beside_another_family(states, answers, expected, later):
++    simulation = build_home(states, entered=None if later else True)
++    if later:
++        for month in MONTHS:
++            simulation.set_input(REFUSAL, month, np.array(answers))
++    assert snap(simulation) == expected
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/snap/work_requirements/cash_aid_that_depends_on_the_work_rules.yaml b/policyengine_us/tests/policy/baseline/gov/usda/snap/work_requirements/cash_aid_that_depends_on_the_work_rules.yaml
+new file mode 100644
+index 000000000000..6c4cf3cce490
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/usda/snap/work_requirements/cash_aid_that_depends_on_the_work_rules.yaml
+@@ -0,0 +1,119 @@
++# The work rules ask whether the family gets cash aid this month. In two kinds of homes
++# that answer depends on who passes the work rules, so the calculation stopped.
++
++# One of two relatives may join the TEA unit (20 CAR 502-402(b)(4)), here the
++# grandmother. Only she follows its work rule. The grandfather has used his months.
++# The $162 grant is below the deduction. 9 x 546 + 3 x 562.
++- name: Two Arkansas grandparents raise a child of 15 and only one is on the grant
++  period: 2026
++  input: &grandparents
++    people: &relatives
++      grandmother: {age: 52, person_id: 1, snap_abawd_countable_months_used: 3}
++      grandfather: {age: 50, person_id: 2, snap_abawd_countable_months_used: 3}
++      child: {age: 15, person_id: 3, parent_1_id: 91, parent_2_id: 92}
++    tax_units: &family
++      family: {members: [grandmother, grandfather, child]}
++    marital_units:
++      couple: {members: [grandmother, grandfather]}
++      minor: {members: [child]}
++    spm_units: *family
++    households:
++      home: {members: [grandmother, grandfather, child], state_code: AR}
++  output:
++    ar_tea: {2026-01: 162}
++    meets_snap_work_requirements_person:
++      2026-01: [true, false, true]
++    snap: 6600
++
++# 6 x 546 with the grandmother, then 3 x 298 + 3 x 306 for the child alone.
++- name: The grant of the two Arkansas grandparents ends after June
++  period: 2026
++  input:
++    <<: *grandparents
++    spm_units:
++      family:
++        members: [grandmother, grandfather, child]
++        ar_tea: {2026-01: 162, 2026-02: 162, 2026-03: 162, 2026-04: 162, 2026-05: 162, 2026-06: 162,
++                 2026-07: 0, 2026-08: 0, 2026-09: 0, 2026-10: 0, 2026-11: 0, 2026-12: 0}
++  output:
++    meets_snap_work_requirements_person:
++      2026-06: [true, false, true]
++      2026-07: [false, false, true]
++    snap: 5088
++
++# $204.30 - $195 of support leaves $9, which isn't paid, and the grant would cover only
++# the niece. The aunt has used her months: 9 x 298 + 3 x 306. With a niece of 12 the
++# time limit doesn't apply to the aunt: 9 x 546 + 3 x 562.
++- name: An Arizona aunt beside a niece whose own grant is too small to be paid
++  period: 2026
++  input:
++    people:
++      aunt_1: &aunt {age: 45, snap_abawd_countable_months_used: 3}
++      niece_1: &niece
++        age: 15
++        child_support_received: 2340
++        az_tanf_child_only_applicant: {2026-01: true, 2026-02: true, 2026-03: true, 2026-04: true,
++                                       2026-05: true, 2026-06: true, 2026-07: true, 2026-08: true,
++                                       2026-09: true, 2026-10: true, 2026-11: true, 2026-12: true}
++      aunt_2: *aunt
++      niece_2: {<<: *niece, age: 12}
++    tax_units: &homes
++      home_1: {members: [aunt_1, niece_1]}
++      home_2: {members: [aunt_2, niece_2]}
++    spm_units: *homes
++    marital_units:
++      aunt_1: {members: [aunt_1]}
++      niece_1: {members: [niece_1]}
++      aunt_2: {members: [aunt_2]}
++      niece_2: {members: [niece_2]}
++    households:
++      home_1: {members: [aunt_1, niece_1], state_code: AZ}
++      home_2: {members: [aunt_2, niece_2], state_code: AZ}
++  output:
++    tanf: [0, 0]
++    snap: [3600, 6600]
++
++# Each home keeps the amount that it has alone, in either order.
++- name: The Arkansas grandparents beside an Arizona aunt and niece
++  period: 2026
++  input:
++    people:
++      <<: *relatives
++      aunt: *aunt
++      niece: *niece
++    tax_units: &both
++      family: {members: [grandmother, grandfather, child]}
++      kin: {members: [aunt, niece]}
++    marital_units:
++      couple: {members: [grandmother, grandfather]}
++      minor: {members: [child]}
++      aunt: {members: [aunt]}
++      niece: {members: [niece]}
++    spm_units: *both
++    households:
++      home: {members: [grandmother, grandfather, child], state_code: AR}
++      other: {members: [aunt, niece], state_code: AZ}
++  output:
++    snap: [6600, 3600]
++
++- name: The Arizona aunt and niece beside the Arkansas grandparents
++  period: 2026
++  input:
++    people:
++      aunt: *aunt
++      niece: *niece
++      <<: *relatives
++    tax_units: &reversed
++      kin: {members: [aunt, niece]}
++      family: {members: [grandmother, grandfather, child]}
++    marital_units:
++      aunt: {members: [aunt]}
++      niece: {members: [niece]}
++      couple: {members: [grandmother, grandfather]}
++      minor: {members: [child]}
++    spm_units: *reversed
++    households:
++      other: {members: [aunt, niece], state_code: AZ}
++      home: {members: [grandmother, grandfather, child], state_code: AR}
++  output:
++    snap: [3600, 6600]
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/snap/work_requirements/meets_snap_work_requirements_person.yaml b/policyengine_us/tests/policy/baseline/gov/usda/snap/work_requirements/meets_snap_work_requirements_person.yaml
+index ca6eacd4e2cf..57cec84007b9 100644
+--- a/policyengine_us/tests/policy/baseline/gov/usda/snap/work_requirements/meets_snap_work_requirements_person.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/usda/snap/work_requirements/meets_snap_work_requirements_person.yaml
+@@ -153,8 +153,7 @@
+   period: 2026
+   input:
+     people:
+-      # One entry makes the result false for everybody without one, so the
+-      # children need their own.
++      # These children have explicit answers. Blank children use the ordinary calculation.
+       out1: {age: 43, meets_snap_abawd_work_requirements: false}
+       child1: {age: 15, meets_snap_abawd_work_requirements: true}
+       parent2: {age: 43}
+@@ -326,3 +325,603 @@
+       2026-01: [false, true, true, true]
+     # 20 CAR 502-524(c). Only the child qualifies in the first family.
+     snap: [3600, 6600]
++
++- name: Arkansas aid through January exempts the parent for 1 month
++  period: 2026
++  input:
++    people: &ar_pair
++      parent: {age: 43, snap_abawd_countable_months_used: 3}
++      child: {age: 15}
++    tax_units: &ar_return
++      family: {members: [parent, child]}
++    marital_units: &ar_singles
++      adult: {members: [parent]}
++      minor: {members: [child]}
++    households: &ar_home
++      home: {members: [parent, child], state_code: AR}
++    spm_units:
++      family:
++        members: [parent, child]
++        ar_tea: {2026-01: 162, 2026-02: 0, 2026-03: 0, 2026-04: 0, 2026-05: 0, 2026-06: 0, 2026-07: 0, 2026-08: 0, 2026-09: 0, 2026-10: 0, 2026-11: 0, 2026-12: 0}
++        is_tanf_enrolled: {2026-01: true, 2026-02: false, 2026-03: false, 2026-04: false, 2026-05: false, 2026-06: false, 2026-07: false, 2026-08: false, 2026-09: false, 2026-10: false, 2026-11: false, 2026-12: false}
++  output:
++    # $162 is below the deduction. Add 1 x (546 - 298) to the child's $3,600.
++    snap: 3848
++
++- name: Arkansas aid through May exempts the parent for 5 months
++  period: 2026
++  input:
++    people: *ar_pair
++    tax_units: *ar_return
++    marital_units: *ar_singles
++    households: *ar_home
++    spm_units:
++      family:
++        members: [parent, child]
++        ar_tea: {2026-01: 162, 2026-02: 162, 2026-03: 162, 2026-04: 162, 2026-05: 162, 2026-06: 0, 2026-07: 0, 2026-08: 0, 2026-09: 0, 2026-10: 0, 2026-11: 0, 2026-12: 0}
++        is_tanf_enrolled: {2026-01: true, 2026-02: true, 2026-03: true, 2026-04: true, 2026-05: true, 2026-06: false, 2026-07: false, 2026-08: false, 2026-09: false, 2026-10: false, 2026-11: false, 2026-12: false}
++  output:
++    # $162 is below the deduction. Add 5 x (546 - 298) to the child's $3,600.
++    snap: 4840
++
++- name: Arkansas aid through June exempts the parent for 6 months
++  period: 2026
++  input:
++    people: *ar_pair
++    tax_units: *ar_return
++    marital_units: *ar_singles
++    households: *ar_home
++    spm_units:
++      family:
++        members: [parent, child]
++        ar_tea: {2026-01: 162, 2026-02: 162, 2026-03: 162, 2026-04: 162, 2026-05: 162, 2026-06: 162, 2026-07: 0, 2026-08: 0, 2026-09: 0, 2026-10: 0, 2026-11: 0, 2026-12: 0}
++        is_tanf_enrolled: {2026-01: true, 2026-02: true, 2026-03: true, 2026-04: true, 2026-05: true, 2026-06: true, 2026-07: false, 2026-08: false, 2026-09: false, 2026-10: false, 2026-11: false, 2026-12: false}
++  output:
++    # $162 is below the deduction. Add 6 x (546 - 298) to the child's $3,600.
++    snap: 5088
++
++- name: Arkansas aid through July exempts the parent for 7 months
++  period: 2026
++  input:
++    people: *ar_pair
++    tax_units: *ar_return
++    marital_units: *ar_singles
++    households: *ar_home
++    spm_units:
++      family:
++        members: [parent, child]
++        ar_tea: {2026-01: 162, 2026-02: 162, 2026-03: 162, 2026-04: 162, 2026-05: 162, 2026-06: 162, 2026-07: 162, 2026-08: 0, 2026-09: 0, 2026-10: 0, 2026-11: 0, 2026-12: 0}
++        is_tanf_enrolled: {2026-01: true, 2026-02: true, 2026-03: true, 2026-04: true, 2026-05: true, 2026-06: true, 2026-07: true, 2026-08: false, 2026-09: false, 2026-10: false, 2026-11: false, 2026-12: false}
++  output:
++    # $162 is below the deduction. Add 7 x (546 - 298) to the child's $3,600.
++    snap: 5336
++
++- name: Annual Arkansas aid covers unknown months unless this family reports termination
++  period: 2026
++  input:
++    people: &two_pairs
++      parent_1: &adult {age: 43, snap_abawd_countable_months_used: 3}
++      child_1: &teen {age: 15}
++      parent_2: *adult
++      child_2: *teen
++    tax_units: *families
++    marital_units: *singles
++    households: *homes
++    spm_units:
++      home_1: {members: [parent_1, child_1], tanf: 1200, receives_tanf: false}
++      home_2:
++        members: [parent_2, child_2]
++        tanf: 1200
++        is_tanf_enrolled: {2026-01: true, 2026-02: false, 2026-03: false, 2026-04: false, 2026-05: false, 2026-06: false,
++                           2026-07: false, 2026-08: false, 2026-09: false, 2026-10: false, 2026-11: false, 2026-12: false}
++  output:
++    # $100 per month. Only the second family reports an end after January.
++    snap: [6600, 3848]
++
++- name: An Arkansas grandmother claims the child but reports no share of the grant
++  period: 2026
++  input:
++    people:
++      parent_1: {age: 55, tanf_person: 0, snap_abawd_countable_months_used: 3}
++      child_1: {age: 15, tanf_person: 1200}
++      parent_2: *adult
++      child_2: *teen
++    tax_units: *families
++    marital_units: *singles
++    households: *homes
++    spm_units:
++      home_1: {members: [parent_1, child_1], tanf: 1200}
++      home_2: {members: [parent_2, child_2], tanf: 1200}
++  output:
++    # Only the child gets aid in the first home. The other adult left the share blank.
++    snap: [3600, 6600]
++
++# An annual false removes $3,000. January alone removes 546 - 298 = $248.
++# Every child and the other adult rely on the calculation in both orders.
++- name: Arkansas yearly false in home 1 leaves both children eligible
++  period: 2026
++  input:
++    people:
++      parent_1: {age: 43, snap_abawd_countable_months_used: 3, meets_snap_abawd_work_requirements: {2026: false}}
++      child_1: *teen
++      parent_2: *adult
++      child_2: *teen
++    tax_units: *families
++    spm_units: *families
++    marital_units: *singles
++    households: *homes
++  output:
++    snap: [3600, 6600]
++
++- name: Arkansas yearly false in home 2 leaves both children eligible
++  period: 2026
++  input:
++    people:
++      parent_1: *adult
++      child_1: *teen
++      parent_2: {age: 43, snap_abawd_countable_months_used: 3, meets_snap_abawd_work_requirements: {2026: false}}
++      child_2: *teen
++    tax_units: *families
++    spm_units: *families
++    marital_units: *singles
++    households: *homes
++  output:
++    snap: [6600, 3600]
++
++- name: Arkansas yearly true in home 1 leaves both children eligible
++  period: 2026
++  input:
++    people:
++      parent_1: {age: 43, snap_abawd_countable_months_used: 3, meets_snap_abawd_work_requirements: {"2026": true}}
++      child_1: *teen
++      parent_2: *adult
++      child_2: *teen
++    tax_units: *families
++    spm_units: *families
++    marital_units: *singles
++    households: *homes
++  output:
++    snap: [6600, 6600]
++
++- name: Arkansas yearly true in home 2 leaves both children eligible
++  period: 2026
++  input:
++    people:
++      parent_1: *adult
++      child_1: *teen
++      parent_2: {age: 43, snap_abawd_countable_months_used: 3, meets_snap_abawd_work_requirements: {"2026": true}}
++      child_2: *teen
++    tax_units: *families
++    spm_units: *families
++    marital_units: *singles
++    households: *homes
++  output:
++    snap: [6600, 6600]
++
++- name: Arkansas January false in home 1 leaves both children eligible
++  period: 2026
++  input:
++    people:
++      parent_1: {age: 43, snap_abawd_countable_months_used: 3, meets_snap_abawd_work_requirements: {2026-01: false}}
++      child_1: *teen
++      parent_2: *adult
++      child_2: *teen
++    tax_units: *families
++    spm_units: *families
++    marital_units: *singles
++    households: *homes
++  output:
++    snap: [6352, 6600]
++
++- name: Arkansas January false in home 2 leaves both children eligible
++  period: 2026
++  input:
++    people:
++      parent_1: *adult
++      child_1: *teen
++      parent_2: {age: 43, snap_abawd_countable_months_used: 3, meets_snap_abawd_work_requirements: {2026-01: false}}
++      child_2: *teen
++    tax_units: *families
++    spm_units: *families
++    marital_units: *singles
++    households: *homes
++  output:
++    snap: [6600, 6352]
++
++- name: Only the refusing parent can clear a January refusal in February
++  period: 2026
++  input:
++    people:
++      parent_1:
++        age: 43
++        is_tanf_work_requirement_noncompliant: {2026-01: true}
++      child_1: *teen
++      parent_2:
++        age: 43
++        is_tanf_work_requirement_noncompliant: {2026-01: true, 2026-02: false}
++      child_2: *teen
++    tax_units: *families
++    spm_units: *families
++    marital_units: *singles
++    households: *homes
++  output:
++    # The first loses the full $3,000. The second loses only January's $248.
++    snap: [3600, 6352]
++
++- name: A July refusal starts using the three months after six exempt months
++  period: 2026
++  input:
++    people:
++      parent:
++        age: 43
++        snap_abawd_countable_months_used: 0
++        is_tanf_work_requirement_noncompliant: {2026-07: true}
++      child: *teen
++    tax_units: *ar_return
++    spm_units: *ar_return
++    marital_units: *ar_singles
++    households: *ar_home
++  output:
++    is_snap_abawd_countable_month:
++      2026-06: [false, false]
++      2026-07: [true, false]
++      2026-09: [true, false]
++      2026-10: [false, false]
++    # July through September use the allowance. 9 x 546 + 3 x 306.
++    snap: 5832
++
++- name: A D.C. work sanction defeats presumed compliance without changing the grant
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people: *ar_pair
++    tax_units: *ar_return
++    spm_units:
++      family:
++        members: [parent, child]
++        is_tanf_enrolled: true
++        dc_tanf_work_sanction_rate: &sanction {2026-01: 0.06, 2026-02: 0.06, 2026-03: 0.06, 2026-04: 0.06,
++                                              2026-05: 0.06, 2026-06: 0.06, 2026-07: 0.06, 2026-08: 0.06,
++                                              2026-09: 0.06, 2026-10: 0.06, 2026-11: 0.06, 2026-12: 0.06}
++    marital_units: *ar_singles
++    households:
++      home: {members: [parent, child], state_code: DC}
++  output:
++    # $629 x 94%. Round 30% of the excess over $209 then $217 up.
++    dc_tanf: {2026-01: 591.26}
++    # 3,600 - 9 x 115 - 3 x 113.
++    snap: 2226
++
++- name: Default answers do not clear a D.C. sanction or affect the neighboring Arkansas home
++  period: 2026
++  input:
++    people:
++      parent_1:
++        age: 43
++        snap_abawd_countable_months_used: 3
++        is_tanf_work_requirement_noncompliant: false
++        is_complying_with_tanf_work_requirements: false
++      child_1: *teen
++      parent_2: *adult
++      child_2: *teen
++    tax_units: *families
++    spm_units:
++      home_1: {members: [parent_1, child_1], is_tanf_enrolled: true, receives_tanf: false, dc_tanf_work_sanction_rate: *sanction}
++      home_2: {members: [parent_2, child_2], receives_tanf: false}
++    marital_units: *singles
++    households:
++      home_1: {members: [parent_1, child_1], state_code: DC}
++      home_2: {members: [parent_2, child_2], state_code: AR}
++  output:
++    snap: [2226, 6600]
++
++- name: Arkansas grant months stand alone and a yearly refusal can end in February
++  period: 2026
++  input:
++    people:
++      parent_1: *adult
++      child_1: *teen
++      parent_2:
++        age: 43
++        snap_abawd_countable_months_used: 3
++        is_tanf_work_requirement_noncompliant: {"2026": true, 2026-02: false}
++      child_2: *teen
++    tax_units: *families
++    marital_units: *singles
++    households: *homes
++    spm_units:
++      home_1:
++        members: [parent_1, child_1]
++        ar_tea: {2026-01: 162, 2026-02: 0, 2026-03: 0, 2026-04: 0, 2026-05: 0, 2026-06: 0,
++                 2026-07: 0, 2026-08: 0, 2026-09: 0, 2026-10: 0, 2026-11: 0, 2026-12: 0}
++      home_2: {members: [parent_2, child_2], ar_tea: 1944}
++  output:
++    # The first adult qualifies only in January. The second loses only January.
++    snap: [3848, 6352]
++
++# Before the first payment, each month beyond the three-month allowance
++# costs $248 through September and $256 thereafter. January's applicant
++# answer cannot displace later payments in either home.
++- name: Arkansas aid starts in February after a January application
++  period: 2026
++  input:
++    people: &used_and_unused
++      parent_1: *adult
++      child_1: *teen
++      parent_2: {age: 43, snap_abawd_countable_months_used: 0}
++      child_2: *teen
++    tax_units: *families
++    marital_units: *singles
++    households: *homes
++    spm_units:
++      home_1:
++        members: [parent_1, child_1]
++        is_tanf_enrolled: &applying {2026-01: false}
++        ar_tea: &february {2026-01: 0, 2026-02: 162, 2026-03: 162, 2026-04: 162, 2026-05: 162, 2026-06: 162,
++                           2026-07: 162, 2026-08: 162, 2026-09: 162, 2026-10: 162, 2026-11: 162, 2026-12: 162}
++      home_2: {members: [parent_2, child_2], is_tanf_enrolled: *applying, ar_tea: *february}
++  output:
++    snap: [6352, 6600]
++
++- name: Arkansas aid starts in April after three unpaid months
++  period: 2026
++  input:
++    people: *used_and_unused
++    tax_units: *families
++    marital_units: *singles
++    households: *homes
++    spm_units:
++      home_1:
++        members: [parent_1, child_1]
++        is_tanf_enrolled: *applying
++        ar_tea: &april {<<: *february, 2026-02: 0, 2026-03: 0}
++      home_2: {members: [parent_2, child_2], is_tanf_enrolled: *applying, ar_tea: *april}
++  output:
++    snap: [5856, 6600]
++
++- name: Arkansas aid starts in July after six unpaid months
++  period: 2026
++  input:
++    people: *used_and_unused
++    tax_units: *families
++    marital_units: *singles
++    households: *homes
++    spm_units:
++      home_1:
++        members: [parent_1, child_1]
++        is_tanf_enrolled: *applying
++        ar_tea: &july {<<: *april, 2026-04: 0, 2026-05: 0, 2026-06: 0}
++      home_2: {members: [parent_2, child_2], is_tanf_enrolled: *applying, ar_tea: *july}
++  output:
++    snap: [5112, 5856]
++
++- name: Arkansas aid starts in December after eleven unpaid months
++  period: 2026
++  input:
++    people: *used_and_unused
++    tax_units: *families
++    marital_units: *singles
++    households: *homes
++    spm_units:
++      home_1:
++        members: [parent_1, child_1]
++        is_tanf_enrolled: *applying
++        ar_tea: &december {<<: *july, 2026-07: 0, 2026-08: 0, 2026-09: 0, 2026-10: 0, 2026-11: 0}
++      home_2: {members: [parent_2, child_2], is_tanf_enrolled: *applying, ar_tea: *december}
++  output:
++    snap: [3856, 4600]
++
++- name: Arkansas payments resume in March beside a family applying in January
++  period: 2026
++  input:
++    people: *two_pairs
++    tax_units: *families
++    marital_units: *singles
++    households: *homes
++    spm_units:
++      home_1:
++        members: [parent_1, child_1]
++        ar_tea: {<<: *february, 2026-01: 162, 2026-02: 0}
++        is_tanf_enrolled: &gap {2026-01: true, 2026-02: false}
++      home_2: {members: [parent_2, child_2], is_tanf_enrolled: *applying, ar_tea: *february}
++  output:
++    # Only February in the first home and January in the second cost $248.
++    snap: [6352, 6352]
++
++- name: Arkansas annual aid loses only a reported gap after enrollment
++  period: 2026
++  input:
++    people: *two_pairs
++    tax_units: *families
++    marital_units: *singles
++    households: *homes
++    spm_units:
++      home_1: {members: [parent_1, child_1], tanf: 1200, is_tanf_enrolled: *gap}
++      home_2: {members: [parent_2, child_2], tanf: 1200, is_tanf_enrolled: *applying}
++  output:
++    snap: [6352, 6600]
++
++- name: Applying for Arkansas aid does not cancel the calculated grant exemption
++  period: 2026
++  input:
++    people: *ar_pair
++    tax_units: *ar_return
++    marital_units: *ar_singles
++    households: *ar_home
++    spm_units:
++      family: {members: [parent, child], is_tanf_enrolled: false}
++  output:
++    snap: 6600
++
++- name: A calculated D.C. sanction does not establish refusal beside an Arkansas home
++  period: 2026
++  input:
++    people:
++      parent_1:
++        age: 43
++        snap_abawd_countable_months_used: 3
++        is_tanf_work_requirement_noncompliant: false
++        is_complying_with_tanf_work_requirements: false
++      child_1: *teen
++      parent_2: *adult
++      child_2: *teen
++    tax_units: *families
++    spm_units:
++      home_1: {members: [parent_1, child_1], is_tanf_enrolled: true, receives_tanf: false}
++      home_2: {members: [parent_2, child_2], receives_tanf: false}
++    marital_units: *singles
++    households:
++      home_1: {members: [parent_1, child_1], state_code: DC}
++      home_2: {members: [parent_2, child_2], state_code: AR}
++  output:
++    # The calculated reduction still affects income. 6,600 - 1,374.
++    snap: [5226, 6600]
++
++- name: A D.C. refusal identifies the parent without an entered rate
++  period: 2026
++  input:
++    people:
++      parent: {<<: *adult, is_tanf_work_requirement_noncompliant: true}
++      child: *teen
++    tax_units: *ar_return
++    marital_units: *ar_singles
++    households: &dc_home
++      home: {members: [parent, child], state_code: DC}
++    spm_units:
++      family: {members: [parent, child], is_tanf_enrolled: true}
++  output:
++    snap: 2226
++
++- name: A complying D.C. parent reports no sanction
++  period: 2026
++  input:
++    people:
++      parent: {<<: *adult, is_complying_with_tanf_work_requirements: true}
++      child: *teen
++    tax_units: *ar_return
++    marital_units: *ar_singles
++    households: *dc_home
++    spm_units:
++      family: {members: [parent, child], is_tanf_enrolled: true, dc_tanf_work_sanction_rate: 0}
++  output:
++    # The full $629 grant costs 9 x $126 and 3 x $124.
++    snap: 5094
++
++# With two parents the contribution is 9 x $164 + 3 x $162 = $1,962.
++# Subtract it from $9,489, $6,600 or $3,600 as each refusal is identified.
++- name: Two D.C. parents without reported refusals both remain covered
++  period: 2026
++  input: &dc_couple
++    people: &couple_people
++      mother: &mother {age: 41, snap_abawd_countable_months_used: 3}
++      father: &father {age: 40, snap_abawd_countable_months_used: 3}
++      child: *teen
++    tax_units:
++      family: {members: [mother, father, child]}
++    marital_units:
++      couple: {members: [mother, father]}
++      minor: {members: [child]}
++    households:
++      home: {members: [mother, father, child], state_code: DC}
++    spm_units:
++      family: &dc_unit {members: [mother, father, child], is_tanf_enrolled: true}
++  output:
++    snap: 7527
++
++- name: A D.C. family sanction alone cannot distinguish two parents
++  period: 2026
++  input:
++    <<: *dc_couple
++    spm_units:
++      family: {<<: *dc_unit, dc_tanf_work_sanction_rate: 0.06}
++  output:
++    snap: 7527
++
++- name: One D.C. parent reports refusal
++  period: 2026
++  input:
++    <<: *dc_couple
++    people:
++      <<: *couple_people
++      mother: &refusing_mother {<<: *mother, is_tanf_work_requirement_noncompliant: true}
++  output:
++    snap: 4638
++
++- name: Both D.C. parents report refusal
++  period: 2026
++  input:
++    <<: *dc_couple
++    people:
++      <<: *couple_people
++      mother: *refusing_mother
++      father: {<<: *father, is_tanf_work_requirement_noncompliant: true}
++  output:
++    snap: 1638
++
++- name: A D.C. applicant without work hours gets no calculated cash grant
++  period: 2026
++  input:
++    people: *ar_pair
++    tax_units: *ar_return
++    marital_units: *ar_singles
++    households: *dc_home
++    spm_units:
++      family: {members: [parent, child], is_tanf_enrolled: false}
++  output:
++    # Without a grant the child alone receives 9 x $298 + 3 x $306.
++    tanf: 0
++    snap: 3600
++
++- name: An annual D.C. sanction applies only to the family that entered it
++  period: 2026
++  input:
++    people: *two_pairs
++    tax_units: *families
++    marital_units: *singles
++    households:
++      home_1: {members: [parent_1, child_1], state_code: DC}
++      home_2: {members: [parent_2, child_2], state_code: DC}
++    spm_units:
++      home_1: {members: [parent_1, child_1], is_tanf_enrolled: true, dc_tanf_work_sanction_rate: 0.06}
++      home_2: {members: [parent_2, child_2], is_tanf_enrolled: true}
++  output:
++    people:
++      parent_1: {meets_snap_work_requirements_person: {2026-01: false, 2026-12: false}}
++      parent_2: {meets_snap_work_requirements_person: {2026-01: true, 2026-12: true}}
++
++- name: Annual enrollment supplies the starting answer and fills only missing months
++  period: 2026
++  input:
++    people: *two_pairs
++    tax_units: *families
++    marital_units: *singles
++    households: *homes
++    spm_units:
++      home_1:
++        members: [parent_1, child_1]
++        tanf: 1200
++        is_tanf_enrolled: {"2026": true, 2026-01: false}
++      home_2:
++        members: [parent_2, child_2]
++        tanf: 1200
++        is_tanf_enrolled: {"2026": false, 2026-02: true}
++  output:
++    # The second family is an applicant in January and reports an end from March.
++    snap: [6352, 4096]
++
++- name: Only a positive entered D.C. rate identifies a single failing member that month
++  period: 2026
++  input:
++    people: *ar_pair
++    tax_units: *ar_return
++    marital_units: *ar_singles
++    households: *dc_home
++    spm_units:
++      family:
++        members: [parent, child]
++        is_tanf_enrolled: true
++        dc_tanf_work_sanction_rate: {2026-01: -0.01, 2026-02: 0, 2026-03: 0.01}
++  output:
++    people:
++      parent:
++        meets_snap_work_requirements_person: {2026-01: true, 2026-02: true, 2026-03: false, 2026-04: true}
+diff --git a/policyengine_us/variables/gov/usda/snap/eligibility/_tanf_cash_this_month.py b/policyengine_us/variables/gov/usda/snap/eligibility/_tanf_cash_this_month.py
+index d4f04c6ada1e..42703dae4af2 100644
+--- a/policyengine_us/variables/gov/usda/snap/eligibility/_tanf_cash_this_month.py
++++ b/policyengine_us/variables/gov/usda/snap/eligibility/_tanf_cash_this_month.py
+@@ -19,7 +19,7 @@ def snap_savings_limit(spm_unit, period, parameters):
+     return where(aged_or_disabled, limit.elderly_disabled, limit.standard)
+ 
+ 
+-def grant_is_known_by_month(spm_unit, period, parameters):
++def grant_is_known_by_month(spm_unit, period, parameters, work_rule=False):
+     """Whether TANF cash is Arkansas's calculated grant, which goes by month.
+ 
+     Where the entries fit another TEA family too, or another caretaker would join, the
+@@ -33,9 +33,11 @@ def grant_is_known_by_month(spm_unit, period, parameters):
+     yearly_entries = {"tanf", "tanf_if_takes_up", "is_tanf_recipient_paid_or_withheld"}
+     if _payment_decides(spm_unit, period.this_year, yearly_entries, parameters):
+         return np.zeros_like(arkansas)
+-    unclear = spm_unit("ar_tea_family_is_unclear", period) | spm_unit(
+-        "ar_tea_other_caretaker_would_join", period
+-    )
++    unclear = spm_unit("ar_tea_family_is_unclear", period)
++    if not work_rule:
++        # Which caretaker joins depends on SNAP's savings limit, and that on who
++        # passes the work rules. So the work rules can't ask it.
++        unclear = unclear | spm_unit("ar_tea_other_caretaker_would_join", period)
+     if unclear.any():
+         year = period.this_year
+         months = year.get_subperiods(MONTH)
+@@ -63,7 +65,7 @@ def tea_unit_is_known(spm_unit, period):
+     return arkansas & has_child & ~other_family
+ 
+ 
+-def tanf_cash_this_month(spm_unit, period, parameters):
++def tanf_cash_this_month(spm_unit, period, parameters, work_rule=False):
+     """Whether the unit receives TANF cash this month, by the yearly recipient status.
+ 
+     The status is yearly, so a recipient generally counts in every month.
+@@ -84,7 +86,8 @@ def tanf_cash_this_month(spm_unit, period, parameters):
+         if child_only.any():
+             paid = spm_unit("tanf", year) > 0
+             receives = receives & ~(withheld & ~paid & child_only)
+-            if not _payment_decides(
++            # Who can be a SNAP member depends on the work rules.
++            if not work_rule and not _payment_decides(
+                 spm_unit, year, {"tanf", "tanf_if_takes_up"}, parameters
+             ):
+                 # 7 CFR 273.2(j)(2)(i)(E) counts SSI too, and (ix) leaves out people
+@@ -105,7 +108,7 @@ def tanf_cash_this_month(spm_unit, period, parameters):
+         # A grant under $10 isn't paid, but the family stays a recipient.
+         monthly = pennsylvania & spm_unit("snap_counts_pay_by_month", period.this_year)
+         receives = receives & (~monthly | spm_unit("pa_tanf_eligible", period))
+-    by_month = grant_is_known_by_month(spm_unit, period, parameters)
++    by_month = grant_is_known_by_month(spm_unit, period, parameters, work_rule)
+     if not by_month.any():
+         return receives
+     return receives & (~by_month | (spm_unit("ar_tea", period) > 0))
+diff --git a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_snap_abawd_countable_month.py b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_snap_abawd_countable_month.py
+index 4e35c4bfeeab..0d244099c16a 100644
+--- a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_snap_abawd_countable_month.py
++++ b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_snap_abawd_countable_month.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.usda.snap.eligibility.work_requirements.meets_snap_work_requirements_person import (
++    follows_tanf_work_rule,
++)
+ 
+ 
+ class is_snap_abawd_countable_month(Variable):
+@@ -24,4 +27,6 @@ class is_snap_abawd_countable_month(Variable):
+             & ~person("is_fulfilling_snap_abawd_work_requirement", period)
+             & ~person("is_snap_abawd_exempt", period)
+             & ~person("has_snap_abawd_household_child", period)
++            # 7 CFR 273.24(b) counts only nonexempt months.
++            & ~follows_tanf_work_rule(person, period, parameters)
+         )
+diff --git a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_tanf_work_requirement_noncompliant.py b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_tanf_work_requirement_noncompliant.py
+index 20ff5753fddf..023716411398 100644
+--- a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_tanf_work_requirement_noncompliant.py
++++ b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/is_tanf_work_requirement_noncompliant.py
+@@ -7,12 +7,17 @@ class is_tanf_work_requirement_noncompliant(Variable):
+     label = "Does not comply with TANF work requirements"
+     documentation = (
+         "Whether this person does not comply with the work requirements of the "
+-        "Temporary Assistance for Needy Families (TANF) program. SNAP's time "
+-        "limit takes a parent in a family with a TANF cash grant to comply, "
+-        "because States cut or end the grant of a family whose parent refuses "
+-        "to work. Set true to say otherwise. A January entry applies to every "
+-        "later month of the same year until another month is entered. "
+-        "This doesn't change the grant."
++        "Temporary Assistance for Needy Families (TANF) program. SNAP assumes "
++        "a covered parent complies in months with aid, or all year when only "
++        "annual receipt is known. Aid ends in each month with is_tanf_enrolled "
++        "entered as false after a true answer earlier that year or for the year. "
++        "A D.C. sanction counts when dc_tanf_work_sanction_rate is entered "
++        "above zero and exactly one assistance unit member fails the work test. "
++        "For a personal refusal, a yearly answer starts the year. "
++        "Each monthly answer applies until this person's next answer or year "
++        "end. False clears a reported refusal but not a sanction. An explicit "
++        "SNAP time-limit answer controls its own period. This input does not "
++        "change the grant."
+     )
+     definition_period = MONTH
+     default_value = False
+diff --git a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/meets_snap_abawd_work_requirements.py b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/meets_snap_abawd_work_requirements.py
+index e0631e5c4a19..ad129c513121 100644
+--- a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/meets_snap_abawd_work_requirements.py
++++ b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/meets_snap_abawd_work_requirements.py
+@@ -101,6 +101,21 @@ def has_countable_months_left(person, period, parameters):
+     return known & (used < abawd(period).countable_month_limit)
+ 
+ 
++def calculated_abawd_work_requirements(person, period, parameters):
++    p = parameters(period).gov.usda.snap.work_requirements.abawd
++    is_working = person("is_fulfilling_snap_abawd_work_requirement", period)
++    is_exempt = person("is_snap_abawd_exempt", period)
++    # Public Law 116-127, section 2301(a): from April 2020 through June
++    # 2023, eligibility is not limited under 7 U.S.C. 2015(o)(2) unless
++    # the person does not comply with a work program or workfare
++    # program the State agency offered.
++    is_suspended = p.time_limit_suspended & ~person(
++        "is_snap_abawd_offered_program_noncompliant", period
++    )
++    months_left = has_countable_months_left(person, period, parameters)
++    return is_working | is_exempt | is_suspended | months_left
++
++
+ class meets_snap_abawd_work_requirements(Variable):
+     value_type = bool
+     entity = Person
+@@ -131,15 +146,4 @@ class meets_snap_abawd_work_requirements(Variable):
+     )
+ 
+     def formula(person, period, parameters):
+-        p = parameters(period).gov.usda.snap.work_requirements.abawd
+-        is_working = person("is_fulfilling_snap_abawd_work_requirement", period)
+-        is_exempt = person("is_snap_abawd_exempt", period)
+-        # Public Law 116-127, section 2301(a): from April 2020 through June
+-        # 2023, eligibility is not limited under 7 U.S.C. 2015(o)(2) unless
+-        # the person does not comply with a work program or workfare
+-        # program the State agency offered.
+-        is_suspended = p.time_limit_suspended & ~person(
+-            "is_snap_abawd_offered_program_noncompliant", period
+-        )
+-        months_left = has_countable_months_left(person, period, parameters)
+-        return is_working | is_exempt | is_suspended | months_left
++        return calculated_abawd_work_requirements(person, period, parameters)
+diff --git a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/meets_snap_work_requirements_person.py b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/meets_snap_work_requirements_person.py
+index 8865013c1865..294a64ef1a1d 100644
+--- a/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/meets_snap_work_requirements_person.py
++++ b/policyengine_us/variables/gov/usda/snap/eligibility/work_requirements/meets_snap_work_requirements_person.py
+@@ -2,6 +2,12 @@ from policyengine_core.periods import instant
+ 
+ from policyengine_us.model_api import *
+ from policyengine_us.tools.general import has_input_for_period
++from policyengine_us.variables.gov.usda.snap.eligibility._tanf_cash_this_month import (
++    tanf_cash_this_month,
++)
++from policyengine_us.variables.gov.usda.snap.eligibility.work_requirements.meets_snap_abawd_work_requirements import (
++    calculated_abawd_work_requirements,
++)
+ from policyengine_us.variables.gov.usda.snap.eligibility.student.meets_snap_non_parent_student_exception import (
+     entered_by_person,
+ )
+@@ -10,15 +16,120 @@ from policyengine_us.variables.household.demographic.person._parent_links import
+ )
+ 
+ 
++def latest_answer(population, name, period, default):
++    """Apply this year's starting answer and then only this row's updates."""
++    simulation = population.simulation
++    inputs = simulation.get_holder(name).get_input_periods(simulation.branch_name)
++    if not inputs:
++        return np.bool_(default)
++    months = period.this_year.get_subperiods(MONTH)[: period.start.month]
++    supplied = [month for month in months if month in inputs]
++    if not supplied:
++        return np.bool_(default)
++
++    situation = (
++        getattr(simulation, "situation_input", None)
++        or getattr(simulation, "_ltss_builder_input", None)
++        or {}
++    )
++    rows = situation.get(population.entity.plural) or {}
++    when = getattr(simulation, "_ltss_builder_default_period", None) or getattr(
++        simulation, "default_input_period", None
++    )
++
++    def answer(row):
++        values = row.get(name)
++        if not isinstance(values, dict):
++            values = {when: values}
++        entries = {
++            str(key): value for key, value in values.items() if value is not None
++        }
++        for month in reversed(supplied):
++            if str(month) in entries:
++                return entries[str(month)]
++        return entries.get(str(period.this_year))
++
++    answers = [answer(row) for row in rows.values()]
++    if all(value is None for value in answers):
++        # Nobody's entry holds an answer, so the stored array counts.
++        return population(name, supplied[-1])
++    # A chart repeats the rows in their original order at every point.
++    return np.tile(
++        [default if value is None else value for value in answers],
++        population.count // len(rows),
++    )
++
++
++def reported_aid_end(unit, period):
++    """A false answer after enrollment ends coverage for this month only."""
++    name = "is_tanf_enrolled"
++    simulation = unit.simulation
++    inputs = simulation.get_holder(name).get_input_periods(simulation.branch_name)
++    if period not in inputs:
++        return np.bool_(False)
++    earlier = period.this_year.get_subperiods(MONTH)[: period.start.month - 1]
++    situation = (
++        getattr(simulation, "situation_input", None)
++        or getattr(simulation, "_ltss_builder_input", None)
++        or {}
++    )
++    rows = situation.get(unit.entity.plural)
++    if not rows:
++        # A direct input supplies an answer for every unit.
++        enrolled = np.zeros(unit.count, dtype=bool)
++        for month in earlier:
++            if month in inputs:
++                enrolled |= unit(name, month)
++        return enrolled & ~unit(name, period)
++
++    def ended(row):
++        values = row.get(name)
++        # A single unchanging answer cannot show a transition.
++        if not isinstance(values, dict):
++            return False
++        entries = {str(k): v for k, v in values.items() if v is not None}
++        annual = entries.get(str(period.this_year))
++        current = entries.get(str(period), annual)
++        return current is False and (
++            annual is True or any(entries.get(str(month)) for month in earlier)
++        )
++
++    return np.tile([ended(row) for row in rows.values()], unit.count // len(rows))
++
++
++def reported_dc_sanction(unit, period):
++    """A calculated grant reduction does not establish a work sanction."""
++    name = "dc_tanf_work_sanction_rate"
++    simulation = unit.simulation
++    if not has_input_for_period(simulation, name, period):
++        return np.bool_(False)
++    situation = (
++        getattr(simulation, "situation_input", None)
++        or getattr(simulation, "_ltss_builder_input", None)
++        or {}
++    )
++    rows = situation.get(unit.entity.plural)
++    if not rows:
++        return unit(name, period) > 0
++    default = getattr(simulation, "_ltss_builder_default_period", None) or getattr(
++        simulation, "default_input_period", None
++    )
++
++    def sanctioned(row):
++        values = row.get(name)
++        if not isinstance(values, dict):
++            values = {default: values}
++        entries = {str(k): v for k, v in values.items() if v is not None}
++        return entries.get(str(period), entries.get(str(period.this_year), 0)) > 0
++
++    return np.tile([sanctioned(row) for row in rows.values()], unit.count // len(rows))
++
++
+ def follows_tanf_work_rule(person, period, parameters):
+-    """Whether a parent is taken to comply with the TANF work rule.
+-
+-    42 U.S.C. 607(e)(1) makes a State cut or end the cash aid of a family if a
+-    member refuses to work without good cause. So a parent in a family with a
+-    grant counts as complying unless is_tanf_work_requirement_noncompliant is
+-    entered. A false is_complying_with_tanf_work_requirements doesn't say so,
+-    because that is also the value of a blank answer. The recipient status is
+-    yearly, so it counts in every month.
++    """Assume compliance for covered parents unless refusal or sanction is known.
++
++    Under 42 USC 607(e), refusal without good cause can reduce a grant
++    without ending it. Neither earnings nor the grant amount proves refusal.
+     """
+     year = period.this_year
+     # The TANF age limits start in July 2010.
+@@ -35,13 +146,41 @@ def follows_tanf_work_rule(person, period, parameters):
+     )
+     parent = claims_child | is_parent_of_child_in_spm_unit(person, year, child)
+     # 20 CAR 502-524(c) exempts a caretaker who opts out of the TEA unit.
+-    in_ar = person.household("state_code_str", period) == "AR"
+-    return (
+-        person.spm_unit("is_tanf_recipient_paid_or_withheld", year)
+-        & (~in_ar | person("ar_tea_unit_member", period))
+-        & person.marital_unit.any(parent)
+-        & ~person("is_tanf_work_requirement_noncompliant", period)
++    state = person.household("state_code_str", period)
++    unit = person.spm_unit.reference_entity
++    # work_rule=True leaves out the steps that would ask this rule again.
++    covered = tanf_cash_this_month(unit, period, parameters, work_rule=True)
++    covered = covered & ~reported_aid_end(unit, period)
++    member = unit.project(covered) & (
++        (state != "AR") | person("ar_tea_unit_member", period)
+     )
++    if has_input_for_period(person.simulation, "tanf_person", year):
++        no_share = entered_by_person(person, "tanf_person", year) & (
++            person("tanf_person", year) == 0
++        )
++        # A withheld grant has recipient status without a paid share.
++        withheld = (person.spm_unit("tanf", year) == 0) | person.spm_unit(
++            "tanf_grant_withheld", period
++        )
++        member = member & (~no_share | withheld)
++
++    refusal = latest_answer(
++        person, "is_tanf_work_requirement_noncompliant", period, False
++    )
++    compliant = member & person.marital_unit.any(parent) & ~refusal
++    # D.C. Code § 4-205.19f reduces the family's payment. A family rate
++    # identifies a person only when exactly one member fails the work test.
++    dc = state == "DC"
++    if dc.any():
++        failed = (
++            dc
++            & person("dc_tanf_is_assistance_unit_member", period)
++            & ~person("dc_tanf_is_working", period)
++            & ~person("dc_tanf_work_requirement_exempt", period)
++        )
++        identified = reported_dc_sanction(unit, period) & (unit.sum(failed) == 1)
++        compliant = compliant & ~(failed & unit.project(identified))
++    return compliant
+ 
+ 
+ class meets_snap_work_requirements_person(Variable):
+@@ -51,6 +190,7 @@ class meets_snap_work_requirements_person(Variable):
+     definition_period = MONTH
+     reference = (
+         "https://www.fns.usda.gov/snap/work-requirements",
++        "https://code.dccouncil.gov/us/dc/council/code/sections/4-205.19f",
+         "https://www.ecfr.gov/current/title-7/section-273.7#p-273.7(b)(1)(iii)",
+         # 20 CAR 502-524(c).
+         "https://webftp.blr.arkansas.gov/Home/FTPDocument?path=CAR%2FParts%2F20CARpt502.pdf",
+@@ -81,9 +221,14 @@ class meets_snap_work_requirements_person(Variable):
+         # An entered result of the time limit stands for the person who has it.
+         time_limit = "meets_snap_abawd_work_requirements"
+         if has_input_for_period(person.simulation, time_limit, period):
+-            follows_tanf_rule = follows_tanf_rule & ~entered_by_person(
+-                person, time_limit, period
+-            )
++            entered = entered_by_person(person, time_limit, period)
++            if not entered.all():
++                abawd_work_requirements = where(
++                    entered,
++                    abawd_work_requirements,
++                    calculated_abawd_work_requirements(person, period, parameters),
++                )
++            follows_tanf_rule = follows_tanf_rule & ~entered
+         return where(
+             has_household_child,
+             general_work_requirements,
