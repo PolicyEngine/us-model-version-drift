@@ -1,0 +1,201 @@
+diff --git a/.github/release-lock.md b/.github/release-lock.md
+index 59f9086e80cf..fe6d814b5284 100644
+--- a/.github/release-lock.md
++++ b/.github/release-lock.md
+@@ -91,7 +91,9 @@ runtime lock. Both builds use those same pins and the frontend version in
+ `uv.lock`. `Publish` verifies its own receipt before publishing. Registry wheel
+ comparison and downstream qualification remain separate release checks.
+ 
+-`ReleaseLockTests` has no dependency on a model job or the country lock check.
++After a merge, the versioning job runs the guard's tests itself, before it changes
++anything, so that it waits for a runner only once. On a version commit they run as
++`ReleaseLockTests`, which has no dependency on a model job or the country lock check.
+ It uses only the Python standard library and uv, so it tests the guard without
+ resolving or installing the country dependency graph:
+ 
+diff --git a/.github/workflows/push.yaml b/.github/workflows/push.yaml
+index 01f6ee7fdbc9..378255b9a87e 100644
+--- a/.github/workflows/push.yaml
++++ b/.github/workflows/push.yaml
+@@ -25,7 +25,11 @@ jobs:
+       - name: Check committed registry lock
+         run: python .github/release_lock.py --committed
+   ReleaseLockTests:
++    # Publish needs it. After a merge, the versioning job runs these tests.
+     name: Release lock guard tests
++    if: |
++      (github.repository == 'PolicyEngine/policyengine-us')
++      && (github.event.head_commit.message == 'Update PolicyEngine US')
+     runs-on: ubuntu-latest
+     # Oct 6-8: 104 successful runs, max 1.4 min; one hung run failed at 45 min.
+     timeout-minutes: 10
+@@ -64,7 +68,7 @@ jobs:
+       - name: Check formatting
+         run: uv run --no-sync ruff format --check .
+   versioning:
+-    needs: ReleaseLockTests
++    # Needs no other job: each one that it needs is another wait for a runner.
+     name: Update versioning
+     if: |
+       (github.repository == 'PolicyEngine/policyengine-us')
+@@ -119,6 +123,12 @@ jobs:
+         uses: actions/setup-python@v6
+         with:
+           python-version: 3.14
++      - name: Test guard without importing the country model
++        if: steps.head.outputs.current == 'true'
++        timeout-minutes: 10
++        env:
++          RELEASE_LOCK_REAL_UV: "1"
++        run: python -m unittest discover -s .github/tests -p 'test_release_*.py' -v
+       - name: Check committed registry lock before bump
+         if: steps.head.outputs.current == 'true'
+         run: python .github/release_lock.py --committed
+diff --git a/changelog.d/version-waits-once.changed.md b/changelog.d/version-waits-once.changed.md
+new file mode 100644
+index 000000000000..0659196f4c2b
+--- /dev/null
++++ b/changelog.d/version-waits-once.changed.md
+@@ -0,0 +1 @@
++A merge waits for a test machine only once before its version is made.
+diff --git a/policyengine_us/tests/code_health/test_push_versioning_superseded.py b/policyengine_us/tests/code_health/test_push_versioning_superseded.py
+index 11f2e1907b76..4d3ab4b47c2a 100644
+--- a/policyengine_us/tests/code_health/test_push_versioning_superseded.py
++++ b/policyengine_us/tests/code_health/test_push_versioning_superseded.py
+@@ -93,3 +93,55 @@ def test_every_later_step_is_gated_on_the_skip():
+         assert step.get("if") == "steps.head.outputs.current == 'true'", step.get(
+             "name"
+         )
++
++
++def test_versioning_waits_for_a_runner_only_once():
++    job = _versioning()
++    assert "needs" not in job
++    assert " ".join(job["if"].split()) == (
++        "(github.repository == 'PolicyEngine/policyengine-us') "
++        "&& !(github.event.head_commit.message == 'Update PolicyEngine US')"
++    )
++
++
++def test_the_lock_guard_is_tested_before_the_version_changes():
++    # After a merge in the versioning job, on a version commit in its own job.
++    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
++    alone, versioning = jobs["ReleaseLockTests"], jobs["versioning"]
++    assert " ".join(alone["if"].split()) == (
++        "(github.repository == 'PolicyEngine/policyengine-us') "
++        "&& (github.event.head_commit.message == 'Update PolicyEngine US')"
++    )
++    guard = {
++        "name": "Test guard without importing the country model",
++        "env": {"RELEASE_LOCK_REAL_UV": "1"},
++        "run": "python -m unittest discover -s .github/tests -p 'test_release_*.py' -v",
++    }
++    assert alone["steps"][-1] == guard
++    assert alone["timeout-minutes"] == 10
++    within = [step for step in versioning["steps"] if "run" in step]
++    assert within[1] == {
++        **guard,
++        "if": "steps.head.outputs.current == 'true'",
++        "timeout-minutes": 10,
++    }
++    # Every check comes before the step that it protects.
++    assert [step["run"] for step in within[2:4]] == [
++        "python .github/release_lock.py --committed",
++        "python .github/bump_version.py",
++    ]
++    for job in (alone, versioning):
++        assert not [
++            part for part in (job, *job["steps"]) if "continue-on-error" in part
++        ]
++        (python,) = [
++            step["with"]["python-version"]
++            for step in job["steps"]
++            if step.get("uses", "").startswith("actions/setup-python@")
++        ]
++        (uv,) = [
++            step["with"]["version"]
++            for step in job["steps"]
++            if step.get("uses", "").startswith("astral-sh/setup-uv@")
++        ]
++        assert (str(python), uv) == ("3.14", "0.13.4")
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 000000000000..b48cb1cdc126
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
