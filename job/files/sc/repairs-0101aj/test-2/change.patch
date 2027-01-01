@@ -1,0 +1,1106 @@
+diff --git a/changelog.d/in-tanf-earnings-of-pupils.fixed.md b/changelog.d/in-tanf-earnings-of-pupils.fixed.md
+new file mode 100644
+index 000000000000..284b8cb651ca
+--- /dev/null
++++ b/changelog.d/in-tanf-earnings-of-pupils.fixed.md
+@@ -0,0 +1,3 @@
++Indiana TANF now excludes a dependent full-time student's earnings, raising 2026 cash aid from $4,956 to $6,156 for a parent of two whose 16-year-old earns $4,800.
++For a 16- or 17-year-old who left school, the default assumption of full-time attendance gives the family $1,200 too much a year at those wages unless you enter `is_full_time_student: false` or `is_in_k12_school: false`.
++If you enter a person's total earnings for some months and they match the year's farm or partnership profit within $12, Indiana TANF now assumes that the whole profit was earned in these months and adds none of it to the others. It doesn't if you also enter wages or self-employment income other than zero for the person's year. If the totals match by chance, enter the other months too. A parent of two with $9,000 of profit, entered as $3,000 a month from October to December, gets $4,617 in 2026 instead of $0.
+diff --git a/changelog.d/us-medicare-irmaa-income-year.fixed.md b/changelog.d/us-medicare-irmaa-income-year.fixed.md
+new file mode 100644
+index 000000000000..3a1e2589f03f
+--- /dev/null
++++ b/changelog.d/us-medicare-irmaa-income-year.fixed.md
+@@ -0,0 +1 @@
++Medicare's income-related charges for Part B and Part D in 2026 go by the income of 2024. If a household has no entry for 2024 or an earlier year, the model estimates that income from the first year with an entry. This is now the household's own first entry, no longer the first one of anybody in the same calculation. An array that a program sets after building the simulation still counts for every household. A single person of 70 with $130,000 of wages in 2026 pays $3,583.20 beside a household with an entry for 2024, as when calculated alone, instead of $2,434.80.
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/medicare/test_irmaa_lookback_and_switch.py b/policyengine_us/tests/policy/baseline/gov/hhs/medicare/test_irmaa_lookback_and_switch.py
+index 2e5728efb19f..cb9aab7303b1 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/medicare/test_irmaa_lookback_and_switch.py
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/medicare/test_irmaa_lookback_and_switch.py
+@@ -1,17 +1,18 @@
+ """Medicare IRMAA's income lookback fallback and same-year income switch.
+ 
+ The law sets IRMAA on MAGI from two years before the benefit year. When a
+-simulation holds no input for that year or any earlier one (a single-year
+-dataset in its data year and the year after, or a household entered for one
+-year), the MAGI of the earliest year with inputs stands in, deflated to the
+-lookback year. gov.simulation.medicare_irmaa_uses_current_year_income sets the
+-charges from the benefit year's own MAGI instead.
++household has no entry for that year or earlier, its first input year's MAGI
++stands in, deflated to the lookback year (no source before 2015). With no
++entries the estimate uses the benefit year. Zero and non-income entries
++count, and an array supplied later counts for every household. The switch
++gov.simulation.medicare_irmaa_uses_current_year_income sets the charges
++from the benefit year's own MAGI instead.
+ 
+ Invariants checked here, for every input drawn:
+ - the Part B IRMAA amount and the Part D surcharge never fall as MAGI rises;
+ - both are zero below the first IRMAA threshold and positive from it on;
+-- the fallback is the earliest input year's MAGI times one positive factor,
+-  the same for every tax unit, so it preserves order and zero;
++- the fallback scales MAGI by one positive factor for tax units sharing a
++  source year, preserving order and zero;
+ - provided inputs for the lookback year, or a provided IRMAA MAGI, win;
+ - the result does not depend on what else was calculated first;
+ - with the switch on, the charges follow the benefit year's income, so a
+@@ -399,3 +400,337 @@ def test_surcharges_are_zero_below_the_first_threshold(data, filing_status, year
+     n = len(below)
+     assert np.all(part_b[:n] == 0) and np.all(part_d[:n] == 0)
+     assert np.all(part_b[n:] > 0) and np.all(part_d[n:] > 0)
++
++
++def worker_returns(wages, child=None, earlier_age=False, zero=None):
++    people, units, homes = {}, {}, {}
++    for i, (year, amount) in enumerate(wages):
++        key = f"worker{i}"
++        people[key] = {
++            "age": {2026: 70},
++            "employment_income": {year: amount},
++            "is_medicare_eligible": {2026: True},
++            "medicare_part_d_enrolled": {2026: True},
++        }
++        units[key] = {"members": [key], "filing_status": {2026: "SINGLE"}}
++        homes[key] = {"members": [key], "state_code": {2026: "IN"}}
++    if earlier_age:
++        people["worker0"]["age"][2024] = 68
++    if zero:
++        name, year = zero
++        units["worker0"][name] = {year: 0}
++    if child is not None:
++        people["parent"] = {"age": {2026: 40}}
++        people["child"] = {"age": {2026: 10}, **child}
++        units["illinois"] = {"members": ["parent", "child"]}
++        homes["illinois"] = {"members": ["parent", "child"], "state_code": {2026: "IL"}}
++        if not child:
++            homes["illinois"]["state_code"][2024] = "IL"
++    sim = Simulation(
++        tax_benefit_system=SYSTEM,
++        situation={"people": people, "tax_units": units, "households": homes},
++    )
++    n = len(wages)
++    return np.column_stack(
++        [
++            sim.calculate("medicare_irmaa_magi_two_years_prior", 2026)[:n],
++            sim.calculate("gross_medicare_part_b_premium", 2026)[:n],
++            part_d_irmaa(sim, 2026)[:n],
++        ]
++    )
++
++
++def test_earlier_non_income_entries_preserve_solo_estimates():
++    # CBO per-capita AGI ratio, 2024 to 2026. CMS monthly base $202.90,
++    # B adjustments $81.20 and $446.30, D adjustments $14.50 and $83.30.
++    factor = (16_685_900 / 346_588) / (18_810_400 / 352_304)
++    wages = [(2026, 130_000), (2026, 250_000)]
++    solo = np.vstack([worker_returns([entry]) for entry in wages])
++    np.testing.assert_allclose(
++        solo,
++        [[130_000 * factor, 3_409.20, 174], [250_000 * factor, 7_790.40, 999.60]],
++        rtol=0,
++        atol=0.02,
++    )
++    for child in (
++        {"il_bap_support_share": {2025: "MORE_THAN_HALF"}},
++        {"is_il_bap_qualified_additional_resident": {2024: True}},
++        {"age": {2024: 8, 2026: 10}},
++        {},  # Earlier Illinois state alone.
++        {
++            "il_bap_support_share": {2025: "NOT_STATED"},
++            "is_il_bap_qualified_additional_resident": {2024: False},
++        },
++    ):
++        np.testing.assert_array_equal(worker_returns(wages, child), solo)
++    # The first worker's own 2024 age makes 2024 count. With no wages
++    # that year, only the base premium applies: 12 x $202.90 = $2,434.80.
++    expected = solo.copy()
++    expected[0] = [0, 2_434.80, 0]
++    np.testing.assert_allclose(
++        worker_returns(wages, earlier_age=True), expected, rtol=0, atol=0.005
++    )
++
++
++def test_each_return_uses_its_own_income_year_in_either_order():
++    wages = [(2026, 130_000), (2024, 120_000), (2025, 130_000)]
++    # For the last worker use (16,685,900 / 346,588) / (17,837,900 / 349,806).
++    expected = [[magi, 3_409.20, 174] for magi in (117_219.27, 120_000, 122_733.47)]
++    for order in (1, -1):
++        np.testing.assert_allclose(
++            worker_returns(wages[::order]), expected[::order], rtol=0, atol=0.02
++        )
++
++
++@pytest.mark.parametrize(
++    "name", ["adjusted_gross_income", "medicare_irmaa_tax_year_magi"]
++)
++def test_zero_return_belongs_only_to_the_worker_who_supplied_it(name):
++    # Zero MAGI leaves 12 x $202.90, without either adjustment.
++    np.testing.assert_allclose(
++        worker_returns([(2026, 130_000)] * 2, zero=(name, 2024)),
++        [[0, 2_434.80, 0], [117_219.27, 3_409.20, 174]],
++        rtol=0,
++        atol=0.02,
++    )
++
++
++def test_direct_zero_lookback_overrides_estimated_income():
++    np.testing.assert_allclose(
++        worker_returns(
++            [(2026, 130_000)], zero=("medicare_irmaa_magi_two_years_prior", 2026)
++        ),
++        [[0, 2_434.80, 0]],
++        rtol=0,
++        atol=0.01,
++    )
++
++
++HISTORIES = {
++    "zero": {"employment_income": {2024: 0, 2026: 610_000}},
++    "age": {"age": {2024: 68, 2026: 70}, "employment_income": {2026: 130_000}},
++    "future": {"employment_income": {2027: 610_000}},
++    "interest": {"taxable_interest_income": {2025: 650_000, 2026: 0}},
++    "parent": {"employment_income": {2026: 185_000}},
++    "high": {"employment_income": {2026: 610_000}},
++}
++
++
++def history_simulation(names, histories=HISTORIES, unlisted=(), axes=None):
++    people, units, homes = {}, {}, {}
++    for name in names:
++        if name == "illinois":
++            people[name] = {
++                "age": {2026: 10},
++                "is_il_bap_qualified_additional_resident": {2024: True},
++            }
++            people["adult"] = {"age": {2026: 40}}
++            units[name] = {"members": ["adult", name]}
++            homes[name] = {"members": ["adult", name], "state_code": {2026: "IL"}}
++            continue
++        people[name] = {
++            "age": {2026: 70},
++            "is_medicare_eligible": {2026: True},
++            "medicare_part_d_enrolled": {2026: True},
++            **histories[name],
++        }
++        units[name] = {"members": [name], "filing_status": {2026: "SINGLE"}}
++        if name not in unlisted:
++            homes[name] = {"members": [name]}
++        if name == "parent":
++            people["child"] = {"age": {2026: 20}, "employment_income": {2026: 28_000}}
++            units["child"] = {"members": ["child"]}
++            homes[name]["members"].append("child")
++    situation = {"people": people, "tax_units": units, "households": homes}
++    if axes:
++        situation["axes"] = axes
++    return Simulation(
++        tax_benefit_system=SYSTEM, situation=situation, default_input_period=2026
++    )
++
++
++def history_results(sim):
++    units = sim.populations["tax_unit"]
++    return np.column_stack(
++        [
++            sim.calculate("medicare_irmaa_magi_two_years_prior", 2026),
++            units.sum(sim.calculate("gross_medicare_part_b_premium", 2026)),
++            units.sum(part_d_irmaa(sim, 2026)),
++        ]
++    ).astype(np.float64)
++
++
++def test_household_history_matches_solo_in_both_orders_and_branches():
++    solo = np.vstack(
++        [history_results(history_simulation([name]))[0] for name in HISTORIES]
++    )
++    # Base only, or 12 x ($202.90 + $487 + $91) at the top and
++    # 12 x ($202.90 + $202.90 + $37.50) for the parent's return.
++    np.testing.assert_array_equal(
++        solo[:, 1:].sum(axis=1).round(2),
++        [2_434.80, 2_434.80, 2_434.80, 9_370.80, 5_319.60, 9_370.80],
++    )
++    # $650,000 x (16,685,900 / 346,588) / (17,837,900 / 349,806).
++    assert solo[3, 0] == pytest.approx(613_667.33, abs=0.05)
++    names = [*HISTORIES, "illinois"]
++    for order in (names, names[::-1]):
++        sim = history_simulation(order)
++        rows = [list(sim.populations["tax_unit"].ids).index(name) for name in HISTORIES]
++        for calculation in (sim.get_branch("comparison"), sim):
++            np.testing.assert_array_equal(history_results(calculation)[rows], solo)
++
++
++@pytest.mark.parametrize(
++    "variable, amounts",
++    [
++        ("medicare_irmaa_tax_year_magi", [0, 150_000]),
++        ("adjusted_gross_income", [0, 0]),
++        ("medicare_irmaa_tax_year_magi", [0, 0]),
++        ("employment_income", [0, 0]),
++    ],
++)
++def test_later_array_includes_zero_for_every_worker(variable, amounts):
++    workers = {
++        "first": HISTORIES["high"],
++        "second": {"employment_income": {2026: 610_000 if amounts[1] else 130_000}},
++    }
++    sim = history_simulation(workers, workers)
++    sim.set_input(variable, 2024, np.array(amounts))
++    result = history_results(sim)
++    np.testing.assert_array_equal(result[:, 0], amounts)
++    np.testing.assert_array_equal(
++        result[:, 1:].sum(axis=1).round(2),
++        [2_434.80, 5_319.60 if amounts[1] else 2_434.80],
++    )
++
++
++@pytest.mark.parametrize("amount, charges", [(120_000, 3_583.20), (0, 2_434.80)])
++def test_later_array_counts_beside_an_entry_stored_under_its_name(amount, charges):
++    # The model stores entered wages under the name that the array uses, so the
++    # first worker's entry for 2024 and the array share their name and year.
++    workers = {
++        "entered": {"employment_income": {2024: 50_000}},
++        "neighbor": {"employment_income": {2026: 610_000}},
++    }
++    wages = {"entered": 50_000, "neighbor": amount}
++    for order in (list(workers), list(workers)[::-1]):
++        sim = history_simulation(order, workers)
++        sim.set_input(
++            "employment_income_before_lsr",
++            2024,
++            np.array([wages[name] for name in order]),
++        )
++        result = history_results(sim)
++        np.testing.assert_array_equal(result[:, 0], [wages[name] for name in order])
++        np.testing.assert_array_equal(
++            result[[order.index(name) for name in workers], 1:].sum(axis=1).round(2),
++            [2_434.80, charges],
++        )
++
++
++def both_orders(histories, **kwargs):
++    """Each return's MAGI and 2026 charges, in both orders of the homes."""
++    for order in (list(histories), list(histories)[::-1]):
++        sim = history_simulation(order, histories, **kwargs)
++        units = list(sim.populations["tax_unit"].ids)
++        results = history_results(sim)[[units.index(name) for name in histories]]
++        yield results[:, 0], results[:, 1:].sum(axis=1).round(2)
++
++
++def test_person_whom_no_household_lists_keeps_the_solo_charges():
++    # Core gives the guest a home of their own after the two that are listed.
++    histories = {
++        "listed": {"employment_income": {2026: 130_000}},
++        "guest": {"employment_income": {2026: 250_000}},
++        "earlier": {"employment_income": {2024: 120_000}},
++    }
++    for _, charges in both_orders(histories, unlisted=["guest"]):
++        np.testing.assert_array_equal(charges, [3_583.20, 8_790, 3_583.20])
++
++
++def test_chart_of_2024_wages_is_an_entry_of_the_worker_it_varies():
++    # $0, $125,000 and $250,000 of wages in 2024 for one worker. The other
++    # worker has no entry for that year and keeps the estimate.
++    histories = {
++        "varied": {"employment_income": {2026: 610_000}},
++        "neighbor": {"employment_income": {2026: 130_000}},
++    }
++    for order in (list(histories), list(histories)[::-1]):
++        row = order.index("varied")
++        sim = history_simulation(
++            order,
++            histories,
++            axes=[
++                [
++                    {
++                        "name": "employment_income",
++                        "index": row,
++                        "period": "2024",
++                        "min": 0,
++                        "max": 250_000,
++                        "count": 3,
++                    }
++                ]
++            ],
++        )
++        charges = history_results(sim)[:, 1:].sum(axis=1).round(2).reshape(3, 2)
++        np.testing.assert_array_equal(charges[:, row], [2_434.80, 3_583.20, 8_790])
++        np.testing.assert_array_equal(charges[:, 1 - row], [3_583.20] * 3)
++
++
++def test_renamed_undated_and_default_entries_count_as_when_alone():
++    histories = {
++        # The model stores this entry under another name. It is for 2024, so
++        # that year's other income is taken as given: none.
++        "renamed": {
++            "or_statewide_transit_taxable_wages": {2024: 50_000},
++            "employment_income": {2026: 130_000},
++        },
++        "undated": {"employment_income": 250_000},
++        # A website may enter every default for the benefit year.
++        "defaults": {
++            "employment_income": {2026: 130_000},
++            "taxable_interest_income": {2026: 0},
++            "is_blind": {2026: False},
++        },
++    }
++    solo = np.vstack(
++        [
++            history_results(history_simulation([name], histories))[0]
++            for name in histories
++        ]
++    )
++    expected = [2_434.80, 8_790, 3_583.20]
++    np.testing.assert_array_equal(solo[:, 1:].sum(axis=1).round(2), expected)
++    for magi, charges in both_orders(histories):
++        np.testing.assert_array_equal(magi, solo[:, 0])
++        np.testing.assert_array_equal(charges, expected)
++
++
++@pytest.mark.parametrize("reverse", [False, True])
++def test_income_before_the_model_starts_belongs_to_its_own_household(reverse):
++    # The charges for 2015 follow the income of 2013, before the first modeled
++    # year. One worker enters it. For the other, the income of 2015 stands in,
++    # unchanged, because the index is held at its 2015 value before then.
++    people = {
++        "entered": {"age": {2015: 70}},
++        "estimated": {"age": {2015: 70}, "employment_income": {2015: 130_000}},
++    }
++    expected = {"entered": 200_000, "estimated": 130_000}
++    names = list(people)[::-1] if reverse else list(people)
++    units = {name: {"members": [name]} for name in names}
++    units["entered"]["adjusted_gross_income"] = {2013: 200_000}
++    sim = Simulation(
++        tax_benefit_system=SYSTEM,
++        situation={
++            "people": {name: people[name] for name in names},
++            "tax_units": units,
++            "households": {name: {"members": [name]} for name in names},
++        },
++    )
++    np.testing.assert_allclose(
++        sim.calculate("medicare_irmaa_magi_two_years_prior", 2015),
++        [expected[name] for name in names],
++        rtol=0,
++        atol=0.02,
++    )
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/in/fssa/tanf/in_tanf_earnings_of_pupils.yaml b/policyengine_us/tests/policy/baseline/gov/states/in/fssa/tanf/in_tanf_earnings_of_pupils.yaml
+new file mode 100644
+index 000000000000..32cfa1d0be4f
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/in/fssa/tanf/in_tanf_earnings_of_pupils.yaml
+@@ -0,0 +1,191 @@
++# 470 IAC 10.3-4-4(a)(9) excludes a dependent full-time pupil's earnings.
++- name: Wages at 16 without a school entry
++  period: 2026
++  input: &home
++    people: &people
++      p: &parent {age: 35}
++      a: &worker {age: 16, employment_income: 4_800}
++      b: &young {age: 8}
++    tax_units: &unit {u: {members: &members [p, a, b]}}
++    spm_units: *unit
++    households: {h: {members: *members, state_code: IN}}
++  output: &full {in_tanf: 6_156.0000}  # Exclude 4,800 / 12 = 400. Pay 12 × 513.
++
++- name: Pupil wages a dollar below the applicant limit
++  period: 2026
++  input: {<<: *home, people: {<<: *people, a: {age: 16, employment_income: 7_224}}}
++  output: *full  # Exclude 602 before the $90 deduction. Pay 12 × 513.
++
++- name: Pupil wages at the applicant limit
++  period: 2026
++  input: {<<: *home, people: {<<: *people, a: {age: 16, employment_income: 7_236}}}
++  output: *full  # Exclude 603 before the $90 deduction. Pay 12 × 513.
++
++- name: Parent and pupil both earn wages
++  period: 2026
++  input:
++    <<: *home
++    people:
++      p: &earner {age: 35, employment_income: 4_800}
++      a: {age: 16, employment_income: 3_600}
++      b: *young
++  output: &paid {in_tanf: 4_956.0000}  # Only 400 - 90 counts. Pay 12 × (513 - 400 / 4).
++
++- name: Pupil farm profit
++  period: 2026
++  input: {<<: *home, people: {<<: *people, a: {age: 16, farm_operations_income: 4_800}}}
++  output: *full  # Exclude 400 in monthly profit. Pay 12 × 513.
++
++- name: Pupil self-employment income
++  period: 2026
++  input: {<<: *home, people: {<<: *people, a: {age: 16, self_employment_income: 4_800}}}
++  output: *full  # Exclude 400 in monthly earnings. Pay 12 × 513.
++
++- name: Worker is explicitly not a full-time student
++  period: 2026
++  input:
++    <<: *home
++    people:
++      p: *parent
++      a: {<<: *worker, is_full_time_student: false}
++      b: {age: 8, is_full_time_student: true}
++  output: *paid  # Count wages. Pay 12 × (513 - 400 / 4).
++
++- name: Worker is out of K-12 school
++  period: 2026
++  input:
++    <<: *home
++    people:
++      p: *parent
++      a: {<<: *worker, is_in_k12_school: false}
++      b: {age: 8, is_in_k12_school: true}
++  output: *paid  # Count wages. Pay 12 × (513 - 400 / 4).
++
++- name: In secondary school at 18
++  period: 2026
++  input: {<<: *home, people: {<<: *people, a: {<<: *worker, age: 18, is_in_secondary_school: true}}}
++  output: *full  # Under 19 in secondary school. Pay 12 × 513.
++
++- name: No school entry at 18
++  period: 2026
++  input: {<<: *home, people: {<<: *people, a: {<<: *worker, age: 18}}}
++  output: *paid  # Outside the nonstudent age limit. Pay 12 × (513 - 100).
++
++- name: Full-time college student at 19
++  period: 2026
++  input: {<<: *home, people: {<<: *people, a: {<<: *worker, age: 19, is_full_time_college_student: true}}}
++  output: *paid  # Outside the student age limit. Pay 12 × (513 - 100).
++
++- name: Parent wages alone
++  period: 2026
++  input: {<<: *home, people: &family {p: *earner, a: {age: 16}, b: *young}}
++  output: *paid  # 12 × (513 - 400 / 4)
++
++- name: Mother aged 17 heads the household
++  period: 2026
++  input: &pair
++    people: {p: &mother {age: 17, employment_income: 4_800}, a: {age: 1}}
++    tax_units: &two {u: {members: [p, a]}}
++    spm_units: *two
++    households: {h: {members: [p, a], state_code: IN}}
++  output: {in_tanf: 3_708.0000}  # 12 × (409 - 400 / 4)
++
++- name: Mother aged 17 reports her child
++  period: 2026
++  input: {<<: *pair, people: {p: {<<: *mother, own_children_in_household: 1}, a: {age: 1}}}
++  output: {in_tanf: 3_708.0000}  # 12 × (409 - 400 / 4)
++
++- name: Parent reports farm profit in monthly total
++  period: 2026
++  input:
++    <<: *home
++    people:
++      <<: *family
++      p:
++        age: 35
++        farm_operations_income: 4_800
++        tanf_gross_earned_income: &monthly
++          2026-01: 400
++          2026-02: 400
++          2026-03: 400
++          2026-04: 400
++          2026-05: 400
++          2026-06: 400
++          2026-07: 400
++          2026-08: 400
++          2026-09: 400
++          2026-10: 400
++          2026-11: 400
++          2026-12: 400
++  output: *paid  # Count 400 once. Pay 12 × (513 - 400 / 4).
++
++- name: Parent farm profit alone
++  period: 2026
++  input: {<<: *home, people: {<<: *family, p: &farmer {age: 35, farm_operations_income: 4_800}}}
++  output: *paid  # 12 × (513 - 4,800 / 12 / 4)
++
++- name: Monthly total alone
++  period: 2026
++  input: {<<: *home, people: {<<: *family, p: {age: 35, tanf_gross_earned_income: *monthly}}}
++  output: *paid  # 12 × (513 - 400 / 4)
++
++- name: Entered zeroes stand beside farm profit
++  period: 2026
++  input:
++    <<: *home
++    people:
++      <<: *family
++      p:
++        <<: *farmer
++        tanf_gross_earned_income:
++          2026-01: 0
++          2026-02: 0
++          2026-03: 0
++          2026-04: 0
++          2026-05: 0
++          2026-06: 0
++          2026-07: 0
++          2026-08: 0
++          2026-09: 0
++          2026-10: 0
++          2026-11: 0
++          2026-12: 0
++  output: *full  # The entered totals hold for each month. Pay 12 × 513.
++
++- name: Missing school entries first
++  period: 2026
++  input: &both
++    people:
++      p: *parent
++      a: *worker
++      b: *young
++      q: *parent
++      c: &student {<<: *worker, is_full_time_student: true}
++      d: &junior {age: 8, is_full_time_student: true}
++    tax_units: &units {u: {members: *members}, v: {members: &others [q, c, d]}}
++    spm_units: *units
++    households: {h: {members: *members, state_code: IN}, i: {members: *others, state_code: IN}}
++  output: {in_tanf: [6_156.0000, 6_156.0000]}  # Each excludes 400 and gets 12 × 513.
++
++- name: Entered school status first
++  period: 2026
++  input:
++    <<: *both
++    people: {p: *parent, a: *student, b: *junior, q: *parent, c: *worker, d: *young}
++  output: {in_tanf: [6_156.0000, 6_156.0000]}  # Each excludes 400 and gets 12 × 513.
++
++- name: November 2007 retains the earlier treatment
++  period: 2007-11
++  input: &historic
++    <<: *home
++    households: {h: {members: *members, state_code: {2007: IN}}}
++    people:
++      p: {age: {2007: 35}}
++      a: {age: {2007: 16}, tanf_gross_earned_income: 400}
++      b: {age: {2007: 8}}
++  output: {in_tanf_countable_earned_income: 100.0000}  # 400 / 4
++
++- name: December 2007 starts the pupil exclusion
++  period: 2007-12
++  input: *historic
++  output: {in_tanf_countable_earned_income: 0.0000}  # (400 - 400) / 4
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/in/fssa/tanf/in_tanf_farm_profit.yaml b/policyengine_us/tests/policy/baseline/gov/states/in/fssa/tanf/in_tanf_farm_profit.yaml
+index 1bda58b15b2d..83e0eb425e50 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/in/fssa/tanf/in_tanf_farm_profit.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/in/fssa/tanf/in_tanf_farm_profit.yaml
+@@ -156,7 +156,7 @@
+       <<: *people
+       p: {age: 35}
+       a: {age: 16, is_full_time_student: true, is_in_secondary_school: true, self_employment_income: 6_000}
+-  output: *reduced  # 12 × (513 - 125)
++  output: *full  # 470 IAC 10.3-4-4(a)(9) excludes pupil self-employment income. Pay 12 × 513.
+ 
+ - name: Only the first family has farm profit
+   period: 2026
+@@ -307,3 +307,93 @@
+   period: 2026
+   input: {<<: *two, people: {<<: *both, p: *farmer, q: *total}}
+   output: {in_tanf: [4_656.0000, 4_956.0000]}  # The same two grants
++
++- name: Entered months hold the whole seasonal profit
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: &season {age: 35, farm_operations_income: 9_000, tanf_gross_earned_income: {2026-10: 3_000, 2026-11: 3_000, 2026-12: 3_000}}}}
++  output: {in_tanf: 4_617.0000}  # Section 3410.10. 9 × 513, and 3,000 - 90 > 513 from October.
++
++- name: Entered months hold a part of the profit
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: {age: 35, farm_operations_income: 4_800, tanf_gross_earned_income: {2026-10: 400, 2026-11: 400, 2026-12: 400}}}}
++  output: {in_tanf: 4_956.0000}  # 1,200 < 4,800, so the other months get 4,800 / 12. 12 × (513 - 400 / 4).
++
++- name: Six months without earnings and six months of profit
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: {age: 35, farm_operations_income: 4_800, tanf_gross_earned_income: {2026-01: 0, 2026-02: 0, 2026-03: 0, 2026-04: 0, 2026-05: 0, 2026-06: 0, 2026-07: 800, 2026-08: 800, 2026-09: 800, 2026-10: 800, 2026-11: 800, 2026-12: 800}}}}
++  output: {in_tanf: 3_078.0000}  # 6 × 513, and 800 - 90 > 513 from July.
++
++- name: A seasonal farmer first and a farmer with yearly profit second
++  period: 2026
++  input: {<<: *two, people: {<<: *both, p: *season, q: *farmer}}
++  output: {in_tanf: [4_617.0000, 4_656.0000]}  # 9 × 513 and 12 × (513 - 125)
++
++- name: A farmer with yearly profit first and a seasonal farmer second
++  period: 2026
++  input: {<<: *two, people: {<<: *both, p: *farmer, q: *season}}
++  output: {in_tanf: [4_656.0000, 4_617.0000]}  # The same two grants
++
++- name: Extra wages in one entered month beside a yearly job and yearly profit
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: {age: 35, employment_income: 4_800, farm_operations_income: 1_200, tanf_gross_earned_income: {2026-01: 1_500}}}}
++  output: {in_tanf: 4_268.0000}  # 1,500 isn't the profit of 1,200. 11 × (513 - 500 / 4), and 1,500 - 90 > 513 in January.
++
++- name: Wages and a twelfth of the profit in each entered month
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: &side {age: 35, farm_operations_income: 1_200, tanf_gross_earned_income: {2026-01: 700, 2026-02: 700, 2026-03: 700}}}}
++  output: {in_tanf: 4_392.0000}  # 2,100 holds other pay. 9 × (513 - 100 / 4), and 700 - 90 > 513 until March.
++
++- name: Entered months exceed the profit by more than a dollar a month
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: {age: 35, farm_operations_income: 9_000, tanf_gross_earned_income: {2026-10: 3_000, 2026-11: 3_000, 2026-12: 3_013}}}}
++  output: {in_tanf: 0.0000}  # 9,013 holds other pay, and 9,000 / 12 - 90 > 513.
++
++- name: A season in whole dollars below the profit
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: {age: 35, farm_operations_income: 8_000, tanf_gross_earned_income: {2026-07: 1_333, 2026-08: 1_333, 2026-09: 1_333, 2026-10: 1_333, 2026-11: 1_333, 2026-12: 1_333}}}}
++  output: {in_tanf: 3_078.0000}  # 6 × 1,333 = 7,998. 6 × 513, and 1,333 - 90 > 513 from July.
++
++- name: A season in whole dollars above the profit
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: {age: 35, farm_operations_income: 10_000, tanf_gross_earned_income: {2026-07: 1_667, 2026-08: 1_667, 2026-09: 1_667, 2026-10: 1_667, 2026-11: 1_667, 2026-12: 1_667}}}}
++  output: {in_tanf: 3_078.0000}  # 6 × 1,667 = 10,002. 6 × 513, and 1,667 - 90 > 513 from July.
++
++- name: Wages beside yearly profit first and a seasonal farmer second
++  period: 2026
++  input: {<<: *two, people: {<<: *both, p: *side, q: *season}}
++  output: {in_tanf: [4_392.0000, 4_617.0000]}  # 9 × (513 - 25) and 9 × 513
++
++- name: A seasonal farmer first and wages beside yearly profit second
++  period: 2026
++  input: {<<: *two, people: {<<: *both, p: *season, q: *side}}
++  output: {in_tanf: [4_617.0000, 4_392.0000]}  # The same two grants
++
++- name: Half a year of equal wages and profit matches the year's profit
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: &even {age: 35, employment_income: 4_800, farm_operations_income: 4_812, tanf_gross_earned_income: &half {2026-01: 801, 2026-02: 801, 2026-03: 801, 2026-04: 801, 2026-05: 801, 2026-06: 801}}}}
++  output: {in_tanf: 0.0000}  # 6 × 801 = 4,806 by chance. Each month has 400 + 401, and 801 - 90 > 513.
++
++- name: Half a year of equal self-employment income and farm profit matches too
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: {age: 35, self_employment_income: 4_800, farm_operations_income: 4_812, tanf_gross_earned_income: *half}}}
++  output: {in_tanf: 0.0000}  # 400 + 401 in each month, and 801 - 90 > 513
++
++- name: Three months of wages match the year's profit
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: {age: 35, employment_income: 4_800, farm_operations_income: 1_200, tanf_gross_earned_income: {2026-01: 400, 2026-02: 400, 2026-03: 400}}}}
++  output: {in_tanf: 4_731.0000}  # 3 × 400 = 1,200 by chance. 3 × (513 - 400 / 4) + 9 × (513 - 500 / 4)
++
++- name: A season beside wages entered as zero
++  period: 2026
++  input: {<<: *home, people: {<<: *people, p: {<<: *season, employment_income: 0, self_employment_income: 0}}}
++  output: {in_tanf: 4_617.0000}  # Section 3410.10. 9 × 513, and 3,000 - 90 > 513 from October.
++
++- name: Yearly profit beside wages first and the same totals of a season second
++  period: 2026
++  input: {<<: *two, people: {<<: *both, p: *even, q: &spring {age: 35, farm_operations_income: 4_812, tanf_gross_earned_income: *half}}}
++  output: {in_tanf: [0.0000, 3_078.0000]}  # 801 - 90 > 513 all year, and 6 × 513 from July
++
++- name: The same totals of a season first and yearly profit beside wages second
++  period: 2026
++  input: {<<: *two, people: {<<: *both, p: *spring, q: *even}}
++  output: {in_tanf: [3_078.0000, 0.0000]}  # The same two grants
+diff --git a/policyengine_us/tests/test_check_formulas_batch.py b/policyengine_us/tests/test_check_formulas_batch.py
+new file mode 100644
+index 000000000000..f0bd3bdecfc9
+--- /dev/null
++++ b/policyengine_us/tests/test_check_formulas_batch.py
+@@ -0,0 +1,26 @@
++"""Only for the batch check: the source checks of policyengine-core against main."""
++
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++
++@pytest.mark.parametrize("check", ["check-formulas", "check-usage"])
++def test_no_rule_has_more_findings_than_main(check):
++    run = subprocess.run(
++        [
++            sys.executable,
++            "-m",
++            "policyengine_core.scripts.policyengine_command",
++            check,
++            "--base-ref",
++            "HEAD",
++        ],
++        cwd=Path(__file__).parents[2],
++        capture_output=True,
++        text=True,
++    )
++    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
++    assert "nothing was scanned" not in run.stdout + run.stderr
+diff --git a/policyengine_us/tools/general.py b/policyengine_us/tools/general.py
+index 3ecd0865a55f..4c823479e2b5 100644
+--- a/policyengine_us/tools/general.py
++++ b/policyengine_us/tools/general.py
+@@ -426,6 +426,14 @@ def earliest_input_year(simulation):
+     that read this cache their result, so inputs set after they have run do
+     not change it.
+     """
++    return min(
++        (period.start.year for _, _, period in _visible_inputs(simulation)),
++        default=None,
++    )
++
++
++def _visible_inputs(simulation):
++    """Stored input keys that count toward the start of the input history."""
+     visible_branches = set(simulation._get_visible_branch_names())
+     variables = simulation.tax_benefit_system.variables
+     periods_by_variable = {}
+@@ -446,13 +454,97 @@ def earliest_input_year(simulation):
+             and not variables[variable].is_neutralized
+         ):
+             periods_by_variable.setdefault(variable, set()).add((branch_name, period))
+-    years = [
+-        period.start.year
+-        for variable, input_keys in periods_by_variable.items()
+-        for branch_name, period in input_keys
+-        & set(simulation.get_holder(variable).get_known_branch_periods())
++    for variable, input_keys in periods_by_variable.items():
++        stored = simulation.get_holder(variable).get_known_branch_periods()
++        for branch_name, period in input_keys.intersection(stored):
++            yield variable, branch_name, period
++
++
++def earliest_input_year_by_household(simulation):
++    """For each person, the earliest year their household holds an input for.
++
++    earliest_input_year asks this of everybody at once, so an unrelated
++    household's input moves its answer. The same inputs count here. Infinity
++    stands for a household without any.
++
++    The stored arrays can't tell whose input a value is: once one person
++    supplies a variable, Core fills the year with defaults for everybody else.
++    The situation's own records can. A group's input counts for the household
++    of each member. An array set after the simulation was built holds a value
++    for everybody, zeros included, so it counts for every household. Without
++    records, as in a dataset, or with a single household, this is
++    earliest_input_year.
++    """
++    from policyengine_us.tools.marital_units import _dated_values
++    from policyengine_us.variables.gov.simulation.behavioral_response_measurements import (
++        PRE_RESPONSE_INPUTS,
++    )
++    from policyengine_us.variables.input.employer_payroll import (
++        _PAYROLL_OVERRIDE_NAMES,
++    )
++
++    situation = (
++        getattr(simulation, "situation_input", None)
++        or getattr(simulation, "_ltss_builder_input", None)
++        or {}
++    )
++    people = len(situation.get("people") or {})
++    households = simulation.populations["household"]
++    # Axes repeat the people and groups of the records in the same order.
++    cells = simulation.persons.count // people if people else 1
++    if not people or households.count == cells:
++        first = earliest_input_year(simulation)
++        return np.full(simulation.persons.count, np.inf if first is None else first)
++
++    # The model stores inputs of these variables under another name. It renames
++    # them before it builds the arrays, so they don't look like one set later.
++    renamed = {
++        **PRE_RESPONSE_INPUTS,
++        **_PAYROLL_OVERRIDE_NAMES,
++        "state_code_str": "state_code",
++    }
++    stored = set()
++    set_later = []
++    for name, branch, period in _visible_inputs(simulation):
++        stored.add((name, period.start.year))
++        later = getattr(simulation.get_holder(name), "_ltss_set_inputs", ())
++        if (branch, period) in later:
++            set_later.append(period.start.year)
++
++    default = (
++        getattr(simulation, "_ltss_builder_default_period", None)
++        or simulation.default_input_period
++    )
++    inputs = [
++        (row, name, values)
++        for population in simulation.populations.values()
++        for row, record in enumerate(
++            (situation.get(population.entity.plural) or {}).values()
++        )
++        for name, values in record.items()
++    ]
++    inputs += [
++        (axis.get("index") or 0, axis["name"], {axis.get("period") or default: True})
++        for group in situation.get("axes") or ()
++        for axis in group
+     ]
+-    return min(years, default=None)
++    household_of = households.members_entity_id[:people]
++    first = np.full(households.count // cells, np.inf)
++    for row, name, values in inputs:
++        for start, _ in _dated_values({name: values}, name, default):
++            own = {(name, start.year), (renamed.get(name, name), start.year)}
++            for stored_name, year in own & stored:
++                population = simulation.get_holder(stored_name).population
++                members = (
++                    row
++                    if population.entity.is_person
++                    else population.members_entity_id[:people] == row
++                )
++                home = household_of[members]
++                first[home] = np.minimum(first[home], year)
++
++    first = np.minimum(first, min(set_later, default=np.inf))
++    return np.tile(first, cells)[households.members_entity_id]
+ 
+ 
+ def on_federal_return(person, period):
+diff --git a/policyengine_us/variables/gov/hhs/medicare/eligibility/medicare_irmaa_magi_two_years_prior.py b/policyengine_us/variables/gov/hhs/medicare/eligibility/medicare_irmaa_magi_two_years_prior.py
+index c4581c42575d..9ba830712643 100644
+--- a/policyengine_us/variables/gov/hhs/medicare/eligibility/medicare_irmaa_magi_two_years_prior.py
++++ b/policyengine_us/variables/gov/hhs/medicare/eligibility/medicare_irmaa_magi_two_years_prior.py
+@@ -49,8 +49,9 @@ class medicare_irmaa_magi_two_years_prior(Variable):
+         "Modified adjusted gross income from two years before the benefit "
+         "year, which sets Medicare IRMAA charges "
+         "(medicare_irmaa_tax_year_magi for that year). Callers may provide "
+-        "this value directly for the benefit year. "
+-        "When the simulation holds no input for the year two years prior or "
++        "this value directly for the benefit year, including zero for a "
++        "known zero MAGI. "
++        "When the household holds no input for the year two years prior or "
+         "any earlier year, every input would read as its default there, so "
+         "PolicyEngine instead uses the IRMAA MAGI of the earliest year it "
+         "holds inputs for (no earlier than 2015, the first year it models), "
+@@ -58,9 +59,12 @@ class medicare_irmaa_magi_two_years_prior(Variable):
+         "calibration.gov.cbo.income_by_source.adjusted_gross_income_per_capita, "
+         "the index that extends single-year datasets to later years. A "
+         "single-year dataset thus supplies its own year's income to the two "
+-        "benefit years whose income year precedes it. Any input supplied for "
+-        "the year two years prior, or earlier, turns this off: the year's "
+-        "inputs are then taken as given. "
++        "benefit years whose income year precedes it. Any input the household "
++        "holds for the year two years prior, or earlier, turns this off: the "
++        "year's inputs are then taken as given. Another household's input in "
++        "the same simulation doesn't. An array set after the simulation was "
++        "built is an input of every household, and a dataset counts as one "
++        "household. "
+         "When the earliest input year is the benefit year itself, as for a "
+         "household entered for one year or a dataset's own year, the income "
+         "two years prior is imputed from the benefit year's income, so the "
+@@ -82,30 +86,39 @@ class medicare_irmaa_magi_two_years_prior(Variable):
+ 
+     def formula(tax_unit, period, parameters):
+         prior_period = period.offset(-2, "year")
+-        first_input_year = earliest_input_year(tax_unit.simulation)
+-        if first_input_year is None or prior_period.start.year < first_input_year:
+-            # Inputs start after the year two years prior. Use the earliest
+-            # year that has them, which may be the benefit year itself.
+-            source_year = max(
+-                (period.start.year if first_input_year is None else first_input_year),
+-                FIRST_MODELED_YEAR,
+-            )
+-            source_period = period.offset(source_year - period.start.year, "year")
++        simulation = tax_unit.simulation
++        # Each return follows its own household's inputs, not a neighbor's.
++        # Without any, the benefit year stands in.
++        first_input_year = tax_unit.min(earliest_input_year_by_household(simulation))
++        first_input_year = where(
++            np.isfinite(first_input_year), first_input_year, period.start.year
++        )
++        # Where inputs start after the year two years prior, use the earliest
++        # year that has them, which may be the benefit year itself.
++        source_year = where(
++            first_input_year <= prior_period.start.year,
++            prior_period.start.year,
++            max_(first_input_year, FIRST_MODELED_YEAR),
++        )
++        result = tax_unit.empty_array()
++        for year in np.unique(source_year[source_year >= FIRST_MODELED_YEAR]):
++            source_period = period.offset(int(year) - period.start.year, "year")
+             magi = tax_unit("medicare_irmaa_tax_year_magi", source_period)
+-            index = reduce(getattr, LOOKBACK_DEFLATOR.split("."), parameters)
+-            return (
+-                magi
+-                * index_at(index, prior_period.start)
+-                / index_at(index, source_period.start)
+-            )
+-        if prior_period.start.year >= FIRST_MODELED_YEAR:
+-            return tax_unit("medicare_irmaa_tax_year_magi", prior_period)
++            if source_period != prior_period:
++                index = reduce(getattr, LOOKBACK_DEFLATOR.split("."), parameters)
++                magi = (
++                    magi
++                    * index_at(index, prior_period.start)
++                    / index_at(index, source_period.start)
++                )
++            result = where(source_year == year, magi, result)
++        if np.all(source_year >= FIRST_MODELED_YEAR):
++            return result
+         # Inputs reach back to 2013 or 2014, before the parameters begin, so
+         # income for those years cannot be computed. Use income provided for
+         # them and treat the rest as zero. Reading stored values computes and
+         # caches nothing for those years; tax unit roles are the benefit
+         # year's.
+-        simulation = tax_unit.simulation
+         filer_amounts = parameters(
+             period
+         ).gov.irs.ald.filer_amounts_recorded_on_dependents
+@@ -135,4 +148,4 @@ class medicare_irmaa_magi_two_years_prior(Variable):
+             if variable not in filer_amounts:
+                 amount = where(dependent, 0, amount)
+             magi = magi + tax_unit.sum(amount)
+-        return magi
++        return where(source_year < FIRST_MODELED_YEAR, magi, result)
+diff --git a/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_countable_earned_income.py b/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_countable_earned_income.py
+index 9b927caf8282..f583be56f1fe 100644
+--- a/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_countable_earned_income.py
++++ b/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_countable_earned_income.py
+@@ -3,9 +3,9 @@ from importlib import import_module
+ from policyengine_us.model_api import *
+ 
+ # The state directory name "in" is a Python keyword.
+-counted_profit = import_module(
++counted_earnings = import_module(
+     "policyengine_us.variables.gov.states.in.fssa.tanf.income.in_tanf_gross_income"
+-).counted_profit
++).counted_earnings
+ 
+ 
+ class in_tanf_countable_earned_income(Variable):
+@@ -25,9 +25,8 @@ class in_tanf_countable_earned_income(Variable):
+         p = parameters(period).gov.states["in"].fssa.tanf.income.deductions
+         person = spm_unit.members
+         participating = person("in_tanf_is_participating_member", period)
+-        profit = counted_profit(person, period)
+         gross_earned = where(
+-            participating, person("tanf_gross_earned_income", period) + profit, 0
++            participating, counted_earnings(person, period, parameters), 0
+         )
+         # 75% disregard per 470 IAC 10.3-4-4(d)(1)
+         return spm_unit.sum(gross_earned * (1 - p.benefit.earned_income_disregard.rate))
+diff --git a/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_countable_earned_income_for_eligibility.py b/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_countable_earned_income_for_eligibility.py
+index b00ebcb105c6..c512a3bc7a68 100644
+--- a/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_countable_earned_income_for_eligibility.py
++++ b/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_countable_earned_income_for_eligibility.py
+@@ -3,9 +3,9 @@ from importlib import import_module
+ from policyengine_us.model_api import *
+ 
+ # The state directory name "in" is a Python keyword.
+-counted_profit = import_module(
++counted_earnings = import_module(
+     "policyengine_us.variables.gov.states.in.fssa.tanf.income.in_tanf_gross_income"
+-).counted_profit
++).counted_earnings
+ 
+ 
+ class in_tanf_countable_earned_income_for_eligibility(Variable):
+@@ -32,9 +32,8 @@ class in_tanf_countable_earned_income_for_eligibility(Variable):
+         flat = p.eligibility.flat_disregard
+         person = spm_unit.members
+         participating = person("in_tanf_is_participating_member", period)
+-        profit = counted_profit(person, period)
+         gross_earned = where(
+-            participating, person("tanf_gross_earned_income", period) + profit, 0
++            participating, counted_earnings(person, period, parameters), 0
+         ).astype(np.float64)
+ 
+         # (c)(1): $90 per earner
+diff --git a/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_gross_income.py b/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_gross_income.py
+index 383c307afe7b..f9bc648a0f40 100644
+--- a/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_gross_income.py
++++ b/policyengine_us/variables/gov/states/in/fssa/tanf/income/in_tanf_gross_income.py
+@@ -8,6 +8,13 @@ from policyengine_us.variables.gov.hhs.tanf.cash.income._farm_and_partnership_pr
+ from policyengine_us.variables.gov.states.de.dss.poc.de_poc_countable_income import (
+     reported,
+ )
++from policyengine_us.variables.gov.states.hi.dhs.tanf._entries import (
++    full_time_student,
++    has_entry,
++)
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    linked_child_count,
++)
+ 
+ 
+ def is_clear_member(person, year):
+@@ -26,13 +33,69 @@ def is_clear_member(person, year):
+     return (head | spouse) & ~home.any(possible_child)
+ 
+ 
+-def counted_profit(person, period):
+-    """The month's profit, unless the person's total earnings are entered."""
+-    profit = farm_and_partnership_profit(person, period.this_year) / MONTHS_IN_YEAR
++def counted_profit(person, period, parameters):
++    """The month's profit, unless entered totals of earnings already hold it.
++
++    A month's own total does. So do the totals of other months if they match
++    the year's profit, as FSSA 3410.10 leaves seasonal profit in its season,
++    and the person has no wages or self-employment income for the year.
++    """
++    year = period.this_year
++    name = "tanf_gross_earned_income"
++    profit = farm_and_partnership_profit(person, year)
+     if not np.any(profit > 0):
+         return profit
+-    entered = reported(person, "tanf_gross_earned_income", period)
+-    return where(is_clear_member(person, period.this_year) & ~entered, profit, 0)
++    total = np.zeros(person.count)
++    for month in year.get_subperiods(MONTH):
++        if has_input_for_period(person.simulation, name, month):
++            total += where(reported(person, name, month), person(name, month), 0)
++    # Whole dollars can miss the year's profit by a dollar a month. Totals beyond
++    # that hold other pay, such as wages, and don't show a season.
++    season = (total > 0) & (np.abs(total - profit) <= MONTHS_IN_YEAR)
++    # Beside yearly wages a match can be chance: half a year of equal wages and
++    # profit adds up to the year's profit. The list of sources starts in July 2010.
++    date = "2010-07-01" if period.start < (2010, 7, 1) else period
++    sources = parameters(date).gov.hhs.tanf.cash.income.sources.earned
++    season &= ~np.any([person(source, year) != 0 for source in sources], axis=0)
++    held = reported(person, name, period) | season
++    return where(is_clear_member(person, year) & ~held, profit, 0) / MONTHS_IN_YEAR
++
++
++def is_full_time_pupil(person, period, parameters):
++    """Whether a person is a dependent child of the case who studies full time.
++
++    Without an entry the model takes everybody of 5 to 17 as a full-time
++    pupil. Somebody who files, has a child or is the oldest in the home can
++    be the caretaker of the case, so main's result stays there.
++    """
++    year = period.this_year
++    # The federal age limits start in July 2010. Earlier months use them too.
++    date = "2010-07-01" if period.start < (2010, 7, 1) else period
++    limits = parameters(date).gov.hhs.tanf.cash.eligibility.age_limit
++    age = person("age", year)
++    secondary = person("is_in_secondary_school", year)
++    child = age < where(secondary, limits.student, limits.non_student)
++    caretaker = (
++        person("is_tax_unit_head_or_spouse", year)
++        | person("is_parent", year)
++        | (person("own_children_in_household", year) > 0)
++        | (linked_child_count(person, year) > 0)
++        | (age == person.spm_unit.max(age))
++    )
++    # One family's school entry sets the others' blank answers to false.
++    own = has_entry(person, "is_full_time_student", period)
++    full_time = full_time_student(person, period) | (secondary & ~own)
++    return child & ~caretaker & full_time
++
++
++def counted_earnings(person, period, parameters):
++    """Monthly earnings, farm and partnership profit included."""
++    profit = counted_profit(person, period, parameters)
++    earned = person("tanf_gross_earned_income", period) + profit
++    # 470 IAC 10.3-4-4(a)(9), filed on October 31, 2007.
++    if period.start < (2007, 12, 1):
++        return earned
++    return where(is_full_time_pupil(person, period, parameters), 0, earned)
+ 
+ 
+ class in_tanf_gross_income(Variable):
+@@ -43,6 +106,8 @@ class in_tanf_gross_income(Variable):
+     definition_period = MONTH
+     reference = (
+         "https://iga.in.gov/laws/2025/ic/titles/12/#12-14-1-1.7",
++        "https://www.law.cornell.edu/regulations/indiana/470-IAC-10.3-4-4",
++        "https://www.in.gov/fssa/dfr/files/2800.pdf#page=10",
+         # PDF pages 6, 11
+         "https://www.in.gov/fssa/dfr/files/2800.pdf#page=6",
+     )
+@@ -51,9 +116,7 @@ class in_tanf_gross_income(Variable):
+     def formula(spm_unit, period, parameters):
+         person = spm_unit.members
+         participating = person("in_tanf_is_participating_member", period)
+-        earned = person("tanf_gross_earned_income", period) + counted_profit(
+-            person, period
+-        )
++        earned = counted_earnings(person, period, parameters)
+         return spm_unit.sum(where(participating, earned, 0)) + spm_unit(
+             "in_tanf_unearned_income", period
+         )
