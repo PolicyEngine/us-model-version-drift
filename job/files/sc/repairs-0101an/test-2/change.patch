@@ -1,0 +1,2335 @@
+diff --git a/changelog.d/il-first-birth-dependent-mother.fixed.md b/changelog.d/il-first-birth-dependent-mother.fixed.md
+new file mode 100644
+index 000000000000..9dc392b2543b
+--- /dev/null
++++ b/changelog.d/il-first-birth-dependent-mother.fixed.md
+@@ -0,0 +1 @@
++Illinois preschool and Prevention Initiative now count a teenage first birth when a parent claimed as a dependent reports only a count of own children and the oldest of them at home is under 18. Without linked children less than 12 years younger, the count must cover everyone at home at least 12 years younger, apart from brothers, sisters and other people's children shown by parent IDs. A child under 12 gets the points only if the child can be that parent's own or the answer for the whole family is entered. A 3-year-old beside a 22-year-old sister and her 4-year-old no longer shares the sister's points when parent IDs show who is who, so a place worth $8,500 a year becomes $0. Another household's entry of `is_child` or `il_isbe_was_teen_parent_at_first_birth` in the same calculation no longer takes these points from a household without that entry. In 2026, a family earning $24,404 with an 18-year-old dependent parent and a 3-year-old child now qualifies for a preschool place worth $8,500 a year for a full day or $3,900 for a half day, up from $0. A qualifying Prevention Initiative place is worth $13,379 a year.
+diff --git a/changelog.d/later-entries-count.fixed.md b/changelog.d/later-entries-count.fixed.md
+new file mode 100644
+index 000000000000..455954422197
+--- /dev/null
++++ b/changelog.d/later-entries-count.fixed.md
+@@ -0,0 +1 @@
++An amount that a script sets after it has built the household now counts as entered, for example `simulation.set_input("is_in_k12_school", 2026, [False, False])`. Some rules ask whether somebody entered a value. Before, the new value was stored, but these rules took it for blank and used their own estimate instead. In Delaware's child care program, $12,000 of pay of a child of 15 didn't count, although the script had said that the child isn't in school. Now $1,000 a month counts, as it does if the household itself holds the entry. A zero or false counts as an entry too. An array that a script read from the simulation and sets again unchanged doesn't. An amount set for a month counts for that month, and one set for a year counts for each month that it fills. Values that the model works out still don't count as entered.
+diff --git a/policyengine_us/system.py b/policyengine_us/system.py
+index d51c421c130f..e68209da97f6 100644
+--- a/policyengine_us/system.py
++++ b/policyengine_us/system.py
+@@ -57,6 +57,12 @@ from policyengine_core.parameters.operations.uprate_parameters import (
+ from .tools.alaska_pfd_inputs import record_alaska_pfd_input_sources
+ from .tools.default_uprating import add_default_uprating
+ from .tools.general import record_model_variable_classes
++from .tools.later_entries import (
++    drop_deleted_entries,
++    note_later_entry,
++    own_input_periods,
++    repeats_stored,
++)
+ from .tools.marital_units import infer_missing_marital_units
+ from .tools.only_household import put_everyone_in_only_household
+ from .tools.tax_unit_roles import complete_missing_tax_unit_roles
+@@ -213,6 +219,25 @@ _IN_CSRA_CALC = ContextVar("_ltss_in_csra_calc", default=False)
+ _ENTITY_BUILD_SIMULATION = ContextVar("_entity_build_simulation", default=None)
+ 
+ 
++def _set_by_script(simulation, branch_name):
++    """Whether a script, not the model, sets this input for the simulation itself.
++
++    The model sets inputs of its own while a simulation is being built or
++    reloaded, and on branches while a formula is being calculated. An input for
++    another branch's name isn't one for this simulation.
++    """
++    if (
++        _IN_CSRA_BUILD.get()
++        or _IN_CSRA_CALC.get()
++        or branch_name != getattr(simulation, "branch_name", None)
++    ):
++        return False
++    # The baseline branches off before its simulation is finished.
++    while getattr(simulation, "parent_branch", None) is not None:
++        simulation = simulation.parent_branch
++    return not getattr(simulation, "_being_built", False)
++
++
+ def _core_latest_input_key(p_obj, def_period="month"):
+     from policyengine_core import periods as pe_periods
+ 
+@@ -830,11 +855,17 @@ def _install_ltci_multidim_hook():
+             is_noop_h = is_live_rt and _is_noop_h_write(
+                 sim_s, self, period, array, branch_name
+             )
++            by_script = _set_by_script(sim_s, branch_name) and not repeats_stored(
++                self, branch_name, period, array
++            )
++            held = own_input_periods(self, branch_name) if by_script else None
+             res = orig_h_set_input(self, period, array, branch_name=branch_name)
+             # Batch 6 R60 P2 #2: an ignored write to a neutralized variable
+             # must NEVER mutate explicit markers, _ltss_set_inputs, or _inputs_set.
+             if getattr(self.variable, "is_neutralized", False):
+                 return res
++            if by_script:
++                note_later_entry(self, branch_name, period, array, held)
+             if is_noop_h:
+                 return res
+             if is_live_rt:
+@@ -977,6 +1008,7 @@ def _install_ltci_multidim_hook():
+         @wraps(orig_h_del)
+         def wrapped_h_del(self, period=None, *args, **kwargs):
+             res = orig_h_del(self, period, *args, **kwargs)
++            drop_deleted_entries(self)
+             bn_d = args[0] if len(args) >= 1 else kwargs.get("branch_name", "default")
+             # Batch 6 R70 P2 #2: discard deleted (branch, period) entries from
+             # _ltss_set_inputs so deleting a named-branch ABD override restores
+@@ -5679,6 +5711,7 @@ class Simulation(
+     default_input_period = CURRENT_YEAR
+ 
+     def __init__(self, *args, **kwargs):
++        self._being_built = True
+         self._ltss_ever_computed = False
+         self._ltss_has_any_input = False
+         start_instant: Annotated[str, "ISO date format YYYY-MM-DD"] = kwargs.pop(
+@@ -5724,6 +5757,7 @@ class Simulation(
+         _rebuild_baseline_branch(self)
+         _fill_ltci_reformed_missing_rows(self, super().set_input)
+         self._ltss_init_done = True
++        self._being_built = False
+ 
+     def set_input(self, variable_name, period, value):
+         if _is_ignored_ltss_set_input(self, variable_name, period):
+@@ -7736,6 +7770,7 @@ class Microsimulation(
+     default_input_period = _DEFAULT_TIME_PERIOD
+ 
+     def __init__(self, *args, **kwargs):
++        self._being_built = True
+         self._ltss_ever_computed = False
+         self._ltss_has_any_input = False
+         start_instant: Annotated[str, "ISO date format YYYY-MM-DD"] = kwargs.pop(
+@@ -7833,6 +7868,7 @@ class Microsimulation(
+         _rebuild_baseline_branch(self)
+         _fill_ltci_reformed_missing_rows(self, super().set_input)
+         self._ltss_init_done = True
++        self._being_built = False
+ 
+     def set_input(self, variable_name, period, value):
+         if _is_ignored_ltss_set_input(self, variable_name, period):
+diff --git a/policyengine_us/tests/core/test_later_entries.py b/policyengine_us/tests/core/test_later_entries.py
+new file mode 100644
+index 000000000000..0004948a2815
+--- /dev/null
++++ b/policyengine_us/tests/core/test_later_entries.py
+@@ -0,0 +1,794 @@
++"""An amount that a script sets after the build counts as entered.
++
++``reported`` and ``entered_values`` tell an entry from a blank by the household
++records, which don't learn of an array that a script sets later with
++``simulation.set_input``. The rules that ask them must pay the same for the same
++amounts, whether the records hold them or a script sets them afterwards. The
++inputs that the model sets for itself, while it builds a simulation or on a
++branch inside a formula, leave a blank blank.
++"""
++
++import numpy as np
++import pandas as pd
++import pytest
++from policyengine_core.data import Dataset
++from policyengine_core.periods import period as to_period
++from policyengine_core.reforms import Reform
++from policyengine_core.simulations.simulation_builder import SimulationBuilder
++from policyengine_core.variables import Variable
++
++from policyengine_us import Microsimulation, Simulation
++from policyengine_us.entities import Person
++from policyengine_us.system import system
++from policyengine_us.tools.social_security_inputs import (
++    export_source_inputs,
++    reload_source_inputs,
++)
++from policyengine_us.variables.gov.states.de.dss.poc.de_poc_countable_income import (
++    entered_values,
++    reported,
++)
++from policyengine_us.variables.gov.states.il.dhs.ccap.il_ccap_countable_income import (
++    yearly_amount,
++)
++from policyengine_us.variables.gov.states.il.hfs._yearly_countable_income import (
++    hbwd_input_cents,
++)
++from policyengine_us.variables.gov.states.il.isbe.eligibility.il_isbe_was_teen_parent_at_first_birth import (
++    isbe_parent,
++)
++from policyengine_us.variables.gov.states.me.dhhs.tanf.income.deductions.me_tanf_support_ties_known import (
++    reported_nonparent,
++)
++
++YEAR = 2026
++MONTHS = [f"{YEAR}-{month:02}" for month in range(1, 13)]
++SCHOOL = "is_in_k12_school"
++STUDENT = "is_full_time_student"
++EARNED = "tanf_gross_earned_income"
++WAGES = "employment_income"
++HBWD_EARNINGS = "il_hbwd_countable_earned_income"
++
++
++def families(state, *homes):
++    """The records of one household for each dictionary of people."""
++    people, groups = {}, {}
++    for number, home in enumerate(homes):
++        members = {f"{name}_{number}": entries for name, entries in home.items()}
++        people |= members
++        groups[f"home_{number}"] = list(members)
++    return {
++        "people": people,
++        "spm_units": {name: {"members": group} for name, group in groups.items()},
++        "households": {
++            name: {"members": group, "state_code": {YEAR: state}}
++            for name, group in groups.items()
++        },
++    }
++
++
++def parent_and_child(state, name=None, values=(), period=YEAR):
++    """A parent and a child of 4 in full-time care, and an entry for each.
++
++    ``None`` leaves that person's entry blank.
++    """
++    parent = {"age": {YEAR: 35}}
++    child = {
++        "age": {YEAR: 4},
++        "childcare_hours_per_day": {YEAR: 8},
++        "childcare_days_per_week": {YEAR: 5},
++    }
++    for person, value in zip((parent, child), values):
++        if value is not None:
++            person[name] = {period: value}
++    return Simulation(situation=families(state, {"parent": parent, "child": child}))
++
++
++def working_teen(*answers):
++    """A parent and a child of 15 who earns $12,000, and whether each is in school.
++
++    ``None``, or no answer at all, leaves that person's entry blank.
++    """
++    parent = {"age": {YEAR: 35}}
++    child = {"age": {YEAR: 15}, WAGES: {YEAR: 12_000}}
++    for person, answer in zip((parent, child), answers):
++        if answer is not None:
++            person[SCHOOL] = {YEAR: answer}
++    return Simulation(situation=families("DE", {"parent": parent, "child": child}))
++
++
++def countable_income(simulation):
++    return simulation.calculate("de_poc_countable_income", MONTHS[0])
++
++
++def who_entered(simulation, name, period=YEAR):
++    population = simulation.populations[
++        simulation.tax_benefit_system.variables[name].entity.key
++    ]
++    return reported(population, name, to_period(period)).tolist()
++
++
++# --- The same amounts pay the same, in the records or afterwards ----------------
++
++
++def test_a_yearly_answer_in_delaware():
++    later = working_teen()
++    later.set_input(SCHOOL, YEAR, np.array([False, False]))
++    # A pupil's pay doesn't count, and without an answer a child of 15 is a pupil.
++    np.testing.assert_allclose(countable_income(working_teen()), [0])
++    # $12,000 / 12 = $1,000. False is also the default, and still an answer.
++    np.testing.assert_allclose(countable_income(working_teen(False, False)), [1_000])
++    np.testing.assert_allclose(countable_income(later), [1_000])
++
++
++def test_a_monthly_amount_in_kentucky():
++    def simulation(amounts=None):
++        parent = {"age": {YEAR: 35}, WAGES: {YEAR: 12_000}}
++        child = {"age": {YEAR: 5}}
++        if amounts:
++            parent[EARNED], child[EARNED] = ({MONTHS[0]: value} for value in amounts)
++        return Simulation(situation=families("KY", {"parent": parent, "child": child}))
++
++    def earnings(simulation):
++        months = MONTHS[:2]
++        name = "ky_ktap_gross_earned_income"
++        return [simulation.calculate(name, month).tolist() for month in months]
++
++    later = simulation()
++    later.set_input(EARNED, MONTHS[0], np.array([0.0, 0.0]))
++    # The entry of $0 replaces January's $12,000 / 12 and leaves February's.
++    assert earnings(simulation()) == [[1_000, 0], [1_000, 0]]
++    assert earnings(simulation([0, 0])) == [[0, 0], [1_000, 0]]
++    assert earnings(later) == [[0, 0], [1_000, 0]]
++
++
++def _authorized_hours(simulation):
++    name = "ne_child_care_subsidy_authorized_weekly_hours"
++    return simulation.calculate(name, MONTHS[0])
++
++
++def _hbwd_cents(simulation, month=MONTHS[0]):
++    person, blank = simulation.person, np.zeros(simulation.person.count)
++    return hbwd_input_cents(person, HBWD_EARNINGS, to_period(month), blank)
++
++
++@pytest.mark.parametrize(
++    "state, name, values, ask, blank, entered",
++    [
++        # 8 hours on 5 days without an entry, and 20 with one.
++        (
++            "NE",
++            "childcare_hours_per_week",
++            [0, 20],
++            _authorized_hours,
++            [0, 40],
++            [0, 20],
++        ),
++        (
++            "IL",
++            "is_parent",
++            [True, False],
++            lambda simulation: isbe_parent(simulation.person, to_period(YEAR)),
++            [False, False],
++            [True, False],
++        ),
++        (
++            "ME",
++            "is_parent",
++            [False, False],
++            lambda simulation: reported_nonparent(simulation.person, to_period(YEAR)),
++            [False, False],
++            [True, True],
++        ),
++        # A twelfth of $10,000 isn't a whole cent, and the year is $10,000 still.
++        (
++            "IL",
++            HBWD_EARNINGS,
++            [10_000, 0],
++            _hbwd_cents,
++            [0, 0],
++            [1_000_000, 0],
++        ),
++    ],
++    ids=["ne-hours", "il-parent", "me-parent", "il-yearly-earnings"],
++)
++def test_rules_that_read_the_entered_values(state, name, values, ask, blank, entered):
++    later = parent_and_child(state)
++    later.set_input(name, YEAR, np.array(values))
++    np.testing.assert_allclose(ask(parent_and_child(state)), blank)
++    np.testing.assert_allclose(ask(parent_and_child(state, name, values)), entered)
++    np.testing.assert_allclose(ask(later), entered)
++
++
++def test_a_yearly_amount_of_a_monthly_family_total_in_illinois():
++    later = parent_and_child("IL")
++    later.set_input("il_ccap_countable_income", YEAR, np.array([12_000.0]))
++    annual = yearly_amount(
++        later.spm_unit,
++        to_period(MONTHS[0]),
++        None,
++        "il_ccap_countable_income",
++        lambda spm_unit, period, parameters: np.zeros(spm_unit.count),
++    )
++    np.testing.assert_allclose(annual, [12_000])
++
++
++def test_a_later_answer_replaces_the_one_in_the_records():
++    def simulation(receives_snap):
++        records = families("TX", {"adult": {"age": {YEAR: 40}, WAGES: {YEAR: 200_000}}})
++        records["spm_units"]["home_0"]["receives_snap"] = dict.fromkeys(
++            MONTHS, receives_snap
++        )
++        return Simulation(situation=records)
++
++    later = simulation(True)
++    for month in MONTHS:
++        later.set_input("receives_snap", month, np.array([False]))
++    # Only SNAP qualifies a household with this income.
++    eligible = [
++        case.calculate("tx_ceap_eligible", YEAR).tolist()
++        for case in (simulation(True), simulation(False), later)
++    ]
++    assert eligible == [[True], [False], [False]]
++
++
++# --- What an array set later covers ---------------------------------------------
++
++
++def test_a_full_array_covers_both_families():
++    records = families(
++        "KY",
++        {"parent": {"age": {YEAR: 35}, EARNED: {MONTHS[0]: 500}}},
++        {"parent": {"age": {YEAR: 35}, WAGES: {YEAR: 12_000}}},
++    )
++    simulation = Simulation(situation=records)
++    month = to_period(MONTHS[0])
++    assert who_entered(simulation, EARNED, month) == [True, False]
++    assert entered_values(simulation.person, EARNED, month) == [500, None]
++
++    simulation.set_input(EARNED, month, np.array([300.0, 0.0]))
++    assert who_entered(simulation, EARNED, month) == [True, True]
++    assert entered_values(simulation.person, EARNED, month) == [300, 0]
++
++
++def test_one_variable_marks_no_other():
++    simulation = parent_and_child("DE", STUDENT, [None, True])
++    simulation.set_input(SCHOOL, YEAR, np.array([False, False]))
++    assert who_entered(simulation, SCHOOL) == [True, True]
++    # The records still decide about the other one.
++    assert who_entered(simulation, STUDENT) == [False, True]
++    assert who_entered(simulation, EARNED, MONTHS[0]) == [False, False]
++
++
++def test_an_amount_covers_the_months_it_fills():
++    simulation = parent_and_child("KY")
++    simulation.set_input(EARNED, MONTHS[2], np.array([300.0, 0.0]))
++    entered = [who_entered(simulation, EARNED, month)[1] for month in MONTHS]
++    assert entered == [month == MONTHS[2] for month in MONTHS]
++
++    simulation = parent_and_child("KY")
++    simulation.set_input(EARNED, YEAR, np.array([1_200.0, 0.0]))
++    assert all(who_entered(simulation, EARNED, month)[1] for month in MONTHS)
++    assert who_entered(simulation, EARNED, f"{YEAR + 1}-01") == [False, False]
++
++
++def test_a_year_leaves_a_month_in_the_records_alone():
++    simulation = parent_and_child("KY", EARNED, [300, None], period=MONTHS[2])
++    simulation.set_input(EARNED, YEAR, np.array([1_400.0, 2_200.0]))
++    march, april = map(to_period, MONTHS[2:4])
++    # Core keeps March and divides the other $1,100 and $2,200 over 11 months.
++    assert entered_values(simulation.person, EARNED, march) == [300, None]
++    assert entered_values(simulation.person, EARNED, april) == [100, 200]
++    assert who_entered(simulation, EARNED, march) == [True, False]
++    assert who_entered(simulation, EARNED, april) == [True, True]
++
++
++def test_a_blank_charge_that_is_read_and_set_again_stays_blank():
++    charge = "pre_subsidy_childcare_expenses"
++    adult = {"age": {YEAR: 35}}
++    child = {
++        "age": {YEAR: 4},
++        "is_tax_unit_dependent": {YEAR: True},
++        "is_in_foster_care": {MONTHS[0]: True},
++        "childcare_hours_per_day": {YEAR: 8},
++        "childcare_days_per_week": {YEAR: 5},
++    }
++    itemized = child | {charge: {YEAR: 15_000}}
++    records = families(
++        "ME", {"adult": adult, "child": itemized}, {"adult": adult, "child": child}
++    )
++    units = records["spm_units"]
++    records["tax_units"] = {name: dict(unit) for name, unit in units.items()}
++    for name, bill in (("home_0", 15_000), ("home_1", 12_000)):
++        units[name][f"spm_unit_{charge}"] = {YEAR: bill}
++
++    def ward_charges(simulation):
++        return simulation.calculate("me_ccap_ward_charge", MONTHS[0])
++
++    # The first child's own charge is $15,000 / 12 a month. The second one, the only
++    # child in care there, takes the family's bill of $12,000 / 12.
++    np.testing.assert_allclose(
++        ward_charges(Simulation(situation=records)), [0, 1_250, 0, 1_000]
++    )
++    # Beside an entered charge, the model stores -0.0 for each blank.
++    again = Simulation(situation=records)
++    again.set_input(charge, YEAR, again.calculate(charge, YEAR))
++    assert who_entered(again, charge) == [False, True, False, False]
++    np.testing.assert_allclose(ward_charges(again), [0, 1_250, 0, 1_000])
++    # A script's own zero is an entry of free care, so the bill has no child.
++    free = Simulation(situation=records)
++    free.set_input(charge, YEAR, np.array([0.0, 15_000.0, 0.0, 0.0]))
++    assert who_entered(free, charge) == [True] * 4
++    np.testing.assert_allclose(ward_charges(free), [0, 1_250, 0, 0])
++
++
++@pytest.mark.parametrize("name", [WAGES, f"{WAGES}_before_lsr"])
++def test_wages_count_under_either_name(name):
++    simulation = parent_and_child("DE", WAGES, [9_000, None])
++    assert who_entered(simulation, WAGES) == [True, False]
++    simulation.set_input(name, YEAR, np.array([500.0, 0.0]))
++    assert who_entered(simulation, WAGES) == [True, True]
++    assert entered_values(simulation.person, WAGES, to_period(YEAR)) == [500, 0]
++
++
++@pytest.mark.parametrize(
++    "state, name, period, value",
++    [
++        # Nobody was in care in December. That is the default, and an answer.
++        ("KY", "ky_ssp_category", f"{YEAR - 1}-12", "NONE"),
++        ("PR", "actc_earned_income", YEAR, 12_000.0),
++    ],
++)
++def test_choices_and_tax_unit_amounts_count_too(state, name, period, value):
++    records = families(state, {"adult": {"age": {YEAR: 70}}})
++    records["tax_units"] = {"return": {"members": ["adult_0"]}}
++    simulation = Simulation(situation=records)
++    assert who_entered(simulation, name, period) == [False]
++    simulation.set_input(name, period, np.array([value]))
++    assert who_entered(simulation, name, period) == [True]
++
++
++def test_core_simulations_and_holders_count_too():
++    records = families("DE", {"parent": {"age": {YEAR: 35}}})
++    built_by_core = SimulationBuilder().build_from_dict(system, records)
++    through_holder = Simulation(situation=records)
++    assert who_entered(built_by_core, SCHOOL) == [False]
++    built_by_core.set_input(SCHOOL, YEAR, np.array([False]))
++    through_holder.get_holder(SCHOOL).set_input(to_period(YEAR), np.array([False]))
++    assert who_entered(built_by_core, SCHOOL) == [True]
++    assert who_entered(through_holder, SCHOOL) == [True]
++
++
++# --- Branches and deletions ------------------------------------------------------
++
++
++def test_a_branch_starts_with_the_entries_and_keeps_its_own():
++    simulation = parent_and_child("DE")
++    simulation.set_input(SCHOOL, YEAR, np.array([False, False]))
++    branch = simulation.get_branch("later")
++    branch.set_input(STUDENT, YEAR, np.array([False, False]))
++    assert who_entered(branch, SCHOOL) == who_entered(branch, STUDENT) == [True, True]
++    assert who_entered(simulation, STUDENT) == [False, False]
++
++    branch.set_input(SCHOOL, YEAR, np.array([True, False]))
++    year = to_period(YEAR)
++    assert entered_values(branch.person, SCHOOL, year) == [True, False]
++    assert entered_values(simulation.person, SCHOOL, year) == [False, False]
++
++    branch.delete_arrays(SCHOOL)
++    assert who_entered(branch, SCHOOL) == [False, False]
++    assert who_entered(simulation, SCHOOL) == [True, True]
++
++
++class asks_on_a_branch(Variable):
++    value_type = bool
++    entity = Person
++    definition_period = "year"
++    label = "Whether an entered false survives a true that a formula sets on a branch"
++
++    def formula(person, period, parameters):
++        with person.simulation.temporary_branch("asks") as branch:
++            branch.set_input(SCHOOL, period, np.ones(person.count, dtype=bool))
++            values = entered_values(branch.person, SCHOOL, period)
++            entered_false = np.array([value is False for value in values])
++            return reported(branch.person, SCHOOL, period) & entered_false
++
++
++class AsksOnABranch(Reform):
++    def apply(self):
++        self.update_variable(asks_on_a_branch)
++
++
++def test_a_formula_enters_nothing():
++    in_records, set_later, deleted, blank = (YEAR + number for number in range(4))
++    records = families("DE", {"one": {"age": {YEAR: 35}}, "two": {"age": {YEAR: 35}}})
++    records["people"]["one_0"][SCHOOL] = {in_records: False}
++    simulation = Simulation(situation=records, reform=AsksOnABranch)
++    for year in (set_later, deleted):
++        simulation.set_input(SCHOOL, year, np.array([False, False]))
++    simulation.delete_arrays(SCHOOL, to_period(deleted))
++    answers = {
++        year: simulation.calculate("asks_on_a_branch", year).tolist()
++        for year in (in_records, set_later, deleted, blank)
++    }
++    assert answers == {
++        in_records: [True, False],
++        set_later: [True, True],
++        deleted: [False, False],
++        blank: [False, False],
++    }
++
++
++# --- The model's own steps while it builds a simulation --------------------------
++
++
++def noted(simulation):
++    """The inputs that would count as set by a script."""
++    return [
++        name
++        for name in simulation.input_variables
++        if getattr(simulation.get_holder(name), "_later_entries", None)
++    ]
++
++
++class NoChange(Reform):
++    def apply(self):
++        pass
++
++
++def test_building_enters_nothing():
++    records = families(
++        "DE",
++        {
++            "one": {
++                "age": {YEAR: 70},
++                WAGES: {YEAR: 12_000},
++                "social_security_retirement": {YEAR: 1_200},
++            },
++            "two": {"age": {YEAR: 35}},
++        },
++    )
++    home = records["households"]["home_0"]
++    home["state_code_str"] = home.pop("state_code")
++    simulation = Simulation(situation=records, reform=NoChange)
++    # The baseline branches off before the simulation is finished.
++    for arm in (simulation, simulation.baseline):
++        # The model has moved the state and the wages to these names.
++        assert {"state_code", f"{WAGES}_before_lsr"} <= set(arm.input_variables)
++        assert noted(arm) == []
++        assert who_entered(arm, WAGES) == [True, False]
++    for arm in (simulation, simulation.baseline):
++        arm.set_input(WAGES, YEAR, np.array([12_000.0, 0.0]))
++        assert who_entered(arm, WAGES) == [True, True]
++
++
++def test_loading_a_dataset_enters_nothing():
++    columns = {
++        f"{entity}_id": [0, 1]
++        for entity in (
++            *("person", "household", "tax_unit"),
++            *("spm_unit", "family", "marital_unit"),
++        )
++    }
++    columns |= {
++        f"age__{YEAR}": [35, 40],
++        f"{WAGES}__{YEAR}": [12_000, 0],
++        f"state_fips__{YEAR}": [10, 10],
++        f"household_weight__{YEAR}": [1, 1],
++    }
++    dataset = Dataset.from_dataframe(pd.DataFrame(columns), time_period=YEAR)
++    simulation = Microsimulation(dataset=dataset)
++    assert f"{WAGES}_before_lsr" in simulation.input_variables
++    assert noted(simulation) == []
++    # A dataset has no household records, so its array counts for everybody.
++    assert who_entered(simulation, WAGES) == [True, True]
++    assert entered_values(simulation.person, WAGES, to_period(YEAR)) is None
++    simulation.set_input(SCHOOL, YEAR, np.array([False, False]))
++    assert noted(simulation) == [SCHOOL]
++    assert who_entered(simulation, SCHOOL) == [True, True]
++
++
++def test_a_reloaded_snapshot_enters_nothing():
++    def reloaded():
++        return reload_source_inputs(export_source_inputs(working_teen(False)))
++
++    simulation = reloaded()
++    assert noted(simulation) == []
++    # The child still has no answer, so the model takes a child of 15 for a pupil.
++    np.testing.assert_allclose(countable_income(simulation), [0])
++    # What a script sets after the reload is an entry: $12,000 / 12 = $1,000.
++    simulation = reloaded()
++    simulation.set_input(SCHOOL, YEAR, np.array([False, False]))
++    np.testing.assert_allclose(countable_income(simulation), [1_000])
++
++
++def test_an_array_on_another_branch_is_no_entry_here():
++    simulation = working_teen(False)
++    answers = np.array([False, False])
++    holder = simulation.get_holder(SCHOOL)
++    holder.set_input(to_period(YEAR), answers, branch_name="other")
++    assert who_entered(simulation, SCHOOL) == [True, False]
++    np.testing.assert_allclose(countable_income(simulation), [0])
++
++
++# --- The script's own numbers ----------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    "wages, eligible",
++    [
++        (148_514.03, True),
++        (148_514.04, True),
++        (np.float32(148_514.04), True),
++        (148_514.05, False),
++    ],
++)
++def test_later_wages_keep_their_cents_in_delaware(wages, eligible):
++    october = MONTHS[9]
++    records = families("DE", {"one": {"age": {YEAR: 40}, WAGES: {YEAR: 148_514.04}}})
++    records["spm_units"]["home_0"] |= {
++        "spm_unit_size": {YEAR: 7},
++        "de_poc_enrolled": {october: True},
++        "de_poc_at_redetermination": {october: True},
++    }
++    simulation = Simulation(situation=records)
++    simulation.set_input(WAGES, YEAR, np.array([wages]))
++    # The limit for seven people is $129,424 x 1.35 x 0.85 = $148,514.04 a year.
++    # In 32 bits, $148,514.04 and $148,514.05 are both 148,514.046875, which is
++    # what a script gets if it reads the wages before it sets them again.
++    result = simulation.calculate("de_poc_income_eligible", october)
++    assert result.tolist() == [eligible]
++
++
++@pytest.mark.parametrize(
++    "hours, eligible",
++    [(18.372093, False), (np.float32(18.372093), False), (18.372094, True)],
++)
++def test_later_hours_keep_their_decimals_in_south_dakota(hours, eligible):
++    worker = {
++        "age": {YEAR: 30},
++        "weekly_hours_worked": {YEAR: 18.372093},
++        WAGES: {YEAR: 12_000},
++    }
++    simulation = Simulation(situation=families("SD", {"worker": worker}))
++    simulation.set_input("weekly_hours_worked", YEAR, np.array([hours]))
++    # 79 hours a month are 79 / 4.3 = 18.37209302 a week. Any more is rounded up
++    # to 80, the minimum. In 32 bits, all of these are 18.37209320, and a number that
++    # a script has read back is still the entered 18.372093. The pay of
++    # $12,000 / 12 = $1,000 is above 80 x $7.25 = $580.
++    result = simulation.calculate("sd_cca_parent_in_eligible_activity", "2026-08")
++    assert result.tolist() == [eligible]
++
++
++@pytest.mark.parametrize("earnings, premium", [(250.99, 0), (250.999, 6), (251.0, 6)])
++def test_a_later_month_is_rounded_as_a_month_in_illinois(earnings, premium):
++    january = MONTHS[0]
++    worker = {
++        "age": {YEAR: 40},
++        "il_hbwd_eligible": {january: True},
++        HBWD_EARNINGS: {january: 250.999},
++        "il_hbwd_countable_unearned_income": {january: 0},
++    }
++    simulation = Simulation(situation=families("IL", {"worker": worker}))
++    simulation.set_input(HBWD_EARNINGS, january, np.array([earnings]))
++    # $250.999 is $251.00 to the cent, and the premium of $6 starts at $251.
++    result = simulation.calculate("il_hbwd_premium", january)
++    np.testing.assert_allclose(result, [premium])
++
++
++@pytest.mark.parametrize("set_again", [False, True])
++def test_a_later_year_leaves_a_month_as_it_was_in_illinois(set_again):
++    january, february = MONTHS[:2]
++    simulation = parent_and_child("IL", HBWD_EARNINGS, [250.999, None], january)
++    if set_again:
++        simulation.set_input(HBWD_EARNINGS, january, np.array([250.999, 0.0]))
++    simulation.set_input(HBWD_EARNINGS, YEAR, np.array([10_250.999, 0.0]))
++    # January stays a month: $251.00 x 12 = $3,012. The other $10,000 are divided
++    # over 11 months, and $909.0909 x 12 = $10,909.09, not $909.09 x 12.
++    np.testing.assert_allclose(_hbwd_cents(simulation), [301_200, 0])
++    np.testing.assert_allclose(_hbwd_cents(simulation, february), [1_090_909, 0])
++
++
++# --- What the model can read, and what says nothing new --------------------------
++
++
++@pytest.mark.parametrize("yes", [" true ", b"True", True])
++def test_a_yes_written_as_text_keeps_the_energy_payment_in_texas(yes):
++    def simulation(entries):
++        retiree = {"age": {YEAR: 70}, "social_security_retirement": {YEAR: 30_000}}
++        records = families("TX", {"retiree": retiree})
++        records["spm_units"]["home_0"] |= {"electricity_expense": {YEAR: 960}} | entries
++        return Simulation(situation=records)
++
++    receives_snap = {"receives_snap": dict.fromkeys(MONTHS, True)}
++    later = simulation(receives_snap)
++    for month in MONTHS:
++        later.set_input("receives_snap", month, np.array([yes]))
++    january = to_period(MONTHS[0])
++    assert entered_values(later.spm_unit, "receives_snap", january) == [True]
++    # $30,000 is over 150% of the poverty line for one person, so the household
++    # qualifies through SNAP only. Its bill of $960 is under the largest payment.
++    payments = [
++        case.calculate("tx_ceap", YEAR).tolist()
++        for case in (simulation({}), simulation(receives_snap), later)
++    ]
++    assert payments == [[0], [960], [960]]
++
++
++@pytest.mark.parametrize(
++    "charges",
++    [
++        [0, 25_000],
++        np.array([0, 25_000], dtype=object),
++        np.array(["0", "25000"]),
++        np.array([0.0, 25_000.0]),
++    ],
++    ids=["list", "objects", "text", "numbers"],
++)
++def test_a_charge_is_read_from_any_array_in_delaware(charges):
++    parent = {"age": {YEAR: 30}, WAGES: {YEAR: 20_000}}
++    infant = {
++        "age": {YEAR: 0},
++        "is_tax_unit_dependent": {YEAR: True},
++        "childcare_hours_per_day": {YEAR: 8},
++    }
++    records = families("DE", {"parent": parent, "infant": infant})
++    records["tax_units"] = {"return": {"members": list(records["people"])}}
++    simulation = Simulation(situation=records)
++    simulation.set_input("pre_subsidy_childcare_expenses", YEAR, charges)
++    # The center rate for an infant is $325 a week, x 52 / 12 = $1,408.33. Below
++    # 150% of the poverty line the family pays no fee.
++    result = simulation.calculate("de_poc", MONTHS[0])
++    np.testing.assert_allclose(result, [1_408.33], atol=0.01)
++
++
++def test_an_amount_written_as_a_sum_in_delaware():
++    records = families("DE", {"parent": {"age": {YEAR: 35}}})
++    simulation = Simulation(situation=records)
++    simulation.set_input(WAGES, YEAR, "10_000 + 2_000")
++    assert entered_values(simulation.person, WAGES, to_period(YEAR)) == [12_000]
++    np.testing.assert_allclose(countable_income(simulation), [1_000])
++
++
++def two_families_with_a_working_teenager():
++    """Main's own case in de_poc.yaml. Only the second teenager has answers."""
++    parent = {
++        "age": {YEAR: 35},
++        WAGES: {YEAR: 36_000},
++        "is_tax_unit_dependent": {YEAR: False},
++    }
++    child = {
++        "age": {YEAR: 4},
++        "is_tax_unit_dependent": {YEAR: True},
++        "childcare_hours_per_day": {YEAR: 8},
++    }
++    teen = {
++        "age": {YEAR: 17},
++        "is_tax_unit_dependent": {YEAR: True},
++        WAGES: {YEAR: 20_000},
++    }
++    worker = teen | {SCHOOL: {YEAR: False}, STUDENT: {YEAR: False}}
++    records = families(
++        "DE",
++        {"parent": parent, "child": child, "teen": teen},
++        {"parent": parent, "child": child, "teen": worker},
++    )
++    units = records["spm_units"]
++    records["tax_units"] = {name: dict(unit) for name, unit in units.items()}
++    for unit in units.values():
++        unit["spm_unit_pre_subsidy_childcare_expenses"] = {YEAR: 12_000}
++    return Simulation(situation=records)
++
++
++def test_answers_read_and_set_again_unchanged_in_delaware():
++    simulation = two_families_with_a_working_teenager()
++    answers = simulation.calculate(SCHOOL, YEAR)
++    simulation.set_input(SCHOOL, YEAR, answers)
++    # Nobody has answered for the first teenager, who is still taken for a pupil.
++    # The center rate of $255 x 52 / 12 = $1,105 pays for the child of 4. The second
++    # teenager's pay counts, and the family is over the limit.
++    assert who_entered(simulation, SCHOOL) == [False] * 5 + [True]
++    np.testing.assert_allclose(simulation.calculate("de_poc", MONTHS[0]), [1_105, 0])
++
++
++@pytest.mark.parametrize("answers", [[False] * 6, np.zeros(6, dtype=bool)])
++def test_a_scripts_own_answers_count_if_the_simulation_holds_the_same(answers):
++    simulation = two_families_with_a_working_teenager()
++    assert simulation.calculate(SCHOOL, YEAR).tolist() == [False] * 6
++    simulation.set_input(SCHOOL, YEAR, answers)
++    # Both teenagers are out of school, and $20,000 of pay puts both families over
++    # the limit.
++    assert who_entered(simulation, SCHOOL) == [True] * 6
++    np.testing.assert_allclose(simulation.calculate("de_poc", MONTHS[0]), [0, 0])
++
++
++def test_an_array_that_a_script_changes_and_sets_again_holds_its_new_numbers():
++    simulation = parent_and_child("DE")
++    hours = np.array([10, 0], dtype=np.float32)
++    simulation.set_input("weekly_hours_worked", YEAR, hours)
++    hours[0] = 30
++    simulation.set_input("weekly_hours_worked", YEAR, hours)
++    year = to_period(YEAR)
++    entered = entered_values(simulation.person, "weekly_hours_worked", year)
++    assert entered == [30, 0]
++
++
++def test_an_enrollment_month_before_the_first_modeled_year_in_delaware():
++    october = MONTHS[9]
++    parent = {"age": {YEAR: 30}, WAGES: {YEAR: 36_000}}
++    records = families("DE", {"parent": parent, "child": {"age": {YEAR: 4}}})
++    records["spm_units"]["home_0"]["de_poc_enrolled"] = {october: True}
++    simulation = Simulation(situation=records)
++    simulation.set_input("de_poc_enrolled", "2014-12", np.array([False]))
++    # No fee is known for 2014, so none caps October's: 7% of $36,000 / 12.
++    result = simulation.calculate("de_poc_copay", october)
++    np.testing.assert_allclose(result, [210], atol=0.01)
++
++
++# --- Where a later array meets a chart, or a date ---------------------------------
++
++
++def test_a_later_array_stands_before_a_chart_in_kentucky():
++    records = families(
++        "KY", {"parent": {"age": {YEAR: 35}}, "child": {"age": {YEAR: 5}}}
++    )
++    axis = {"name": EARNED, "period": str(YEAR), "min": 0, "max": 24_000, "count": 2}
++    simulation = Simulation(situation=records | {"axes": [[axis]]})
++    january, february = map(to_period, MONTHS[:2])
++
++    def entered(month):
++        return entered_values(simulation.person, EARNED, month)
++
++    # The chart gives the parent $0 and $24,000 / 12. The child has no entry.
++    assert entered(january) == [0, None, 2_000, None]
++    # Read and set again unchanged, it is still the chart's.
++    simulation.set_input(EARNED, january, simulation.calculate(EARNED, january))
++    assert entered(january) == [0, None, 2_000, None]
++    # The script's own array has an amount for each person at each point.
++    simulation.set_input(EARNED, january, np.array([300.0, 0.0, 500.0, 0.0]))
++    assert entered(january) == [300, 0, 500, 0]
++    assert who_entered(simulation, EARNED, january) == [True] * 4
++    # It fills January only, so the chart stands in February.
++    assert entered(february) == [0, None, 2_000, None]
++    name = "ky_ktap_gross_earned_income"
++    assert simulation.calculate(name, january).tolist() == [300, 0, 500, 0]
++    assert simulation.calculate(name, february).tolist() == [0, 0, 2_000, 0]
++
++
++@pytest.mark.parametrize(
++    "written",
++    [
++        f"{YEAR}-01",
++        f"{YEAR}-1",
++        f"month:{YEAR}-01",
++        f"{YEAR}-01-01",
++        f"day:{YEAR}-01-01",
++    ],
++)
++def test_a_later_month_counts_however_it_is_written_in_illinois(written):
++    january, february = MONTHS[:2]
++    worker = {
++        "age": {YEAR: 40},
++        "il_hbwd_eligible": {january: True},
++        "il_hbwd_countable_unearned_income": {january: 0},
++    }
++    simulation = Simulation(situation=families("IL", {"worker": worker}))
++    simulation.set_input(HBWD_EARNINGS, written, np.array([250.999]))
++    person = simulation.person
++    assert entered_values(person, HBWD_EARNINGS, to_period(january)) == [250.999]
++    assert who_entered(simulation, HBWD_EARNINGS, february) == [False]
++    # A month's $250.999 is $251.00 to the cent, where the premium of $6 starts.
++    np.testing.assert_allclose(simulation.calculate("il_hbwd_premium", january), [6])
++
++
++def test_an_array_read_and_set_again_with_a_date_stays_blank_in_delaware():
++    first_day = f"{YEAR}-01-01"
++    simulation = working_teen()
++    simulation.set_input(SCHOOL, first_day, simulation.calculate(SCHOOL, YEAR))
++    assert who_entered(simulation, SCHOOL) == [False, False]
++    np.testing.assert_allclose(countable_income(simulation), [0])
++    # The script's own answers for the year count: $12,000 / 12 = $1,000.
++    simulation = working_teen()
++    simulation.set_input(SCHOOL, first_day, np.array([False, False]))
++    assert who_entered(simulation, SCHOOL) == [True, True]
++    np.testing.assert_allclose(countable_income(simulation), [1_000])
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/il/isbe/eligibility/il_isbe_first_birth_own_children.yaml b/policyengine_us/tests/policy/baseline/gov/states/il/isbe/eligibility/il_isbe_first_birth_own_children.yaml
+new file mode 100644
+index 000000000000..c24961ffb5c4
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/il/isbe/eligibility/il_isbe_first_birth_own_children.yaml
+@@ -0,0 +1,224 @@
++# $16,500 < $23,000 < $33,000 gives 25 income points. Item 7 adds
++# 25 for a qualifying parent. At 50 points full/half days pay $8,500/$3,900.
++- name: A linked stepchild eleven years younger uses the entire count
++  period: 2026
++  input: &home
++    people: &one
++      head: &head {age: 44, person_id: 1, is_tax_unit_head: true, employment_income: 23000}
++      daughter: &daughter {age: 22, person_id: 2, is_tax_unit_dependent: true, own_children_in_household: 1}
++      child: &linked {age: 11, person_id: 3, parent_1_id: 2}
++      brother: &brother {age: 3, person_id: 4}
++    households:
++      h: &house {members: &four [head, daughter, child, brother], state_code: IL}
++    spm_units:
++      s: &unit {members: *four, il_tanf: 0}
++    tax_units:
++      t: &tax {members: *four, filing_status: HEAD_OF_HOUSEHOLD}
++  output: &none
++    # 1 - 1 = 0 leaves no evidence of a teenage first birth.
++    il_pfae: [0, 0, 0, 0]
++    il_pfa: [0, 0, 0, 0]
++
++- name: A linked child exactly twelve years younger uses the count
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *one, child: {<<: *linked, age: 10}}
++  # 22 - 10 = 12 qualifies, but the brother has only 25 points.
++  output: *none
++
++- name: A second counted child remains after subtracting the stepchild
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *one, daughter: {<<: *daughter, own_children_in_household: 2}}
++  output:
++    # 2 - 1 = 1 covers the three-year-old. 22 - 3 = 19 gives 50 points.
++    il_pfae: [0, 0, 0, 8500]
++    il_pfa: [0, 0, 0, 3900]
++
++- name: Only the two-year-old can be the fifteen-year-old's child
++  period: 2026
++  input:
++    <<: *home
++    people:
++      head: *head
++      daughter: {<<: *daughter, age: 15}
++      child: {age: 2, person_id: 3}
++      brother: &four_year_old {<<: *brother, age: 4}
++  output:
++    # 15 - 4 = 11 excludes the brother. 15 - 2 = 13 qualifies for
++    # item 33, giving 25 + 25 + 10 + 10 + 10 = 80, above 50.
++    <<: *none
++    il_pi_priority_score: [0, 0, 80, 0]
++    il_pi: [0, 0, 13379, 0]
++
++- name: Only the four-year-old meets the age gap
++  period: 2026
++  input: &five
++    <<: *home
++    people: &siblings
++      head: *head
++      daughter: &teen {<<: *daughter, age: 16}
++      child: &child {age: 4, person_id: 3}
++      brother: &older {age: 5, person_id: 4}
++  output: &own
++    # 16 - 4 = 12 gives 50 points. 16 - 5 = 11 leaves 25.
++    il_pfae: [0, 0, 8500, 0]
++    il_pfa: [0, 0, 3900, 0]
++
++- name: One count cannot identify one of two four-year-olds
++  period: 2026
++  input:
++    <<: *home
++    people: &two {<<: *siblings, brother: *four_year_old}
++  # 1 < 2 possible children, leaving 25 points each.
++  output: *none
++
++- name: One four-year-old names the mother and uses her only count
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *two, child: &named {<<: *child, parent_1_id: 2}}
++  # 16 - 4 = 12 gives this child 50. No count remains for the other.
++  output: *own
++
++- name: The brother and daughter name the same parent
++  period: 2026
++  input:
++    <<: *home
++    people: &related
++      head: *head
++      daughter: {age: 22, person_id: 2, is_tax_unit_dependent: true, parent_1_id: 1}
++      child: *named
++      brother: &shared {<<: *brother, parent_1_id: 1}
++  # 22 - 4 = 18 gives 50 to her child. Her sibling keeps 25.
++  output: *own
++
++- name: Without an identifying link the brother could be hers
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *related, brother: *brother}
++  output: &both
++    # Neither age gap rules her out, so both receive 25 + 25.
++    il_pfae: [0, 0, 8500, 8500]
++    il_pfa: [0, 0, 3900, 3900]
++
++- name: The two-year-old sibling loses the ten first-birth points
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *related, brother: {<<: *shared, age: 2}}
++  output:
++    <<: *own
++    # 25 + 10 + 10 = 45 falls short of 50.
++    il_pi_priority_score: [0, 0, 0, 45]
++    il_pi: [0, 0, 0, 0]
++
++- name: A grandparent's first birth supplies no secondary factor
++  period: 2026
++  input: &generations
++    people: &three
++      grandparent: &grandparent {age: 47, person_id: 1, employment_income: 33000, is_tax_unit_head: true}
++      parent: &parent {age: 30, person_id: 2, parent_1_id: 1, employment_income: 21000, is_tax_unit_head: true}
++      child: *named
++    households:
++      h: {<<: *house, members: &members [grandparent, parent, child]}
++    spm_units:
++      s: {<<: *unit, members: *members}
++    tax_units:
++      g: {members: [grandparent], filing_status: SINGLE}
++      p: {<<: *tax, members: [parent, child]}
++  output:
++    # A grandparent's $33,000 isn't a parent's income, and $13,660 <
++    # $21,000 < $27,320 gives everybody one factor. Only 47 - 30 = 17
++    # qualifies, not 30 - 4 = 26, so the child has no second one.
++    il_pfae_secondary_priority_factor_count: [2, 2, 1]
++    il_pfae: [0, 0, 0]
++
++- name: Income alone cannot qualify a grandchild
++  period: 2026
++  input:
++    <<: *generations
++    people: &low {<<: *three, grandparent: {<<: *grandparent, employment_income: 0}}
++  output:
++    # $13,660 < $21,000 < $27,320 gives 25. The parent was 26.
++    il_pfae: [0, 0, 0]
++
++- name: The child's own parent first gave birth at nineteen
++  period: 2026
++  input:
++    <<: *generations
++    people: {<<: *low, parent: {<<: *parent, age: 23}}
++  output:
++    # 23 - 4 = 19 adds 25 to 25.
++    il_pfae: [0, 0, 8500]
++
++- name: A true unit answer gives both children 50 points
++  period: 2026
++  input:
++    <<: *five
++    spm_units:
++      s: {<<: *unit, il_isbe_was_teen_parent_at_first_birth: true}
++  output: *both
++
++- name: A false unit answer leaves both children at 25 points
++  period: 2026
++  input:
++    <<: *five
++    spm_units:
++      s: {<<: *unit, il_isbe_was_teen_parent_at_first_birth: false}
++  output: *none
++
++- name: Entering the defaults preserves the twelve-year gap result
++  period: 2026
++  input:
++    <<: *home
++    people:
++      head: {<<: [*head, &defaults {parent_1_id: 0, parent_2_id: 0, il_isbe_reported_age_at_first_birth: -1, own_children_in_household: 0}]}
++      daughter: {<<: [*teen, *defaults]}
++      child: {<<: [*child, *defaults]}
++      brother: {<<: [*older, *defaults]}
++  output: *own
++
++- name: The eligible preschool child comes before the unrelated stepfamily
++  period: 2026
++  input:
++    people:
++      <<: *siblings
++      adult: &adult {<<: *head, person_id: 5}
++      mother: &mother {<<: *daughter, person_id: 6}
++      stepchild: &stepchild {<<: *linked, person_id: 7, parent_1_id: 6}
++      sibling: &sibling {<<: *brother, person_id: 8}
++    households:
++      h: *house
++      b: &b {<<: *house, members: &others [adult, mother, stepchild, sibling]}
++    spm_units:
++      s: *unit
++      u: &u {<<: *unit, members: *others}
++    tax_units:
++      t: *tax
++      v: &v {<<: *tax, members: *others}
++  output:
++    # Only 16 - 4 qualifies. The other count is 1 - 1 = 0.
++    il_pfae: [0, 0, 8500, 0, 0, 0, 0, 0]
++
++- name: The unrelated stepfamily comes first
++  period: 2026
++  input:
++    people:
++      adult: *adult
++      mother: *mother
++      stepchild: *stepchild
++      sibling: *sibling
++      head: *head
++      daughter: *teen
++      child: *child
++      brother: *older
++    households: {b: *b, h: *house}
++    spm_units: {u: *u, s: *unit}
++    tax_units: {v: *v, t: *tax}
++  output:
++    # The same 50 points follow the four-year-old.
++    il_pfae: [0, 0, 0, 0, 0, 0, 8500, 0]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/il/isbe/eligibility/il_isbe_teen_parent_dependent.yaml b/policyengine_us/tests/policy/baseline/gov/states/il/isbe/eligibility/il_isbe_teen_parent_dependent.yaml
+new file mode 100644
+index 000000000000..5763e5df8003
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/il/isbe/eligibility/il_isbe_teen_parent_dependent.yaml
+@@ -0,0 +1,512 @@
++# $13,660 < $13,309 + $11,095 = $24,404 < $27,320 for three.
++# For four, both $23,000 and $24,404 fall between $16,500 and $33,000.
++# Income supplies one 25-point item. A teen first birth supplies the second.
++- name: A dependent reports her only child by count
++  period: 2026
++  input: &home
++    people: &family
++      head: &head {age: 41, person_id: 1, is_tax_unit_head: true, employment_income: 13309}
++      daughter: &daughter {age: 18, person_id: 2, is_tax_unit_dependent: true, employment_income: 11095, own_children_in_household: 1}
++      child: &child {age: 3, person_id: 3}
++    households:
++      h: &house {members: &three [head, daughter, child], state_code: IL}
++    spm_units:
++      s: &unit {members: *three, il_tanf: 0}
++    tax_units:
++      t: &tax {members: *three, filing_status: HEAD_OF_HOUSEHOLD}
++  output:
++    # 18 - 3 = 15. Income and first birth give 25 + 25 = 50.
++    il_pfae: [0, 0, 8500]
++    il_pfa: [0, 0, 3900]
++
++- name: Explicit zero counts for the head and child
++  period: 2026
++  input:
++    <<: *home
++    people:
++      head: {<<: *head, own_children_in_household: 0}
++      daughter: *daughter
++      child: {<<: *child, own_children_in_household: 0}
++  output:
++    # Only the daughter counts a child. 18 - 3 = 15 gives 50 points.
++    il_pfae: [0, 0, 8500]
++    il_pfa: [0, 0, 3900]
++
++- name: First birth at nineteen
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *family, daughter: {<<: *daughter, age: 22}}
++  output:
++    # 22 - 3 = 19 < 20, so 25 + 25 = 50.
++    il_pfae: [0, 0, 8500]
++
++- name: First birth at twenty
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *family, daughter: {<<: *daughter, age: 23}}
++  output:
++    # 23 - 3 = 20 leaves only 25 income points.
++    il_pfae: [0, 0, 0]
++
++- name: Minimum age gap
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *family, daughter: &young {<<: *daughter, age: 15}}
++  output:
++    # 15 - 3 = 12 meets the minimum, giving 50 points.
++    il_pfae: [0, 0, 8500]
++
++- name: Below the minimum age gap
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *family, daughter: *young, child: {<<: *child, age: 4}}
++  output:
++    # 15 - 4 = 11 cannot establish a birth, leaving 25 points.
++    il_pfae: [0, 0, 0]
++
++- name: Two own children qualify for preschool and Prevention Initiative
++  period: 2026
++  input:
++    people:
++      head: {<<: *head, age: 40, employment_income: 23000}
++      daughter: {age: 22, is_tax_unit_dependent: true, own_children_in_household: 2}
++      older: {age: 4}
++      younger: {age: 2}
++    households:
++      h: {<<: *house, members: &four [head, daughter, older, younger]}
++    spm_units:
++      s: {<<: *unit, members: *four}
++    tax_units:
++      t: {<<: *tax, members: *four}
++  output:
++    # 22 - 4 = 18. Preschool gets 25 + 25, PI gets 25 + 10 + 10 + 10.
++    il_pfae: [0, 0, 8500, 0]
++    il_pi_priority_score: [0, 0, 0, 55]
++    il_pi: [0, 0, 0, 13379]
++
++- name: One own child among two possible children
++  period: 2026
++  input: &crowded
++    people: &relatives
++      <<: *family
++      other: &other {age: 5, person_id: 4}
++    households:
++      h: &larger {<<: *house, members: &group [head, daughter, child, other]}
++    spm_units:
++      s: &larger_unit {<<: *unit, members: *group}
++    tax_units:
++      t: &larger_tax {<<: *tax, members: *group}
++  output:
++    # Gaps of 15 and 13 both qualify. One count leaves only 25 points.
++    il_pfae: [0, 0, 0, 0]
++
++- name: The second possible child names two parents
++  period: 2026
++  input:
++    <<: *crowded
++    people: {<<: *relatives, other: {<<: *other, parent_1_id: 1, parent_2_id: 99}}
++  output:
++    # The IDs show the head's child, so the count of 1 covers the other.
++    # 18 - 3 = 15 gives 25 + 25. The head was 41 - 5 = 36.
++    il_pfae: [0, 0, 8500, 0]
++
++- name: Reported first birth supersedes a count including a stepchild
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *family, daughter: {<<: *daughter, age: 22, il_isbe_reported_age_at_first_birth: 20}}
++  output:
++    # Reported 20 overrides 22 - 3 = 19, leaving 25 points.
++    il_pfae: [0, 0, 0]
++
++- name: Both named parents live elsewhere
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *family, child: {<<: *child, parent_1_id: 98, parent_2_id: 99}}
++  output:
++    # Two distinct IDs rule out the daughter, so 25 < 50.
++    il_pfae: [0, 0, 0]
++
++- name: The child identifies the dependent mother
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *family, child: {<<: *child, parent_1_id: 2}}
++  output:
++    # The link establishes 18 - 3 = 15, giving 50 points.
++    il_pfae: [0, 0, 8500]
++
++- name: Grandmother counts her adult child
++  period: 2026
++  input:
++    <<: *home
++    people:
++      head: {<<: *head, age: 45, employment_income: 20000}
++      daughter: {age: 64, is_tax_unit_dependent: true, own_children_in_household: 1}
++      child: *child
++  output:
++    # 1 < 2 for the grandmother. The head was 45 - 3 = 42. Income alone gives 25.
++    il_pfae: [0, 0, 0]
++
++- name: Family followed by an unrelated adult without a parent entry
++  period: 2026
++  input: &pair
++    people:
++      <<: *family
++      adult: &adult {age: 40, person_id: 4, employment_income: 42000, is_tax_unit_head: true}
++    households:
++      h: *house
++      a: &solo {<<: *house, members: [adult]}
++    spm_units:
++      s: *unit
++      b: &solo_unit {<<: *unit, members: [adult]}
++    tax_units:
++      t: *tax
++      c: &solo_tax {<<: *tax, members: [adult]}
++  output:
++    # 18 - 3 = 15 gives 50 points. The adult has no child.
++    il_pfae: [0, 0, 8500, 0]
++
++- name: Family followed by an unrelated adult denying parenthood
++  period: 2026
++  input:
++    <<: *pair
++    people: {<<: *family, adult: &answered {<<: *adult, is_parent: false}}
++  output:
++    # The other answer leaves $24,404 and 18 - 3 = 15, still 50 points.
++    il_pfae: [0, 0, 8500, 0]
++
++- name: Unrelated adult without a parent entry first
++  period: 2026
++  input: &reverse
++    people: &reversed {adult: *adult, head: *head, daughter: *daughter, child: *child}
++    households: {a: *solo, h: *house}
++    spm_units: {b: *solo_unit, s: *unit}
++    tax_units: {c: *solo_tax, t: *tax}
++  output:
++    # No child in the first home. 18 - 3 = 15 gives 50 in the second.
++    il_pfae: [0, 0, 0, 8500]
++
++- name: Unrelated adult denying parenthood first
++  period: 2026
++  input:
++    <<: *reverse
++    people: {<<: *reversed, adult: *answered}
++  output:
++    # The second home still has 25 + 25 for income and first birth at 15.
++    il_pfae: [0, 0, 0, 8500]
++
++- name: One possible child and two possible children in separate homes
++  period: 2026
++  input:
++    people:
++      <<: *family
++      head2: {<<: *head, person_id: 4}
++      daughter2: {<<: *daughter, person_id: 5}
++      child2: {<<: *child, person_id: 6}
++      other: {<<: *other, person_id: 7}
++    households:
++      h: *house
++      h2: {<<: *house, members: &second [head2, daughter2, child2, other]}
++    spm_units:
++      s: *unit
++      s2: {<<: *unit, members: *second}
++    tax_units:
++      t: *tax
++      t2: {<<: *tax, members: *second}
++  output:
++    # 1 of 1 establishes a birth at 15 for 50 points. 1 of 2 leaves 25.
++    il_pfae: [0, 0, 8500, 0, 0, 0, 0]
++
++- name: A young mother's preschool sibling gets no points for her first birth
++  period: 2026
++  input:
++    <<: *crowded
++    people: {<<: *relatives, daughter: *young}
++  output:
++    # 15 - 3 = 12 gives her child 25 + 25 points. 15 - 5 = 10 rules her
++    # out as the sibling's parent, which leaves 25.
++    il_pfae: [0, 0, 8500, 0]
++
++- name: A stepchild without a reported birth age looks like an own child
++  period: 2026
++  input:
++    <<: *home
++    people: {<<: *family, daughter: {<<: *daughter, age: 22}}
++  output:
++    # The same entries as a birth at 22 - 3 = 19 give 50 points even
++    # if the first birth was actually at 20. The interview can correct it.
++    il_pfae: [0, 0, 8500]
++
++# $19,340 < $23,000 < $38,680 for five gives 25 income points. The head's
++# two links use up her count of two, so only the daughter's first birth can
++# add 25 points in preschool and 10 in the Prevention Initiative.
++- name: The mother's little brother names two other parents
++  period: 2026
++  input: &with_brother
++    people: &five_people
++      head: {<<: *head, employment_income: 23000, own_children_in_household: 2}
++      daughter: &mother_of_two {age: 22, person_id: 2, is_tax_unit_dependent: true, parent_1_id: 1, own_children_in_household: 2}
++      brother: &brother {age: 7, person_id: 5, parent_1_id: 1, parent_2_id: 99}
++      older: {age: 4, person_id: 6}
++      younger: {age: 2, person_id: 7}
++    households:
++      h: {<<: *house, members: &five [head, daughter, brother, older, younger]}
++    spm_units:
++      s: {<<: *unit, members: *five}
++    tax_units:
++      t: {<<: *tax, members: *five}
++  output: &both_places
++    # The count of 2 covers the 4 and 2-year-old. 22 - 4 = 18 gives
++    # 25 + 25 = 50 in preschool and 25 + 10 + 10 + 10 = 55 in PI.
++    il_pfae: [0, 0, 0, 8500, 0]
++    il_pi_priority_score: [0, 0, 0, 0, 55]
++    il_pi: [0, 0, 0, 0, 13379]
++
++- name: The mother's little brother names only their shared parent
++  period: 2026
++  input:
++    <<: *with_brother
++    people:
++      <<: *five_people
++      daughter: {<<: *mother_of_two, age: 23}
++      brother: &shared_parent {age: 7, person_id: 5, parent_1_id: 1}
++  # 23 - 4 = 19 is still below 20.
++  output: *both_places
++
++- name: A little brother does not turn a first birth at twenty into one at seventeen
++  period: 2026
++  input:
++    <<: *with_brother
++    people:
++      <<: *five_people
++      daughter: {<<: *mother_of_two, age: 24}
++      brother: *shared_parent
++  output:
++    # 24 - 4 = 20, not 24 - 7 = 17. Preschool has 25 and PI 45 points.
++    il_pfae: [0, 0, 0, 0, 0]
++    il_pi_priority_score: [0, 0, 0, 0, 45]
++    il_pi: [0, 0, 0, 0, 0]
++
++- name: A seven-year-old without parent IDs could be the mother's third child
++  period: 2026
++  input:
++    <<: *with_brother
++    people:
++      <<: *five_people
++      brother: {age: 7, person_id: 5}
++  output:
++    # The mother's count is 2 < 3. The head's count of 2 less her one link
++    # leaves room for one more, and her own first birth was at 41 - 22 = 19.
++    il_pfae: [0, 0, 0, 8500, 0]
++    il_pi: [0, 0, 0, 0, 13379]
++
++- name: Shared absent parent excludes a two-year-old brother from PI points
++  period: 2026
++  input: &siblings
++    people: &kin
++      grandmother: {<<: *head, age: 63, employment_income: 23000}
++      mother: &sister {age: 23, person_id: 2, is_tax_unit_dependent: true, parent_1_id: 99, own_children_in_household: 1}
++      child: &six {age: 6, person_id: 3}
++      brother: {age: 2, person_id: 4, parent_1_id: 99}
++    households:
++      h: {<<: *house, members: &kin_members [grandmother, mother, child, brother]}
++    spm_units:
++      s: {<<: *unit, members: *kin_members}
++    tax_units:
++      t: {<<: *tax, members: *kin_members}
++  output:
++    # 23 - 6 = 17. ID 99 makes the toddler her sibling. Income, single
++    # caregiver and poverty give 25 + 10 + 10 = 45, below 50.
++    il_pi_priority_score: [0, 0, 0, 45]
++    il_pi: [0, 0, 0, 0]
++    il_isbe_own_parent_was_teen_at_first_birth: [true, true, true, false]
++
++- name: Shared absent parent excludes a three-year-old brother from preschool points
++  period: 2026
++  input:
++    <<: *siblings
++    people:
++      <<: *kin
++      brother: &preschool_brother {age: 3, person_id: 4, parent_1_id: 99}
++  output:
++    # Income alone gives the brother 25 points, below 50.
++    il_pfae: [0, 0, 0, 0]
++    il_pfa: [0, 0, 0, 0]
++
++- name: Shared absent parent comparison leaves an unlinked second child eligible
++  period: 2026
++  input:
++    people:
++      grandmother: {<<: *head, age: 63, employment_income: 23000}
++      mother: {<<: *sister, own_children_in_household: 2}
++      child: *six
++      toddler: {age: 2, person_id: 4}
++    households:
++      h: {<<: *house, members: &own_members [grandmother, mother, child, toddler]}
++    spm_units:
++      s: {<<: *unit, members: *own_members}
++    tax_units:
++      t: {<<: *tax, members: *own_members}
++  output:
++    # Both children count. First birth at 17 adds 10 to 45, qualifying
++    # the toddler for the annual center-based PI amount of $13,379.
++    il_pi_priority_score: [0, 0, 0, 55]
++    il_pi: [0, 0, 0, 13379]
++
++- name: Shared absent parent on a joint return with a blank spouse flag
++  period: 2026
++  input:
++    people: &couple
++      husband: &husband {age: 26, person_id: 1, is_tax_unit_head: true, employment_income: 23000, own_children_in_household: 1}
++      wife: &wife {age: 23, person_id: 2, parent_1_id: 99, own_children_in_household: 1}
++      child: *six
++      brother: *preschool_brother
++    households:
++      h: &joint_house {<<: *house, members: &joint_members [husband, wife, child, brother]}
++    spm_units:
++      s: &joint_unit {<<: *unit, members: *joint_members}
++    tax_units:
++      t: &joint_tax {members: *joint_members, filing_status: JOINT}
++  output:
++    # The wife's brother has only 25 income points. 26 - 6 = 20 for the husband.
++    il_pfae: [0, 0, 0, 0]
++    il_pfa: [0, 0, 0, 0]
++
++- name: Shared absent parent before another couple with an explicit spouse
++  period: 2026
++  input:
++    people:
++      <<: *couple
++      a: &a {age: 40, person_id: 5, is_tax_unit_head: true}
++      b: &b {age: 40, person_id: 6, is_tax_unit_spouse: true}
++    households:
++      h: *joint_house
++      other: &other_house {<<: *house, members: &adults [a, b]}
++    spm_units:
++      s: *joint_unit
++      other: &other_spm {<<: *unit, members: *adults}
++    tax_units:
++      t: *joint_tax
++      other: &other_joint {members: *adults, filing_status: JOINT}
++  output: &no_preschool
++    # In either order the brother still has 25 < 50. Nobody else is preschool age.
++    il_pfae: [0, 0, 0, 0, 0, 0]
++    il_pfa: [0, 0, 0, 0, 0, 0]
++
++- name: Shared absent parent after another couple with an explicit spouse
++  period: 2026
++  input:
++    people:
++      a: *a
++      b: *b
++      husband: *husband
++      wife: *wife
++      child: *six
++      brother: *preschool_brother
++    households: {other: *other_house, h: *joint_house}
++    spm_units: {other: *other_spm, s: *joint_unit}
++    tax_units: {other: *other_joint, t: *joint_tax}
++  output: *no_preschool
++
++# The daughter of 23 counts the 4 and 2-year-old, and nobody at her home
++# says who is a child. 23 - 4 = 19 gives 50 points in preschool and 55 in
++# the Prevention Initiative, alone and beside another home's entry.
++- name: A home that enters is_child comes after a home without that entry
++  period: 2026
++  input:
++    people: &five_then_two
++      head: &head_of_two {<<: *head, employment_income: 23000, own_children_in_household: 2}
++      daughter: &mother_at_nineteen {<<: *mother_of_two, age: 23}
++      brother: *shared_parent
++      older: &aged_four {age: 4, person_id: 6}
++      younger: &aged_two {age: 2, person_id: 7}
++      adult: &neighbor {age: 40, person_id: 8, is_tax_unit_head: true}
++      pupil: &neighbor_child {age: 9, person_id: 9, is_child: true}
++    households: &homes_of_seven
++      h: &house_of_five {<<: *house, members: *five}
++      other: &house_of_two {<<: *house, members: &neighbors [adult, pupil]}
++    spm_units: &units_of_seven
++      s: &unit_of_five {<<: *unit, members: *five}
++      other: &unit_of_two {<<: *unit, members: *neighbors}
++    tax_units: &returns_of_seven
++      t: &tax_of_five {<<: *tax, members: *five}
++      other: &tax_of_two {<<: *tax, members: *neighbors}
++  output: &places_before_the_neighbors
++    il_pfae: [0, 0, 0, 8500, 0, 0, 0]
++    il_pfa: [0, 0, 0, 3900, 0, 0, 0]
++    il_pi: [0, 0, 0, 0, 13379, 0, 0]
++
++- name: A home that enters is_child comes before a home without that entry
++  period: 2026
++  input:
++    people: &two_then_five
++      adult: *neighbor
++      pupil: *neighbor_child
++      head: *head_of_two
++      daughter: *mother_at_nineteen
++      brother: *shared_parent
++      older: *aged_four
++      younger: *aged_two
++    households: {other: *house_of_two, h: *house_of_five}
++    spm_units: {other: *unit_of_two, s: *unit_of_five}
++    tax_units: &returns_of_seven_reversed {other: *tax_of_two, t: *tax_of_five}
++  output: &places_after_the_neighbors
++    il_pfae: [0, 0, 0, 0, 0, 8500, 0]
++    il_pfa: [0, 0, 0, 0, 0, 3900, 0]
++    il_pi: [0, 0, 0, 0, 0, 0, 13379]
++
++- name: The home's own entry that the four-year-old is no child stands
++  period: 2026
++  input:
++    <<: *with_brother
++    people:
++      <<: *five_people
++      daughter: *mother_at_nineteen
++      brother: *shared_parent
++      older: {<<: *aged_four, is_child: false}
++  output:
++    # The oldest child left is 2, and 23 - 2 = 21. Preschool has 25 points
++    # and PI 45.
++    il_pfae: [0, 0, 0, 0, 0]
++    il_pi: [0, 0, 0, 0, 0]
++
++- name: Another unit's entered no comes after a unit without an answer
++  period: 2026
++  input:
++    people: {<<: *five_then_two, pupil: &neighbor_without_entry {age: 9, person_id: 9}}
++    households: *homes_of_seven
++    spm_units:
++      s: *unit_of_five
++      other: &unit_with_a_no {<<: *unit_of_two, il_isbe_was_teen_parent_at_first_birth: false}
++    tax_units: *returns_of_seven
++  output: *places_before_the_neighbors
++
++- name: Another unit's entered no comes before a unit without an answer
++  period: 2026
++  input:
++    people: {<<: *two_then_five, pupil: *neighbor_without_entry}
++    households: {other: *house_of_two, h: *house_of_five}
++    spm_units: {other: *unit_with_a_no, s: *unit_of_five}
++    tax_units: *returns_of_seven_reversed
++  output: *places_after_the_neighbors
++
++- name: A seven-year-old without parent IDs leaves the mother's count too small
++  period: 2026
++  input:
++    <<: *with_brother
++    people:
++      <<: *five_people
++      head: {<<: *head_of_two, age: 44}
++      brother: {age: 7, person_id: 5}
++  output:
++    # 2 < 3 possible children for the mother of 22, and the grandmother's
++    # first birth was at 44 - 22 = 22. Only the income points are left.
++    il_pfae: [0, 0, 0, 0, 0]
++    il_pi_priority_score: [0, 0, 0, 0, 45]
++    il_pi: [0, 0, 0, 0, 0]
+diff --git a/policyengine_us/tools/later_entries.py b/policyengine_us/tools/later_entries.py
+new file mode 100644
+index 000000000000..4fab74516468
+--- /dev/null
++++ b/policyengine_us/tools/later_entries.py
+@@ -0,0 +1,110 @@
++"""Remember the arrays that a script sets after its simulation was built.
++
++A simulation keeps the household records that it was built from. Rules read them
++to see for whom an amount was entered, because Core fills the blanks with
++defaults. The records don't learn of an array that a script sets later with
++``simulation.set_input``. Such an array holds a value for everybody, so everybody
++counts as having entered one, also if it is the default. An array that a script
++read from the simulation and sets again unchanged isn't an entry.
++
++``system.py`` calls these functions where it already wraps ``Holder.set_input``
++and ``Holder.delete_arrays``. It leaves out the arrays that the model sets for
++itself and those that are set for another branch. The notes are a dictionary on
++the variable's holder: for each period that an array filled, the period that the
++script named, the values and the branch. Core copies the notes with the holder,
++so a branch or clone made later starts with them.
++"""
++
++import numpy as np
++from policyengine_core.periods import DAY, MONTH, YEAR, period as to_period
++
++
++def _named_period(holder, period):
++    """The month or year that a script names, also if it writes a date.
++
++    Core stores an array set for July 1 as July's, or for January 1 as the year's.
++    """
++    period = to_period(period)
++    unit = holder.variable.definition_period
++    if period.unit == DAY and unit in (MONTH, YEAR):
++        return period.start.period(unit)
++    return period
++
++
++def own_input_periods(holder, branch_name):
++    """The periods for which this very branch, not one above it, holds an input."""
++    stored = {
++        when
++        for branch, when in holder.get_known_branch_periods()
++        if branch == branch_name
++    }
++    return stored.intersection(holder.get_input_periods(branch_name))
++
++
++def repeats_stored(holder, branch_name, period, array):
++    """Whether a script sets again the very array that it read from the simulation.
++
++    Such an array says nothing new about who entered a value. An array or list of
++    the script's own does, also if it holds the same values or if the script has
++    set it before.
++    """
++    period = _named_period(holder, period)
++    if period in getattr(holder, "_later_entries", {}):
++        return False
++    stored = holder.get_array(period, branch_name)
++    given = np.asarray(array)
++    return (
++        stored is not None
++        and np.shares_memory(given, stored)
++        and np.array_equal(given, stored)
++    )
++
++
++def note_later_entry(holder, branch_name, period, array, held):
++    """Note the periods that an array set for ``period`` has filled.
++
++    ``held`` are the periods that had an input before. When a year is set for a
++    monthly variable, Core fills only the months without an input, so a month
++    that had one isn't noted. The same goes for a date, which Core reads as the
++    month or year that starts there.
++    """
++    named = _named_period(holder, period)
++    period = to_period(period) if named in held else named
++    noted = dict(getattr(holder, "_later_entries", {}))
++    kind = holder.variable.value_type
++    # Core reads a yes, a no or a count written as text, and works out an amount
++    # written as a sum. Take its result for these.
++    read_by_core = kind in (bool, int) or (kind is float and isinstance(array, str))
++    for when in own_input_periods(holder, branch_name):
++        if when == period and not read_by_core:
++            values = np.array(array, ndmin=1)
++            if kind is float:
++                # Core stores 32 bits. Keep the script's own numbers.
++                values = values.astype(np.float64)
++            noted[when] = period, values, branch_name
++        elif when == period or when not in held:
++            values = holder.get_array(when, branch_name)
++            noted[when] = period, values, branch_name
++    holder._later_entries = noted
++
++
++def drop_deleted_entries(holder):
++    """Forget the notes on arrays that the holder no longer stores."""
++    noted = getattr(holder, "_later_entries", None)
++    if noted:
++        stored = set(holder.get_known_branch_periods())
++        holder._later_entries = {
++            when: note for when, note in noted.items() if (note[2], when) in stored
++        }
++
++
++def later_entry(simulation, name, period):
++    """The period that a script named for this input and its values, or None.
++
++    An array that the model sets on a branch leaves the note as it is.
++    """
++    # Bare records, without a built simulation, have no holders and no notes.
++    get_holder = getattr(simulation, "get_holder", None)
++    holder = get_holder and get_holder(name)
++    note = getattr(holder, "_later_entries", {}).get(period)
++    return note and note[:2]
+diff --git a/policyengine_us/tools/own_entries.py b/policyengine_us/tools/own_entries.py
+index 9fef21c87249..3fb948b9d072 100644
+--- a/policyengine_us/tools/own_entries.py
++++ b/policyengine_us/tools/own_entries.py
+@@ -3,14 +3,16 @@ explicit answer, and never compare a stored value with zero to infer entry.
+ 
+ Ask for the variable's definition period, even for a yearly input in a
+ monthly formula. The website supplies defaults for blank plain inputs, so
+-a default there can stand for a blank. An array set directly on a household
+-with individual records is not yet recognized as an entry.
++a default there can stand for a blank. An array that a script sets after the
++build is an entry for everybody, unless the script read it from the simulation
++and sets it again unchanged. ``later_entries.py`` keeps these arrays.
+ """
+ 
+ import numpy as np
+ from policyengine_core.periods import DAY, MONTH, YEAR, period as to_period
+ 
+ from policyengine_us.tools.general import has_input_for_period
++from policyengine_us.tools.later_entries import later_entry
+ from policyengine_us.variables.gov.simulation.behavioral_response_measurements import (
+     PRE_RESPONSE_INPUTS,
+ )
+@@ -82,6 +84,26 @@ def entered_values(population, name, period):
+             if 0 <= row < len(rows) and when and counts(to_period(when)):
+                 cells = slice(row, None, len(rows))
+                 values[cells] = population(base or name, period)[cells].tolist()
++    # An array that a script set after the build has a value for everybody at
++    # every point of a chart, so it stands before the records and the chart. It
++    # can set wages under their pre-response names, too.
++    for stored in (name, base):
++        later = stored and later_entry(simulation, stored, period)
++        if later:
++            array = later[1]
++            # An amount that a script read from the simulation and set again has
++            # only 32 bits. The entered number stands if it is the same in these.
++            values = [
++                old if isinstance(old, float) and float(np.float32(old)) == new else new
++                for old, new in zip(values, array.tolist())
++            ]
++            # A default of -0.0 tells a blank from an entered zero. A blank that a
++            # script read and set again stays one.
++            variable = simulation.get_holder(stored).variable
++            if variable.value_type is float and np.signbit(variable.default_value):
++                blank = (array == 0) & np.signbit(array)
++                values = [None if b else value for b, value in zip(blank, values)]
++            return values
+     return values
+ 
+ 
+diff --git a/policyengine_us/tools/social_security_inputs.py b/policyengine_us/tools/social_security_inputs.py
+index 69488a0a516c..2e1f89d46295 100644
+--- a/policyengine_us/tools/social_security_inputs.py
++++ b/policyengine_us/tools/social_security_inputs.py
+@@ -1647,8 +1647,11 @@ def reload_source_inputs(payload, **simulation_kwargs):
+         }
+         masks.update(overrides.pop(marker, {}))
+         overrides[marker] = masks
++    # A replayed array doesn't say who entered a value, so it isn't a new entry.
++    simulation._being_built = True
+     for name, periods in overrides.items():
+         for period, values in periods.items():
+             simulation.set_input(name, period, values)
++    simulation._being_built = False
+     _refresh_input_variables(simulation)
+     return simulation
+diff --git a/policyengine_us/variables/gov/states/de/dss/poc/de_poc_copay.py b/policyengine_us/variables/gov/states/de/dss/poc/de_poc_copay.py
+index 6bcdd5890ab8..41a42bc5838a 100644
+--- a/policyengine_us/variables/gov/states/de/dss/poc/de_poc_copay.py
++++ b/policyengine_us/variables/gov/states/de/dss/poc/de_poc_copay.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.parameters import FIRST_MODELED_YEAR
+ from policyengine_us.variables.gov.states.de.dss.poc.de_poc_countable_income import (
+     monthly_income,
+     monthly_fpg,
+@@ -46,6 +47,8 @@ class de_poc_copay(Variable):
+         for month in sorted(enrollment | renewals, reverse=True):
+             if month.unit != MONTH or month.start >= period.start:
+                 continue
++            if month.start.year < FIRST_MODELED_YEAR:
++                break
+             start = np.zeros_like(ongoing)
+             if month in enrollment:
+                 start |= reported(spm_unit, "de_poc_enrolled", month) & ~spm_unit(
+diff --git a/policyengine_us/variables/gov/states/il/hfs/_yearly_countable_income.py b/policyengine_us/variables/gov/states/il/hfs/_yearly_countable_income.py
+index d7ce475ecc48..e98a28854acb 100644
+--- a/policyengine_us/variables/gov/states/il/hfs/_yearly_countable_income.py
++++ b/policyengine_us/variables/gov/states/il/hfs/_yearly_countable_income.py
+@@ -2,6 +2,7 @@
+ 
+ import numpy as np
+ 
++from policyengine_us.tools.later_entries import later_entry
+ from policyengine_us.variables.gov.states.de.dss.poc.de_poc_countable_income import (
+     entered_values,
+     reported,
+@@ -25,10 +26,14 @@ def hbwd_input_cents(population, name, month, calculated, *, project=False):
+     # Core divides year entries by twelve. Recover their annual cents
+     # without rounding the monthly share to a whole cent first.
+     annual = entered_values(population, name, month.this_year)
++    later = later_entry(population.simulation, name, month)
+     if annual is None:
+         # Flat inputs have no row metadata. A monthly cent amount round-trips
+         # through Core's float32 storage, but a fractional share may not.
+         yearly = (cents / MONTH_TO_YEAR_CENTS).astype(np.float32) != stored
++    elif later:
++        # A script set this amount after the build, for the month or its year.
++        yearly = later[0] != month
+     else:
+         yearly = np.array([value is not None for value in annual])
+     cents = np.where(yearly, np.rint(stored * MONTH_TO_YEAR_CENTS), cents)
+diff --git a/policyengine_us/variables/gov/states/il/isbe/eligibility/il_isbe_own_parent_was_teen_at_first_birth.py b/policyengine_us/variables/gov/states/il/isbe/eligibility/il_isbe_own_parent_was_teen_at_first_birth.py
+new file mode 100644
+index 000000000000..3c0467e8511e
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/il/isbe/eligibility/il_isbe_own_parent_was_teen_at_first_birth.py
+@@ -0,0 +1,80 @@
++from policyengine_us.model_api import *
++from policyengine_us.tools.own_entries import entered_values
++from policyengine_us.variables.gov.states.il.isbe.eligibility.il_isbe_was_teen_parent_at_first_birth import (
++    teens_at_first_birth,
++)
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    PARENT_AGE_GAP,
++    co_resident_parent_indices,
++    group_member_indices,
++    linked_child_count,
++)
++
++
++class il_isbe_own_parent_was_teen_at_first_birth(Variable):
++    value_type = bool
++    entity = Person
++    label = "Own parent was a teen at birth of first child"
++    definition_period = YEAR
++    documentation = (
++        "Whether il_isbe_was_teen_parent_at_first_birth counts for this child. It "
++        "doesn't if every teenage parent in the unit is shown not to be the "
++        "child's parent: less than 12 years older, with a count of own children "
++        "that linked children use up, or somebody else by the child's parent "
++        "ids. A child who names the teenage parent always counts. An entered "
++        "il_isbe_was_teen_parent_at_first_birth holds for everybody in the unit."
++    )
++    reference = (
++        "https://www.isbe.net/Documents/Prevention-Initiative-Eligibility-Form.pdf#page=3",
++        "https://www.isbe.net/Documents/pdg-eg-grant-enrollment-form.pdf#page=2",
++    )
++    defined_for = StateCode.IL
++
++    def formula_2015(person, period, parameters):
++        spm_unit = person.spm_unit.reference_entity
++        unit_answer = "il_isbe_was_teen_parent_at_first_birth"
++        teen = teens_at_first_birth(spm_unit, period, parameters)
++        age = person("age", period)
++        first, second = co_resident_parent_indices(person, period)
++        parent_1 = person("parent_1_id", period)
++        parent_2 = person("parent_2_id", period)
++        names_two = (parent_1 != 0) & (parent_2 != 0) & (parent_1 != parent_2)
++        # A count that linked children use up leaves no other own child.
++        own_children = person("own_children_in_household", period)
++        has_room = (own_children == 0) | (
++            own_children > linked_child_count(person, period)
++        )
++        own_teen_parent = np.zeros(person.count, dtype=bool)
++        for member in group_member_indices(person.spm_unit):
++            named = (first == member) | (second == member)
++            # A parent of the child's named parent is a grandparent. Whoever
++            # shares a named parent, at home or not, is a brother or sister.
++            relative = np.zeros(person.count, dtype=bool)
++            for parent, parent_id in ((first, parent_1), (second, parent_2)):
++                relative |= (parent >= 0) & (
++                    (first[parent] == member) | (second[parent] == member)
++                )
++                relative |= (parent_id != 0) & (
++                    (parent_1[member] == parent_id) | (parent_2[member] == parent_id)
++                )
++            possible = (
++                (age[member] - age >= PARENT_AGE_GAP)
++                & has_room[member]
++                & ~names_two
++                & ~relative
++            )
++            own_teen_parent |= (member >= 0) & teen[member] & (named | possible)
++        # An entered answer holds for the whole unit. Beside it, Core stores
++        # false for a unit without one, which keeps the calculated answer.
++        answer = spm_unit(unit_answer, period)
++        whole_unit = ~spm_unit.any(teen)
++        entries = entered_values(spm_unit, unit_answer, period)
++        if entries is not None:
++            entered = np.array([value is not None for value in entries])
++            whole_unit |= entered
++            if entered.any():
++                answer = where(entered, answer, spm_unit.any(teen))
++        # Nobody aged 12 or older takes a child's place. They keep the answer.
++        return spm_unit.project(answer) & (
++            spm_unit.project(whole_unit) | (age >= PARENT_AGE_GAP) | own_teen_parent
++        )
+diff --git a/policyengine_us/variables/gov/states/il/isbe/eligibility/il_isbe_reported_age_at_first_birth.py b/policyengine_us/variables/gov/states/il/isbe/eligibility/il_isbe_reported_age_at_first_birth.py
+index f2195b1f4e48..208d0a833f6c 100644
+--- a/policyengine_us/variables/gov/states/il/isbe/eligibility/il_isbe_reported_age_at_first_birth.py
++++ b/policyengine_us/variables/gov/states/il/isbe/eligibility/il_isbe_reported_age_at_first_birth.py
+@@ -11,9 +11,16 @@ class il_isbe_reported_age_at_first_birth(Variable):
+         "Age reported in the parent interview. A negative value means no "
+         "response. The model then estimates it from the oldest child at home "
+         "who can be the parent's own. A child less than 12 years younger "
+-        "can't. Enter it when the household can't show the first birth: the "
+-        "firstborn lives elsewhere, a child's parent ids name a stepparent, or "
+-        "an older child has no parent ids beside younger children who have "
++        "can't. For a parent claimed as a dependent, the model estimates "
++        "the first birth from parent IDs or from own_children_in_household "
++        "if that count, without linked children less than 12 years younger, "
++        "covers everyone at home at least 12 years younger than the parent, "
++        "apart from anyone whose parent IDs name two other parents or one of "
++        "the parent's own parents. "
++        "Report the age when the household can't show the first birth: the "
++        "firstborn lives elsewhere, a child's parent ids name a stepparent, "
++        "a dependent parent's count includes a stepchild or an adopted child, "
++        "or an older child has no parent ids beside younger children who have "
+         "them. Include every linked stepchild in own_children_in_household, "
+         "even when the model's 12-year minimum age gap rules out using that "
+         "link to estimate a birth. If the count cannot distinguish your own "
+diff --git a/policyengine_us/variables/gov/states/il/isbe/eligibility/il_isbe_was_teen_parent_at_first_birth.py b/policyengine_us/variables/gov/states/il/isbe/eligibility/il_isbe_was_teen_parent_at_first_birth.py
+index 6d9866a8d688..a9d4705d2461 100644
+--- a/policyengine_us/variables/gov/states/il/isbe/eligibility/il_isbe_was_teen_parent_at_first_birth.py
++++ b/policyengine_us/variables/gov/states/il/isbe/eligibility/il_isbe_was_teen_parent_at_first_birth.py
+@@ -1,7 +1,5 @@
+ from policyengine_us.model_api import *
+-from policyengine_us.variables.gov.states.de.dss.poc.de_poc_countable_income import (
+-    entered_values,
+-)
++from policyengine_us.tools.own_entries import entered_values, reported
+ from policyengine_us.variables.household.demographic.person._parent_links import (
+     PARENT_AGE_GAP,
+     co_resident_parent_indices,
+@@ -51,6 +49,152 @@ def says_no_own_child(person, period):
+     return (own_children == 0) & (not_parent | zero)
+ 
+ 
++def teens_at_first_birth(spm_unit, period, parameters):
++    """People in the unit whose first birth was before the teen parent age."""
++    person = spm_unit.members
++    age = person("age", period)
++
++    # A linked firstborn can be an adult, and their parent can be a dependent.
++    oldest_linked_child_age = np.full_like(age, -np.inf)
++    first, second = co_resident_parent_indices(person, period)
++    close_links = np.zeros(person.count, dtype=int)
++    for parent_indices in (first, second):
++        children = np.flatnonzero(parent_indices >= 0)
++        parents = parent_indices[children]
++        # A stepchild near the parent's age or older cannot establish a
++        # birth age.
++        valid = age[parents] - age[children] >= PARENT_AGE_GAP
++        np.maximum.at(oldest_linked_child_age, parents[valid], age[children[valid]])
++        np.add.at(close_links, parents[~valid], 1)
++
++    def oldest_possible_child_age(children):
++        """The oldest of these children who could be each person's own."""
++        oldest = np.full_like(age, -np.inf)
++        for member in group_member_indices(person.spm_unit):
++            possible_child = (
++                (member >= 0) & children[member] & (age - age[member] >= PARENT_AGE_GAP)
++            )
++            oldest = where(possible_child, max_(oldest, age[member]), oldest)
++        return oldest
++
++    # Estimate only for minors without IDs. A different child's missing
++    # or nonresident parent does not settle this child's parentage.
++    filer = person("is_tax_unit_head_or_spouse", period)
++    # Once one person has an entry, Core stores false for everybody else. A
++    # blank keeps the variable's own rule, the age.
++    child = where(
++        reported(person, "is_child", period), person("is_child", period), age < 18
++    )
++    minor = child & ~filer
++    has_ids = has_parent_ids(person, period)
++    unlinked_child = minor & ~has_ids
++
++    # Never assign a child without IDs to both filers. Among several
++    # candidate filers, use the oldest tax unit head's age. Someone who
++    # says that no child here is theirs is no candidate.
++    parent = isbe_parent(person, period)
++    own_children = person("own_children_in_household", period)
++    linked = linked_child_count(person, period)
++    candidate = where(
++        spm_unit.project(spm_unit.any(parent)),
++        parent & ((linked == 0) | (own_children > linked)),
++        filer,
++    )
++    is_head = person("is_tax_unit_head", period)
++    possible_parent_filer = filer & ~says_no_own_child(person, period)
++    possible = candidate & possible_parent_filer
++    several = spm_unit.project(spm_unit.sum(possible) > 1)
++    oldest_head = spm_unit.project(
++        spm_unit.max(where(possible & is_head, age, -np.inf))
++    )
++    use_proxy = possible & (~several | (is_head & (age == oldest_head)))
++    oldest_child_age = max_(
++        oldest_linked_child_age,
++        where(use_proxy, oldest_possible_child_age(unlinked_child), -np.inf),
++    )
++
++    # IDs that name one absent parent leave the other parent open. The
++    # child counts as this person's if own_children_in_household covers
++    # every minor here who could be theirs, including one whose only named
++    # parent is another adult here. If the unit has no such count and no
++    # link, estimate as for a child without IDs.
++    parent_1 = person("parent_1_id", period)
++    parent_2 = person("parent_2_id", period)
++    names_two = (parent_1 != 0) & (parent_2 != 0) & (parent_1 != parent_2)
++    open_child = minor & has_ids & ~names_two & (first < 0) & (second < 0)
++    could_be_theirs = linked
++    possible_filers = np.zeros_like(linked)
++    row = np.arange(person.count)
++    for member in group_member_indices(person.spm_unit):
++        possible_filers += (
++            (member >= 0)
++            & possible_parent_filer[member]
++            & (age[member] - age >= PARENT_AGE_GAP)
++        )
++        could_be_theirs = could_be_theirs + (
++            (member >= 0)
++            & (minor & ~names_two)[member]
++            & (first[member] != row)
++            & (second[member] != row)
++            & (age - age[member] >= PARENT_AGE_GAP)
++        )
++    count_covers_all = own_children >= could_be_theirs
++    # Only one filer is old enough and hasn't ruled out parenthood.
++    # Their count must cover every possible child.
++    only_one_filer = unlinked_child & (possible_filers == 1)
++    oldest_child_age = max_(
++        oldest_child_age,
++        where(
++            filer & (own_children > 0) & count_covers_all,
++            oldest_possible_child_age(only_one_filer),
++            -np.inf,
++        ),
++    )
++    nothing_entered = ~spm_unit.project(spm_unit.any((own_children > 0) | (linked > 0)))
++    counts = count_covers_all | (nothing_entered & use_proxy)
++    oldest_child_age = max_(
++        oldest_child_age,
++        where(counts, oldest_possible_child_age(open_child), -np.inf),
++    )
++
++    # No tax role points to a parent whom somebody claims as a dependent.
++    # Linked children less than the minimum gap younger leave their count.
++    # The estimate uses the rest if it covers everybody at home at least
++    # that much younger, grown-ups included. Whoever names two other parents
++    # or shares a named parent with this person is somebody else's child.
++    younger = np.zeros(person.count, dtype=int)
++    oldest_counted = np.full_like(age, -np.inf)
++    for member in group_member_indices(person.household):
++        others_child = names_two[member]
++        for parent in (parent_1, parent_2):
++            others_child |= (parent != 0) & (
++                (parent_1[member] == parent) | (parent_2[member] == parent)
++            )
++        own_link = (first[member] == row) | (second[member] == row)
++        possible_child = (
++            (member >= 0)
++            & (age - age[member] >= PARENT_AGE_GAP)
++            & (own_link | ~others_child)
++        )
++        younger = younger + possible_child
++        oldest_counted = where(
++            possible_child & minor[member],
++            max_(oldest_counted, age[member]),
++            oldest_counted,
++        )
++    count_left = own_children - close_links
++    dependent_parent = ~filer & (count_left > 0) & (count_left >= younger)
++    oldest_child_age = max_(
++        oldest_child_age, where(dependent_parent, oldest_counted, -np.inf)
++    )
++
++    # The interview covers firstborns living elsewhere and supersedes links.
++    reported_age = person("il_isbe_reported_age_at_first_birth", period)
++    age_at_first_birth = where(reported_age >= 0, reported_age, age - oldest_child_age)
++    p = parameters(period).gov.states.il.isbe.age_threshold
++    return (age_at_first_birth >= 0) & (age_at_first_birth < p.teen_parent)
++
++
+ class il_isbe_was_teen_parent_at_first_birth(Variable):
+     value_type = bool
+     entity = SPMUnit
+@@ -65,113 +209,4 @@ class il_isbe_was_teen_parent_at_first_birth(Variable):
+     # Match the first modeled threshold year. ISBE does not specify the
+     # start date or the under-20 proxy borrowed from IDHS Teen Parent Services.
+     def formula_2015(spm_unit, period, parameters):
+-        person = spm_unit.members
+-        age = person("age", period)
+-
+-        # A linked firstborn can be an adult, and their parent can be a dependent.
+-        oldest_linked_child_age = np.full_like(age, -np.inf)
+-        first, second = co_resident_parent_indices(person, period)
+-        for parent_indices in (first, second):
+-            children = np.flatnonzero(parent_indices >= 0)
+-            parents = parent_indices[children]
+-            # A stepchild near the parent's age or older cannot establish a
+-            # birth age.
+-            valid = age[parents] - age[children] >= PARENT_AGE_GAP
+-            np.maximum.at(oldest_linked_child_age, parents[valid], age[children[valid]])
+-
+-        def oldest_possible_child_age(children):
+-            """The oldest of these children who could be each person's own."""
+-            oldest = np.full_like(age, -np.inf)
+-            for member in group_member_indices(person.spm_unit):
+-                possible_child = (
+-                    (member >= 0)
+-                    & children[member]
+-                    & (age - age[member] >= PARENT_AGE_GAP)
+-                )
+-                oldest = where(possible_child, max_(oldest, age[member]), oldest)
+-            return oldest
+-
+-        # Estimate only for minors without IDs. A different child's missing
+-        # or nonresident parent does not settle this child's parentage.
+-        filer = person("is_tax_unit_head_or_spouse", period)
+-        minor = person("is_child", period) & ~filer
+-        has_ids = has_parent_ids(person, period)
+-        unlinked_child = minor & ~has_ids
+-
+-        # Never assign a child without IDs to both filers. Among several
+-        # candidate filers, use the oldest tax unit head's age. Someone who
+-        # says that no child here is theirs is no candidate.
+-        parent = isbe_parent(person, period)
+-        own_children = person("own_children_in_household", period)
+-        linked = linked_child_count(person, period)
+-        candidate = where(
+-            spm_unit.project(spm_unit.any(parent)),
+-            parent & ((linked == 0) | (own_children > linked)),
+-            filer,
+-        )
+-        is_head = person("is_tax_unit_head", period)
+-        possible_parent_filer = filer & ~says_no_own_child(person, period)
+-        possible = candidate & possible_parent_filer
+-        several = spm_unit.project(spm_unit.sum(possible) > 1)
+-        oldest_head = spm_unit.project(
+-            spm_unit.max(where(possible & is_head, age, -np.inf))
+-        )
+-        use_proxy = possible & (~several | (is_head & (age == oldest_head)))
+-        oldest_child_age = max_(
+-            oldest_linked_child_age,
+-            where(use_proxy, oldest_possible_child_age(unlinked_child), -np.inf),
+-        )
+-
+-        # IDs that name one absent parent leave the other parent open. The
+-        # child counts as this person's if own_children_in_household covers
+-        # every minor here who could be theirs, including one whose only named
+-        # parent is another adult here. If the unit has no such count and no
+-        # link, estimate as for a child without IDs.
+-        parent_1 = person("parent_1_id", period)
+-        parent_2 = person("parent_2_id", period)
+-        names_two = (parent_1 != 0) & (parent_2 != 0) & (parent_1 != parent_2)
+-        open_child = minor & has_ids & ~names_two & (first < 0) & (second < 0)
+-        could_be_theirs = linked
+-        possible_filers = np.zeros_like(linked)
+-        row = np.arange(person.count)
+-        for member in group_member_indices(person.spm_unit):
+-            possible_filers += (
+-                (member >= 0)
+-                & possible_parent_filer[member]
+-                & (age[member] - age >= PARENT_AGE_GAP)
+-            )
+-            could_be_theirs = could_be_theirs + (
+-                (member >= 0)
+-                & (minor & ~names_two)[member]
+-                & (first[member] != row)
+-                & (second[member] != row)
+-                & (age - age[member] >= PARENT_AGE_GAP)
+-            )
+-        count_covers_all = own_children >= could_be_theirs
+-        # Only one filer is old enough and hasn't ruled out parenthood.
+-        # Their count must cover every possible child.
+-        only_one_filer = unlinked_child & (possible_filers == 1)
+-        oldest_child_age = max_(
+-            oldest_child_age,
+-            where(
+-                filer & (own_children > 0) & count_covers_all,
+-                oldest_possible_child_age(only_one_filer),
+-                -np.inf,
+-            ),
+-        )
+-        nothing_entered = ~spm_unit.project(
+-            spm_unit.any((own_children > 0) | (linked > 0))
+-        )
+-        counts = count_covers_all | (nothing_entered & use_proxy)
+-        oldest_child_age = max_(
+-            oldest_child_age,
+-            where(counts, oldest_possible_child_age(open_child), -np.inf),
+-        )
+-
+-        # The interview covers firstborns living elsewhere and supersedes links.
+-        reported = person("il_isbe_reported_age_at_first_birth", period)
+-        age_at_first_birth = where(reported >= 0, reported, age - oldest_child_age)
+-        p = parameters(period).gov.states.il.isbe.age_threshold
+-        return spm_unit.any(
+-            (age_at_first_birth >= 0) & (age_at_first_birth < p.teen_parent)
+-        )
++        return spm_unit.any(teens_at_first_birth(spm_unit, period, parameters))
+diff --git a/policyengine_us/variables/gov/states/il/isbe/pfae/priority/il_pfae_secondary_priority_factor_count.py b/policyengine_us/variables/gov/states/il/isbe/pfae/priority/il_pfae_secondary_priority_factor_count.py
+index be8b113e6519..959f5a028e53 100644
+--- a/policyengine_us/variables/gov/states/il/isbe/pfae/priority/il_pfae_secondary_priority_factor_count.py
++++ b/policyengine_us/variables/gov/states/il/isbe/pfae/priority/il_pfae_secondary_priority_factor_count.py
+@@ -25,8 +25,8 @@ class il_pfae_secondary_priority_factor_count(Variable):
+         )
+ 
+         # Factor 7: Teen parent at birth of first child
+-        # Parent was under 20 when first child was born
+-        was_teen_parent = spm_unit("il_isbe_was_teen_parent_at_first_birth", period)
++        # The child's own parent was under 20 when their first child was born
++        was_teen_parent = person("il_isbe_own_parent_was_teen_at_first_birth", period)
+ 
+         # Factor 8: Child or parent born outside US
+         born_outside_us = person("is_born_outside_us", period)
+diff --git a/policyengine_us/variables/gov/states/il/isbe/pi/eligibility/priority/il_pi_lower_priority_score.py b/policyengine_us/variables/gov/states/il/isbe/pi/eligibility/priority/il_pi_lower_priority_score.py
+index 9c9d313e25ac..6d506feec614 100644
+--- a/policyengine_us/variables/gov/states/il/isbe/pi/eligibility/priority/il_pi_lower_priority_score.py
++++ b/policyengine_us/variables/gov/states/il/isbe/pi/eligibility/priority/il_pi_lower_priority_score.py
+@@ -16,10 +16,10 @@ class il_pi_lower_priority_score(Variable):
+         spm_unit = person.spm_unit
+ 
+         # Lower priority factors (10 pts each):
+-        # Factor 33: Teen parent at birth of first child (SPMUnit-level variable)
+-        # Parent was under 20 when first child was born
+-        is_teen_parent_family = spm_unit(
+-            "il_isbe_was_teen_parent_at_first_birth", period
++        # Factor 33: Teen parent at birth of first child
++        # The child's own parent was under 20 when their first child was born
++        is_teen_parent_family = person(
++            "il_isbe_own_parent_was_teen_at_first_birth", period
+         )
+         # Factor 35: Parent/Caregiver is single parent
+         is_parent = spm_unit.members("is_tax_unit_head_or_spouse", period)
+diff --git a/rules/registry.toml b/rules/registry.toml
+index 116d7d7df9fe..09c3b04f946d 100644
+--- a/rules/registry.toml
++++ b/rules/registry.toml
+@@ -1098,6 +1098,14 @@ finding = "holder.variable"
+ reason = "The function compares stored entries with the input's own default, which only the variable's definition gives."
+ until = "Core lets a formula ask whether an input holds something other than its default, or this row says why the read must stay."
+ 
++[[include.exception]]
++rule = "core.formulas.variable-definitions"
++path = "policyengine_us/tools/own_entries.py"
++function = "entered_values"
++finding = "simulation.get_holder(stored).variable"
++reason = "An input with a default of -0.0 tells a blank from an entered zero by that sign. Only the variable's definition gives the default, and the helper asks for it when a script has set an array after the build. No amount is taken from it."
++until = "Core records for which people or groups a value was supplied and formulas read that record (https://github.com/PolicyEngine/policyengine-us/issues/13884)."
++
+ [[include.exception]]
+ rule = "core.formulas.variable-definitions"
+ path = "policyengine_us/variables/gov/states/ca/chhs/wdp/eligibility/_ca_wdp_annual_spousal_deeming.py"
