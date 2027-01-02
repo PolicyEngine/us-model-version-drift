@@ -1,0 +1,196 @@
+diff --git a/changelog.d/snap-ssi-homes-excluded-members.fixed.md b/changelog.d/snap-ssi-homes-excluded-members.fixed.md
+new file mode 100644
+index 0000000000000..102fb926cbb79
+--- /dev/null
++++ b/changelog.d/snap-ssi-homes-excluded-members.fixed.md
+@@ -0,0 +1 @@
++SNAP leaves ineligible noncitizens and ineligible students out when it asks whether everybody in a home gets SSI.
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 0000000000000..b48cb1cdc1263
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/usda/snap/eligibility/snap_ssi_home_with_excluded_members.yaml b/policyengine_us/tests/policy/baseline/gov/usda/snap/eligibility/snap_ssi_home_with_excluded_members.yaml
+new file mode 100644
+index 0000000000000..dc0db44179ce6
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/usda/snap/eligibility/snap_ssi_home_with_excluded_members.yaml
+@@ -0,0 +1,69 @@
++# 7 CFR 273.2(j)(2)(i)(E): a household is categorically eligible when all members get SSI.
++# (j)(2)(ix) leaves out an ineligible noncitizen and an ineligible student. Kansas has
++# no broad-based categorical eligibility, so $5,000 in savings would otherwise be above
++# the limit of $4,500.
++# https://www.govinfo.gov/content/pkg/CFR-2025-title7-vol4/pdf/CFR-2025-title7-vol4-sec273-2.pdf#page=29
++- name: Grandparent on SSI with an adult child who is undocumented
++  period: 2026-01
++  absolute_error_margin: 0.01
++  input: &home
++    people:
++      grandparent: &grandparent {age: {2026: 70}, ssi: {2026: 11_928}}
++      adult: &adult
++        age: {2026: 45}
++        immigration_status: {2026: UNDOCUMENTED}
++        bank_account_assets: {2026: 5_000}
++    marital_units: &single {m1: {members: [grandparent]}, m2: {members: [adult]}}
++    spm_units: &unit
++      spm_unit: {members: [grandparent, adult], snap_utility_allowance_type: NONE}
++    tax_units: &returns {t1: {members: [grandparent]}, t2: {members: [adult]}}
++    households: &place
++      household: {members: [grandparent, adult], state_code: {2026: KS}}
++  output:
++    meets_snap_asset_test: false
++    meets_snap_categorical_eligibility: true
++    # $994 - $209 = $785. 30% is $235.50, up to $236, and $298 - $236 = $62 for one.
++    snap: 62
++
++- name: The same home with a citizen who doesn't get SSI
++  period: 2026-01
++  input:
++    <<: *home
++    people:
++      grandparent: *grandparent
++      adult: {<<: *adult, immigration_status: {2026: CITIZEN}}
++  output:
++    meets_snap_categorical_eligibility: false
++    snap: 0
++
++- name: Grandparent on SSI with a college student who can't get SNAP
++  period: 2026-01
++  input:
++    <<: *home
++    people:
++      grandparent: *grandparent
++      adult: {age: {2026: 45}, is_snap_ineligible_student: {2026-01: true}, bank_account_assets: {2026: 5_000}}
++  output:
++    meets_snap_categorical_eligibility: true
++
++- name: Grandparent on SSI with an adult who fails the general work requirements
++  period: 2026-01
++  input:
++    <<: *home
++    people:
++      grandparent: {<<: *grandparent, is_household_head: {2026: true}}
++      adult: {age: {2026: 45}, is_household_head: {2026: false}, is_snap_work_registration_noncompliant: {2026-01: true}, bank_account_assets: {2026: 5_000}}
++  output:
++    # The sanction must not raise the benefit (7 CFR 273.11(c)(1)(ii)(D)). Without it
++    # the adult's savings would end SNAP.
++    meets_snap_categorical_eligibility: false
++    snap: 0
++
++- name: An undocumented adult alone isn't a household
++  period: 2026-01
++  input:
++    people:
++      adult: *adult
++    households: {household: {members: [adult], state_code: {2026: KS}}}
++  output:
++    meets_snap_categorical_eligibility: false
+diff --git a/policyengine_us/variables/gov/usda/snap/eligibility/meets_snap_categorical_eligibility.py b/policyengine_us/variables/gov/usda/snap/eligibility/meets_snap_categorical_eligibility.py
+index e308375ca146a..a168ecd91473c 100644
+--- a/policyengine_us/variables/gov/usda/snap/eligibility/meets_snap_categorical_eligibility.py
++++ b/policyengine_us/variables/gov/usda/snap/eligibility/meets_snap_categorical_eligibility.py
+@@ -174,6 +174,7 @@ class meets_snap_categorical_eligibility(Variable):
+         "https://www.ecfr.gov/current/title-7/section-273.2#p-273.2(j)(2)(iv)",
+         "https://www.ecfr.gov/current/title-7/section-273.2#p-273.2(j)(2)(vii)",
+         "https://www.govinfo.gov/content/pkg/CFR-2025-title7-vol4/pdf/CFR-2025-title7-vol4-sec273-2.pdf#page=28",
++        "https://www.govinfo.gov/content/pkg/CFR-2025-title7-vol4/pdf/CFR-2025-title7-vol4-sec273-2.pdf#page=29",
+     )
+ 
+     def formula(spm_unit, period, parameters):
+@@ -188,10 +189,16 @@ class meets_snap_categorical_eligibility(Variable):
+         spm_level_programs = [program for program in programs if program != "ssi"]
+         person = spm_unit.members
+         receives_ssi = (person("ssi", period) > 0) | person("receives_ssi", period)
+-        # 7 CFR 273.2(j)(2)(i),(ix)(D) requires someone outside the institution.
+-        in_institution = person("is_snap_institution_resident", period)
+-        all_members_receive_ssi = spm_unit.any(~in_institution) & spm_unit.all(
+-            receives_ssi | in_institution
++        # 7 CFR 273.2(j)(2)(ix): ineligible noncitizens and students and residents of an
++        # institution aren't members here. Somebody else has to be left. The paragraph
++        # names people who fail the work requirements of § 273.7 too. They still count
++        # here, because leaving them out must not raise the others' benefit
++        # (§ 273.11(c)(1)(ii)(D)).
++        not_member = person("is_snap_nonhousehold_member", period) | ~person(
++            "is_snap_immigration_status_eligible", period
++        )
++        all_members_receive_ssi = spm_unit.any(~not_member) & spm_unit.all(
++            receives_ssi | not_member
+         )
+         # 7 CFR 273.2(j)(2)(i)(A) and (E): a household is categorically eligible
+         # when "all members" receive cash assistance or SSI. TANF is modeled for
