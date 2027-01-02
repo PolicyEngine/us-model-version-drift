@@ -1,0 +1,301 @@
+diff --git a/changelog.d/ut-ccap-wv-homestead-dated-repairs.fixed.md b/changelog.d/ut-ccap-wv-homestead-dated-repairs.fixed.md
+new file mode 100644
+index 0000000000000..81b12edf45944
+--- /dev/null
++++ b/changelog.d/ut-ccap-wv-homestead-dated-repairs.fixed.md
+@@ -0,0 +1,3 @@
++Utah's child care aid takes the husband or wife of a child's parent from the marital unit and no longer from the tax return. A working parent shares a return with an unrelated adult who has a grown child at home and doesn't work. If the two are in separate marital units, the parent gets $6,000 in 2026 instead of $0. If such an adult is the parent's husband or wife and files separately, the parent gets $0 instead of $4,800.
++
++For 2024, West Virginia's homestead excess property tax credit leaves out homeowners who claimed the disabled veterans' property tax credit. One with $45,000 of wages and $2,500 of property tax gets $0 instead of $700.
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 0000000000000..b48cb1cdc1263
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/eligibility/ut_ccap_is_client_marital_unit.yaml b/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/eligibility/ut_ccap_is_client_marital_unit.yaml
+new file mode 100644
+index 0000000000000..39b0316a77eee
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ut/dwf/ccap/eligibility/ut_ccap_is_client_marital_unit.yaml
+@@ -0,0 +1,101 @@
++- name: A separate marital unit on the parent's return does not make a stepparent
++  period: 2026
++  input: &single
++    people: &people
++      partner: {age: 45, person_id: 1, own_children_in_household: 1}
++      parent: {age: 38, person_id: 2, own_children_in_household: 1, employment_income: 24_000, weekly_hours_worked_before_lsr: 40}
++      grown: {age: 20, person_id: 3, parent_1_id: 1}
++      child: {age: 4, person_id: 4, parent_1_id: 2, parent_2_id: 99}
++    marital_units: &separate
++      a: {members: [partner]}
++      b: {members: [parent]}
++      c: {members: [grown]}
++      d: {members: [child]}
++    tax_units: &returns
++      first: {members: [partner, parent, child]}
++      second: {members: [grown]}
++    spm_units: &units
++      one: {members: [partner, parent, grown, child], spm_unit_pre_subsidy_childcare_expenses: 6_000}
++    households: &homes
++      first_home: {members: [partner, parent, grown, child], state_code: UT}
++  output:
++    # R986-700-710(4)(a): only the working parent counts. Monthly income
++    # 24,000 / 12 - 100 - 100 = 1,800, no copay. 12 x min(500, 875) = 6,000.
++    ut_ccap_is_client: [false, true, false, false]
++    ut_ccap: 6_000.0000
++
++- name: A nonworking spouse is a stepparent in the shared marital unit
++  period: 2026
++  input:
++    <<: *single
++    marital_units:
++      pair: {members: [partner, parent]}
++      c: {members: [grown]}
++      d: {members: [child]}
++  output:
++    # The second client works zero hours, so no care is payable.
++    ut_ccap_is_client: [true, true, false, false]
++    ut_ccap: 0.0000
++
++- name: Separate adults receive care before a household with a nonworking spouse
++  period: 2026
++  input:
++    people:
++      <<: *people
++      step: &step {age: 45, person_id: 5, own_children_in_household: 1}
++      worker: &worker {age: 38, person_id: 6, own_children_in_household: 1, employment_income: 24_000, weekly_hours_worked_before_lsr: 40}
++      adult: &adult {age: 20, person_id: 7, parent_1_id: 5}
++      minor: &minor {age: 4, person_id: 8, parent_1_id: 6, parent_2_id: 99}
++    marital_units:
++      <<: *separate
++      pair: &pair {members: [step, worker]}
++      e: &e {members: [adult]}
++      f: &f {members: [minor]}
++    tax_units:
++      <<: *returns
++      third: &third {members: [step, worker, minor]}
++      fourth: *e
++    spm_units:
++      <<: *units
++      two: &two {members: [step, worker, adult, minor], spm_unit_pre_subsidy_childcare_expenses: 6_000}
++    households:
++      <<: *homes
++      second_home: &second_home {members: [step, worker, adult, minor], state_code: UT}
++  output:
++    # 12 x 500 for the single client, zero for the inactive couple.
++    ut_ccap: [6_000.0000, 0.0000]
++
++- name: A household with a nonworking spouse precedes the separate adults
++  period: 2026
++  input:
++    people:
++      step: *step
++      worker: *worker
++      adult: *adult
++      minor: *minor
++      partner: {age: 45, person_id: 1, own_children_in_household: 1}
++      parent: {age: 38, person_id: 2, own_children_in_household: 1, employment_income: 24_000, weekly_hours_worked_before_lsr: 40}
++      grown: {age: 20, person_id: 3, parent_1_id: 1}
++      child: {age: 4, person_id: 4, parent_1_id: 2, parent_2_id: 99}
++    marital_units:
++      pair: *pair
++      e: *e
++      f: *f
++      a: {members: [partner]}
++      b: {members: [parent]}
++      c: {members: [grown]}
++      d: {members: [child]}
++    tax_units:
++      third: *third
++      fourth: *e
++      first: {members: [partner, parent, child]}
++      second: {members: [grown]}
++    spm_units:
++      two: *two
++      one: {members: [partner, parent, grown, child], spm_unit_pre_subsidy_childcare_expenses: 6_000}
++    households:
++      second_home: *second_home
++      first_home: {members: [partner, parent, grown, child], state_code: UT}
++  output:
++    # Same activity test and 12 x 500 in reverse order.
++    ut_ccap: [0.0000, 6_000.0000]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/wv/tax/income/credits/heptc/wv_homestead_excess_property_tax_credit_disabled_veteran.yaml b/policyengine_us/tests/policy/baseline/gov/states/wv/tax/income/credits/heptc/wv_homestead_excess_property_tax_credit_disabled_veteran.yaml
+new file mode 100644
+index 0000000000000..021254ca3547a
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/wv/tax/income/credits/heptc/wv_homestead_excess_property_tax_credit_disabled_veteran.yaml
+@@ -0,0 +1,50 @@
++- name: A 2024 homeowner claiming the disabled veteran credit cannot take HEPTC
++  period: 2024
++  input:
++    people:
++      veteran: &owner {age: 45, employment_income: 45_000, real_estate_taxes: 2_500}
++    tax_units:
++      claimant: &claimant {members: [veteran], wv_sctc_disabled_veteran_credit_claim_status: CLAIMED}
++    households:
++      first: &first {members: [veteran], state_code: WV, tenure_type: OWNED_OUTRIGHT}
++  output:
++    # The 2024 worksheet bars the otherwise available 2,500 - 4% x 45,000 = 700.
++    wv_homestead_excess_property_tax_credit: 0.0000
++
++- name: A 2024 claimant precedes owners with no claim and an unknown claim
++  period: 2024
++  input:
++    people:
++      veteran: *owner
++      other: *owner
++      unknown: *owner
++    tax_units:
++      claimant: *claimant
++      nonclaimant: &nonclaimant {members: [other], wv_sctc_disabled_veteran_credit_claim_status: NOT_CLAIMED}
++      omitted: &omitted {members: [unknown]}
++    households:
++      first: *first
++      second: &second {members: [other], state_code: WV, tenure_type: OWNED_OUTRIGHT}
++      third: &third {members: [unknown], state_code: WV, tenure_type: OWNED_OUTRIGHT}
++  output:
++    # Only the claimant loses 2,500 - 1,800 = 700.
++    wv_homestead_excess_property_tax_credit: [0.0000, 700.0000, 700.0000]
++
++- name: Owners with unknown and negative claim status precede the 2024 claimant
++  period: 2024
++  input:
++    people:
++      unknown: *owner
++      other: *owner
++      veteran: *owner
++    tax_units:
++      omitted: *omitted
++      nonclaimant: *nonclaimant
++      claimant: *claimant
++    households:
++      third: *third
++      second: *second
++      first: *first
++  output:
++    # 2,500 - 1,800 = 700 for the first two owners, zero for the claimant.
++    wv_homestead_excess_property_tax_credit: [700.0000, 700.0000, 0.0000]
+diff --git a/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_is_client.py b/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_is_client.py
+index 8225f286d1e2b..95986f9a3f14e 100644
+--- a/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_is_client.py
++++ b/policyengine_us/variables/gov/states/ut/dwf/ccap/eligibility/ut_ccap_is_client.py
+@@ -11,8 +11,9 @@ def _parents_of_grown_children_only(person, period):
+     Each child under 18 must name a parent in the unit. The person must be a
+     parent of such a parent, or every child must name two parents. Somebody
+     with an own count that the ids don't explain can be a child's parent.
+-    A parent by marriage also counts (45 CFR 98.2), so the spouse of a named
+-    parent stays when the two file together.
++    A parent by marriage who lives in the home also counts (45 CFR 98.2,
++    R986-200-205(1)), so the spouse of a named parent stays when the two
++    share a marital unit. A couple that lived apart isn't told apart yet.
+     """
+     unit = person.spm_unit
+     units = unit.reference_entity.members_entity_id
+@@ -37,7 +38,7 @@ def _parents_of_grown_children_only(person, period):
+         # A return without a married couple can pair a parent with a grown child.
+         local = local & couple & (returns[index] == returns)
+         paired_with_own_child[index[local]] = True
+-    spouse = couple & person.tax_unit.any(named & couple) & ~paired_with_own_child
++    spouse = couple & person.marital_unit.any(named & couple) & ~paired_with_own_child
+     settled = unit.any(child) & ~unit.any(child & ~has_parent)
+     ruled_out = grandparent | ~unit.any(child & ~both_named)
+     return settled & ruled_out & ~named & ~spouse & ~possible_parent(person, period)
+diff --git a/policyengine_us/variables/gov/states/wv/tax/income/credits/heptc/wv_homestead_excess_property_tax_credit_eligible.py b/policyengine_us/variables/gov/states/wv/tax/income/credits/heptc/wv_homestead_excess_property_tax_credit_eligible.py
+index ca5439eb04e70..f4aff9b5f8f80 100644
+--- a/policyengine_us/variables/gov/states/wv/tax/income/credits/heptc/wv_homestead_excess_property_tax_credit_eligible.py
++++ b/policyengine_us/variables/gov/states/wv/tax/income/credits/heptc/wv_homestead_excess_property_tax_credit_eligible.py
+@@ -29,6 +29,7 @@ class wv_homestead_excess_property_tax_credit_eligible(Variable):
+         "https://code.wvlegislature.gov/11-21-23/",
+         # PDF pages 11, 21
+         "https://tax.wv.gov/Documents/PIT/2025/it140.PersonalIncomeTaxFormsAndInstructions.2025.pdf#page=11",
++        "https://tax.wv.gov/Documents/PIT/2024/it140.PersonalIncomeTaxFormsAndInstructions.2024.pdf#page=11",
+         "https://tax.wv.gov/Documents/TaxForms/2021/it140.pdf#page=13",
+         "https://tax.wv.gov/Documents/PIT/2022/PersonalIncomeTaxFormsAndInstructions.2022.pdf#page=14",
+     )
+@@ -49,6 +50,10 @@ class wv_homestead_excess_property_tax_credit_eligible(Variable):
+             fpg(family_size, state_group, period, parameters),
+         )
+         qualifies = _qualifies_for_heptc(tax_unit, period, parameters, guideline)
++        # The 2024 HEPTC worksheet bars a simultaneous disabled veteran claim.
++        if period.start.year == 2024:
++            dv_claim = tax_unit("wv_sctc_disabled_veteran_credit_claim_status", period)
++            qualifies = qualifies & (dv_claim != dv_claim.possible_values.CLAIMED)
+         # W. Va. Code 11-21-23(g): from 2012 no credit for a homestead owned
+         # in part by a person who is not a low income person.
+         co_owner_bar = tax_unit("wv_heptc_co_owner_over_income_limit", period)
