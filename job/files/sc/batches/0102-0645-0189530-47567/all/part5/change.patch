@@ -1,0 +1,1086 @@
+diff --git a/changelog.d/us-dependent-fractions-at-limits.fixed.md b/changelog.d/us-dependent-fractions-at-limits.fixed.md
+new file mode 100644
+index 0000000000000..4a571e6c100f3
+--- /dev/null
++++ b/changelog.d/us-dependent-fractions-at-limits.fixed.md
+@@ -0,0 +1,6 @@
++A relative’s strike pay and unemployment compensation retain fractions of a cent in the gross income test, so a filer earning $72,000 whose parent has exactly $5,300 of income in 2026 pays $7,010 before credits instead of $5,388.
++For a covered dependent in 2026, separately entered payments totaling $90,999.99995 leave a $200 IRA deduction. A reduction just below $10 leaves the full $7,500 deduction.
++In 2020, wages, strike pay and interest totaling $149,999.9979 allow the $10,200 unemployment exclusion. Fully excluded compensation no longer leaves a fraction of a cent in a relative’s federal gross income.
++In 2020, a child just below $150,000 after taxable survivor benefits or a $100 IRA deduction pays $27,103.50 instead of $29,551.50. New York counts full unemployment compensation for a parent with $4,199.993 of wages and $100.006 of compensation, and allows the $1,000 exemption. Within five cents of $4,300 of federal gross income, the compensation is still rounded to a whole cent there.
++The relative test restores reported expenses to net rent alongside strike pay or unemployment. At $4,050 of gross income in 2017, from $3,819.968 of wages, $90.006 of strike pay, $140.006 of net rent and $0.02 of expenses, the filer earning $72,000 owes $11,138.75 before credits instead of $7,890.
++Stored wages can still hide a one-cent difference for a survivor receiving benefits. In 2020 this can leave tax at $29,551.50 instead of $27,103.50.
+diff --git a/policyengine_us/tests/code_health/test_unemployment_compensation_readers.py b/policyengine_us/tests/code_health/test_unemployment_compensation_readers.py
+index 1c594bf400027..cd72193dba834 100644
+--- a/policyengine_us/tests/code_health/test_unemployment_compensation_readers.py
++++ b/policyengine_us/tests/code_health/test_unemployment_compensation_readers.py
+@@ -44,6 +44,9 @@ ALLOWED_PYTHON_FILES = {
+     "variables/household/income/person/total_unemployment_compensation.py": (
+         "total_unemployment_compensation formula"
+     ),
++    "variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py": (
++        "reported amount kept in full cents beside total_unemployment_compensation"
++    ),
+     # Check whether prior-year income inputs exist, so they name the input.
+     "variables/gov/states/va/dss/eap/va_eap_last_fall_known.py": (
+         "prior-year income record check"
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 0000000000000..b48cb1cdc1263
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/household/demographic/person/dependent_fractions_of_a_cent.yaml b/policyengine_us/tests/policy/baseline/household/demographic/person/dependent_fractions_of_a_cent.yaml
+new file mode 100644
+index 0000000000000..dff18f1c3ae80
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/household/demographic/person/dependent_fractions_of_a_cent.yaml
+@@ -0,0 +1,786 @@
++- name: Strike pay brings a parent exactly to the 2026 gross income limit
++  period: 2026
++  input: &relative
++    people:
++      filer: &filer {age: 50, is_tax_unit_head: true, employment_income: 72_000}
++      parent: &parent
++        age: 70
++        is_tax_unit_dependent: true
++        is_parent_of_filer_or_spouse: true
++        employment_income: 5_199.996
++        strike_benefits: 100.004
++    marital_units:
++      a: {members: [filer]}
++      b: {members: [parent]}
++    tax_units:
++      unit: {members: [filer, parent]}
++    households:
++      home: {members: [filer, parent], state_code: TX}
++  output: &single
++    # IRC 152(d)(1)(B) requires less than $5,300. $5,199.996 + $100.004 ties.
++    # Single on $72,000 - $16,100: 10% x $12,400 + 12% x $38,000 + 22% x $5,500.
++    income_tax_before_credits: 7_010.0000
++
++- name: Strike pay puts the parent above the limit
++  period: 2026
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: {<<: *parent, strike_benefits: 100.005}
++  # $5,199.996 + $100.005 = $5,300.001, single.
++  output: *single
++
++- name: Strike pay leaves the parent below the limit
++  period: 2026
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: &below {<<: *parent, strike_benefits: 100.003}
++  output: &hoh
++    # $5,199.996 + $100.003 = $5,299.999.
++    # Head of household on $72,000 - $24,150: 10% x $17,700 + 12% x $30,150.
++    income_tax_before_credits: 5_388.0000
++
++- name: Only taxable strike pay counts
++  period: 2026
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: {<<: *parent, strike_benefits: 150.004, tax_exempt_strike_benefits: 50}
++  # $5,199.996 + $150.004 - $50 = $5,300, single.
++  output: *single
++
++- name: Unemployment compensation at the relative limit
++  period: 2026
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: &uc {<<: *parent, strike_benefits: 0, unemployment_compensation: 100.004}
++  # $5,199.996 + $100.004 = $5,300, single.
++  output: *single
++
++- name: Unemployment compensation above the relative limit
++  period: 2026
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: {<<: *uc, unemployment_compensation: 100.005}
++  # $5,199.996 + $100.005 = $5,300.001, single.
++  output: *single
++
++- name: Unemployment compensation below the relative limit
++  period: 2026
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: {<<: *uc, unemployment_compensation: 100.003}
++  # $5,199.996 + $100.003 = $5,299.999, head of household.
++  output: *hoh
++
++- name: Whole cents below the relative limit with strike pay
++  period: 2026
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: &cent {<<: *parent, employment_income: 5_199.99, strike_benefits: 100}
++  # $5,199.99 + $100 = $5,299.99, head of household.
++  output: *hoh
++
++- name: Whole cents at the relative limit with strike pay
++  period: 2026
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: &tie {<<: *cent, employment_income: 5_200}
++  # $5,200 + $100 = $5,300, single.
++  output: *single
++
++- name: Whole cents below the relative limit with unemployment compensation
++  period: 2026
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: &uc_cent {<<: *uc, employment_income: 5_199.99, unemployment_compensation: 100}
++  # $5,199.99 + $100 = $5,299.99, head of household.
++  output: *hoh
++
++- name: Whole cents at the relative limit with unemployment compensation
++  period: 2026
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: {<<: *uc_cent, employment_income: 5_200}
++  # $5,200 + $100 = $5,300, single.
++  output: *single
++
++- name: Covered child half a cent below the 2026 IRA phaseout end
++  period: 2026
++  absolute_error_margin: 0.001
++  input: &family
++    people:
++      adult: &adult {age: 46, is_tax_unit_head: true, employment_income: 140_000}
++      child: &covered
++        age: 17
++        is_tax_unit_dependent: true
++        ira_active_participant: true
++        traditional_ira_contributions: 7_500
++        employment_income: 90_990
++        taxable_interest_income: 9.995
++    marital_units:
++      a: {members: [adult]}
++      b: {members: [child]}
++    tax_units:
++      unit: {members: [adult, child]}
++    households:
++      home: {members: [adult, child], state_code: TX}
++  output:
++    # IRC 219(g)(2): $90,999.995 < $91,000, so the $200 minimum applies.
++    dependent_traditional_ira_deduction: [0.0000, 200.0000]
++    # $1,240 + $4,560 + 22% x ($90,999.995 - $200 - $16,100 - $50,400).
++    # At cent precision, $11,190 - 22% x $200 = $11,146.
++    dependent_income_tax: [0.0000, 11_145.9989]
++
++- name: Covered child four thousandths below the phaseout end
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *covered, taxable_interest_income: 9.996}
++  # $90,990 + $9.996 < $91,000, so the $200 minimum applies.
++  output: &minimum
++    dependent_traditional_ira_deduction: [0.0000, 200.0000]
++
++- name: Covered child one cent below the phaseout end
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *covered, taxable_interest_income: 9.99}
++  # $90,990 + $9.99 < $91,000, so the $200 minimum applies.
++  output: *minimum
++
++- name: Covered child six thousandths below the phaseout end
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *covered, taxable_interest_income: 9.994}
++  # $90,990 + $9.994 < $91,000, so the $200 minimum applies.
++  output: *minimum
++
++- name: Covered child at the phaseout end
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *covered, taxable_interest_income: 10}
++  output:
++    # $91,000 - $81,000 spans the full $10,000 phaseout.
++    dependent_traditional_ira_deduction: [0.0000, 0.0000]
++
++- name: Fraction below an IRA reduction step
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: &step {<<: *covered, employment_income: 84_990, taxable_interest_income: 9.996}
++  output: &partial
++    # $7,500 x $3,999.996 / $10,000 = $2,999.997. $7,500 - $2,990 = $4,510.
++    dependent_traditional_ira_deduction: [0.0000, 4_510.0000]
++
++- name: One cent below an IRA reduction step
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *step, taxable_interest_income: 9.99}
++  # $7,500 x $3,999.99 / $10,000 = $2,999.9925, rounded down to $2,990.
++  output: *partial
++
++- name: Exactly on an IRA reduction step
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *step, taxable_interest_income: 10}
++  output:
++    # $7,500 - $7,500 x $4,000 / $10,000 = $4,500.
++    dependent_traditional_ira_deduction: [0.0000, 4_500.0000]
++
++- name: Six thousandths below the 2020 unemployment exclusion cutoff
++  period: 2020
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: &unemployed
++        age: 17
++        is_tax_unit_dependent: true
++        employment_income: 149_000
++        unemployment_compensation: 10_200
++        taxable_interest_income: 999.994
++  output:
++    # IRC 85(c)(1): $149,999.994 < $150,000, so $10,200 - $10,200 = $0.
++    taxable_unemployment_compensation: [0.0000, 0.0000]
++    # Single on $150,000 - $12,400: $14,605.50 + 24% x ($137,600 - $85,525).
++    dependent_income_tax: [0.0000, 27_103.5000]
++
++- name: Half a cent below the 2020 unemployment exclusion cutoff
++  period: 2020
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *unemployed, taxable_interest_income: 999.995}
++  # $149,000 + $999.995 < $150,000, so all $10,200 is excluded.
++  output: &excluded
++    taxable_unemployment_compensation: [0.0000, 0.0000]
++
++- name: One cent below the 2020 unemployment exclusion cutoff
++  period: 2020
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *unemployed, taxable_interest_income: 999.99}
++  # $149,000 + $999.99 < $150,000, so all $10,200 is excluded.
++  output: *excluded
++
++- name: At the 2020 unemployment exclusion cutoff
++  period: 2020
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *unemployed, taxable_interest_income: 1_000}
++  # $149,000 + $1,000 = $150,000, so all $10,200 is taxable.
++  output: &taxable
++    taxable_unemployment_compensation: [0.0000, 10_200.0000]
++
++- name: One cent above the 2020 unemployment exclusion cutoff
++  period: 2020
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *unemployed, taxable_interest_income: 1_000.01}
++  # $149,000 + $1,000.01 > $150,000, so all $10,200 is taxable.
++  output: *taxable
++
++- name: Strike pay in three unrelated households
++  period: 2026
++  input: &three
++    people:
++      f1: *filer
++      p1: *parent
++      f2: *filer
++      p2: *below
++      f3: *filer
++      p3: *tie
++    marital_units:
++      a: {members: [f1]}
++      b: {members: [p1]}
++      c: {members: [f2]}
++      d: {members: [p2]}
++      e: {members: [f3]}
++      f: {members: [p3]}
++    tax_units:
++      one: {members: [f1, p1]}
++      two: {members: [f2, p2]}
++      three: {members: [f3, p3]}
++    households:
++      one: {members: [f1, p1], state_code: TX}
++      two: {members: [f2, p2], state_code: TX}
++      three: {members: [f3, p3], state_code: TX}
++  output: &mixed
++    # $5,300, $5,299.999, $5,300. Only the middle filer qualifies as HOH.
++    income_tax_before_credits: [7_010.0000, 5_388.0000, 7_010.0000]
++
++- name: Strike pay in reverse household order
++  period: 2026
++  input:
++    <<: *three
++    people:
++      f1: *filer
++      p1: *tie
++      f2: *filer
++      p2: *below
++      f3: *filer
++      p3: *parent
++  # Reversing the two $5,300 ties still leaves only $5,299.999 below.
++  output: *mixed
++
++- name: Combined payments just below the IRA phaseout end
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: &combined
++        <<: *covered
++        strike_benefits: 4.004
++        unemployment_compensation: 4.004
++        taxable_interest_income: 1.99195
++  # IRC 219(g)(2)(B): $90,990 + $8.008 + $1.99195 = $90,999.99995.
++  # The phaseout is incomplete, so the $200 minimum still applies.
++  output: *minimum
++
++- name: Combined payments one cent above the IRA phaseout end
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *combined, taxable_interest_income: 2.002}
++  output:
++    # $90,990 + $8.008 + $2.002 = $91,000.01, fully phased out.
++    dependent_traditional_ira_deduction: [0.0000, 0.0000]
++
++- name: Combined payments just below the IRA reduction step
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: &combined_step {<<: *combined, employment_income: 84_990}
++  # IRC 219(g)(2)(C): $3,999.99995 x 0.75 = $2,999.9999625.
++  # Round down to $2,990, leaving $7,500 - $2,990 = $4,510.
++  output: *partial
++
++- name: Combined payments exactly at the IRA reduction step
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *combined_step, taxable_interest_income: 1.992}
++  output: &at_step
++    # $84,990 + $8.008 + $1.992 = $85,000. $7,500 - 0.75 x $4,000 = $4,500.
++    dependent_traditional_ira_deduction: [0.0000, 4_500.0000]
++
++- name: Combined payments one cent above the IRA reduction step
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *combined_step, taxable_interest_income: 2.002}
++  # $4,000.01 x 0.75 = $3,000.0075, rounded down to $3,000.
++  output: *at_step
++
++- name: Combined wages and interest just below the first ten dollar reduction
++  period: 2026
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: {<<: *covered, employment_income: 81_012, taxable_interest_income: 1.3333333}
++  output:
++    # IRC 219(g)(2)(C): $13.3333333 x 0.75 = $9.999999975.
++    # Rounding down directly gives $0, so all $7,500 is deductible.
++    dependent_traditional_ira_deduction: [0.0000, 7_500.0000]
++
++- name: Combined payments just below the unemployment cutoff and an unrelated tie
++  period: 2020
++  input:
++    people:
++      a: *adult
++      b: &recipient
++        <<: *unemployed
++        employment_income: 149_990
++        strike_benefits: 8.004
++        taxable_interest_income: 1.9939
++      c: *adult
++      d: {<<: *recipient, taxable_interest_income: 1.996}
++    marital_units:
++      m1: {members: [a]}
++      m2: {members: [b]}
++      m3: {members: [c]}
++      m4: {members: [d]}
++    tax_units:
++      one: {members: [a, b]}
++      two: {members: [c, d]}
++    households:
++      one: {members: [a, b], state_code: TX}
++      two: {members: [c, d], state_code: TX}
++  output:
++    # IRC 85(c): $149,990 + $8.004 + $1.9939 = $149,999.9979.
++    # At $1.996 interest the sum is exactly $150,000, so no exclusion.
++    taxable_unemployment_compensation: [0.0000, 0.0000, 0.0000, 10_200.0000]
++    # At cent precision $14,605.50 + 24% x ($150,000 - $12,400 - $85,525)
++    # = $27,103.50. Taxing $10,200 adds $2,448 to the second child's tax.
++    dependent_income_tax: [0.0000, 27_103.5000, 0.0000, 29_551.5000]
++
++- name: Combined wages and excluded unemployment for a parent
++  period: 2020
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: &jobless {<<: *uc, employment_income: 4_199.996}
++  output: &hoh2020
++    # IRC 85(c) excludes all $100.004, leaving $4,199.996 below $4,300.
++    # Head of household: $1,410 + 12% x ($72,000 - $18,650 - $14,100).
++    income_tax_before_credits: 6_120.0000
++
++- name: Combined income just below the parent limit after exclusion
++  period: 2020
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: {<<: *jobless, taxable_interest_income: 100}
++  # IRC 152(d)(1)(B): $4,199.996 + $100 = $4,299.996 after IRC 85(c).
++  output: *hoh2020
++
++- name: Combined income one cent below the parent limit after exclusion
++  period: 2020
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: {<<: *jobless, employment_income: 4_299.99}
++  # $4,299.99 < $4,300 after excluding all $100.004.
++  output: *hoh2020
++
++- name: Combined income at the parent limit after exclusion
++  period: 2020
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: {<<: *jobless, employment_income: 4_300}
++  output: &single2020
++    # $4,300 fails the strict test. Single tax is $987.50 + 12% x $30,250
++    # + 22% x ($72,000 - $12,400 - $40,125) = $8,902.
++    income_tax_before_credits: 8_902.0000
++
++- name: Combined income one cent above the parent limit after exclusion
++  period: 2020
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: {<<: *jobless, employment_income: 4_300.01}
++  # $4,300.01 > $4,300 after excluding all $100.004.
++  output: *single2020
++
++# IRC 86 caps taxable survivor benefits at 85% x $1,000 = $850 here.
++# IRC 219 allows the uncovered child's $100 contribution in full.
++# Each starts from $149,990 + $8.004 + $1.9939 = $149,999.9979
++# after adding $850 to $149,140 wages or deducting $100 from $150,090.
++# IRC 85(c) excludes $10,200 below $150,000. At whole cents, single tax
++# is $14,605.50 + 24% x ($150,000 - $12,400 - $85,525) = $27,103.50.
++- name: Survivor benefits just below the exclusion limit
++  keywords: &limits [dependent_income_limits]
++  period: 2020
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: &survivor {<<: *recipient, employment_income: 149_140, social_security_survivors: 1_000}
++  output: &excluded_tax
++    dependent_income_tax: [0.0000, 27_103.5000]
++
++- name: IRA deduction just below the exclusion limit
++  keywords: *limits
++  period: 2020
++  input:
++    <<: *family
++    people:
++      adult: *adult
++      child: &saver {<<: *recipient, employment_income: 150_090, traditional_ira_contributions: 100}
++  output: *excluded_tax
++
++- name: New York counts full compensation just below the relative limit
++  keywords: *limits
++  period: 2020
++  input: &ny_relative
++    <<: *relative
++    people:
++      filer: *filer
++      parent: &ny_parent {<<: *uc, employment_income: 4_199.993, unemployment_compensation: 100.006}
++    households:
++      home: {members: [filer, parent], state_code: NY}
++  output:
++    # NY Tax Law 607(a), 616(a): $4,199.993 + $100.006 = $4,299.999
++    # below $4,300, so one exemption of $1,000. Federal income is $4,199.993.
++    ny_exemptions: 1_000.0000
++
++# IRC 61 and 152(d): $3,809.987 + $120.006 + $120.006 net rent
++# + $0.01 deducted expenses = $4,050.009, above $4,050 for either payment.
++# Single tax on $72,000 - $6,350 - $4,050 = $61,600 is
++# $932.50 + 15% x $28,625 + 25% x ($61,600 - $37,950) = $11,138.75.
++- name: Strike pay and net rent above the relative limit
++  keywords: *limits
++  period: 2017
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: &renter
++        <<: *parent
++        employment_income: 3_809.987
++        strike_benefits: 120.006
++        rental_income: 120.006
++        expenses_deducted_from_business_and_rental_income: 0.01
++  output: &single2017
++    income_tax_before_credits: 11_138.7500
++
++- name: Unemployment and net rent above the relative limit
++  keywords: *limits
++  period: 2017
++  input:
++    <<: *relative
++    people:
++      filer: *filer
++      parent: &rent_uc {<<: *renter, strike_benefits: 0, unemployment_compensation: 120.006}
++  output: *single2017
++
++# The same IRC 85(c) calculation in each order. With $8.004 strike pay,
++# interest of $1.986, $1.996 and $2.006 gives $149,999.99, $150,000
++# and $150,000.01. Only the last two include the $10,200 in income.
++# At the tie the tax rises by 24% x $10,200 = $2,448.
++- name: Survivor and IRA households around the exclusion limit
++  keywords: *limits
++  period: 2020
++  input: &four
++    people:
++      f1: *adult
++      p1: *survivor
++      f2: *adult
++      p2: &ira_tie {<<: *saver, taxable_interest_income: 1.996}
++      f3: *adult
++      p3: &ss_under {<<: *survivor, taxable_interest_income: 1.986}
++      f4: *adult
++      p4: &ira_over {<<: *saver, taxable_interest_income: 2.006}
++    marital_units:
++      a: {members: [f1]}
++      b: {members: [p1]}
++      c: {members: [f2]}
++      d: {members: [p2]}
++      e: {members: [f3]}
++      f: {members: [p3]}
++      g: {members: [f4]}
++      h: {members: [p4]}
++    tax_units:
++      one: {members: [f1, p1]}
++      two: {members: [f2, p2]}
++      three: {members: [f3, p3]}
++      four: {members: [f4, p4]}
++    households:
++      one: {members: [f1, p1], state_code: TX}
++      two: {members: [f2, p2], state_code: TX}
++      three: {members: [f3, p3], state_code: TX}
++      four: {members: [f4, p4], state_code: TX}
++  output: &uc_forward
++    taxable_unemployment_compensation: [0.0000, 0.0000, 0.0000, 10_200.0000, 0.0000, 0.0000, 0.0000, 10_200.0000]
++
++- name: Survivor and IRA households around the exclusion limit in reverse
++  keywords: *limits
++  period: 2020
++  input:
++    <<: *four
++    people:
++      f1: *adult
++      p1: *ira_over
++      f2: *adult
++      p2: *ss_under
++      f3: *adult
++      p3: *ira_tie
++      f4: *adult
++      p4: *survivor
++  output: &uc_reverse
++    taxable_unemployment_compensation: [0.0000, 10_200.0000, 0.0000, 0.0000, 0.0000, 10_200.0000, 0.0000, 0.0000]
++
++- name: IRA and survivor households around the exclusion limit
++  keywords: *limits
++  period: 2020
++  input:
++    <<: *four
++    people:
++      f1: *adult
++      p1: *saver
++      f2: *adult
++      p2: &ss_tie {<<: *survivor, taxable_interest_income: 1.996}
++      f3: *adult
++      p3: &ira_under {<<: *saver, taxable_interest_income: 1.986}
++      f4: *adult
++      p4: &ss_over {<<: *survivor, taxable_interest_income: 2.006}
++  output: *uc_forward
++
++- name: IRA and survivor households around the exclusion limit in reverse
++  keywords: *limits
++  period: 2020
++  input:
++    <<: *four
++    people:
++      f1: *adult
++      p1: *ss_over
++      f2: *adult
++      p2: *ira_under
++      f3: *adult
++      p3: *ss_tie
++      f4: *adult
++      p4: *saver
++  output: *uc_reverse
++
++# NY Tax Law 607(a) and 616(a): adding $100.006 gives $4,299.999,
++# $4,300, $4,299.99 and $4,300.01. Only totals below $4,300 qualify.
++- name: New York relative limit with fractional unemployment
++  keywords: *limits
++  period: 2020
++  input: &four_ny
++    <<: *four
++    people:
++      f1: *filer
++      p1: *ny_parent
++      f2: *filer
++      p2: &ny_tie {<<: *ny_parent, employment_income: 4_199.994}
++      f3: *filer
++      p3: &ny_under {<<: *ny_parent, employment_income: 4_199.984}
++      f4: *filer
++      p4: &ny_over {<<: *ny_parent, employment_income: 4_200.004}
++    households:
++      one: {members: [f1, p1], state_code: NY}
++      two: {members: [f2, p2], state_code: NY}
++      three: {members: [f3, p3], state_code: NY}
++      four: {members: [f4, p4], state_code: NY}
++  output:
++    ny_exemptions: [1_000.0000, 0.0000, 1_000.0000, 0.0000]
++
++- name: New York relative limit with fractional unemployment in reverse
++  keywords: *limits
++  period: 2020
++  input:
++    <<: *four_ny
++    people:
++      f1: *filer
++      p1: *ny_over
++      f2: *filer
++      p2: *ny_under
++      f3: *filer
++      p3: *ny_tie
++      f4: *filer
++      p4: *ny_parent
++  output:
++    ny_exemptions: [0.0000, 1_000.0000, 0.0000, 1_000.0000]
++
++# Both sources plus gross rent add $240.022. Wages of $3,809.968,
++# $3,809.978 and $3,809.988 give $4,049.99, $4,050 and $4,050.01.
++# Only the first qualifies. HOH on $72,000 - $9,350 - 2 x $4,050
++# gives $1,335 + 15% x $37,450 + 25% x ($54,550 - $50,800) = $7,890.
++- name: Strike pay and unemployment around the relative limit with net rent
++  keywords: *limits
++  period: 2017
++  input:
++    <<: *four
++    people:
++      f1: *filer
++      p1: *renter
++      f2: *filer
++      p2: &rent_under {<<: *rent_uc, employment_income: 3_809.968}
++      f3: *filer
++      p3: &rent_tie {<<: *renter, employment_income: 3_809.978}
++      f4: *filer
++      p4: &rent_over {<<: *rent_uc, employment_income: 3_809.988}
++  output: &rent_forward
++    income_tax_before_credits: [11_138.7500, 7_890.0000, 11_138.7500, 11_138.7500]
++
++- name: Strike pay and unemployment around the relative limit with net rent in reverse
++  keywords: *limits
++  period: 2017
++  input:
++    <<: *four
++    people:
++      f1: *filer
++      p1: *rent_over
++      f2: *filer
++      p2: *rent_tie
++      f3: *filer
++      p3: *rent_under
++      f4: *filer
++      p4: *renter
++  output: &rent_reverse
++    income_tax_before_credits: [11_138.7500, 11_138.7500, 7_890.0000, 11_138.7500]
++
++- name: Unemployment and strike pay around the relative limit with net rent
++  keywords: *limits
++  period: 2017
++  input:
++    <<: *four
++    people:
++      f1: *filer
++      p1: *rent_uc
++      f2: *filer
++      p2: &strike_under {<<: *renter, employment_income: 3_809.968}
++      f3: *filer
++      p3: &uc_rent_tie {<<: *rent_uc, employment_income: 3_809.978}
++      f4: *filer
++      p4: &strike_over {<<: *renter, employment_income: 3_809.988}
++  output: *rent_forward
++
++- name: Unemployment and strike pay around the relative limit with net rent in reverse
++  keywords: *limits
++  period: 2017
++  input:
++    <<: *four
++    people:
++      f1: *filer
++      p1: *strike_over
++      f2: *filer
++      p2: *uc_rent_tie
++      f3: *filer
++      p3: *strike_under
++      f4: *filer
++      p4: *rent_uc
++  output: *rent_reverse
++
++# The same $27,103.50 below the cutoff in either order. At the tie
++# IRC 85(c) adds $10,200 x 24% = $2,448 to the child's tax.
++- name: Taxes just below and at the exclusion limit
++  keywords: *limits
++  period: 2020
++  input:
++    <<: *three
++    people:
++      f1: *adult
++      p1: *survivor
++      f2: *adult
++      p2: *saver
++      f3: *adult
++      p3: *ss_tie
++  output:
++    dependent_income_tax: [0.0000, 27_103.5000, 0.0000, 27_103.5000, 0.0000, 29_551.5000]
++
++- name: Taxes just below and at the exclusion limit in reverse
++  keywords: *limits
++  period: 2020
++  input:
++    <<: *three
++    people:
++      f1: *adult
++      p1: *ss_tie
++      f2: *adult
++      p2: *saver
++      f3: *adult
++      p3: *survivor
++  output:
++    dependent_income_tax: [0.0000, 29_551.5000, 0.0000, 27_103.5000, 0.0000, 27_103.5000]
+diff --git a/policyengine_us/variables/gov/irs/income/dependent_gross_income.py b/policyengine_us/variables/gov/irs/income/dependent_gross_income.py
+index 1a12353117e59..19f282630048e 100644
+--- a/policyengine_us/variables/gov/irs/income/dependent_gross_income.py
++++ b/policyengine_us/variables/gov/irs/income/dependent_gross_income.py
+@@ -93,6 +93,27 @@ def dependent_uc_exclusion(person, period, parameters):
+     return eligible * min_(received, exemption.amount)
+ 
+ 
++def relative_unemployment_compensation(person, period, parameters, received):
++    # The relative test subtracts the exclusion in whole cents. Match that
++    # precision only for the excluded part so it cancels exactly. IRC 86
++    # and the exclusion's own AGI calculation still use full compensation.
++    excluded = dependent_uc_exclusion(person, period, parameters)
++    fully_excluded = (excluded > 0) & (
++        excluded == person("total_unemployment_compensation", period)
++    )
++    if not fully_excluded.any():
++        return received
++    # Only the federal near-limit calculation subtracts the rounded
++    # exclusion. When federal income is safely below the limit, New York
++    # can still be at the limit and needs the full payment (Tax Law 607).
++    limit = parameters(period).gov.irs.income.exemption.amount
++    federal = person("dependent_gross_income", period)
++    near_federal_limit = np.abs(federal - limit) < 0.05
++    return where(
++        fully_excluded & near_federal_limit, np.round(np.float64(excluded), 2), received
++    )
++
++
+ def dependent_gross_income_amount(person, period, parameters, taxable_social_security):
+     """A dependent's gross income with this much taxable Social Security."""
+     sources = parameters(period).gov.irs.gross_income.sources
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py
+index 50dbd31bd8568..8596dacb033a2 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/above_the_line_deductions/ira/dependent_traditional_ira_deduction.py
+@@ -45,7 +45,7 @@ def dependent_traditional_ira_deduction_amount(
+     # before the IRA deduction (Pub. 590-A, Appendix B, Worksheet 1).
+ 
+     def modified_agi(with_line_1e):
+-        # Whole cents, because the phaseout moves in $10 steps.
++        # Keep entered fractions of a cent at each $10 phaseout step.
+         income, deductions = dependent_income_and_deductions(
+             person, period, parameters, whole_cents=with_line_1e
+         )
+@@ -66,19 +66,24 @@ def dependent_traditional_ira_deduction_amount(
+             agi_before_ira + person("tax_exempt_interest_income", period),
+         )
+         magi = np.float64(agi_before_ira + taxable_social_security)
+-        return np.round(magi, 2) if with_line_1e else magi
++        if not with_line_1e:
++            return magi
++        # Remove binary addition noise before testing for whole cents. Keep
++        # entered fractions even when they differ from a cent by less than
++        # $0.0001. Only round calculated Social Security on whole-cent inputs.
++        agi = np.round(agi_before_ira, 9)
++        return where(agi == np.round(agi, 2), np.round(magi, 2), np.round(magi, 9))
+ 
+     magi = modified_agi(with_line_1e)
+     if with_line_1e:
+         is_open = care_benefits_are_open(person, period, parameters)
+         if is_open.any():
+             magi = where(is_open, modified_agi(with_line_1e=False), magi)
+-    fraction = clip((magi - start) / width, 0, 1)
+-    # Section 219(g)(2)(C) rounds the reduction down to a multiple of $10.
+-    reduction = (
+-        np.floor(np.round(dollar_limit * fraction, 6) / p.rounding_interval)
+-        * p.rounding_interval
+-    )
++    # IRC 219(g)(2)(C): floor the number of $10 intervals directly.
++    # Rounding the reduction first can turn $9.999999975 into $10.
++    excess = clip(magi - start, 0, width)
++    intervals = dollar_limit * excess / (width * p.rounding_interval)
++    reduction = np.floor(intervals) * p.rounding_interval
+     phased_limit = where(
+         magi >= start + width,
+         0,
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py
+index 626b6d68b9c0e..5a48092c4a009 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/social_security/dependent_taxable_ss_magi.py
+@@ -5,6 +5,7 @@ from policyengine_us.variables.household.demographic.person.dependent_lives_with
+ from policyengine_us.tools.general import has_input_for_period
+ from policyengine_us.variables.gov.irs.income.dependent_gross_income import (
+     DEPENDENT_GROSS_INCOME_SOURCE_OVERRIDES,
++    relative_unemployment_compensation,
+ )
+ from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.taxable_dependent_care_benefits import (
+     care_benefits_are_open,
+@@ -88,6 +89,21 @@ AMOUNTS_WITH_PARTS = {
+ 
+ 
+ def amount_in_whole_cents(person, period, parameters, name):
++    amount = reconstructed_amount(person, period, parameters, name)
++    if name == "total_unemployment_compensation":
++        return relative_unemployment_compensation(person, period, parameters, amount)
++    if name == "rental_income":
++        # The relative test adds positive sources. Restore reported expenses
++        # once, after flooring losses, as dependent_gross_income does. The
++        # own-return calculations use reconstructed_amount for net rent.
++        expenses = reconstructed_amount(
++            person, period, parameters, "dependent_gross_income_expense_add_back"
++        )
++        return max_(0, amount) + expenses
++    return amount
++
++
++def reconstructed_amount(person, period, parameters, name):
+     """Recover each person's income in 64 bits for the gross income test.
+ 
+     Prefer whole cents whenever they reproduce the stored float32. Otherwise
+@@ -119,6 +135,13 @@ def amount_in_whole_cents(person, period, parameters, name):
+         parts = total(parameters(period).gov.irs.gross_income.pre_tax_contributions)
+     elif name in AMOUNTS_WITH_PARTS:
+         parts = total(AMOUNTS_WITH_PARTS[name])
++    elif name == "taxable_strike_benefits":
++        gift = max_(0, total(["tax_exempt_strike_benefits"]))
++        parts = max_(0, total(["strike_benefits"]) - gift)
++    elif name == "total_unemployment_compensation":
++        reported = total(["unemployment_compensation"])
++        modeled = total(["modeled_state_unemployment_compensation"])
++        parts = where(reported != 0, reported, modeled)
+     else:
+         return amount
+     return where(np.abs(parts - amount) < 0.05, parts, amount)
+@@ -161,7 +184,8 @@ def dependent_income_and_deductions(person, period, parameters, whole_cents=Fals
+                 continue
+             amount = add(person, period, [component])
+             if whole_cents:
+-                amount = amount_in_whole_cents(person, period, parameters, component)
++                # IRC 86(b)(2)(A) includes even excluded compensation.
++                amount = reconstructed_amount(person, period, parameters, component)
+             if deduct_losses and component in BUSINESS_LOSS_SOURCES:
+                 business_income += max_(0, amount)
+                 business_loss += max_(0, -amount)
+diff --git a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/unemployment_insurance/dependent_taxable_uc_agi.py b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/unemployment_insurance/dependent_taxable_uc_agi.py
+index 7d4270dcf62e4..39ad799e1261f 100644
+--- a/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/unemployment_insurance/dependent_taxable_uc_agi.py
++++ b/policyengine_us/variables/gov/irs/income/taxable_income/adjusted_gross_income/irs_gross_income/unemployment_insurance/dependent_taxable_uc_agi.py
+@@ -1,6 +1,7 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.social_security.dependent_taxable_ss_magi import (
+     dependent_income_and_deductions,
++    reconstructed_amount,
+ )
+ from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_income.irs_gross_income.taxable_dependent_care_benefits import (
+     care_benefits_are_open,
+@@ -10,6 +11,7 @@ from policyengine_us.variables.gov.irs.income.taxable_income.adjusted_gross_inco
+ 
+ class dependent_taxable_uc_agi(Variable):
+     value_type = float
++    dtype = np.float64
+     entity = Person
+     label = (
+         "Dependent's adjusted gross income for the unemployment compensation exclusion"
+@@ -50,11 +52,28 @@ class dependent_taxable_uc_agi(Variable):
+                 income = income + dependent_line_1e(person, period, parameters)
+             # IRC 85(c)(2)(B): without regard to section 85, so without the
+             # compensation (worksheet line 2 leaves out Schedule 1, line 7).
+-            income -= max_(0, person("total_unemployment_compensation", period))
++            compensation = (
++                reconstructed_amount(
++                    person, period, parameters, "total_unemployment_compensation"
++                )
++                if with_line_1e
++                else person("total_unemployment_compensation", period)
++            )
++            income -= max_(0, compensation)
+             # IRC 85(c)(2)(A): after section 86 (worksheet line 1 includes Form
+             # 1040, line 6b).
+-            income += person("dependent_taxable_social_security", period)
+-            return income - add(person, period, deductions)
++            taxable_ss = person("dependent_taxable_social_security", period)
++            deducted = add(person, period, deductions)
++            agi = income + taxable_ss - deducted
++            # IRC 85(c)(1) requires strictly less than $150,000. Preserve
++            # the entered fractions when both adjustments are exact cents.
++            # Otherwise retain the precision of the calculated adjustments.
++            taxable_ss = np.float64(taxable_ss)
++            deducted = np.float64(deducted)
++            exact = (taxable_ss == np.round(taxable_ss, 2)) & (
++                deducted == np.round(deducted, 2)
++            )
++            return where(exact, np.round(agi, 9), agi.astype(np.float32))
+ 
+         agi = exclusion_agi(with_line_1e=True)
+         is_open = care_benefits_are_open(person, period, parameters)
