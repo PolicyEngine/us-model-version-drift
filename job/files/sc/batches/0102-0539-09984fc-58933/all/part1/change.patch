@@ -1,0 +1,927 @@
+diff --git a/changelog.d/ssi-deemor-on-need-based-aid.fixed.md b/changelog.d/ssi-deemor-on-need-based-aid.fixed.md
+new file mode 100644
+index 0000000000000..d453675a315ad
+--- /dev/null
++++ b/changelog.d/ssi-deemor-on-need-based-aid.fixed.md
+@@ -0,0 +1,4 @@
++Under 20 CFR 416.1161(a)(2), SSI no longer deems income from an ineligible spouse or from parents when `ssi_receives_public_income_maintenance` is true for the spouse or for every parent whose income would be deemed.
++In 2026, a blind child whose mother receives qualifying aid and earns $30,000 gets $11,928 in SSI instead of $9,606.
++Oklahoma's state supplement leaves out the same income under OAC 317:35-5-42(l)(2).
++The income of a parent or spouse with a VA payment is still deemed as before.
+diff --git a/policyengine_us/tests/core/test_ssi_annual_income_inputs.py b/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
+index 462c6a3588b88..6ae0ea1be7872 100644
+--- a/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
++++ b/policyengine_us/tests/core/test_ssi_annual_income_inputs.py
+@@ -63,6 +63,9 @@ def make_small_system(parameters):
+         "tax_unit_married",
+         "is_ssi_eligible_individual",
+         "is_ssi_ineligible_spouse",
++        "receives_veterans_pension",
++        "veterans_benefits",
++        "ssi_receives_public_income_maintenance",
+         "ssi_earned_income",
+         "ssi_earned_income_after_spousal_loss",
+         "ssi_unearned_income",
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 0000000000000..b48cb1cdc1263
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/ssi_deemor_receives_need_based_aid.yaml b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/ssi_deemor_receives_need_based_aid.yaml
+new file mode 100644
+index 0000000000000..49bf0da050ea0
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/ssa/ssi/eligibility/income/deemed/ssi_deemor_receives_need_based_aid.yaml
+@@ -0,0 +1,393 @@
++- name: Mother on aid earns $30,000
++  period: 2026
++  absolute_error_margin: 0.5
++  input: &single
++    people:
++      mother: &aided {age: 35, own_children_in_household: 1, employment_income: 30_000, ssi_receives_public_income_maintenance: true}
++      child: &child {age: 8, is_blind: true, is_tax_unit_dependent: true}
++    tax_units: {unit: {members: [mother, child]}}
++    marital_units: {mother: {members: [mother]}, child: {members: [child]}}
++    households: {home: {members: [mother, child], state_code: TX}}
++  # Without aid (2500 - 85)/2 - 994 - 20 = 193.50 counts. With aid, 12 * 994.
++  output: &full {ssi: [0, 11928.0000]}
++
++- name: Mother on aid earns $42,000
++  period: 2026
++  absolute_error_margin: 0.5
++  input: &higher
++    <<: *single
++    people: {mother: &higher_mother {<<: *aided, employment_income: 42_000}, child: *child}
++  # Exclude (3500 - 85)/2 - 1014 = 693.50, leaving 12 * 994.
++  output: *full
++
++- name: Missing entry at $30,000
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people: {mother: &worker {age: 35, own_children_in_household: 1, employment_income: 30_000}, child: *child}
++  output: {ssi: [0, 9606.0000]} # 12 * (994 - 193.50)
++
++- name: False entry at $30,000
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people: {mother: {<<: *worker, ssi_receives_public_income_maintenance: false}, child: *child}
++  output: {ssi: [0, 9606.0000]} # 12 * (994 - 193.50)
++
++- name: Missing entry at $42,000
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people: {mother: &higher_worker {<<: *worker, employment_income: 42_000}, child: *child}
++  output: {ssi: [0, 3606.0000]} # 12 * (994 - 693.50)
++
++- name: False entry at $42,000
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people: {mother: {<<: *higher_worker, ssi_receives_public_income_maintenance: false}, child: *child}
++  output: {ssi: [0, 3606.0000]} # 12 * (994 - 693.50)
++
++- name: Parent on aid at full benefit boundary
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people: {mother: {<<: *aided, employment_income: 25_356}, child: *child}
++  output: *full # (2113 - 85)/2 - 1014 = 0, so 12 * 994.
++
++- name: Parent on aid just above full benefit boundary
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people: {mother: {<<: *aided, employment_income: 25_380}, child: *child}
++  output: *full # Exclude (2115 - 85)/2 - 1014 = 1, so 12 * 994.
++
++- name: Parent on aid just below cutoff
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people: {mother: {<<: *aided, employment_income: 49_188}, child: *child}
++  output: *full # Exclude (4099 - 85)/2 - 1014 = 993, so 12 * 994.
++
++- name: Parent on aid at cutoff
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people: {mother: {<<: *aided, employment_income: 49_212}, child: *child}
++  output: *full # Exclude (4101 - 85)/2 - 1014 = 994, so 12 * 994.
++
++- name: Parent on aid above cutoff
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people: {mother: {<<: *aided, employment_income: 60_000}, child: *child}
++  output: *full # Exclude (5000 - 85)/2 - 1014 = 1443.50, so 12 * 994.
++
++- name: Mother's pension considered for aid
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people:
++      mother: {age: 45, own_children_in_household: 1, pension_income: 24_000, ssi_receives_public_income_maintenance: true}
++      child: *child
++  output: *full # Exclude 2000 - 20 - 994 - 20 = 966, so 12 * 994.
++
++- name: Married parents both on aid
++  period: 2026
++  absolute_error_margin: 0.5
++  input: &parents
++    people:
++      father: &father_aid {<<: *higher_mother, age: 40}
++      mother: &mother_aid {age: 38, own_children_in_household: 1, ssi_receives_public_income_maintenance: true}
++      child: *child
++    tax_units: {unit: {members: [father, mother, child]}}
++    marital_units: {parents: {members: [father, mother]}, child: {members: [child]}}
++    households: {home: {members: [father, mother, child], state_code: TX}}
++  output: {ssi: [0, 0, 11928.0000]} # Both excluded, 12 * 994.
++
++- name: Only working father on aid
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *parents
++    people: {father: *father_aid, mother: {age: 38, own_children_in_household: 1}, child: *child}
++  output: {ssi: [0, 0, 9570.0000]} # Keep 12 * (994 - (1707.50 - 1491 - 20)).
++
++- name: Only nonworking mother on aid
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *parents
++    people: {father: {<<: *higher_worker, age: 40}, mother: *mother_aid, child: *child}
++  output: {ssi: [0, 0, 9570.0000]} # Keep 12 * (994 - 196.50).
++
++- name: Brother gets an allocation
++  period: 2026
++  absolute_error_margin: 0.5
++  input: &siblings
++    people:
++      mother: &two_children {<<: *higher_worker, own_children_in_household: 2}
++      child: *child
++      brother: &brother {age: 10, is_tax_unit_dependent: true}
++    tax_units: {unit: {members: [mother, child, brother]}}
++    marital_units: {mother: {members: [mother]}, child: {members: [child]}, brother: {members: [brother]}}
++    households: {home: {members: [mother, child, brother], state_code: TX}}
++  output: {ssi: [0, 6588.0000, 0]} # (3500 - 497 - 85)/2 - 1014 = 445. Pay 12 * 549.
++
++- name: Only brother on aid
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *siblings
++    people:
++      mother: *two_children
++      child: *child
++      brother: &brother_aid {<<: *brother, ssi_receives_public_income_maintenance: true}
++  output: {ssi: [0, 3606.0000, 0]} # No allocation, 12 * (994 - 693.50).
++
++- name: Only mother on aid with two children
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *siblings
++    people: {mother: &two_aid {<<: *higher_mother, own_children_in_household: 2}, child: *child, brother: *brother}
++  output: {ssi: [0, 11928.0000, 0]} # No parental income, 12 * 994.
++
++- name: Mother and both children on aid
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *siblings
++    people:
++      mother: *two_aid
++      child: {<<: *child, ssi_receives_public_income_maintenance: true}
++      brother: *brother_aid
++  output: {ssi: [0, 11928.0000, 0]} # No parental income even without allocation, 12 * 994.
++
++- name: Working spouse on aid
++  period: 2026
++  absolute_error_margin: 0.5
++  input: &couple
++    people:
++      claimant: &claimant {age: 50, is_blind: true}
++      spouse: &spouse {age: 48, employment_income: 24_000, ssi_receives_public_income_maintenance: true}
++    tax_units: {unit: {members: [claimant, spouse]}}
++    marital_units: {couple: {members: [claimant, spouse]}}
++    households: {home: {members: [claimant, spouse], state_code: TX}}
++  output: &individual {ssi: [11928.0000, 0]} # Individual 12 * 994 instead of 12 * (1491 - 957.50).
++
++- name: Spouse on aid at full benefit boundary
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *couple
++    people: {claimant: *claimant, spouse: {<<: *spouse, employment_income: 12_948}}
++  output: *individual # 1491 - (1079 - 85)/2 = 994 even before exclusion.
++
++- name: Spouse on aid above full benefit boundary
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *couple
++    people: {claimant: *claimant, spouse: {<<: *spouse, employment_income: 12_972}}
++  output: *individual # 1491 - (1081 - 85)/2 = 993 becomes 994 monthly.
++
++- name: Spouse on aid at cutoff
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *couple
++    people: {claimant: *claimant, spouse: {<<: *spouse, employment_income: 36_804}}
++  output: *individual # 1491 - (3067 - 85)/2 = 0 becomes 994 monthly.
++
++- name: Working spouse explicitly off aid
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *couple
++    people:
++      claimant: *claimant
++      spouse: &off {<<: *spouse, ssi_receives_public_income_maintenance: false}
++  output: {ssi: [6402.0000, 0]} # 12 * (1491 - (2000 - 85)/2).
++
++- name: Claimant keeps own disability income
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *couple
++    people: {claimant: {<<: *claimant, social_security_disability: 4_800}, spouse: *spouse}
++  output: {ssi: [7368.0000, 0]} # 12 * (994 - (400 - 20)).
++
++- name: Both claimant and child receive SSI
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    people:
++      claimant: {<<: *claimant, own_children_in_household: 1}
++      spouse: {<<: *spouse, own_children_in_household: 1}
++      child: *child
++    tax_units: {unit: {members: [claimant, spouse, child]}}
++    marital_units: {couple: {members: [claimant, spouse]}, child: {members: [child]}}
++    households: {home: {members: [claimant, spouse, child], state_code: TX}}
++  output: {ssi: [11928.0000, 0, 11928.0000]} # Each gets 12 * 994 with no deemed income.
++
++- name: New York blind mother on aid with pension
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people:
++      mother: {age: 45, own_children_in_household: 1, is_blind: true, pension_income: 12_500, ssi_receives_public_income_maintenance: true}
++      child: *child
++    households: {home: {members: [mother, child], state_code: NY}}
++  # 12500/12 - 20 > 994 for mother. Child keeps 12 * 994 without the $92 annual reduction.
++  output: *full
++
++- name: VA survivors pension with aid entry
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people:
++      mother: {age: 40, own_children_in_household: 1, veterans_benefits: 15_311, receives_veterans_pension: true, ssi_receives_public_income_maintenance: true}
++      child: *child
++  # Keep 12 * (994 + 20 + 994 + 20) - 15311. Full survivors pension legally
++  # gives 11928 - (15311 - 11699) = 8316 under 416.1123(e)(2).
++  output: {ssi: [0, 9025.0000]}
++
++- name: VA survivors pension without aid entry
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people:
++      mother: {age: 40, own_children_in_household: 1, veterans_benefits: 15_311, receives_veterans_pension: true}
++      child: *child
++  output: {ssi: [0, 9025.0000]} # Keep 12 * 2028 - 15311 pending dependent share ($8316 due).
++
++- name: Positive VA amount alone preserves parental deeming
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people:
++      mother: {age: 40, own_children_in_household: 1, veterans_benefits: 15_311, ssi_receives_public_income_maintenance: true}
++      child: *child
++  output: {ssi: [0, 9025.0000]} # 12 * 2028 - 15311 ($8316 if a full survivors pension).
++
++- name: Spouse with wages and VA benefits
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *couple
++    people: {claimant: *claimant, spouse: {<<: *spouse, veterans_benefits: 12_000, employment_income: 12_000}}
++  output: {ssi: [522.0000, 0]} # 12 * (1491 - 980 - (1000 - 65)/2).
++
++- name: Linked father on separate return without aid
++  period: 2026
++  absolute_error_margin: 0.5
++  input: &separate
++    people:
++      mother: &linked_mother {<<: *aided, person_id: 1, employment_income: 72_000}
++      father: &linked_father {age: 40, person_id: 2}
++      child: &linked_child {<<: *child, person_id: 3, parent_1_id: 1, parent_2_id: 2}
++    tax_units: {one: {members: [mother, child]}, two: {members: [father]}}
++    marital_units: {mother: {members: [mother]}, father: {members: [father]}, child: {members: [child]}}
++    households: {home: {members: [mother, father, child], state_code: TX}}
++  output: {ssi: [0, 0, 0]} # (6000 - 85)/2 - 1491 - 20 exceeds 994 even with couple allowance.
++
++- name: Both linked parents on separate returns on aid
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *separate
++    people:
++      mother: *linked_mother
++      father: {<<: *linked_father, ssi_receives_public_income_maintenance: true}
++      child: *linked_child
++  output: {ssi: [0, 0, 11928.0000]} # Both excluded, 12 * 994.
++
++- name: Supplied annual deeming takes precedence
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *single
++    people:
++      mother: *aided
++      child: {<<: *child, ssi_unearned_income_deemed_from_ineligible_parent: 2_400}
++  output: {ssi: [0, 9768.0000]} # 12 * (994 - (2400/12 - 20)).
++
++- name: Four independent households with and without aid
++  period: 2026
++  absolute_error_margin: 0.5
++  input: &four
++    people:
++      m1: *higher_mother
++      c1: *child
++      m2: *higher_worker
++      c2: *child
++      a1: *claimant
++      s1: *spouse
++      a2: *claimant
++      s2: *off
++    tax_units:
++      t1: {members: [m1, c1]}
++      t2: {members: [m2, c2]}
++      t3: {members: [a1, s1]}
++      t4: {members: [a2, s2]}
++    marital_units:
++      m1: {members: [m1]}
++      c1: {members: [c1]}
++      m2: {members: [m2]}
++      c2: {members: [c2]}
++      couple1: {members: [a1, s1]}
++      couple2: {members: [a2, s2]}
++    households:
++      h1: {members: [m1, c1], state_code: TX}
++      h2: {members: [m2, c2], state_code: TX}
++      h3: {members: [a1, s1], state_code: TX}
++      h4: {members: [a2, s2], state_code: TX}
++  # Monthly amounts times 12 are based on 994, 994 - 693.50, 994 and 1491 - 957.50.
++  output: {ssi: [0, 11928.0000, 0, 3606.0000, 11928.0000, 0, 6402.0000, 0]}
++
++- name: Four independent households in reverse order
++  period: 2026
++  absolute_error_margin: 0.5
++  input:
++    <<: *four
++    people: {a2: *claimant, s2: *off, a1: *claimant, s1: *spouse, m2: *higher_worker, c2: *child, m1: *higher_mother, c1: *child}
++    households:
++      h4: {members: [a2, s2], state_code: TX}
++      h3: {members: [a1, s1], state_code: TX}
++      h2: {members: [m2, c2], state_code: TX}
++      h1: {members: [m1, c1], state_code: TX}
++  # 12 times 533.50, 994, 300.50 and 994 respectively.
++  output: {ssi: [6402.0000, 0, 11928.0000, 0, 0, 3606.0000, 0, 11928.0000]}
++
++- name: Parent on qualifying aid in 2005
++  period: 2005
++  absolute_error_margin: 0.5
++  input: *higher
++  output: {ssi: [0, 6948.0000]} # 12 * 579 instead of zero (1707.50 - 579 - 20 > 579).
++
++- name: Parent on qualifying aid in 2025
++  period: 2025
++  absolute_error_margin: 0.5
++  input: *higher
++  output: {ssi: [0, 11604.0000]} # 12 * 967 without 1707.50 - 967 - 20 = 720.50 monthly.
++
++- name: Parent on qualifying aid in 2027
++  period: 2027
++  absolute_error_margin: 0.5
++  input: *higher
++  output: {ssi: [0, 12348.0000]} # 12 * 1029 without 1707.50 - 1029 - 20 = 658.50 monthly.
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ok/dhs/ssp/ok_ssp_deemor_on_need_based_aid.yaml b/policyengine_us/tests/policy/baseline/gov/states/ok/dhs/ssp/ok_ssp_deemor_on_need_based_aid.yaml
+new file mode 100644
+index 0000000000000..e7e785f8a44c4
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ok/dhs/ssp/ok_ssp_deemor_on_need_based_aid.yaml
+@@ -0,0 +1,174 @@
++# OAC 317:35-5-42(l)(2) leaves out the need-based aid of an ineligible spouse or
++# parent "and any income that was counted or excluded in figuring the amount of
++# that payment". Amounts are for a year, twelve times the month's.
++- name: Oklahoma leaves out the wages of a spouse on aid
++  period: 2026
++  absolute_error_margin: 0.01
++  input: &couple
++    people:
++      claimant: &claimant {age: 45, meets_ssi_disability_criteria: true}
++      spouse: &spouse {age: 43, employment_income: 24_000, ssi_receives_public_income_maintenance: true}
++    tax_units: &pair {unit: {members: [claimant, spouse]}}
++    marital_units: *pair
++    families: *pair
++    spm_units: *pair
++    households: {home: {members: [claimant, spouse], state_code: OK}}
++  output:
++    ssi: [11_928, 0] # 12 x 994
++    # 1,532 - 994 = 538, capped at 40. Counting (2,000 - 85)/2 = 957.50 beside
++    # 994 of SSI would exceed 1,532 and pay nothing.
++    ok_ssp: [480, 0]
++
++- name: Oklahoma still counts the wages of a spouse without aid
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    <<: *couple
++    people:
++      claimant: *claimant
++      spouse: {<<: *spouse, ssi_receives_public_income_maintenance: false}
++  output:
++    ssi: [6_402, 0] # 12 x (1,491 - 957.50)
++    ok_ssp: [480, 0] # 1,532 - 957.50 - 533.50 = 41, capped at 40
++
++- name: Oklahoma still counts the wages of a spouse with a VA payment
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    <<: *couple
++    people:
++      claimant: *claimant
++      spouse: {<<: *spouse, employment_income: 37_800, veterans_benefits: 1_200}
++  output:
++    # 100 - 20 + (3,150 - 65)/2 = 1,622.50 exceeds 1,491 and 1,532.
++    ssi: [0, 0]
++    ok_ssp: [0, 0]
++
++- name: Claimant's own income just below Oklahoma's limit beside a spouse on aid
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    <<: *couple
++    people:
++      claimant: {<<: *claimant, social_security_disability: 12_636}
++      spouse: *spouse
++  output:
++    ssi: [0, 0] # 1,053 - 20 = 1,033 exceeds 994
++    # 1,033 is below 994 + 40, and 1,532 - 1,033 is capped at 40.
++    # NOTE: if the spouse's aid is TANF, OAC 340:15-1-5(c)(4) takes the
++    # individual standard, 1,034 - 1,033 = 1. The entry doesn't name the aid.
++    ok_ssp: [480, 0]
++
++- name: Claimant's own income at Oklahoma's limit beside a spouse on aid
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    <<: *couple
++    people:
++      claimant: {<<: *claimant, social_security_disability: 12_648}
++      spouse: *spouse
++  output:
++    ssi: [0, 0] # 1,054 - 20 = 1,034 exceeds 994
++    ok_ssp: [0, 0] # 1,034 isn't less than 994 + 40
++
++- name: Oklahoma leaves out the wages of a mother on aid
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      mother: {age: 40, person_id: 1, employment_income: 33_600, ssi_receives_public_income_maintenance: true}
++      child: {age: 9, person_id: 2, parent_1_id: 1, meets_ssi_disability_criteria: true}
++    tax_units: &family {unit: {members: [mother, child]}}
++    marital_units: {mother: {members: [mother]}, child: {members: [child]}}
++    families: *family
++    spm_units: *family
++    households: {home: {members: [mother, child], state_code: OK}}
++  output:
++    ok_ssp_unearned_income_deemed_from_ineligible_parent: [0, 0]
++    ssi: [0, 11_928] # 12 x 994
++    # 1,034 - 994 = 40. Counting (2,800 - 85)/2 - 994 - 20 = 343.50 beside 994
++    # of SSI would exceed 1,034 and pay nothing.
++    ok_ssp: [0, 480]
++
++- name: Oklahoma keeps the budget of two parents when only the father has aid
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      father: {age: 41, person_id: 1, employment_income: 42_000, ssi_receives_public_income_maintenance: true}
++      mother: {age: 40, person_id: 2}
++      child: {age: 9, person_id: 3, parent_1_id: 1, parent_2_id: 2, meets_ssi_disability_criteria: true}
++    tax_units: &parents {unit: {members: [father, mother, child]}}
++    marital_units: {parents: {members: [father, mother]}, child: {members: [child]}}
++    families: *parents
++    spm_units: *parents
++    households: {home: {members: [father, mother, child], state_code: OK}}
++  output:
++    # 12 x ((3,500 - 85)/2 - 1,491) = 12 x 216.50. By law nothing is deemed.
++    ok_ssp_unearned_income_deemed_from_ineligible_parent: [0, 0, 2_598]
++    ssi: [0, 0, 9_570] # 12 x (994 - 196.50)
++    ok_ssp: [0, 0, 480] # 1,034 - 196.50 - 797.50 = 40
++
++- name: Four Oklahoma families, with aid first
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      a1: *claimant
++      s1: &spouse_on_aid {<<: *spouse, employment_income: 37_800}
++      a2: *claimant
++      s2: &spouse_off_aid {age: 43, employment_income: 37_800}
++      m3: &mother_on_aid {age: 40, person_id: 5, employment_income: 50_172, ssi_receives_public_income_maintenance: true}
++      c3: &child_3 {age: 9, person_id: 6, parent_1_id: 5, meets_ssi_disability_criteria: true}
++      m4: &mother_off_aid {age: 40, person_id: 7, employment_income: 50_148}
++      c4: &child_4 {age: 9, person_id: 8, parent_1_id: 7, meets_ssi_disability_criteria: true}
++    tax_units: &units
++      u1: {members: [a1, s1]}
++      u2: {members: [a2, s2]}
++      u3: {members: [m3, c3]}
++      u4: {members: [m4, c4]}
++    marital_units: &marital
++      p1: {members: [a1, s1]}
++      p2: {members: [a2, s2]}
++      p3: {members: [m3]}
++      p4: {members: [c3]}
++      p5: {members: [m4]}
++      p6: {members: [c4]}
++    families: *units
++    spm_units: *units
++    households:
++      h1: {members: [a1, s1], state_code: OK}
++      h2: {members: [a2, s2], state_code: OK}
++      h3: {members: [m3, c3], state_code: OK}
++      h4: {members: [m4, c4], state_code: OK}
++  output:
++    # Without aid (3,150 - 85)/2 = 1,532.50 exceeds 1,491 and 1,532, and
++    # (4,179 - 85)/2 - 994 - 20 = 1,033 exceeds 994 but leaves 1 of 1,034.
++    ssi: [11_928, 0, 0, 0, 0, 11_928, 0, 0]
++    ok_ssp: [480, 0, 0, 0, 0, 480, 0, 12]
++
++- name: The same four Oklahoma families, with aid last
++  period: 2026
++  absolute_error_margin: 0.01
++  input:
++    people:
++      m4: *mother_off_aid
++      c4: *child_4
++      m3: *mother_on_aid
++      c3: *child_3
++      a2: *claimant
++      s2: *spouse_off_aid
++      a1: *claimant
++      s1: *spouse_on_aid
++    tax_units: *units
++    marital_units: *marital
++    families: *units
++    spm_units: *units
++    households:
++      h4: {members: [m4, c4], state_code: OK}
++      h3: {members: [m3, c3], state_code: OK}
++      h2: {members: [a2, s2], state_code: OK}
++      h1: {members: [a1, s1], state_code: OK}
++  output:
++    ssi: [0, 0, 0, 11_928, 0, 0, 11_928, 0]
++    ok_ssp: [0, 12, 0, 480, 0, 0, 480, 0]
+diff --git a/policyengine_us/tests/test_income_concept_parity.py b/policyengine_us/tests/test_income_concept_parity.py
+index 817d61b110655..2b8667208c166 100644
+--- a/policyengine_us/tests/test_income_concept_parity.py
++++ b/policyengine_us/tests/test_income_concept_parity.py
+@@ -641,6 +641,9 @@ RULED_READS = {
+         "tanf",
+     },
+     "la_oss": {"ssi"},
++    # The shared SSI spouse helper reads VA benefits only to decide whether
++    # to exclude the spouse's income for need-based aid.
++    "ma_state_supplement": {"veterans_benefits"},
+     "me_tanf": {"child_support_received", "housing_assistance"},
+     "mn_mfip": {"child_support_received"},
+     "mn_msa_person": {"ssi"},
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/_need_based_aid.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/_need_based_aid.py
+new file mode 100644
+index 0000000000000..0aeba7bf2249b
+--- /dev/null
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/_need_based_aid.py
+@@ -0,0 +1,22 @@
++"""People whose income SSI doesn't deem because they receive need-based aid."""
++
++
++def receives_need_based_aid(person, period):
++    """Whether SSI leaves out all of this person's income when it deems.
++
++    20 CFR 416.1161(a)(2) leaves out a public income-maintenance payment
++    that an ineligible spouse or parent receives, "and any income which was
++    counted or excluded in figuring the amount of that payment". POMS SI
++    01320.141 C.1 assumes that the agency considered all of the person's
++    income.
++
++    NOTE: 20 CFR 416.1123(e)(2) counts the part of a veterans benefit that
++    is paid for a dependent as the dependent's own income. No entry holds
++    that part, so the income of a parent or spouse with a VA payment is still
++    deemed, though a VA pension based on need is on the list, too.
++    """
++    year = period.this_year
++    has_va_payment = person("receives_veterans_pension", year) | (
++        person("veterans_benefits", year) > 0
++    )
++    return person("ssi_receives_public_income_maintenance", year) & ~has_va_payment
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/ssi_unearned_income_deemed_from_ineligible_parent_monthly.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/ssi_unearned_income_deemed_from_ineligible_parent_monthly.py
+index 27659c22b6e51..896e37854da07 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/ssi_unearned_income_deemed_from_ineligible_parent_monthly.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_parent/ssi_unearned_income_deemed_from_ineligible_parent_monthly.py
+@@ -2,9 +2,40 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input impo
+     annual_input,
+ )
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed._need_based_aid import (
++    receives_need_based_aid,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_ineligible_parent._parent_pool import (
++    _spouse_filing_elsewhere,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_ineligible_parent._ssi_parental_deemed_income import (
+     ssi_parental_deemed_income,
+ )
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    co_resident_parent_indices,
++)
++
++
++def all_parents_receive_need_based_aid(person, period):
++    """Whether each parent whose income SSI would deem is on need-based aid.
++
++    The parents are those on the child's own return, a parent's spouse on
++    another return, and the parents whom the child's ids name in the home.
++    If one of them doesn't have the entry, the whole budget stays as it is.
++    """
++    year = period.this_year
++    parent = person("is_ssi_ineligible_parent", year)
++    aided = receives_need_based_aid(person, period)
++    spouse, elsewhere = _spouse_filing_elsewhere(person, period, parent)
++    tax_unit = person.tax_unit
++
++    def any_parent(chosen):
++        found = (tax_unit.sum(chosen) + tax_unit.sum(elsewhere & chosen[spouse])) > 0
++        for row in co_resident_parent_indices(person, year):
++            found = found | ((row >= 0) & chosen[np.maximum(row, 0)])
++        return found
++
++    return any_parent(parent & aided) & ~any_parent(parent & ~aided)
+ 
+ 
+ class ssi_unearned_income_deemed_from_ineligible_parent_monthly(Variable):
+@@ -16,6 +47,7 @@ class ssi_unearned_income_deemed_from_ineligible_parent_monthly(Variable):
+     reference = (
+         "https://www.law.cornell.edu/cfr/text/20/416.1165",
+         "https://www.ecfr.gov/current/title-20/section-416.1161#p-416.1161(a)(10)",
++        "https://secure.ssa.gov/poms.nsf/lnx/0501320141",
+         "https://secure.ssa.gov/poms.nsf/lnx/0501320145",
+     )
+ 
+@@ -25,4 +57,8 @@ class ssi_unearned_income_deemed_from_ineligible_parent_monthly(Variable):
+         )
+         if supplied is not None:
+             return supplied / MONTHS_IN_YEAR
+-        return ssi_parental_deemed_income(person, period, parameters)
++        deemed = ssi_parental_deemed_income(person, period, parameters)
++        # 20 CFR 416.1161(a)(2) and POMS SI 01320.141.
++        if not np.any(receives_need_based_aid(person, period)):
++            return deemed
++        return where(all_parents_receive_need_based_aid(person, period), 0, deemed)
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/_spouse_income_after_support.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/_spouse_income_after_support.py
+index 1dc4d4ebd708a..850dc11aff74b 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/_spouse_income_after_support.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/income/deemed/from_ineligible_spouse/_spouse_income_after_support.py
+@@ -1,6 +1,9 @@
+ """An ineligible spouse's income before child allocations, net of support paid."""
+ 
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed._need_based_aid import (
++    receives_need_based_aid,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_spouse_index,
+ )
+@@ -45,7 +48,11 @@ def ineligible_spouse_income_after_support(
+     unearned_after_support = max_(0, unearned - support)
+     remaining_support = max_(0, support - unearned)
+     earned_after_support = max_(0, earned - remaining_support)
++    # 416.1161(a)(2): SSI deems nothing from a spouse on need-based aid.
++    counted = (
++        has_ineligible_spouse & ~receives_need_based_aid(person, period)[safe_spouse]
++    )
+     return (
+-        where(has_ineligible_spouse, unearned_after_support, 0),
+-        where(has_ineligible_spouse, earned_after_support, 0),
++        where(counted, unearned_after_support, 0),
++        where(counted, earned_after_support, 0),
+     )
+diff --git a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_public_income_maintenance.py b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_public_income_maintenance.py
+index 6d9fcf7113105..e484386e71829 100644
+--- a/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_public_income_maintenance.py
++++ b/policyengine_us/variables/gov/ssa/ssi/eligibility/status/ssi_receives_public_income_maintenance.py
+@@ -8,9 +8,16 @@ class ssi_receives_public_income_maintenance(Variable):
+     documentation = (
+         "Whether this person receives one of the public income-maintenance "
+         "payments listed in 20 CFR 416.1142(a), such as TANF, need-based "
+-        "State or local assistance, or, from September 30, 2024, SNAP. SSI "
+-        "makes no ineligible-child allocation for a child who receives them "
+-        "(416.1163(b)). A child in a TANF grant held down by a family cap "
++        "State or local assistance, or SNAP starting with October 2024 "
++        "(effective September 30, 2024). Enter true for each parent in "
++        "the SNAP or TANF household. Under 20 CFR 416.1161(a)(2), SSI "
++        "deems no income from an ineligible spouse with this entry or "
++        "from parents if every co-resident parent whose income would be "
++        "deemed has this entry. The income of a spouse or parent with "
++        "receives_veterans_pension or a positive veterans_benefits amount is "
++        "still deemed. SSI makes no ineligible-child allocation for a child who "
++        "receives public income-maintenance payments (416.1163(b)). "
++        "A child in a TANF grant held down by a family cap "
+         "is not treated as receiving TANF (POMS SI 01320.410). This input "
+         "is not derived from modeled benefits: SNAP counts SSI as income, "
+         "so deriving it from modeled SNAP would make SSI depend on itself. "
+@@ -22,6 +29,7 @@ class ssi_receives_public_income_maintenance(Variable):
+     default_value = False
+     reference = (
+         "https://www.ecfr.gov/current/title-20/section-416.1142#p-416.1142(a)(1)",
++        "https://www.ecfr.gov/current/title-20/section-416.1161#p-416.1161(a)(2)",
+         "https://www.ecfr.gov/current/title-20/section-416.1163#p-416.1163(b)",
+         "https://secure.ssa.gov/poms.nsf/lnx/0501320141",
+         "https://secure.ssa.gov/poms.nsf/lnx/0501320410",
+diff --git a/policyengine_us/variables/gov/states/ok/dhs/ssp/_ok_ssp_income.py b/policyengine_us/variables/gov/states/ok/dhs/ssp/_ok_ssp_income.py
+index ab03e3a39559b..d94c3bdbe9fa3 100644
+--- a/policyengine_us/variables/gov/states/ok/dhs/ssp/_ok_ssp_income.py
++++ b/policyengine_us/variables/gov/states/ok/dhs/ssp/_ok_ssp_income.py
+@@ -2,6 +2,9 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._apply_ssi_exclusions import (
+     _apply_ssi_exclusions,
+ )
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed._need_based_aid import (
++    receives_need_based_aid,
++)
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.resources.deemed._ssi_spouses import (
+     _ssi_couple_total,
+ )
+@@ -69,12 +72,14 @@ def ok_ssp_income(person, period, parameters, *, combined):
+         allocation = ~eligible * person("ok_ssp_spouse_child_allocation", period)
+         earned = max_(earned - max_(allocation - unearned, 0), 0)
+         unearned = max_(unearned - allocation, 0)
+-        earned = _ssi_couple_total(person, period.this_year, earned)
+-        unearned = _ssi_couple_total(person, period.this_year, unearned)
+-        # 317:35-5-42(l)(2) excludes an ineligible spouse's SSI. Its exclusion
+-        # of "any income that was counted or excluded in figuring the amount
+-        # of that payment" is not modeled; the spouse's other income stays
+-        # counted.
++        # 317:35-5-42(l)(2) excludes an ineligible spouse's need-based aid "and
++        # any income that was counted or excluded in figuring the amount of
++        # that payment", as federal SSI does.
++        counted = eligible | ~receives_need_based_aid(person, period)
++        earned = _ssi_couple_total(person, period.this_year, earned * counted)
++        unearned = _ssi_couple_total(person, period.this_year, unearned * counted)
++        # The same paragraph excludes the spouse's SSI. Without the entry for
++        # aid, the other income of a spouse on SSI stays counted.
+         benefit = _ssi_couple_total(person, period.this_year, benefit * eligible)
+         # 317:35-5-42(b)(8)(A) counts the one-third value once, for the
+         # individual or the eligible couple, never for an ineligible spouse.
+diff --git a/policyengine_us/variables/gov/states/ok/dhs/ssp/ok_ssp_unearned_income_deemed_from_ineligible_parent.py b/policyengine_us/variables/gov/states/ok/dhs/ssp/ok_ssp_unearned_income_deemed_from_ineligible_parent.py
+index 4e98d913475ac..55d47e236d04b 100644
+--- a/policyengine_us/variables/gov/states/ok/dhs/ssp/ok_ssp_unearned_income_deemed_from_ineligible_parent.py
++++ b/policyengine_us/variables/gov/states/ok/dhs/ssp/ok_ssp_unearned_income_deemed_from_ineligible_parent.py
+@@ -11,6 +11,12 @@ from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_inelig
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.ssi_ineligible_child_allocation_monthly import (
+     ssi_child_allocation,
+ )
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed._need_based_aid import (
++    receives_need_based_aid,
++)
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income.deemed.from_ineligible_parent.ssi_unearned_income_deemed_from_ineligible_parent_monthly import (
++    all_parents_receive_need_based_aid,
++)
+ 
+ 
+ class ok_ssp_unearned_income_deemed_from_ineligible_parent(Variable):
+@@ -21,7 +27,7 @@ class ok_ssp_unearned_income_deemed_from_ineligible_parent(Variable):
+     definition_period = MONTH
+     defined_for = StateCode.OK
+     reference = (
+-        # OAC 317:35-5-42(b)(9)(A), (i), (l)(4), (n)(1) and (n)(2).
++        # OAC 317:35-5-42(b)(9)(A), (i), (l)(2), (l)(4), (n)(1) and (n)(2).
+         "https://www.oklahoma.gov/ohca/policies-and-rules/xpolicy/medical-assistance-for-adults-and-children-eligibility/eligibility-and-countable-income/countable-income-and-resources/determination-of-countable-income-for-individuals-categorically-.html",
+         "https://www.law.cornell.edu/regulations/oklahoma/OAC-340-15-1-6",
+         # OKDHS Appendix C-1, Schedule VIII.C.
+@@ -88,7 +94,7 @@ class ok_ssp_unearned_income_deemed_from_ineligible_parent(Variable):
+             gov.states.ok.dhs.ssp.excluded_unearned_sources,
+         )
+ 
+-        return ssi_parental_deemed_income(
++        deemed = ssi_parental_deemed_income(
+             person,
+             period,
+             parameters,
+@@ -98,3 +104,7 @@ class ok_ssp_unearned_income_deemed_from_ineligible_parent(Variable):
+             unearned=unearned,
+             earned_income=earned_for_month,
+         )
++        # OAC 317:35-5-42(l)(2) leaves out the income behind need-based aid.
++        if not np.any(receives_need_based_aid(person, period)):
++            return deemed
++        return where(all_parents_receive_need_based_aid(person, period), 0, deemed)
