@@ -1,0 +1,208 @@
+diff --git a/changelog.d/nm-works-reads-its-own-subsidy.fixed.md b/changelog.d/nm-works-reads-its-own-subsidy.fixed.md
+new file mode 100644
+index 0000000000000..4087042f71f92
+--- /dev/null
++++ b/changelog.d/nm-works-reads-its-own-subsidy.fixed.md
+@@ -0,0 +1 @@
++Work out only New Mexico's child care program, not every state's, for New Mexico Works' child care deduction. Calculations that need the other states' programs for nothing else run faster, and no amount changes.
+diff --git a/policyengine_us/tests/test_nm_works_childcare_deduction_programs.py b/policyengine_us/tests/test_nm_works_childcare_deduction_programs.py
+new file mode 100644
+index 0000000000000..ada871bbc3627
+--- /dev/null
++++ b/policyengine_us/tests/test_nm_works_childcare_deduction_programs.py
+@@ -0,0 +1,119 @@
++"""New Mexico Works' child care deduction leaves other states' programs alone."""
++
++import pytest
++
++from policyengine_us import Simulation
++from policyengine_us.model_api import Reform, SPMUnit, Variable
++from policyengine_us.model_api import YEAR as ANNUAL
++
++YEAR = 2025
++MONTH = "2025-09"
++
++
++class child_care_subsidies(Variable):
++    value_type = float
++    entity = SPMUnit
++    definition_period = ANNUAL
++    label = "Child care subsidies"
++
++    def formula(spm_unit, period, parameters):
++        return spm_unit.filled_array(0.0)
++
++
++class no_national_total(Reform):
++    def apply(self):
++        self.replace_variable(child_care_subsidies)
++
++
++class tx_child_care_subsidies(Variable):
++    value_type = float
++    entity = SPMUnit
++    definition_period = ANNUAL
++    label = "Texas child care subsidies"
++
++    def formula(spm_unit, period, parameters):
++        return spm_unit.filled_array(600.0)
++
++
++class texas_pays_everywhere(Reform):
++    def apply(self):
++        self.replace_variable(tx_child_care_subsidies)
++
++
++def two_families(neighbor=None, **entries):
++    """A family with one bill of $1,200, beside one that enters what it pays.
++
++    The neighbor's entries leave the first family's net expenses blank, so the
++    deduction takes the subsidy off the bill itself.
++    """
++    first = ["parent", "child"]
++    second = ["neighbor", "neighbor_child"]
++    return {
++        "people": {
++            "parent": {"age": {YEAR: 30}, "employment_income": {YEAR: 12_000}},
++            "child": {"age": {YEAR: 4}},
++            "neighbor": {"age": {YEAR: 30}, "employment_income": {YEAR: 12_000}},
++            "neighbor_child": {
++                "age": {YEAR: 4},
++                "pre_subsidy_childcare_expenses": {YEAR: 1_200},
++            },
++        },
++        "tax_units": {"a": {"members": first}, "b": {"members": second}},
++        "spm_units": {
++            "a": {
++                "members": first,
++                "spm_unit_pre_subsidy_childcare_expenses": {YEAR: 1_200},
++                **{name: {YEAR: amount} for name, amount in entries.items()},
++            },
++            "b": {
++                "members": second,
++                "childcare_expenses": {YEAR: 1_200},
++                **{name: {YEAR: amount} for name, amount in (neighbor or {}).items()},
++            },
++        },
++        "households": {
++            "a": {"members": first, "state_code": {YEAR: "NM"}},
++            "b": {"members": second, "state_code": {YEAR: "NM"}},
++        },
++    }
++
++
++def calculated(simulation, name):
++    return bool(simulation.get_holder(name).get_known_periods())
++
++
++def test_only_new_mexicos_program_is_worked_out():
++    simulation = Simulation(situation=two_families())
++    simulation.calculate("nm_works_childcare_deduction", MONTH)
++    assert calculated(simulation, "nm_child_care_subsidies")
++    assert not calculated(simulation, "child_care_subsidies")
++    assert not calculated(simulation, "tx_child_care_subsidies")
++
++
++@pytest.mark.parametrize(
++    "entries, reform, expected",
++    [
++        # ($1,200 - $600) / 12 = $50 a month, below the limit of $175.
++        ({"nm_child_care_subsidies": 600}, None, 50),
++        ({"child_care_subsidies": 600}, None, 50),
++        # An entry for another state's program counts in the total.
++        ({"nm_child_care_subsidies": 0, "tx_child_care_subsidies": 600}, None, 50),
++        # A reform whose total pays nothing leaves $1,200 / 12 = $100.
++        ({"nm_child_care_subsidies": 600}, no_national_total, 100),
++        # A reform can let another state's program pay the family.
++        ({"nm_child_care_subsidies": 0}, texas_pays_everywhere, 50),
++        # A neighbor's entry leaves a total of zero for this family.
++        (
++            {
++                "nm_child_care_subsidies": 600,
++                "neighbor": {"child_care_subsidies": 0},
++            },
++            None,
++            100,
++        ),
++    ],
++)
++def test_the_deduction_matches_the_total(entries, reform, expected):
++    simulation = Simulation(situation=two_families(**entries), reform=reform)
++    deduction = simulation.calculate("nm_works_childcare_deduction", MONTH)
++    assert deduction[0] == pytest.approx(expected)
+diff --git a/policyengine_us/tools/general.py b/policyengine_us/tools/general.py
+index c6826883f93be..690b10a1796e9 100644
+--- a/policyengine_us/tools/general.py
++++ b/policyengine_us/tools/general.py
+@@ -168,6 +168,22 @@ def has_input_for_period(simulation, variable, period):
+     return False
+ 
+ 
++def holds_value(simulation, variable, year):
++    """Whether the simulation holds the variable for this year or a month of it.
++
++    An entered value and one worked out earlier both count, on this branch or
++    on one that it can see.
++    """
++    year = to_period(year).start.year
++    visible = set(simulation._get_visible_branch_names())
++    return any(
++        branch_name in visible and period.start.year == year
++        for branch_name, period in simulation.get_holder(
++            variable
++        ).get_known_branch_periods()
++    )
++
++
+ def any_entered(simulation, variables):
+     """Whether any of the variables holds an input, for whatever period.
+ 
+diff --git a/policyengine_us/variables/gov/states/nm/hca/nm_works/income/deductions/nm_works_childcare_deduction.py b/policyengine_us/variables/gov/states/nm/hca/nm_works/income/deductions/nm_works_childcare_deduction.py
+index aa35e5702d89b..76d4795f81a09 100644
+--- a/policyengine_us/variables/gov/states/nm/hca/nm_works/income/deductions/nm_works_childcare_deduction.py
++++ b/policyengine_us/variables/gov/states/nm/hca/nm_works/income/deductions/nm_works_childcare_deduction.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.general import holds_value, reform_changed_variable
+ from policyengine_us.tools.own_entries import reported
+ from policyengine_us.variables.household.demographic.age.age_in_month import (
+     each_age_in_month,
+@@ -13,6 +14,29 @@ from policyengine_us.variables.household.expense.childcare.pre_subsidy_childcare
+ )
+ 
+ 
++def subsidy_for_new_mexico(spm_unit, year, parameters):
++    """What child_care_subsidies holds for families in New Mexico.
++
++    The total works out every listed program for every family in the country.
++    A program defined for another state pays nothing in New Mexico, so it counts
++    here only if the simulation already holds a value for it.
++    """
++    total = "child_care_subsidies"
++    simulation = spm_unit.simulation
++    system = simulation.tax_benefit_system
++    if holds_value(simulation, total, year) or reform_changed_variable(
++        system, total, year
++    ):
++        return spm_unit(total, year)
++    subsidy = spm_unit.filled_array(0.0)
++    for program in parameters(year).gov.hhs.ccdf.child_care_subsidy_programs or []:
++        state = system.get_variable(program).defined_for
++        elsewhere = state in STATES and state != "NM"
++        if not elsewhere or holds_value(simulation, program, year):
++            subsidy += add(spm_unit, year, [program])
++    return subsidy
++
++
+ class nm_works_childcare_deduction(Variable):
+     value_type = float
+     entity = SPMUnit
+@@ -37,7 +61,7 @@ class nm_works_childcare_deduction(Variable):
+         age = each_age_in_month(person, period)
+         year = period.this_year
+         paid = spm_unit("childcare_expenses", year).astype(np.float64)
+-        subsidy = spm_unit("child_care_subsidies", year)
++        subsidy = subsidy_for_new_mexico(spm_unit, year, parameters)
+         itemized = itemizes_childcare_charges(spm_unit, year)
+         charges = person("pre_subsidy_childcare_expenses", year).astype(np.float64)
+         total = spm_unit.sum(charges)
