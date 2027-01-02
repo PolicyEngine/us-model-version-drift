@@ -1,0 +1,652 @@
+diff --git a/changelog.d/ar-ky-nh-hi-dated-repairs.fixed.md b/changelog.d/ar-ky-nh-hi-dated-repairs.fixed.md
+new file mode 100644
+index 0000000000000..9f6238d22f2ce
+--- /dev/null
++++ b/changelog.d/ar-ky-nh-hi-dated-repairs.fixed.md
+@@ -0,0 +1,2 @@
++Kentucky's state supplement counts wages in the months in which they're paid if somebody without business income enters `ssi_earned_income` for months after January and the entries add up to the year's wages.
++New Hampshire pays disability aid through the whole month in which a recipient turns 65.
+diff --git a/changelog.d/ca-and-federal-tanf-dated-repairs.fixed.md b/changelog.d/ca-and-federal-tanf-dated-repairs.fixed.md
+new file mode 100644
+index 0000000000000..b17f407d625f9
+--- /dev/null
++++ b/changelog.d/ca-and-federal-tanf-dated-repairs.fixed.md
+@@ -0,0 +1,4 @@
++CalWORKs no longer rounds reported weekly child care hours to four decimals, so 24.99996 hours count as less than 25.
++From March 2024 through June 2025, CalWORKs limits weekly reimbursement for care entered as daily or hourly, with one to three visits a month between the hourly and daily cutoffs, to the weeks of care implied by the schedule.
++CalWORKs counts each reported pregnancy month above nine, including consecutive identical reports, when paying the following month's supplement.
++TANF enrollment now carries each family's latest report forward even when other families report in different months.
+diff --git a/policyengine_us/tests/core/test_calculate_chunked_validation.py b/policyengine_us/tests/core/test_calculate_chunked_validation.py
+index 2d365d8ee3bbf..eba32b1fb5e45 100644
+--- a/policyengine_us/tests/core/test_calculate_chunked_validation.py
++++ b/policyengine_us/tests/core/test_calculate_chunked_validation.py
+@@ -699,6 +699,10 @@ _CHUNK_SAFE_POPULATION_READERS = {
+     "gov/ssa/ssi/eligibility/resources/deemed/_ssi_spouses.py": "chunk guard",
+     # The state retained-pair test makes the same one-marital-unit test.
+     "gov/states/_spouses.py": "chunk guard",
++    # Skips the loop that carries each family's own newest report of receipt
++    # forward when the simulation holds one SPM unit. Core then carries that
++    # unit's newest entry itself, so a chunk of one unit gives the same answer.
++    "gov/hhs/tanf/cash/eligibility/is_tanf_enrolled.py": "same result",
+     # Takes an entered zero as an answer only when the simulation holds one tax
+     # unit. calculate_chunked rejects a chunk holding exactly one of several tax
+     # units when the file stores either amount this applies to.
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 0000000000000..b48cb1cdc1263
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/hhs/tanf/cash/eligibility/is_tanf_enrolled.yaml b/policyengine_us/tests/policy/baseline/gov/hhs/tanf/cash/eligibility/is_tanf_enrolled.yaml
+index 845df6c0c4ac3..fccc887f0485b 100644
+--- a/policyengine_us/tests/policy/baseline/gov/hhs/tanf/cash/eligibility/is_tanf_enrolled.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/hhs/tanf/cash/eligibility/is_tanf_enrolled.yaml
+@@ -47,3 +47,62 @@
+         receives_tanf: true
+   output:
+     is_tanf_enrolled: false
++
++- name: Dated enrollment - Illinois parents reporting receipt in January and October
++  period: 2023
++  input:
++    people: &three
++      a: {age: 35, employment_income: 4812}
++      b: {age: 34, employment_income: 4812}
++      c: {age: 5}
++    spm_units:
++      first: &parents {members: [a, b, c], receives_tanf: {2023-01: true, 2023-10: true}}
++    households:
++      first: &large {members: [a, b, c], state_code: IL}
++  output:
++    # Illinois disregards floor(401 * 75%) per enrolled worker, leaving
++    # 2 * 101. WAG 25-06-02 gives 9 * (576 - 202) + 3 * (725 - 202).
++    il_tanf: 4935.0000
++
++- name: Dated enrollment - Illinois parents beside a family first reporting in May
++  period: 2023
++  input:
++    people:
++      <<: *three
++      d: &single {age: 30, employment_income: 12000}
++      e: &young {age: 5}
++    families: &groups {first: {members: [a, b, c]}, second: {members: [d, e]}}
++    tax_units: *groups
++    spm_units:
++      first: *parents
++      second: &may {members: [d, e], receives_tanf: {2023-05: true}}
++    households:
++      first: *large
++      second: &small {members: [d, e], state_code: IL}
++  output:
++    # The second family fails the applicant test through April. From May
++    # it counts 25% of 1,000. 5 * (458 - 250) + 3 * (575 - 250) = 2,015.
++    il_tanf: [4935.0000, 2015.0000]
++    is_tanf_enrolled: {2023-04: [true, false], 2023-05: [true, true], 2023-10: [true, true]}
++
++- name: Dated enrollment - May family beside Illinois parents reporting in January and October
++  period: 2023
++  input:
++    people: {d: *single, e: *young, <<: *three}
++    families: &reverse {second: {members: [d, e]}, first: {members: [a, b, c]}}
++    tax_units: *reverse
++    spm_units: {second: *may, first: *parents}
++    households: {second: *small, first: *large}
++  output:
++    il_tanf: [2015.0000, 4935.0000]
++    is_tanf_enrolled: {2023-04: [false, true], 2023-05: [true, true], 2023-10: [true, true]}
++
++- name: Dated enrollment - explicit end of receipt stands beside a later report
++  period: 2023-06
++  input:
++    people: {a: {age: 35}, b: {age: 30}}
++    spm_units:
++      first: {members: [a], receives_tanf: {2023-01: true, 2023-04: false}}
++      second: {members: [b], receives_tanf: {2023-05: true}}
++  output:
++    is_tanf_enrolled: [false, true]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/tanf/cash/ca_tanf_pregnancy_months.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/tanf/cash/ca_tanf_pregnancy_months.yaml
+index f2caf336843e5..37893591f4971 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/tanf/cash/ca_tanf_pregnancy_months.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/tanf/cash/ca_tanf_pregnancy_months.yaml
+@@ -422,3 +422,44 @@
+     # $11,211 + 11 x $100 and $11,211 + 12 x $100.
+     ca_tanf: [12311.0000, 12411.0000]
+     ca_tanf_pregnancy_special_need: {2026: [1100.0000, 1200.0000], 2026-01: [0.0000, 100.0000]}
++
++- name: Dated pregnancy - month ten reported in October and November
++  period: 2026
++  input:
++    <<: *home
++    people:
++      mother: &repeat
++        age: 26
++        is_pregnant: true
++        current_pregnancy_month: &months {2026-01: 1, 2026-02: 2, 2026-03: 3, 2026-04: 4, 2026-05: 5, 2026-06: 6, 2026-07: 7, 2026-08: 8, 2026-09: 9, 2026-10: 10, 2026-11: 10, 2026-12: 0}
++      child: *child
++  output:
++    # MPP 44-211.652 covers December after November's report.
++    # 9 * 930 + 3 * 947 + 12 * 100 = 12,411.
++    ca_tanf: 12411.0000
++    ca_tanf_pregnancy_special_need: {2026-12: 100.0000}
++
++- name: Dated pregnancy - November repeats ten beside a November zero
++  period: 2026
++  input: &two_terms
++    people:
++      a: *repeat
++      b: *child
++      c: &ended {<<: *repeat, current_pregnancy_month: {<<: *months, 2026-11: 0}}
++      d: *child
++    tax_units: *pair
++    spm_units: *pair
++    households: {first: *first, second: *second}
++  output:
++    # With no positive November report, 11,211 + 11 * 100 = 12,311.
++    ca_tanf: [12411.0000, 12311.0000]
++    ca_tanf_pregnancy_special_need: {2026-12: [100.0000, 0.0000]}
++
++- name: Dated pregnancy - November zero beside a repeated ten
++  period: 2026
++  input:
++    <<: *two_terms
++    people: {a: *ended, b: *child, c: *repeat, d: *child}
++  output:
++    ca_tanf: [12311.0000, 12411.0000]
++    ca_tanf_pregnancy_special_need: {2026-12: [0.0000, 100.0000]}
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/tanf/child_care/reimbursement/ca_calworks_child_care_payment.yaml b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/tanf/child_care/reimbursement/ca_calworks_child_care_payment.yaml
+index d5bd11f393abc..a53608f08e16b 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/tanf/child_care/reimbursement/ca_calworks_child_care_payment.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ca/cdss/tanf/child_care/reimbursement/ca_calworks_child_care_payment.yaml
+@@ -33,3 +33,79 @@
+       2023: 1_800 * 12
+   output:
+     ca_calworks_child_care_payment: 0
++
++- name: Dated care - Los Angeles three-year-old just below 25 weekly hours
++  period: 2026-01
++  input:
++    people:
++      a: &parent {age: 30, earned_income: 12000}
++      b: &below {age: 3, ca_calworks_child_care_time_category: WEEKLY, childcare_hours_per_week: 24.99996, childcare_days_per_week: 5, pre_subsidy_childcare_expenses: 24000}
++    spm_units:
++      one: &one {members: [a, b], ca_tanf: 100}
++    households:
++      one: &la {members: [a, b], state_code: CA, county: LOS_ANGELES_COUNTY_CA}
++  output:
++    # CCB 24-04 sets full time at 25 hours. Part time pays 227.58 * 52 / 12.
++    ca_calworks_child_care_payment: [0.0000, 986.1800]
++
++- name: Dated care - weekly hours just below and exactly at 25
++  period: 2026-01
++  input: &weekly
++    people: {a: *parent, b: *below, c: *parent, d: &at {<<: *below, childcare_hours_per_week: 25}}
++    spm_units: &units {one: *one, two: {members: [c, d], ca_tanf: 100}}
++    households: &homes {one: *la, two: {<<: *la, members: [c, d]}}
++  output:
++    # At 25 hours the full-time center ceiling is 309.93 * 52 / 12.
++    ca_calworks_child_care_payment: [0.0000, 986.1800, 0.0000, 1343.0300]
++
++- name: Dated care - weekly hours exactly at and just below 25
++  period: 2026-01
++  input:
++    <<: *weekly
++    people: {a: *parent, b: *at, c: *parent, d: *below}
++  output:
++    ca_calworks_child_care_payment: [0.0000, 1343.0300, 0.0000, 986.1800]
++
++- name: Dated care - two five-hour visits a month in Los Angeles
++  period: 2024-04
++  input:
++    people:
++      a: &adult24 {age: {2024: 30}, earned_income: {2024: 12000}}
++      b: &visits {age: {2024: 3}, ca_calworks_child_care_time_category: DAILY, childcare_hours_per_day: {2024: 5}, childcare_attending_days_per_month: {2024: 2}, pre_subsidy_childcare_expenses: {2024: 24000}}
++    spm_units: {one: *one}
++    households: {one: &la24 {members: [a, b], state_code: {2024: CA}, county: {2024: LOS_ANGELES_COUNTY_CA}}}
++  output:
++    # Five hours falls between the hourly and daily cutoffs. At most
++    # two weeks of part-time center care cost 2 * 227.58.
++    ca_calworks_child_care_payment: [0.0000, 455.1600]
++
++- name: Dated care - two visits in separate weeks and two in one week
++  period: 2024-04
++  input:
++    <<: *weekly
++    people: {a: *adult24, b: *visits, c: *adult24, d: &together {<<: *visits, childcare_days_per_week: {2024: 2}, ca_calworks_child_care_time_category: HOURLY}}
++    households: &both24 {one: *la24, two: {<<: *la24, members: [c, d]}}
++  output:
++    # Two days at two days per week use one weekly ceiling of 227.58.
++    ca_calworks_child_care_payment: [0.0000, 455.1600, 0.0000, 227.5800]
++
++- name: Dated care - two visits in one week and two in separate weeks
++  period: 2024-04
++  input:
++    <<: *weekly
++    people: {a: *adult24, b: *together, c: *adult24, d: *visits}
++    households: *both24
++  output:
++    ca_calworks_child_care_payment: [0.0000, 227.5800, 0.0000, 455.1600]
++
++- name: Dated care - two five-hour visits after daily care starts at five hours
++  period: 2025-07
++  input:
++    people:
++      a: {age: {2025: 30}, earned_income: {2025: 12000}}
++      b: {age: {2025: 3}, ca_calworks_child_care_time_category: DAILY, childcare_hours_per_day: {2025: 5}, childcare_attending_days_per_month: {2025: 2}, pre_subsidy_childcare_expenses: {2025: 24000}}
++    spm_units: {one: *one}
++    households: {one: {members: [a, b], state_code: {2025: CA}, county: {2025: LOS_ANGELES_COUNTY_CA}}}
++  output:
++    # Two daily ceilings of 73.99.
++    ca_calworks_child_care_payment: [0.0000, 147.9800]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ssp/ky_ssp_couple_student_exclusion.yaml b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ssp/ky_ssp_couple_student_exclusion.yaml
+index 8eb2e9018f7fc..828c20d223f32 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ssp/ky_ssp_couple_student_exclusion.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/ky/dcbs/ssp/ky_ssp_couple_student_exclusion.yaml
+@@ -213,3 +213,60 @@
+   output:
+     # 12 x ($1,000 - $65) / 4 each in the first home. All profit excluded in the second.
+     ky_ssp_countable_income: [2_805.0000, 2_805.0000, 0.0000, 0.0000]
++
++- name: Summer wages for a disabled student couple beside a student with annual wages
++  period: 2026
++  absolute_error_margin: 0.001
++  input:
++    people:
++      student: &summer
++        age: 19
++        is_full_time_student: true
++        meets_ssi_disability_criteria: true
++        is_tax_unit_head: true
++        employment_income: 9_000
++        ssi_earned_income: {2026-06: 4_500, 2026-07: 4_500}
++      spouse: &partner
++        age: 40
++        meets_ssi_disability_criteria: true
++        is_tax_unit_spouse: true
++      annual: &annual
++        age: 19
++        is_full_time_student: true
++        meets_ssi_disability_criteria: true
++        is_tax_unit_head: true
++        employment_income: 12_000
++      partner: *partner
++    marital_units: &couples
++      summer: {members: [student, spouse]}
++      annual: {members: [annual, partner]}
++    tax_units: *couples
++    households:
++      summer: {members: [student, spouse], state_code: KY}
++      annual: {members: [annual, partner], state_code: KY}
++  output:
++    # Each spouse gets (4,500 - 2,410 - 65) / 4 in each paid month.
++    # Annual wages leave (270 - 65 + 2 x (1,000 - 65)) / 4 each.
++    ky_ssp_countable_income:
++      2026-05: [0.0000, 0.0000, 0.0000, 0.0000]
++      2026-06: [506.2500, 506.2500, 0.0000, 0.0000]
++      2026-07: [506.2500, 506.2500, 0.0000, 0.0000]
++      2026: [1_012.5000, 1_012.5000, 518.7500, 518.7500]
++
++- name: Annual wages for a student couple before a student with summer wages
++  period: 2026
++  absolute_error_margin: 0.001
++  input:
++    people:
++      annual: *annual
++      partner: *partner
++      student: *summer
++      spouse: *partner
++    marital_units: *couples
++    tax_units: *couples
++    households:
++      annual: {members: [annual, partner], state_code: KY}
++      summer: {members: [student, spouse], state_code: KY}
++  output:
++    # The same annual exclusion and two monthly exclusions in reverse order.
++    ky_ssp_countable_income: [518.7500, 518.7500, 1_012.5000, 1_012.5000]
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/nh/dhhs/ssp/nh_ssp_half_month_at_65.yaml b/policyengine_us/tests/policy/baseline/gov/states/nh/dhhs/ssp/nh_ssp_half_month_at_65.yaml
+index 62caebd0a54d1..4c0a886df2539 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/nh/dhhs/ssp/nh_ssp_half_month_at_65.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/nh/dhhs/ssp/nh_ssp_half_month_at_65.yaml
+@@ -278,3 +278,48 @@
+     # Baseline only, not checked against the rule. Each gets (1,492 - 1,471) / 2
+     # = 10.50 per month and 12 x 10.50 = 126 per year.
+     nh_ssp: {2026-07: [10.5000, 10.5000], 2026: [126, 126]}
++
++- name: Residential care with disability aid before an age-only resident turning 65 on July 17
++  period: 2026
++  input:
++    people:
++      disabled: &disabled
++        age: 65
++        social_security_birth_month: 7
++        social_security_birth_day: 17
++        social_security: 12_168
++        nh_ssp_disability_eligible: true
++        nh_ssp_living_arrangement: RESIDENTIAL_CARE
++      aged: &aged
++        age: 65
++        social_security_birth_month: 7
++        social_security_birth_day: 17
++        social_security: 12_168
++        nh_ssp_disability_eligible: false
++        nh_ssp_living_arrangement: RESIDENTIAL_CARE
++    marital_units: &residents
++      disability: {members: [disabled]}
++      age_only: {members: [aged]}
++    tax_units: *residents
++    households:
++      disability: {members: [disabled], state_code: NH}
++      age_only: {members: [aged], state_code: NH}
++  output:
++    # 994 + 207 - 13 - (12,168 / 12 - 13) = 187 per month.
++    # He-W 642.02(b) preserves all 12 months. Age alone pays August-December.
++    nh_ssp: {2026-07: [187, 0], 2026: [2_244, 935]}
++
++- name: Residential care with disability aid after an age-only resident turning 65 on July 17
++  period: 2026
++  input:
++    people:
++      aged: *aged
++      disabled: *disabled
++    marital_units: *residents
++    tax_units: *residents
++    households:
++      age_only: {members: [aged], state_code: NH}
++      disability: {members: [disabled], state_code: NH}
++  output:
++    # 5 x 187 for age alone and 12 x 187 with disability aid.
++    nh_ssp: {2026-07: [0, 187], 2026: [935, 2_244]}
+diff --git a/policyengine_us/variables/gov/hhs/tanf/cash/eligibility/is_tanf_enrolled.py b/policyengine_us/variables/gov/hhs/tanf/cash/eligibility/is_tanf_enrolled.py
+index c8f0b3b858044..4993e49c76da2 100644
+--- a/policyengine_us/variables/gov/hhs/tanf/cash/eligibility/is_tanf_enrolled.py
++++ b/policyengine_us/variables/gov/hhs/tanf/cash/eligibility/is_tanf_enrolled.py
+@@ -1,4 +1,5 @@
+ from policyengine_us.model_api import *
++from policyengine_us.tools.own_entries import reported
+ 
+ 
+ class is_tanf_enrolled(Variable):
+@@ -13,4 +14,21 @@ class is_tanf_enrolled(Variable):
+     )
+ 
+     def formula(spm_unit, period, parameters):
+-        return spm_unit("receives_tanf", period)
++        name = "receives_tanf"
++        enrolled = spm_unit(name, period)
++        if spm_unit.count == 1:
++            return enrolled
++        # A month entered by another family can replace a carried answer
++        # with the default. An explicit false ends only that family's spell.
++        simulation = spm_unit.simulation
++        months = simulation.get_holder(name).get_input_periods(simulation.branch_name)
++        missing = np.ones(spm_unit.count, dtype=bool)
++        for month in sorted(months, key=lambda m: m.start, reverse=True):
++            if month.start > period.start:
++                continue
++            answered = reported(spm_unit, name, month)
++            enrolled = where(missing & answered, spm_unit(name, month), enrolled)
++            missing &= ~answered
++            if not missing.any():
++                break
++        return enrolled
+diff --git a/policyengine_us/variables/gov/states/ca/cdss/tanf/cash/ca_tanf_pregnancy_special_need.py b/policyengine_us/variables/gov/states/ca/cdss/tanf/cash/ca_tanf_pregnancy_special_need.py
+index b43399baff911..dbc4372fdb118 100644
+--- a/policyengine_us/variables/gov/states/ca/cdss/tanf/cash/ca_tanf_pregnancy_special_need.py
++++ b/policyengine_us/variables/gov/states/ca/cdss/tanf/cash/ca_tanf_pregnancy_special_need.py
+@@ -22,8 +22,9 @@ def _payment_covers_month(person, period):
+         last = np.full(person.count, -1)
+         elapsed = np.zeros(person.count, dtype=int)
+         for entry in entries[: index + 1]:
+-            # As in WIC, identical entries advance the same pregnancy.
+-            changed = (entry >= 0) & (entry != last)
++            # Identical entries advance through month nine. Beyond that,
++            # each positive report covers its own month without extrapolation.
++            changed = ((entry >= 0) & (entry != last)) | (entry > LAST_MONTH)
+             last = where(changed, entry, last)
+             elapsed = where(changed, 0, elapsed + 1)
+         active = (last > 0) & ((elapsed == 0) | (last + elapsed <= LAST_MONTH))
+diff --git a/policyengine_us/variables/gov/states/ca/cdss/tanf/child_care/child_care_time/_care_schedule.py b/policyengine_us/variables/gov/states/ca/cdss/tanf/child_care/child_care_time/_care_schedule.py
+index 09a762fcd456d..4fb010ef61928 100644
+--- a/policyengine_us/variables/gov/states/ca/cdss/tanf/child_care/child_care_time/_care_schedule.py
++++ b/policyengine_us/variables/gov/states/ca/cdss/tanf/child_care/child_care_time/_care_schedule.py
+@@ -214,8 +214,8 @@ def care_schedule(person, period, parameters):
+         whole_days_a_week(monthly_days, average_weeks),
+     )
+     # Seven times 30 / 7 hours are 30, and not 29.999999.
+-    hours_per_week = np.round(
+-        first_known(weekly_hours, daily_hours * days_per_week), decimals=4
++    hours_per_week = first_known(
++        weekly_hours, np.round(daily_hours * days_per_week, decimals=4)
+     )
+     hours_per_day = first_known(daily_hours, divide(hours_per_week, days_per_week))
+     # Monthly care known only by the month averages its hours over 4.33 weeks
+diff --git a/policyengine_us/variables/gov/states/ca/cdss/tanf/child_care/reimbursement/ca_calworks_child_care_time_coefficient.py b/policyengine_us/variables/gov/states/ca/cdss/tanf/child_care/reimbursement/ca_calworks_child_care_time_coefficient.py
+index 1fa7008d15997..95b77893f5965 100644
+--- a/policyengine_us/variables/gov/states/ca/cdss/tanf/child_care/reimbursement/ca_calworks_child_care_time_coefficient.py
++++ b/policyengine_us/variables/gov/states/ca/cdss/tanf/child_care/reimbursement/ca_calworks_child_care_time_coefficient.py
+@@ -2,6 +2,7 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states.ca.cdss.tanf.child_care.child_care_time._care_schedule import (
+     billed_time_category,
+     care_schedule,
++    entered_time_category,
+     reports_no_care,
+ )
+ 
+@@ -17,8 +18,7 @@ class ca_calworks_child_care_time_coefficient(Variable):
+     def formula(person, period, parameters):
+         time_category = billed_time_category(person, period, parameters)
+         schedule = care_schedule(person, period, parameters)
+-        # Weekly billing covers each week of the month. Days or weekly hours
+-        # entered for the child imply care every week.
++        # Regular weekly billing covers each week of the month.
+         days = (schedule.days_per_week > 0) | (schedule.days_per_month > 0)
+         hours_alone = where(days | schedule.mixed_years, 0, schedule.hours_per_week)
+         weeks_per_month = (days | (hours_alone > 0)) * WEEKS_IN_YEAR / MONTHS_IN_YEAR
+@@ -27,6 +27,25 @@ class ca_calworks_child_care_time_coefficient(Variable):
+         days_per_month = where(
+             schedule.days_per_month > 0, schedule.days_per_month, fewest_days
+         )
++        # Between the hourly and daily cutoffs (March 2024 through June
++        # 2025), even a few visits are billed by the week. Each billed week
++        # needs a visit. With only monthly days the schedule assumes one
++        # day per week for these short schedules.
++        p = parameters(period).gov.states.ca.cdss.tanf.child_care.child_care_time
++        few_visits = (
++            (time_category == "WEEKLY")
++            & np.isin(entered_time_category(person, period), ["DAILY", "HOURLY"])
++            & (schedule.hours_per_day >= p.hourly_care.daily_child_care_hours_limit)
++            & (schedule.hours_per_day < p.daily_care.daily_child_care_hours_limit)
++            & (days_per_month > 0)
++            & (days_per_month <= 3)
++            & ~schedule.mixed_years
++        )
++        weeks_per_month = where(
++            few_visits,
++            np.ceil(days_per_month / max_(schedule.days_per_week, 1)),
++            weeks_per_month,
++        )
+ 
+         coefficient = select(
+             [
+diff --git a/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_earned_income.py b/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_earned_income.py
+index 59b96295f796f..1ab8b60ef94ac 100644
+--- a/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_earned_income.py
++++ b/policyengine_us/variables/gov/states/ky/dcbs/ssp/ky_ssp_earned_income.py
+@@ -2,6 +2,9 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.ssa.ssi.eligibility.income._annual_input import (
+     annual_input,
+ )
++from policyengine_us.variables.gov.ssa.ssi.eligibility.income._monthly_input import (
++    monthly_input,
++)
+ 
+ 
+ class ky_ssp_earned_income(Variable):
+@@ -9,7 +12,7 @@ class ky_ssp_earned_income(Variable):
+     entity = Person
+     label = "Kentucky SSP earned income"
+     unit = USD
+-    definition_period = YEAR
++    definition_period = MONTH
+     defined_for = StateCode.KY
+     reference = (
+         "https://apps.legislature.ky.gov/law/kar/titles/921/002/015/",
+@@ -34,17 +37,48 @@ class ky_ssp_earned_income(Variable):
+ 
+     def formula(person, period, parameters):
+         sources = parameters(period).gov.ssa.ssi.income.sources.self_employment
+-        wages = max_(person("employment_income", period), 0)
++        year = period.this_year
++        wages = max_(person("employment_income", year), 0)
+         # Volume IVA MS 2450 B.4, C.7–C.8 (pp. 187–188). Count profit,
+         # without transferring losses to other businesses or other income.
+         earned = wages
++        has_business = person.filled_array(False)
+         for source in sources:
+-            earned = earned + max_(person(source, period), 0)
++            income = person(source, year)
++            has_business = has_business | (income != 0)
++            earned = earned + max_(income, 0)
+         supplied = annual_input(person, period, "ssi_earned_income")
+         if supplied is not None:
+             # A total entered for a person without these sources stands.
+-            blank = person("employment_income", period) == 0
+-            for source in sources:
+-                blank = blank & (person(source, period) == 0)
++            blank = (person("employment_income", year) == 0) & ~has_business
+             earned = where(blank, max_(supplied, 0), earned)
+-        return earned
++        # Count pay when received. A monthly input fills unrelated people
++        # with zeros, so reconcile each person's schedule to their own wages.
++        # An SSI total cannot separate wages from business gains and losses.
++        # Core stores month selectors on this yearly variable as years
++        # starting in those months. January alone is an annual input.
++        total = 0
++        pay = 0
++        for month in year.get_subperiods(MONTH)[1:]:
++            entry = monthly_input(person, month, "ssi_earned_income")
++            if entry is None:
++                entry = monthly_input(
++                    person, month.start.period(YEAR), "ssi_earned_income"
++                )
++            if entry is not None:
++                total = total + max_(entry, 0)
++                if month == period:
++                    pay = max_(entry, 0)
++        if supplied is not None:
++            january = where(
++                round_to_cents(total) == round_to_cents(earned), 0, max_(supplied, 0)
++            )
++            if period.start.month == 1:
++                pay = january
++            total = where(total > 0, total + january, 0)
++        scheduled = (
++            (total > 0)
++            & ~has_business
++            & ((earned == 0) | (round_to_cents(total) == round_to_cents(earned)))
++        )
++        return where(scheduled, pay, earned / MONTHS_IN_YEAR)
+diff --git a/policyengine_us/variables/gov/states/nh/dhhs/ssp/nh_ssp.py b/policyengine_us/variables/gov/states/nh/dhhs/ssp/nh_ssp.py
+index f1e35ab06285e..cdd7e42d0626b 100644
+--- a/policyengine_us/variables/gov/states/nh/dhhs/ssp/nh_ssp.py
++++ b/policyengine_us/variables/gov/states/nh/dhhs/ssp/nh_ssp.py
+@@ -24,6 +24,8 @@ def _paid_share_of_month(person, period, parameters):
+         return 1
+     attained = ssi_age_attainment_month(person, period, parameters)
+     turning = (day > 0) & (period.start.month == attained)
++    # He-W 642.02(b): disability aid continues through the month of turning 65.
++    turning = turning & ~person("nh_ssp_disability_eligible", year)
+     second_half = (day >= 2) & (day <= 16)
+     return where(turning, where(second_half, 0.5, 0), 1)
+ 
+@@ -36,14 +38,14 @@ class nh_ssp(Variable):
+     unit = USD
+     defined_for = "nh_ssp_eligible"
+     documentation = (
+-        "In the month a person turns 65, the birth month and day determine "
++        "For age-based aid only, the birth month and day determine "
+         "which half months qualify for payment. Without a birth day, the "
+         "whole month is paid."
+     )
+     reference = (
+         # PDF pages 14-16
+         "https://www.medicaid.gov/medicaid/spa/downloads/NH-26-0001.pdf#page=14",
+-        "https://gc.nh.gov/rules/state_agencies/he-w600.html",  # He-W 642.02(a) and 670.04(c), (d) and (i).
++        "https://gc.nh.gov/rules/state_agencies/he-w600.html",  # He-W 642.02(a)-(b) and 670.04(c), (d) and (i).
+         "https://www.dhhs.nh.gov/sr_htm/html/sr_26-01_dated_01_26.htm",
+     )
+ 
