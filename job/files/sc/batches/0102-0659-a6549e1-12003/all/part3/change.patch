@@ -1,0 +1,546 @@
+diff --git a/changelog.d/tx-tanf-farm-profit.fixed.md b/changelog.d/tx-tanf-farm-profit.fixed.md
+new file mode 100644
+index 0000000000000..a40f412ec6caa
+--- /dev/null
++++ b/changelog.d/tx-tanf-farm-profit.fixed.md
+@@ -0,0 +1 @@
++Texas TANF now counts farm profit earned by a parent or a parent's spouse as earned income, if the entries identify the parent. A parent with two children and $48,000 in farm profit no longer receives $4,602 in 2026.
+diff --git a/policyengine_us/parameters/gov/states/tx/tanf/income/sources/earned.yaml b/policyengine_us/parameters/gov/states/tx/tanf/income/sources/earned.yaml
+index 1de664fb0d223..5b1cd009e50fa 100644
+--- a/policyengine_us/parameters/gov/states/tx/tanf/income/sources/earned.yaml
++++ b/policyengine_us/parameters/gov/states/tx/tanf/income/sources/earned.yaml
+@@ -4,6 +4,7 @@ values:
+     - employment_income
+     - self_employment_income
+     - sstb_self_employment_income
++    - tx_tanf_farm_profit
+ 
+ metadata:
+   unit: list
+@@ -12,5 +13,7 @@ metadata:
+   reference:
+     - title: Texas Works Handbook - A-1320 Types of Income
+       href: https://fhb.hhs.texas.gov/handbooks/texas-works-handbook/a-1320-types-income
++    - title: Texas Works Handbook - A-1323.4 Self-Employment Income
++      href: https://fhb.hhs.texas.gov/handbooks/texas-works-handbook/a-1320-types-income
+     - title: 1 Tex. Admin. Code § 372.401 (a) - Income
+       href: https://www.law.cornell.edu/regulations/texas/1-Tex-Admin-Code-SS-372-401
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 0000000000000..b48cb1cdc1263
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/me/dhhs/tanf/me_tanf_farm_income_and_disability_pay.yaml b/policyengine_us/tests/policy/baseline/gov/states/me/dhhs/tanf/me_tanf_farm_income_and_disability_pay.yaml
+index a432cc5c733b9..25d36ed761e7a 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/me/dhhs/tanf/me_tanf_farm_income_and_disability_pay.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/me/dhhs/tanf/me_tanf_farm_income_and_disability_pay.yaml
+@@ -423,15 +423,17 @@
+   # First gets 9 * 917 + 3 * 943, second counts 1,946 > 1,078.
+   output: {me_tanf: [11_082, 0]}
+ 
+-- name: Texas farm family retains its own state grant
++- name: Texas counts the farm profit of a family outside Maine too
+   period: 2026
+   input:
+     <<: *home
+     people: {<<: *family, parent: {age: 35, farm_operations_income: 12_000}}
+     households:
+       first: {members: [parent, older, younger], state_code: TX}
+-  # Maine pays zero outside Maine. Texas pays 9 * 382 + 3 * 388.
+-  output: {me_tanf: 0, tanf: 4_602}
++  # Maine pays zero outside Maine. Texas counts farm profit as earnings:
++  # (12,000 / 12 - 120) x 2/3 = 586.67 a month is above recognizable needs of
++  # 751 / 4 = 187.75 (1 TAC 372.408 and 372.409).
++  output: {me_tanf: 0, tanf: 0}
+ 
+ - name: Maine keeps a 19-year-old student's farm rent outside the case
+   period: 2026
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/mo/dss/tanf/mo_tanf_farm_profit.yaml b/policyengine_us/tests/policy/baseline/gov/states/mo/dss/tanf/mo_tanf_farm_profit.yaml
+index 8f3bed8f5e4d2..b9d4dae89bac9 100644
+--- a/policyengine_us/tests/policy/baseline/gov/states/mo/dss/tanf/mo_tanf_farm_profit.yaml
++++ b/policyengine_us/tests/policy/baseline/gov/states/mo/dss/tanf/mo_tanf_farm_profit.yaml
+@@ -209,7 +209,9 @@
+     <<: *home
+     people: {<<: *people, parent: {age: 35, farm_operations_income: 12_000}}
+     households: {home: {members: *members, state_code: TX}}
+-  output: {tx_tanf: 4_602}  # Preserve the baseline at 12,000 / 12 = 1,000 monthly.
++  # Texas counts farm profit as earnings: (1,000 - 120) x 2/3 = 586.67 is above
++  # recognizable needs of 751 / 4 = 187.75 (1 TAC 372.408 and 372.409).
++  output: {tx_tanf: 0}
+ 
+ - name: Adult student earns farm profit
+   period: 2026
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/tx_tanf_farm_profit.yaml b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/tx_tanf_farm_profit.yaml
+new file mode 100644
+index 0000000000000..f513f4d2237d8
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/tx/tanf/tx_tanf_farm_profit.yaml
+@@ -0,0 +1,348 @@
++- name: High farm profit ends eligibility.
++  period: 2026
++  absolute_error_margin: 0.05
++  input: &single
++    people: &people
++      p: &farmer {age: 35, farm_operations_income: 48_000}
++      a: &eight {age: 8}
++      b: &six {age: 6}
++    tax_units:
++      first: &three {members: [p, a, b]}
++    spm_units:
++      unit: &unit {<<: *three, spm_unit_cash_assets: 500, is_tanf_enrolled: false}
++    households:
++      home: {<<: *three, state_code: TX}
++  # (4,000 - 120) x 2/3 = 2,586.6667 > 751 / 4 = 187.75.
++  output: {tx_tanf: 0.0000}
++
++- name: Farm profit reduces the grant after both deductions.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people: {<<: *people, p: &small {age: 35, farm_operations_income: 3_600}}
++  # (300 - 120) x 0.67 = 120.60. Pay 9 x 261.40 + 3 x 267.40.
++  output: {tx_tanf: 3154.8000}
++
++- name: Monthly profit of $400 passes recognizable needs.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people: {<<: *people, p: {age: 35, farm_operations_income: 4_800}}
++  # (400 - 120) x 2/3 < 187.75. The grant counts 280 x 0.67 = 187.60.
++  # Pay 9 x 194.40 + 3 x 200.40.
++  output: {tx_tanf: 2350.8000}
++
++- name: Monthly profit of $401 passes with the one-third applicant disregard.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people: {<<: *people, p: {age: 35, farm_operations_income: 4_812}}
++  # (401 - 120) x 2/3 = 187.3333 < 187.75. The grant counts 281 x 0.67 = 188.27.
++  # Pay 9 x (382 - 188.27) + 3 x (388 - 188.27).
++  output: {tx_tanf: 2342.7600}
++
++- name: Monthly profit of $402 fails recognizable needs.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people: {<<: *people, p: {age: 35, farm_operations_income: 4_824}}
++  # (402 - 120) x 2/3 = 188.00 > 187.75.
++  output: {tx_tanf: 0.0000}
++
++- name: Work expense covers exactly $120 per month.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people: {<<: *people, p: {age: 35, farm_operations_income: 1_440}}
++  # 1,440 / 12 - 120 = 0. Pay 9 x 382 + 3 x 388.
++  output: {tx_tanf: 4602.0000}
++
++- name: Farm loss alone leaves the full grant.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people: {<<: *people, p: &loss {age: 35, farm_operations_income: -6_000}}
++  # No positive earnings. Pay 9 x 382 + 3 x 388.
++  output: {tx_tanf: 4602.0000}
++
++- name: Farm loss does not offset wages.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people: {<<: *people, p: {<<: *loss, employment_income: 3_600}}
++  # (300 - 120) x 0.67 = 120.60. Pay 4,602 - 12 x 120.60.
++  output: {tx_tanf: 3154.8000}
++
++- name: Wages and farm profit share one work expense.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people: {<<: *people, p: {<<: *small, employment_income: 3_600}}
++  # (300 + 300 - 120) x 2/3 = 320 > 187.75.
++  output: {tx_tanf: 0.0000}
++
++- name: Second filer earns the farm profit.
++  period: 2026
++  absolute_error_margin: 0.05
++  input: &couple
++    people: &four_people
++      p: &adult {age: 35}
++      q: *farmer
++      a: *eight
++      b: *six
++    marital_units:
++      couple: {members: [p, q]}
++      a: &a {members: [a]}
++      b: &b {members: [b]}
++    tax_units:
++      joint: &four {members: [p, q, a, b]}
++    spm_units:
++      unit: &four_unit {<<: *unit, members: [p, q, a, b]}
++    households:
++      home: &four_home {<<: *four, state_code: TX}
++  # (4,000 - 120) x 2/3 = 2,586.6667 exceeds four-person needs.
++  output: {tx_tanf: 0.0000}
++
++- name: Spouse counts when only the parent is linked.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *couple
++    people: &linked
++      p: &named {age: 35, person_id: 10}
++      q: *farmer
++      a: &linked_a {age: 8, parent_1_id: 10}
++      b: &linked_b {age: 6, parent_1_id: 10}
++  # The spouse's (4,000 - 120) x 2/3 = 2,586.6667 ends eligibility.
++  output: {tx_tanf: 0.0000}
++
++- name: Father filing separately reports two children at home.
++  period: 2026
++  absolute_error_margin: 0.05
++  input: &separate
++    <<: *couple
++    people: {<<: *four_people, q: {<<: *farmer, own_children_in_household: 2}}
++    tax_units:
++      first: *three
++      second: &second {members: [q]}
++    marital_units: &singles
++      p: {members: [p]}
++      q: *second
++      a: *a
++      b: *b
++  # The father's (4,000 - 120) x 2/3 = 2,586.6667 ends eligibility.
++  output: {tx_tanf: 0.0000}
++
++- name: Parent IDs identify a father on another return.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *separate
++    people:
++      p: *named
++      q: {<<: *farmer, person_id: 20}
++      a: {<<: *linked_a, parent_2_id: 20}
++      b: {<<: *linked_b, parent_2_id: 20}
++  # Linked father's (4,000 - 120) x 2/3 = 2,586.6667 ends eligibility.
++  output: {tx_tanf: 0.0000}
++
++- name: Separate filer without a count or IDs cannot be identified as a father.
++  period: 2026
++  absolute_error_margin: 0.05
++  input: {<<: *separate, people: *four_people}
++  # No identified parent earnings. Pay 9 x 470 + 3 x 477.
++  output: {tx_tanf: 5661.0000}
++
++- name: Grandfather files separately without links.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *separate
++    people: {<<: *four_people, q: &grandfather {<<: *farmer, age: 62}}
++  # Exclude his profit. Pay 9 x 470 + 3 x 477.
++  output: {tx_tanf: 5661.0000}
++
++- name: Children name the parent and grandfather files separately.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *separate
++    people: {<<: *linked, q: *grandfather}
++  # Only the named parent counts. Pay 9 x 470 + 3 x 477.
++  output: {tx_tanf: 5661.0000}
++
++- name: Grandfather filing for everyone can be mistaken for the parent without IDs.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *couple
++    marital_units: *singles
++    people: {<<: *four_people, q: *grandfather}
++  # Known limitation. The filer's (4,000 - 120) x 2/3 = 2,586.6667 ends eligibility.
++  output: {tx_tanf: 0.0000}
++
++- name: Grandmother raising grandchildren keeps the grant.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people:
++      <<: *people
++      p: {<<: *farmer, age: 58, is_grandparent_raising_grandchild: true}
++  # Excluded caregiver profit leaves 9 x 382 + 3 x 388.
++  output: {tx_tanf: 4602.0000}
++
++- name: A 16-year-old child's farm profit is excluded.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people: {<<: *people, p: *adult, a: {age: 16, farm_operations_income: 5_000}}
++  # No adult earnings. Pay 9 x 382 + 3 x 388.
++  output: {tx_tanf: 4602.0000}
++
++- name: Parent receives SSI every month.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people:
++      <<: *people
++      p:
++        <<: *farmer
++        receives_ssi:
++          2026-01: true
++          2026-02: true
++          2026-03: true
++          2026-04: true
++          2026-05: true
++          2026-06: true
++          2026-07: true
++          2026-08: true
++          2026-09: true
++          2026-10: true
++          2026-11: true
++          2026-12: true
++  # Two children without a counted caretaker receive 9 x 188 + 3 x 191.
++  output: {tx_tanf: 2265.0000}
++
++- name: January 2019 uses one twelfth of annual profit.
++  period: 2019-01
++  absolute_error_margin: 0.05
++  input:
++    <<: *single
++    people: {<<: *people, p: {age: 35, farm_operations_income: {2019: 48_000}}}
++  # 48,000 / 12 = 4,000 exceeds budgetary needs, eliminating the $294 grant.
++  output: {tx_tanf: 0.0000}
++
++- name: Five households keep separate earnings and state rules.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    people:
++      high: *farmer
++      h1: *eight
++      h2: *six
++      low: *small
++      l1: *eight
++      l2: *six
++      p: *named
++      a: *linked_a
++      b: *linked_b
++      q: *grandfather
++      zero: *adult
++      z1: *eight
++      z2: *six
++      ohio: *farmer
++      o1: *eight
++      o2: *six
++    tax_units:
++      high: &high {members: [high, h1, h2]}
++      low: &low {members: [low, l1, l2]}
++      parent: *three
++      grandfather: *second
++      zero: &zero {members: [zero, z1, z2]}
++      ohio: &ohio {members: [ohio, o1, o2]}
++    families:
++      high: *high
++      low: *low
++      extended: *four
++      zero: *zero
++      ohio: *ohio
++    spm_units:
++      high: &h_unit {<<: *unit, members: [high, h1, h2]}
++      low: &l_unit {<<: *unit, members: [low, l1, l2]}
++      extended: *four_unit
++      zero: &z_unit {<<: *unit, members: [zero, z1, z2]}
++      ohio: &o_unit {<<: *unit, members: [ohio, o1, o2]}
++    households:
++      high: &h_home {<<: *high, state_code: TX}
++      low: &l_home {<<: *low, state_code: TX}
++      extended: *four_home
++      zero: &z_home {<<: *zero, state_code: TX}
++      ohio: &o_home {<<: *ohio, state_code: OH}
++  # $4,000 fails, $300 leaves 4,602 - 12 x 120.60, then full four- and
++  # three-person grants. Ohio pays 12 x 640.
++  output:
++    tx_tanf: [0.0000, 3154.8000, 5661.0000, 4602.0000, 0.0000]
++    oh_owf: [0.0000, 0.0000, 0.0000, 0.0000, 7680.0000]
++
++- name: Reversing the five households preserves every grant.
++  period: 2026
++  absolute_error_margin: 0.05
++  input:
++    people:
++      ohio: *farmer
++      o1: *eight
++      o2: *six
++      zero: *adult
++      z1: *eight
++      z2: *six
++      p: *named
++      a: *linked_a
++      b: *linked_b
++      q: *grandfather
++      low: *small
++      l1: *eight
++      l2: *six
++      high: *farmer
++      h1: *eight
++      h2: *six
++    tax_units:
++      ohio: *ohio
++      zero: *zero
++      parent: *three
++      grandfather: *second
++      low: *low
++      high: *high
++    families:
++      ohio: *ohio
++      zero: *zero
++      extended: *four
++      low: *low
++      high: *high
++    spm_units:
++      ohio: *o_unit
++      zero: *z_unit
++      extended: *four_unit
++      low: *l_unit
++      high: *h_unit
++    households:
++      ohio: *o_home
++      zero: *z_home
++      extended: *four_home
++      low: *l_home
++      high: *h_home
++  # Ohio pays 12 x 640, then full three- and four-person grants,
++  # 4,602 - 12 x 120.60 and zero for $4,000 per month.
++  output:
++    tx_tanf: [0.0000, 4602.0000, 5661.0000, 3154.8000, 0.0000]
++    oh_owf: [7680.0000, 0.0000, 0.0000, 0.0000, 0.0000]
+diff --git a/policyengine_us/variables/gov/states/tx/tanf/income/earned/tx_tanf_farm_profit.py b/policyengine_us/variables/gov/states/tx/tanf/income/earned/tx_tanf_farm_profit.py
+new file mode 100644
+index 0000000000000..db54e31eac1db
+--- /dev/null
++++ b/policyengine_us/variables/gov/states/tx/tanf/income/earned/tx_tanf_farm_profit.py
+@@ -0,0 +1,38 @@
++from policyengine_us.model_api import *
++from policyengine_us.variables.household.demographic.person._parent_links import (
++    has_parent_ids,
++    linked_child_count,
++)
++
++
++class tx_tanf_farm_profit(Variable):
++    value_type = float
++    entity = Person
++    label = "Texas TANF farm profit of a parent or a parent's spouse"
++    unit = USD
++    documentation = (
++        "Positive farm income of parents and their spouses who do not receive SSI. "
++        "Gross farm receipts are unavailable to determine deductible losses."
++    )
++    definition_period = YEAR
++    defined_for = StateCode.TX
++    reference = (
++        "https://www.law.cornell.edu/regulations/texas/1-Tex-Admin-Code-SS-372-401",
++        "https://www.law.cornell.edu/regulations/texas/1-Tex-Admin-Code-SS-372-403",
++        "https://www.law.cornell.edu/regulations/texas/1-Tex-Admin-Code-SS-372-404",
++    )
++
++    def formula(person, period, parameters):
++        child = person("is_child", period)
++        excluded = child | person("is_grandparent_raising_grandchild", period)
++        # Only infer parenthood from a return for children without parent IDs.
++        unlinked_child = person.tax_unit.any(child & ~has_parent_ids(person, period))
++        parent = ~excluded & (
++            (linked_child_count(person, period, child) > 0)
++            | (person("own_children_in_household", period) > 0)
++            | (person("is_tax_unit_head_or_spouse", period) & unlinked_child)
++        )
++        counted = parent | (~excluded & person.marital_unit.any(parent))
++        on_ssi = any_month(person, period, ["ssi", "receives_ssi"])
++        profit = max_(person("farm_operations_income", period), 0)
++        return where(counted & ~on_ssi, profit, 0)
