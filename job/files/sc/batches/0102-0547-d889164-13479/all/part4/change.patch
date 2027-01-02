@@ -1,0 +1,706 @@
+diff --git a/changelog.d/ia-fip-two-families-and-own-savings.fixed.md b/changelog.d/ia-fip-two-families-and-own-savings.fixed.md
+new file mode 100644
+index 0000000000000..e173f202caf72
+--- /dev/null
++++ b/changelog.d/ia-fip-two-families-and-own-savings.fixed.md
+@@ -0,0 +1,3 @@
++Iowa FIP now excludes savings and real estate owned by SSI recipients and stepparents outside the grant from July 2025. A child with $1,000 whose parent receives SSI and owns $1,500 can receive $183 a month ($2,196 a year).
++
++Iowa FIP also calculates separate grants for two unmarried parents on separate tax returns who report their roles and identify both parents of each child, with no shared children, other family ties or child support. From May 2025, two such families of two with no income or assets receive $722 instead of $495 a month ($2,724 more a year).
+diff --git a/policyengine_us/tests/erdc_formulas/test_check_formulas.py b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+new file mode 100644
+index 0000000000000..b48cb1cdc1263
+--- /dev/null
++++ b/policyengine_us/tests/erdc_formulas/test_check_formulas.py
+@@ -0,0 +1,75 @@
++"""Main's formula, usage and registry checks, run as in CI: the change against its first parent."""
++
++import importlib.metadata
++import pathlib
++import subprocess
++import sys
++
++import pytest
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++CORE = next(p for p in sys.path if "/runtime/core-" in p)
++CODE = """
++import sys
++sys.path[:0] = {path!r}
++sys.argv = {argv!r}
++from {module} import {name} as command
++sys.exit(command())
++"""
++
++
++def git(*command):
++    line = [
++        "git",
++        "-C",
++        str(ROOT),
++        "-c",
++        "user.name=run",
++        "-c",
++        "user.email=run@example.com",
++    ]
++    done = subprocess.run([*line, *command], capture_output=True, text=True)
++    assert not done.returncode, done.stderr[-500:]
++    return done.stdout.strip()
++
++
++@pytest.fixture(scope="module")
++def base():
++    if git("diff", "--cached", "--name-only"):
++        git("commit", "-q", "--no-verify", "-m", "the change")
++    return (
++        git("rev-parse", "HEAD^1")
++        if git("log", "-1", "--format=%s") == "the change"
++        else "HEAD"
++    )
++
++
++@pytest.mark.parametrize(
++    "words", [("check-formulas",), ("check-usage",), ("rules", "guard")]
++)
++def test_against_main(words, base, capsys):
++    found = next(
++        d
++        for d in importlib.metadata.distributions(path=[CORE])
++        if d.metadata["Name"] == "policyengine-core"
++    )
++    entry = next(e for e in found.entry_points if e.name == "policyengine-core")
++    module, name = entry.value.split(":")
++    argv = ["policyengine-core", *words, "--base-ref", base]
++    code = CODE.format(
++        path=[p for p in sys.path if p], argv=argv, module=module, name=name
++    )
++    done = subprocess.run(
++        [sys.executable, "-I", "-B", "-c", code],
++        capture_output=True,
++        text=True,
++        cwd=ROOT,
++        timeout=900,
++    )
++    with capsys.disabled():
++        print(f"\n##### core {found.version}: {' '.join(argv)}: exit {done.returncode}")
++        print(
++            "changed files:", len(git("diff", "--name-only", base, "HEAD").splitlines())
++        )
++        print(done.stdout[-6000:], done.stderr[-3000:], flush=True)
++    assert not done.returncode
+diff --git a/policyengine_us/tests/policy/baseline/gov/states/ia/dhs/fip/ia_fip_independent_families.yaml b/policyengine_us/tests/policy/baseline/gov/states/ia/dhs/fip/ia_fip_independent_families.yaml
+new file mode 100644
+index 0000000000000..c8c0fa88f5859
+--- /dev/null
++++ b/policyengine_us/tests/policy/baseline/gov/states/ia/dhs/fip/ia_fip_independent_families.yaml
+@@ -0,0 +1,195 @@
++- name: A child whose disabled parent receives SSI keeps the one-person grant
++  # 441-41.26(2)"d" excludes the parent's $1,500. $1,000 <= $2,000.
++  # The parent's $700 SSI is excluded too. $183 - $0 = $183.
++  period: 2026-01
++  input:
++    people:
++      parent: &parent {age: 32, person_id: 1, is_disabled: true, ssi: 700, bank_account_assets: 1_500}
++      child: &child {age: 8, person_id: 3, parent_1_id: 1, bank_account_assets: 1_000}
++    tax_units:
++      family: &family {members: [parent, child]}
++    spm_units:
++      family: *family
++    households:
++      family: &home {members: [parent, child], state_code: IA}
++  output:
++    ia_fip_resources_eligible: true
++    ia_fip: 183
++
++- name: An SSI parent beside a parent without SSI and a family reporting only total cash
++  # Without SSI both balances count ($2,500 > $2,000). An undivided
++  # $2,500 stays over the limit. The first child's $1,000 still gives $183.
++  period: 2026-01
++  input:
++    people:
++      parent: *parent
++      child: *child
++      other: &other {age: 32, person_id: 4, ssi: 0, bank_account_assets: 1_500}
++      theirs: &theirs {age: 8, person_id: 5, parent_1_id: 4, bank_account_assets: 1_000}
++      third: {age: 32, person_id: 6, ssi: 700}
++      youngest: {age: 8, person_id: 7, parent_1_id: 6}
++    tax_units:
++      family: *family
++      other: &pair {members: [other, theirs]}
++      third: {members: [third, youngest]}
++    spm_units:
++      family: *family
++      other: *pair
++      third: {members: [third, youngest], spm_unit_cash_assets: 2_500}
++    households:
++      family: *home
++      other: &neighbor {members: [other, theirs], state_code: IA}
++      third: {members: [third, youngest], state_code: IA}
++  output:
++    ia_fip_resources_eligible: [true, false, false]
++    ia_fip: [183, 0, 0]
++
++- name: The parent without SSI comes first and the SSI parent also owns land
++  # $2,500 > $2,000. The SSI parent's land and savings are both excluded,
++  # leaving the same $1,000 and $183 grant for the child.
++  period: 2026-01
++  input:
++    people:
++      other: *other
++      theirs: *theirs
++      parent:
++        <<: *parent
++        ia_fip_available_real_estate_equity: 3_000
++      child: *child
++    tax_units:
++      other: *pair
++      family: *family
++    spm_units:
++      other: *pair
++      family: *family
++    households:
++      other: *neighbor
++      family: *home
++  output:
++    ia_fip: [0, 183]
++
++- name: Two unmarried parents with one child each and distinct absent parents
++  # Manual 4-C p. 53 and 441-41.28(2). Two groups of two, each with
++  # $719 of need and $361 basic needs. $361 + $361 = $722.
++  period: 2026-01
++  input:
++    people:
++      first: &first {age: 32, person_id: 1, ia_fip_reported_caretaker_role: PARENT}
++      second: &second {age: 34, person_id: 2, ia_fip_reported_caretaker_role: PARENT}
++      older: &older {age: 8, person_id: 3, parent_1_id: 1, parent_2_id: 91}
++      younger: &younger {age: 6, person_id: 8, parent_1_id: 2, parent_2_id: 92}
++    tax_units: &taxes
++      a: &a {members: [first, older]}
++      b: &b {members: [second, younger]}
++    spm_units:
++      both: &both {members: [first, older, second, younger]}
++    households:
++      both: &together {members: [first, older, second, younger], state_code: IA}
++  output:
++    ia_fip_standard_of_need: 1_438
++    ia_fip_payment_standard: 722
++    ia_fip: 722
++
++- name: Independent families followed by a neighbor above the asset limit
++  # $361 twice. The unrelated pair has $1,500 + $1,000 > $2,000.
++  period: 2026-01
++  input:
++    people:
++      first: *first
++      second: *second
++      older: *older
++      younger: *younger
++      other: *other
++      theirs: *theirs
++    tax_units:
++      a: *a
++      b: *b
++      other: *pair
++    spm_units:
++      both: *both
++      other: *pair
++    households:
++      both: *together
++      other: *neighbor
++  output:
++    ia_fip: [722, 0]
++
++- name: A neighbor above the asset limit followed by two independent families
++  # $2,500 > $2,000 for the neighbor. $361 + $361 for the two families.
++  period: 2026-01
++  input:
++    people:
++      other: *other
++      theirs: *theirs
++      first: *first
++      second: *second
++      older: *older
++      younger: *younger
++    tax_units:
++      other: *pair
++      a: *a
++      b: *b
++    spm_units:
++      other: *pair
++      both: *both
++    households:
++      other: *neighbor
++      both: *together
++  output:
++    ia_fip: [0, 722]
++
++- name: The younger child has both parents at home
++  # A common child makes one family of four. $495 - $0 = $495.
++  period: 2026-01
++  input:
++    people:
++      first: *first
++      second: *second
++      older: *older
++      younger: {age: 6, person_id: 8, parent_1_id: 2, parent_2_id: 1}
++    tax_units: *taxes
++    spm_units:
++      both: *both
++    households:
++      both: *together
++  output:
++    ia_fip: 495
++
++- name: One family's child has savings above the applicant limit
++  # $2,001 > $2,000. Only the other family gets its $361.
++  period: 2026-01
++  input:
++    people:
++      first: *first
++      second: *second
++      older:
++        <<: *older
++        bank_account_assets: 2_001
++      younger: *younger
++    tax_units: *taxes
++    spm_units:
++      both: *both
++    households:
++      both: *together
++  output:
++    ia_fip_resources_eligible: true
++    ia_fip: 361
++
++- name: One parent receives Social Security above that family's standard
++  # $4,800 / 12 = $400 > $361. The second family keeps its $361.
++  period: 2026-01
++  input:
++    people:
++      first:
++        <<: *first
++        social_security: 4_800
++      second: *second
++      older: *older
++      younger: *younger
++    tax_units: *taxes
++    spm_units:
++      both: *both
++    households:
++      both: *together
++  output:
++    ia_fip: 361
+diff --git a/policyengine_us/tests/test_income_concept_parity.py b/policyengine_us/tests/test_income_concept_parity.py
+index 817d61b110655..3bd964ee69872 100644
+--- a/policyengine_us/tests/test_income_concept_parity.py
++++ b/policyengine_us/tests/test_income_concept_parity.py
+@@ -455,6 +455,7 @@ FORMULA_READS = {
+     "employment_income_behavioral_response": SHARE,
+     "free_school_meals": SCHOOL_MEAL_SHARE,
+     "hi_oss": f"{OFFSET} and {RECEIPT}",
++    "ia_fip": f"{INCOME_TEST} and {OFFSET}",
+     "ia_ssa_federal": f"{INCOME_TEST} and {RECEIPT}",
+     "id_tafi": (
+         "checks only whether the household entered id_tafi_grant_standard "
+@@ -607,6 +608,13 @@ RULED_READS = {
+     # pension is taken out of unearned income and counted in full, without the
+     # general exclusion. All of it reduces the payment, so no source counts twice.
+     "hi_oss": {"social_security", "ssi", "veterans_benefits"},
++    # Each family's budget puts a child's support with the child and adds back a
++    # business loss. The grant is the standard less that income.
++    "ia_fip": {
++        "child_support_received",
++        "self_employment_income_before_lsr",
++        "sstb_self_employment_income_before_lsr",
++    },
+     "ia_ssa": {"ssi", "ssi_if_takes_up"},
+     "ia_ssa_federal": {"ssi"},
+     # Idaho restores a farm loss that SSI takes off other income and counts the
+@@ -795,6 +803,8 @@ READS_BY_COMPUTED_NAME = {
+     "employer_payroll_tax_fixed_employer_cost_change",
+     "free_school_meals",
+     "hi_oss",
++    # The names are the two kinds of business income and the support entry.
++    "ia_fip",
+     "ia_ssa",
+     "id_aabd",
+     "in_ssp_sapn",
+diff --git a/policyengine_us/variables/gov/states/ia/dhs/fip/_family.py b/policyengine_us/variables/gov/states/ia/dhs/fip/_family.py
+index cf6ec2a7e3b54..aaa521cfa3180 100644
+--- a/policyengine_us/variables/gov/states/ia/dhs/fip/_family.py
++++ b/policyengine_us/variables/gov/states/ia/dhs/fip/_family.py
+@@ -14,6 +14,70 @@ def own_parents(person, period):
+     ]
+ 
+ 
++def independent_parents(spm_unit, period):
++    """One row per unmarried parent applying with only their own children.
++
++    Manual 4-C, page 53 (revised April 4, 2025). Use the first full
++    benefit month covered by that edition. Keep a single budget when
++    parentage is incomplete or another application or exclusion applies.
++    """
++    person = spm_unit.members
++    parent = person("ia_fip_reported_caretaker_role", period)
++    parent = parent == parent.possible_values.PARENT
++    candidates = spm_unit.sum(parent) > 1
++    if period.start.date < date(2025, 4, 4) or not candidates.any():
++        return None
++
++    year = period.this_year
++    child = person("ia_fip_child_has_caretaker", period)
++    first, second = own_parents(person, period)
++    resident = np.maximum(first, second)
++    absent = where(first >= 0, person("parent_2_id", year), person("parent_1_id", year))
++    own = (
++        ((first >= 0) ^ (second >= 0))
++        & (absent != 0)
++        & parent[resident]
++        & (person("person_id", year)[resident] != absent)
++    )
++    # Half-siblings with the same absent parent still belong together.
++    unit = spm_unit.members_entity_id
++    rows = np.flatnonzero(child & own)
++    rows = rows[np.lexsort((resident[rows], absent[rows], unit[rows]))]
++    left, right = rows[:-1], rows[1:]
++    tied = (
++        (unit[left] == unit[right])
++        & (absent[left] == absent[right])
++        & (resident[left] != resident[right])
++    )
++    candidates[unit[left[tied]]] = False
++    unmarried = (
++        (person.marital_unit.nb_persons() == 1)
++        & ~person("is_tax_unit_spouse", year)
++        & ~person("is_separated", year)
++    )
++    applying = (
++        parent & ~child & unmarried & (sum_of_own_children(person, period, child) > 0)
++    )
++    clear = (
++        (applying | (child & ~parent & own))
++        & person("ia_fip_group_member", period)
++        & ~person("ia_fip_separate_applicant", period)
++    )
++    separate = candidates & ~spm_unit.any(~clear)
++    if not separate.any():
++        return None
++    # Neither an undivided balance nor an unsplit support entry tells
++    # us how much to assign to each budget.
++    cash = spm_unit("spm_unit_cash_assets", year)
++    balances = add(person, year, ["bank_account_assets", "stock_assets", "bond_assets"])
++    known = (cash == 0) | (cash == spm_unit.sum(balances).astype(np.float32))
++    support = person("child_support_received", year) != 0
++    separate = separate & known & ~spm_unit.any(support)
++    if not separate.any():
++        return None
++    return parent & separate[unit]
++
++
+ def names_parent(person, period, selected):
+     """Whether a person's ids name one of the selected people in the SPM unit."""
+     first, second = own_parents(person, period)
+diff --git a/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_eligible.py b/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_eligible.py
+index 5e41ec1a869cd..176b5f28b12db 100644
+--- a/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_eligible.py
++++ b/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_eligible.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.ia.dhs.fip.income._budget import (
++    independent_budgets,
++)
+ 
+ 
+ class ia_fip_eligible(Variable):
+@@ -39,4 +42,11 @@ class ia_fip_eligible(Variable):
+         has_eligible_group = spm_unit("ia_fip_eligible_group_size", period) > 0
+         resources_eligible = spm_unit("ia_fip_resources_eligible", period)
+         income_eligible = spm_unit("ia_fip_income_eligible", period)
+-        return has_child & has_eligible_group & resources_eligible & income_eligible
++        eligible = has_child & has_eligible_group & resources_eligible & income_eligible
++        groups = independent_budgets(
++            spm_unit, period, parameters(period).gov.states.ia.dhs.fip
++        )
++        if groups is None:
++            return eligible
++        # The same family must pass both tests.
++        return groups.passes(spm_unit, groups.resources & groups.income, eligible)
+diff --git a/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_eligible_group_size.py b/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_eligible_group_size.py
+index aa44972628d2c..7e49ae4ed48fa 100644
+--- a/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_eligible_group_size.py
++++ b/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_eligible_group_size.py
+@@ -5,6 +5,11 @@ class ia_fip_eligible_group_size(Variable):
+     value_type = int
+     entity = SPMUnit
+     label = "Iowa FIP eligible group size"
++    documentation = (
++        "Total group members in the SPM unit. When unmarried parents have "
++        "independent grants, each standard uses that family's own size. "
++        "Two groups of two therefore report four people here."
++    )
+     unit = "person"
+     definition_period = MONTH
+     defined_for = StateCode.IA
+diff --git a/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_income_eligible.py b/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_income_eligible.py
+index eff9ffc930c25..c20ccfa8cfc85 100644
+--- a/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_income_eligible.py
++++ b/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_income_eligible.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.ia.dhs.fip.income._budget import (
++    independent_budgets,
++)
+ 
+ 
+ class ia_fip_income_eligible(Variable):
+@@ -33,8 +36,14 @@ class ia_fip_income_eligible(Variable):
+         net_income_eligible = spm_unit("ia_fip_net_income_eligible", period)
+         countable_income_eligible = spm_unit("ia_fip_countable_income_eligible", period)
+ 
+-        return where(
++        eligible = where(
+             is_enrolled,
+             gross_income_eligible & countable_income_eligible,
+             gross_income_eligible & net_income_eligible & countable_income_eligible,
+         )
++        groups = independent_budgets(
++            spm_unit, period, parameters(period).gov.states.ia.dhs.fip
++        )
++        if groups is None:
++            return eligible
++        return groups.passes(spm_unit, groups.income, eligible)
+diff --git a/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_resources_eligible.py b/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_resources_eligible.py
+index fd6ed94fa2550..8c4f36a1f0f6d 100644
+--- a/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_resources_eligible.py
++++ b/policyengine_us/variables/gov/states/ia/dhs/fip/eligibility/ia_fip_resources_eligible.py
+@@ -1,4 +1,9 @@
++from datetime import date
++
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.ia.dhs.fip.income._budget import (
++    independent_budgets,
++)
+ 
+ 
+ class ia_fip_resources_eligible(Variable):
+@@ -8,6 +13,7 @@ class ia_fip_resources_eligible(Variable):
+     definition_period = MONTH
+     defined_for = StateCode.IA
+     reference = (
++        "https://www.legis.iowa.gov/docs/iac/chapter/01-07-2026.441.41.pdf#page=18",
+         "https://www.legis.iowa.gov/docs/iac/rule/441.41.26.pdf",
+         "https://www.legis.iowa.gov/docs/iac/chapter/01-14-1998.441.41.pdf#page=20",
+         # Iowa Code 239B.2(2) and 239B.7(7), PDF pages 2, 7
+@@ -48,11 +54,40 @@ class ia_fip_resources_eligible(Variable):
+             "ia_fip_available_real_estate_equity", period
+         )
+         exempt_equity = spm_unit.members("ia_fip_exempt_real_estate_equity", period)
+-        countable_equity = spm_unit.sum(
+-            max_(available_equity - max_(exempt_equity, 0), 0)
+-        )
++        equity = max_(available_equity - max_(exempt_equity, 0), 0)
++        if period.start.date >= date(2025, 7, 1):
++            # 441-41.26(2)"c" and "d". Keep an undivided cash entry when
++            # the balances by owner do not account for the unit total.
++            person = spm_unit.members
++            role = person("ia_fip_caretaker_role", period)
++            excluded = person("ia_fip_excluded_for_ssi", period) | (
++                (role == role.possible_values.STEPPARENT)
++                & ~person("ia_fip_group_member", period)
++            )
++            balances = add(
++                person,
++                period.this_year,
++                ["bank_account_assets", "stock_assets", "bond_assets"],
++            )
++            # A total supplied for another home leaves zero here even
++            # when the people in this home report their own balances.
++            total = spm_unit.sum(balances).astype(np.float32)
++            known = (cash_assets == 0) | (total == cash_assets)
++            cash_assets = where(
++                known,
++                max_(spm_unit.sum(~excluded * balances), 0),
++                cash_assets,
++            )
++            equity = ~excluded * equity
++        countable_equity = spm_unit.sum(equity)
+         # Compare balances at cent precision.
+-        return np.round(cash_assets + countable_equity, 2) <= limit
++        eligible = np.round(cash_assets + countable_equity, 2) <= limit
++        groups = independent_budgets(
++            spm_unit, period, parameters(period).gov.states.ia.dhs.fip
++        )
++        if groups is None:
++            return eligible
++        return groups.passes(spm_unit, groups.resources, eligible)
+ 
+     def formula(spm_unit, period, parameters):
+         p = parameters(period).gov.states.ia.dhs.fip.resources
+diff --git a/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip.py b/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip.py
+index 14281e3eea886..edd47dd97bb01 100644
+--- a/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip.py
++++ b/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip.py
+@@ -1,4 +1,7 @@
+ from policyengine_us.model_api import *
++from policyengine_us.variables.gov.states.ia.dhs.fip.income._budget import (
++    independent_budgets,
++)
+ from policyengine_us.variables.gov.states.ia.dhs.fip._schedule import (
+     whole_dollar_grant,
+ )
+@@ -12,6 +15,7 @@ class ia_fip(Variable):
+     definition_period = MONTH
+     defined_for = "ia_fip_eligible"
+     reference = (
++        "https://hhs.iowa.gov/media/3968/download#page=58",
+         "https://www.legis.iowa.gov/docs/iac/chapter/01-07-2026.441.41.pdf#page=20",
+         "https://www.legis.iowa.gov/docs/iac/chapter/11-25-2026.441.45.pdf#page=2",
+         "https://www.legis.iowa.gov/docs/publications/IACS/802504.pdf#page=207",
+@@ -26,5 +30,11 @@ class ia_fip(Variable):
+     def formula_1993_10_01(spm_unit, period, parameters):
+         payment_standard = spm_unit("ia_fip_payment_standard", period)
+         countable_income = spm_unit("ia_fip_countable_income", period)
+-        minimum_payment = parameters(period).gov.states.ia.dhs.fip.minimum_payment
+-        return whole_dollar_grant(payment_standard, countable_income, minimum_payment)
++        p = parameters(period).gov.states.ia.dhs.fip
++        grant = whole_dollar_grant(
++            payment_standard, countable_income, p.minimum_payment
++        )
++        groups = independent_budgets(spm_unit, period, p)
++        if groups is None:
++            return grant
++        return groups.total(spm_unit, groups.grant, grant)
+diff --git a/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip_payment_standard.py b/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip_payment_standard.py
+index 1c52a1e134804..70f145ffd0fe2 100644
+--- a/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip_payment_standard.py
++++ b/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip_payment_standard.py
+@@ -1,5 +1,8 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states.ia.dhs.fip._schedule import fip_standard
++from policyengine_us.variables.gov.states.ia.dhs.fip.income._budget import (
++    independent_budgets,
++)
+ 
+ 
+ class ia_fip_payment_standard(Variable):
+@@ -16,4 +19,8 @@ class ia_fip_payment_standard(Variable):
+     def formula(spm_unit, period, parameters):
+         p = parameters(period).gov.states.ia.dhs.fip
+         people = spm_unit("ia_fip_eligible_group_size", period)
+-        return fip_standard(people, p.max_unit_size, p.payment_standard)
++        standard = fip_standard(people, p.max_unit_size, p.payment_standard)
++        groups = independent_budgets(spm_unit, period, p)
++        if groups is None:
++            return standard
++        return groups.total(spm_unit, groups.payment, standard)
+diff --git a/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip_standard_of_need.py b/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip_standard_of_need.py
+index 074555e6de2f5..d14ab4d1547d8 100644
+--- a/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip_standard_of_need.py
++++ b/policyengine_us/variables/gov/states/ia/dhs/fip/ia_fip_standard_of_need.py
+@@ -1,5 +1,8 @@
+ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states.ia.dhs.fip._schedule import fip_standard
++from policyengine_us.variables.gov.states.ia.dhs.fip.income._budget import (
++    independent_budgets,
++)
+ 
+ 
+ class ia_fip_standard_of_need(Variable):
+@@ -16,4 +19,8 @@ class ia_fip_standard_of_need(Variable):
+     def formula(spm_unit, period, parameters):
+         p = parameters(period).gov.states.ia.dhs.fip
+         people = spm_unit("ia_fip_eligible_group_size", period)
+-        return fip_standard(people, p.max_unit_size, p.need_standard)
++        standard = fip_standard(people, p.max_unit_size, p.need_standard)
++        groups = independent_budgets(spm_unit, period, p)
++        if groups is None:
++            return standard
++        return groups.total(spm_unit, groups.need, standard)
+diff --git a/policyengine_us/variables/gov/states/ia/dhs/fip/income/_budget.py b/policyengine_us/variables/gov/states/ia/dhs/fip/income/_budget.py
+index d89c0c910def3..3e9aaeb98b7dc 100644
+--- a/policyengine_us/variables/gov/states/ia/dhs/fip/income/_budget.py
++++ b/policyengine_us/variables/gov/states/ia/dhs/fip/income/_budget.py
+@@ -4,6 +4,7 @@ from policyengine_us.model_api import *
+ from policyengine_us.variables.gov.states.ia.dhs.fip._family import (
+     can_apply_apart,
+     in_another_family,
++    independent_parents,
+     is_or_is_married_to,
+     lives_with_another,
+     lives_with_caretaker,
+@@ -556,6 +557,76 @@ def choose_count(spm_unit, period, entered, past_due, current):
+     ]
+ 
+ 
++class IndependentBudgets(NamedTuple):
++    parent: np.ndarray
++    need: np.ndarray
++    payment: np.ndarray
++    resources: np.ndarray
++    income: np.ndarray
++    grant: np.ndarray
++
++    def total(self, spm_unit, amounts, usual):
++        return where(
++            spm_unit.any(self.parent), spm_unit.sum(self.parent * amounts), usual
++        )
++
++    def passes(self, spm_unit, test, usual):
++        return where(spm_unit.any(self.parent), spm_unit.any(self.parent & test), usual)
++
++
++def independent_budgets(spm_unit, period, p):
++    """Budget each unmarried parent's family on that parent's row (4-C, p. 53)."""
++    parent = independent_parents(spm_unit, period)
++    if parent is None:
++        return None
++    person = spm_unit.members
++    child = person("ia_fip_child_has_caretaker", period)
++
++    def family(values):
++        return values + sum_of_own_children(person, period, child * values)
++
++    size = 1 + sum_of_own_children(person, period, child)
++    need = fip_standard(size, p.max_unit_size, p.need_standard)
++    payment = fip_standard(size, p.max_unit_size, p.payment_standard)
++    enrolled = person.spm_unit("is_tanf_enrolled", period)
++    gross, earned, unearned = nonexempt_income(person, period, p)
++    gross_test = within_limit(
++        family(gross + unearned), need * p.income.gross_income_limit_percent
++    )
++    paid = support_paid(person, period, ["child_support_expense"])
++    earned, unearned = divert(earned, unearned, paid)
++    net = family(earned + unearned)
++    countable = less_share(family(earned), p.income.work_incentive_disregard) + family(
++        unearned
++    )
++    income = (
++        gross_test & (enrolled | is_below(net, need)) & is_below(countable, payment)
++    )
++
++    # A recipient in the other family cannot raise this family's limit.
++    recipient = person("ia_fip_is_recipient", period)
++    months = max_(person.spm_unit("ia_fip_months_since_application", period), 0)
++    for offset in np.unique(months):
++        prior = person("ia_fip_is_recipient", period.offset(-1 - int(offset)))
++        recipient = recipient | ((months == offset) & prior)
++    limit = where(
++        enrolled | (family(recipient) > 0),
++        p.resources.recipient_limit,
++        p.resources.applicant_limit,
++    )
++    cash = add(
++        person, period.this_year, ["bank_account_assets", "stock_assets", "bond_assets"]
++    )
++    equity = person("ia_fip_available_real_estate_equity", period)
++    exempt = person("ia_fip_exempt_real_estate_equity", period)
++    assets = max_(family(cash), 0) + family(max_(equity - max_(exempt, 0), 0))
++    resources = np.round(assets, 2) <= limit
++    grant = whole_dollar_grant(payment, countable, p.minimum_payment)
++    return IndependentBudgets(
++        parent, need, payment, resources, income, grant * income * resources
++    )
++
++
+ def grant_in_count(spm_unit, period, p, as_entered, exemption=0):
+     """The grant that one count of support gives, and its countable income.
+ 
